@@ -100,6 +100,7 @@ test("route first, then the device list: the window waits for the host list and 
   const w = world();
   w.mount();
   expect(w.bound).toEqual([]);
+  expect(w.body.textContent).toBe("Waiting for devices…");
   w.sessions.replaceHosts([{ id: LINKED, name: SERVER, serverAgent: true }]);
   expect(w.bound.map((model) => model.hostId)).toEqual([LINKED]);
   expect(w.targets).toEqual([]);

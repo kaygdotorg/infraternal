@@ -169,10 +169,11 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
   let attachment: ReturnType<typeof mountTerminal>;
   const setup = mountSetupStatus(context, services.setupHandoffs);
   /**
-   * The device this window opens on. The built-in row's route (`embedded`, a window or link from before the server's
-   * computer was chosen as a device, §7.4) goes to the chosen device's ID while there is a choice: its row has then
-   * taken the built-in one's place. Read again at every try, so a choice cleared meanwhile falls back to the built-in
-   * row, and the window never binds to the built-in row while a choice waits for its device to be listed (#901 G3).
+   * The device this window opens on. The built-in row's route (`embedded`, a window or link saved before the server
+   * marked its agent on your server, #901 Q10) goes to the server-recorded `serverAgent` host's ID while there is
+   * one: that host's row has then taken the built-in one's place. Read again at every try, so a moved or cleared mark
+   * falls back to the built-in row, and the window never binds to the built-in row while the first host list is still
+   * loading.
    *
    * An existing window's address keeps the built-in route: the shell remounts a window whose target changes, so
    * rewriting it would bind the terminal twice. A reload and a split resolve it again the same way, and a new terminal's
@@ -183,7 +184,7 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
   const connect = (): void => {
     if (context.signal.aborted || attachment) return;
     if (routed === "embedded" && services.ownDevice?.ready?.() === false) {
-      context.body.textContent = "This device is unavailable. Check the device in Console, then try again.";
+      context.body.textContent = "Waiting for devices…";
       return;
     }
     const hostId = resolveHost();

@@ -145,3 +145,17 @@ test("syncAdmittedHosts parses server_agent: true and rejects non-true values", 
   expect(received).toHaveLength(1);
   stop();
 });
+
+
+test("a failed first host list counts as loaded with no mark so the built-in route can open", async () => {
+  const received: unknown[][] = [];
+  const stop = syncAdmittedHosts({
+    isWelcomed: true,
+    call: async () => { throw new Error("offline"); },
+    onWelcome: (listener) => { listener(); return () => {}; },
+    subscribe: () => () => {},
+  }, { replaceHosts: (hosts) => { received.push(hosts); } });
+  await new Promise((done) => setTimeout(done, 0));
+  expect(received).toEqual([[]]);
+  stop();
+});

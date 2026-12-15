@@ -631,14 +631,14 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
   }
 
   /**
-   * The server's own computer once it is linked as an ordinary device (D512, #901 G3): the device the person chose for
-   * it (§7.4), found by its installation ID alone. Its infraternal agent opens terminals like any other device, so it
-   * takes the place of the built-in row that can't. A name never finds it: any device can call itself like the server,
-   * and a rename changes nothing (#901 G3). Nothing chosen, or the chosen device not listed: there is none.
+   * The agent on your server, marked by the server as `serverAgent` in `remote.host.list` (#901 Q10): found by its
+   * installation ID alone. Its infraternal agent opens terminals like any other device, so it takes the place of the
+   * built-in row that can't. A name never finds it: any device can call itself like the server, and a rename changes
+   * nothing. No host marked, or the marked host not listed: there is none.
    *
-   * Only a device the Console would list counts: a pending one (still being set up) can't open terminals yet, and the
-   * Console leaves it out (`consoleHosts`), so hiding the built-in row for it would leave the server with no row at all
-   * (#901 G3). The choice is kept meanwhile; the device takes over once it is active.
+   * Only a device the Console would list counts: a pending or retired one can't open terminals yet, and the Console
+   * leaves it out (`consoleHosts`), so hiding the built-in row for it would leave the server with no row at all. The
+   * marked device takes over once it is active.
    */
   const linkedOwnDevice = (): (HostEntry & { address?: string }) | undefined =>
     [...remotes.values()].find((entry) => entry.serverAgent && !entry.state && !entry.device);
