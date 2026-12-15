@@ -2047,16 +2047,28 @@ async fn silent_recovery_handshakes_spend_the_source_budget() {
         .await;
     let https = &recovering.https.certificate;
     let client = free_peer(&recovering);
-    let mut held = Vec::new();
-    for _ in 0..crate::remote_recovery::MAX_SOURCE_ATTEMPTS {
-        held.push(
-            silent_peer(server.app, &client)
-                .await
-                .expect("each silent peer finishes its handshake"),
+    // The first peer takes the only slot for its address and holds it, since
+    // the first-request wait here is 30 s. Every later one is charged and then
+    // refused for want of a slot, so the server closes it at once. Waiting for
+    // that close proves the server reached the charge. Returning from the
+    // client's handshake does not prove it: the client's last flight may still
+    // be unread, and a peer dropped at that point never takes a slot.
+    let holder = silent_peer(server.app, &client)
+        .await
+        .expect("the first silent peer finishes its handshake");
+    for attempt in 1..crate::remote_recovery::MAX_SOURCE_ATTEMPTS {
+        let mut peer = silent_peer(server.app, &client)
+            .await
+            .expect("each silent peer finishes its handshake");
+        let mut byte = [0; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(4), peer.read(&mut byte)).await;
+        assert!(
+            matches!(closed, Ok(Ok(0) | Err(_))),
+            "silent peer {attempt} was not refused while the first held the slot: {closed:?}"
         );
     }
-    drop(held);
-    // sleep: let the server see every silent peer leave and give its slot back.
+    drop(holder);
+    // sleep: let the server see the holder leave and give its slot back.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
         !recovery_answered(server.app, https, "/remote/agent", &client).await,
