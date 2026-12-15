@@ -1441,9 +1441,9 @@ fn publish_cli_link(
         return Ok(());
     };
     let image = releases.path.join(version).join(IMAGE);
-    // The helper labels nothing yet (`label_cli` is a no-op), so every copy counts as
-    // labelled and an identical `0755` copy is left as it is.
-    let labelled = |_: &File| -> io::Result<bool> { Ok(true) };
+    // The helper labels nothing yet (`label_cli` is a no-op), so every readable copy counts
+    // as labelled and an identical `0755` copy is left as it is.
+    let labelled = |file: &File| -> io::Result<bool> { file.metadata().map(|_| true) };
     cli_link::publish(&image, paths, &Steps::new(&*hooks.label_cli, &labelled)).map(|_| ())
 }
 
