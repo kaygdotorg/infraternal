@@ -7,7 +7,14 @@ import { expect, test, type Page, type TestInfo } from "playwright/test";
 import { contrastRatio } from "../../../packages/ui/src/color";
 import { settled } from "./glass-settled";
 import { THEMES, overlayMaterial } from "../../../packages/ui/src/themes";
-import { FONTS } from "../../../packages/ui/src/fonts";
+import { DEFAULT_TERMINAL_FONT_ID, FONTS } from "../../../packages/ui/src/fonts";
+
+/**
+ * The monospace face this screen's text is drawn in. On this single-terminal screen a mono page has no interface font of its
+ * own: style.css points `--font-ui` and the page's family at `--font-face`, the account's terminal font. The test account never
+ * picked one, so it is on the terminal default (Cascadia Code since #691; the interface font of the app shell is separate).
+ */
+const MONO_FAMILY = FONTS.find((font) => font.id === DEFAULT_TERMINAL_FONT_ID)!.family;
 
 async function waitForAttached(page: Page): Promise<void> {
   await expect.poll(() => page.locator("#terminal-screen").getAttribute("data-connected"), { timeout: 30_000 }).toBe("true");
@@ -309,15 +316,18 @@ test("the UI stays monospace and a URL font preview never becomes a preference",
     await pageToUse.goto("/?mock=1&theme=ink&bg=none&ui=mono");
     await waitForAttached(pageToUse);
     await expect(pageToUse.locator("html")).toHaveAttribute("data-ui-font", "mono");
-    const typography = await pageToUse.evaluate(() => {
+    const typography = await pageToUse.evaluate((mono) => {
+      const selected = document.documentElement.dataset.uiFont === "mono" ? mono : "Geist Sans";
       const stage = document.querySelector<HTMLElement>("#terminal-screen")!;
       return {
         family: getComputedStyle(stage).fontFamily,
-        selectedFaceLoaded: document.fonts.check(document.documentElement.dataset.uiFont === "mono" ? '450 13px "Maple Mono NF"' : '450 14px "Geist Sans"'),
+        // A face of that family is declared and has loaded. `document.fonts.check` alone also says true when no face matches.
+        selectedFaceLoaded: [...document.fonts].some((face) => face.family.replaceAll('"', "") === selected && face.status === "loaded")
+          && document.fonts.check(`450 13px "${selected}"`),
         stored: localStorage.getItem("tracer.ui-font"),
       };
-    });
-    expect(typography.family).toContain("Maple Mono NF");
+    }, MONO_FAMILY);
+    expect(typography.family).toContain(MONO_FAMILY);
     expect(typography.selectedFaceLoaded).toBe(true);
     expect(typography.stored).toBeNull();
 
@@ -420,7 +430,7 @@ test("the UI stays monospace and a URL font preview never becomes a preference",
     await waitForAttached(storedPreferencePage);
     await expect(storedPreferencePage.locator("html")).toHaveAttribute("data-ui-font", "mono");
     const storedFamily = await storedPreferencePage.locator("#terminal-screen").evaluate((stage) => getComputedStyle(stage).fontFamily);
-    expect(storedFamily).toContain("Maple Mono NF");
+    expect(storedFamily).toContain(MONO_FAMILY);
   } finally {
     await storedPreferenceContext.close();
   }
@@ -440,7 +450,7 @@ test("the UI stays monospace and a URL font preview never becomes a preference",
     await waitForAttached(blockedStoragePage);
     await expect(blockedStoragePage.locator("html")).toHaveAttribute("data-ui-font", "mono");
     const blockedFamily = await blockedStoragePage.locator("#terminal-screen").evaluate((stage) => getComputedStyle(stage).fontFamily);
-    expect(blockedFamily).toContain("Maple Mono NF");
+    expect(blockedFamily).toContain(MONO_FAMILY);
   } finally {
     await blockedStorageContext.close();
   }
