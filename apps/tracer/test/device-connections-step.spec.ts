@@ -126,6 +126,14 @@ test("a server that does not answer in time shows checking, then Try again, whic
   await expect(page.getByRole("alert")).toBeHidden();
 });
 
+test("a restarted server, whose device connections exist but are locked, says unlock in its title and its refusal", async ({ page }) => {
+  await signUp(page, { locked: true, initialized: true });
+  await expect(page.getByRole("heading", { name: "Unlock device connections" })).toBeVisible();
+  await page.route("**/remote/ca/bootstrap/start", (route) => route.fulfill({ status: 403, json: {} }), { times: 1 });
+  await page.getByRole("button", { name: "Confirm with passkey" }).click();
+  await expect(page.getByRole("alert")).toHaveText("Couldn't unlock device connections. Use an administrator passkey and try again.");
+});
+
 test("Not now ends setup with the welcome and leaves device connections for later", async ({ page }) => {
   await signUp(page, { locked: true, initialized: false });
   await page.getByRole("button", { name: "Not now" }).click();

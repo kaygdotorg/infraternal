@@ -19,6 +19,7 @@
  * Words say "device", never host or machine (D469), and name no keys or certificates (TASTE "Human words").
  */
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
+import { deviceConnectionsTitle } from "./canvas/addhost/authority-run.on-demand";
 
 /** The card's title: the same words the terminal sends the person to look for. */
 export const DEVICE_CONNECTIONS_TITLE = "Set up device connections";
@@ -75,7 +76,9 @@ export function mountDeviceConnectionsStep(host: HTMLElement, hooks: DeviceConne
       <button class="auth-text-button" id="device-connections-later" type="button">Not now</button>
     </section>
   </section>`;
-  host.querySelector<HTMLElement>("#device-connections-title")!.textContent = DEVICE_CONNECTIONS_TITLE;
+  // Until the server answers, the title is the one the terminal names. A server whose device connections exist and
+  // are locked after a restart has nothing to set up, so its card says "Unlock device connections".
+  host.querySelector<HTMLElement>("#device-connections-title")!.textContent = view.kind === "ready" ? deviceConnectionsTitle(view.initialized) : DEVICE_CONNECTIONS_TITLE;
   host.querySelector<HTMLElement>("#device-connections-body")!.textContent = DEVICE_CONNECTIONS_BODY;
   const confirm = host.querySelector<HTMLButtonElement>("#device-connections-confirm")!;
   confirm.querySelector("span")!.textContent = view.kind === "checking" ? DEVICE_CONNECTIONS_CHECKING : view.kind === "no-answer" ? DEVICE_CONNECTIONS_RETRY : DEVICE_CONNECTIONS_CONFIRM;

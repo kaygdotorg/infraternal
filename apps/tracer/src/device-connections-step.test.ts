@@ -193,3 +193,12 @@ test("when the server did not answer, the card says so and Try again asks again 
   expect(retried).toBe(1);
   expect(started).toBe(0);
 });
+
+test("the title says Set up on a fresh server and Unlock on one whose device connections exist", () => {
+  const fresh = fakeHost();
+  mountDeviceConnectionsStep(fresh.host, { retry: () => undefined, confirm: async () => ({ ok: true }), done: () => undefined, finish: () => undefined }, { kind: "ready", initialized: false });
+  expect(fresh.byId("device-connections-title").textContent).toBe("Set up device connections");
+  const restarted = fakeHost();
+  mountDeviceConnectionsStep(restarted.host, { retry: () => undefined, confirm: async () => ({ ok: true }), done: () => undefined, finish: () => undefined }, { kind: "ready", initialized: true });
+  expect(restarted.byId("device-connections-title").textContent).toBe("Unlock device connections");
+});
