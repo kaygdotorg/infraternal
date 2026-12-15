@@ -27,7 +27,7 @@ const leaf = (host: string, s: SessionRecord, renamable: boolean): BranchSection
   return { id: `s:${host}/${s.id}`, label: s.name, depth: 1, state: s.state, ...(mark ? { mark } : {}), ...(markTip ? { markTip } : {}), ...(meta ? { meta } : {}), ...(renamable ? { renamable: true, renameLabel: "Session name" } : {}) };
 };
 
-/** The id prefix of the row that unlocks host connections; the tree's selection handler runs the unlock for it. */
+/** The id prefix of the row that unlocks device connections; the tree's selection handler runs the unlock for it. */
 export const UNLOCK_ROW_PREFIX = "u:";
 
 /**

@@ -35,7 +35,7 @@ export interface InboxItem {
   id: string;
   /** Glyph for the collapsed line: the inner markup of a 24x24 stroke icon (see `ICONS`). */
   icon: string;
-  /** What is waiting, in a few words ("Unlock host connections"). Shown on the collapsed line. */
+  /** What is waiting, in a few words ("Unlock device connections"). Shown on the collapsed line. */
   title: string;
   /** The full context, shown when the line is expanded: why it waits and what the actions do. */
   body: string;

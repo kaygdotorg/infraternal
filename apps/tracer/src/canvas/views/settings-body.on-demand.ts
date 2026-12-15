@@ -56,13 +56,13 @@ export interface SettingsPanelContext extends Pick<Ctx, "core" | "toast"> {
 /** The host-connection lock as a Settings group: plain words for the state, and the button only for an administrator while it is locked. */
 function authorityPref(control: AuthorityControl): StatusActionPref {
   return {
-    id: "host-connections", title: "Host connections",
+    id: "host-connections", title: "Device connections",
     text: () => {
       const state = control.state();
       const warnings = control.expiryWarnings();
       if (state === "unknown" && warnings.length === 0) return undefined;
       const lock = state === "locked" ? "Locked until an administrator confirms with a passkey"
-        : state === "unlocked" ? "Unlocked" : "Host connection lock state unknown";
+        : state === "unlocked" ? "Unlocked" : "Device connection lock state unknown";
       return [lock, ...warnings].join(". ");
     },
     action: () => control.state() === "locked" && control.canUnlock() ? "Unlock"

@@ -127,7 +127,7 @@ test(`a key used once, Start fresh, Ready and the sidebar after a server restart
       }
       // A fresh server creates its certificate authority with the owner's passkey before the first host.
       const createAuthority = wizard.locator(".ah-foot [data-ah='unlock-authority']");
-      if (await createAuthority.isVisible() && await press("confirm host connections with the passkey", () => createAuthority.click({ timeout: 5_000 }))) continue;
+      if (await createAuthority.isVisible() && await press("confirm device connections with the passkey", () => createAuthority.click({ timeout: 5_000 }))) continue;
       const trust = wizard.getByRole("button", { name: "Trust and continue" });
       if (await trust.isVisible() && await press("trust the host key", () => trust.click({ timeout: 5_000 }))) continue;
       if (pageName === "choose" && await keyOption.isVisible()) {

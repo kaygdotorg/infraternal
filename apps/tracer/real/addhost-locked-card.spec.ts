@@ -4,7 +4,7 @@
  *
  * A restart locks the server's certificate authority again. An Add host card that was opened before the restart has
  * already passed its own check, so the lock reaches the card as the host's failure. The card must offer Unlock (the
- * same ceremony the host-connections toast runs), and after it the same host must carry on instead of failing again
+ * same ceremony the device-connections toast runs), and after it the same host must carry on instead of failing again
  * with the lock. Nothing here is scripted by a test double: the failure comes from the server's own authority check,
  * the host is a private `sshd` run by this spec as the current user, and the unlock is the real passkey ceremony with
  * a virtual authenticator that supports PRF.
@@ -51,7 +51,7 @@ test("a locked server offers Unlock on the Add host card and the host carries on
     await wizard.getByRole("button", { name: "Sign in", exact: true }).click();
 
     const locked = wizard.locator(".ah-page[data-page='failure']:not(.is-leaving)");
-    await expect(locked.getByRole("heading", { name: "Host connections are locked" })).toBeVisible({ timeout: 90_000 });
+    await expect(locked.getByRole("heading", { name: "Device connections are locked" })).toBeVisible({ timeout: 90_000 });
     await expect(wizard.locator(".ah-page.is-leaving")).toHaveCount(0, { timeout: 10_000 });
     await page.screenshot({ path: tracerEvidencePath("addhost-510-real", "locked-card-real.png") });
 
@@ -70,7 +70,7 @@ test("a locked server offers Unlock on the Add host card and the host carries on
     // it may stop for that reason instead; only the lock is under test.)
     await expect(wizard.locator(".ah-page[data-page='progress']:not(.is-leaving)")).toBeVisible({ timeout: 30_000 });
     await expect(wizard.locator(".ah-stage-row[data-stage='detect'] .ah-stage-detail")).toHaveText("Signed in with your key", { timeout: 60_000 });
-    await expect(wizard.getByRole("heading", { name: "Host connections are locked" })).toHaveCount(0);
+    await expect(wizard.getByRole("heading", { name: "Device connections are locked" })).toHaveCount(0);
     await page.screenshot({ path: tracerEvidencePath("addhost-510-real", "after-unlock-real.png") });
   } finally {
     try { await context.close(); }

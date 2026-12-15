@@ -329,7 +329,7 @@ export function createViews(cx: Ctx): ViewsModule {
       });
     }
     if (locked.length) {
-      pill("Unlock host connections", '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/>', () => { void cx.adapters.authority?.unlock(); }).dataset.action = "unlock";
+      pill("Unlock device connections", '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/>', () => { void cx.adapters.authority?.unlock(); }).dataset.action = "unlock";
     } else if (hosts.length === 0 && addHost) {
       pill("Add devices", '<path d="M12 5v14M5 12h14"/>', () => addHost());
     }

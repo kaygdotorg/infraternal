@@ -160,7 +160,7 @@ export interface Adapters {
   details?: import("./windows/details-source").DetailsSourceLoader;
   /** Starts the add-host flow (#78); absent until it exists, and the empty-state button is then not drawn. */
   addHost?: () => void;
-  /** The lock on host connections (D168, D217): its state, the palette row and Settings → Hosts; absent when the server has none. */
+  /** The lock on device connections (D168, D217): its state, the palette row and Settings → Devices; absent when the server has none. */
   authority?: import("./addhost/authority-unlock").AuthorityControl;
   /** Streams of app windows and screens from machines (D207, D208); absent in mockups, and the feature is then not offered at all. */
   appWindows?: AppWindowsAdapter;

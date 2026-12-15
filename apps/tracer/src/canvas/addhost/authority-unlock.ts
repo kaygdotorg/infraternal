@@ -28,7 +28,7 @@ export interface AuthorityControl {
    * Empty for viewers who are not administrators: the server is the authority on who may see root expiry.
    */
   expiryWarnings(): readonly string[];
-  /** Opens Settings → Hosts, where the warning is shown next to the lock. */
+  /** Opens Settings → Devices, where the warning is shown next to the lock. */
   review(): void;
   /** Asks the server again; listeners hear it when the answer changes. */
   refresh(): Promise<void>;

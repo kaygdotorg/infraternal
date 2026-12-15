@@ -1,8 +1,8 @@
 /**
  * The lock control's order of events around a successful unlock (D168, D234).
  *
- * The person is told "Host connections unlocked" the moment the ceremony succeeds. From that moment the palette must
- * no longer offer "Unlock host connections": the status refresh that follows is a network call, and the answer to
+ * The person is told "Device connections unlocked" the moment the ceremony succeeds. From that moment the palette must
+ * no longer offer "Unlock device connections": the status refresh that follows is a network call, and the answer to
  * "is it unlocked?" is already known. The status call is held open here, so the test needs no timing.
  */
 import { afterEach, expect, test } from "bun:test";
@@ -46,7 +46,7 @@ test("the palette stops offering Unlock when the unlocked toast appears, before 
     inboxMount: undefined,
     addPaletteProvider: (fn: typeof provider) => { provider = fn; return () => {}; },
     toast: {
-      show: (options: { message: string }) => { if (options.message === "Host connections unlocked") toldUnlocked(); return "t"; },
+      show: (options: { message: string }) => { if (options.message === "Device connections unlocked") toldUnlocked(); return "t"; },
       dismiss: () => {},
     },
   } as unknown as CoreScreen;
@@ -54,13 +54,28 @@ test("the palette stops offering Unlock when the unlocked toast appears, before 
   const control = makeAuthorityControl(core, { service: async () => service }, 0);
   await control.refresh();
   expect(control.state()).toBe("locked");
-  expect(provider().map((row) => row.label)).toContain("Unlock host connections");
+  expect(provider().map((row) => row.label)).toContain("Unlock device connections");
 
   const unlocking = control.unlock();
   await unlockedToast;
-  expect(provider().map((row) => row.label)).not.toContain("Unlock host connections");
+  expect(provider().map((row) => row.label)).not.toContain("Unlock device connections");
   releaseRefresh();
   await unlocking;
   expect(control.state()).toBe("unlocked");
+  control.dispose();
+});
+
+test("a fresh server's palette row says Set up device connections, not Unlock", async () => {
+  stubBrowser();
+  const service = { authorityStatus: async () => ({ initialized: false, locked: true, roots: [] }) as unknown as AuthorityStatus } as unknown as ProvisioningService;
+  let provider!: () => Array<{ label: string }>;
+  const core = {
+    inboxMount: undefined,
+    addPaletteProvider: (fn: typeof provider) => { provider = fn; return () => {}; },
+    toast: { show: () => "t", dismiss: () => {} },
+  } as unknown as CoreScreen;
+  const control = makeAuthorityControl(core, { service: async () => service }, 0);
+  await control.refresh();
+  expect(provider().map((row) => row.label)).toEqual(["Set up device connections"]);
   control.dispose();
 });

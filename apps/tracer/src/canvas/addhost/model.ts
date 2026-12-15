@@ -55,7 +55,7 @@ export function failureLine(failure: FailureDetail | undefined): string {
     case "unrecognized_install": return takeoverStopped(failure) ? "Take over didn't finish" : "Already set up elsewhere";
     case "unproven_files": return "Setup found files it didn't create";
     case "no_account": return "Couldn't find that account on this device";
-    case "authority_locked": return "Host connections are locked";
+    case "authority_locked": return "Device connections are locked";
     case "install":
       // Manager failures use the old generic kind so cached clients remain truthful (#433).
       if (failure.exit_status === 80 || failure.exit_status === 81) return "Take over didn't finish";
@@ -363,9 +363,9 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
       fix: "none", tone: "danger",
     };
     // The server's certificate authority is locked (it restarted while this card was open). Nothing was changed on the
-    // host. The card offers the same passkey unlock as the host-connections toast, then tries again.
+    // host. The card offers the same passkey unlock as the device-connections toast, then tries again.
     case "authority_locked": return {
-      title: "Host connections are locked",
+      title: "Device connections are locked",
       happened: "This server needs an administrator passkey to connect new devices again.",
       next: `Unlock them to carry on with ${name}.`,
       fix: "unlock", tone: "info",

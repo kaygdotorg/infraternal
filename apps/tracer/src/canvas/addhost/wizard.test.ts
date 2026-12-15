@@ -115,8 +115,8 @@ test("a retry after a one-off key asks for the key again and says why (#807)", (
 
 test("a retry after a one-off password says password, after the unlock line (#807)", () => {
   const { wizard, job } = retryWizard("password");
-  wizard.retryOrSignInAgain(job, "Host connections are unlocked. ");
-  expect(wizard.chooseLede).toBe("Host connections are unlocked. Your password was used once and isn't kept, so sign in to box again.");
+  wizard.retryOrSignInAgain(job, "Device connections are unlocked. ");
+  expect(wizard.chooseLede).toBe("Device connections are unlocked. Your password was used once and isn't kept, so sign in to box again.");
 });
 
 test("a device the server signs in to by itself is simply retried (#807)", () => {

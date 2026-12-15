@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Steps shared by the real-server Add host specs: making the first-run owner with a virtual passkey that supports PRF,
- * and unlocking host connections from the palette.
+ * and setting up or unlocking device connections from the palette.
  */
 import { expect, type BrowserContext, type CDPSession, type Page } from "playwright/test";
 import { personName, type RealServer } from "./server";
@@ -35,19 +35,21 @@ export async function enrolOwner(context: BrowserContext, page: Page, server: Re
 }
 
 /**
- * Unlocks host connections from the palette row: a brand-new account has no host yet, so it gets no restart toast (#512),
- * but the first host needs the unlock all the same. The row appears once the page has learned the lock state (about a
- * second after first paint), so the palette is opened again until it is there.
+ * Sets up or unlocks device connections from the palette row: a brand-new account has no device yet, so it gets no
+ * restart toast (#512), but the first device needs them all the same. The row says "Set up" before the server's first
+ * confirmation and "Unlock" after a restart. It appears once the page has learned the lock state (about a second after
+ * first paint), so the palette is opened again until it is there.
  */
 export async function unlockViaPalette(page: Page): Promise<void> {
     await expect.poll(async () => {
       await page.keyboard.press("Control+Shift+K");
       await expect(page.locator("#palette")).toBeVisible();
-      await page.keyboard.type("Unlock host");
-      const found = (await page.locator("#palette-results .result-label").allTextContents()).includes("Unlock host connections");
+      await page.keyboard.type("device connections");
+      const labels = (await page.locator("#palette-results .result-label").allTextContents()).map((label) => label.trim());
+      const found = labels.includes("Set up device connections") || labels.includes("Unlock device connections");
       if (!found) { await page.keyboard.press("Escape"); await expect(page.locator("#palette")).toBeHidden(); }
       return found;
     }, { timeout: 30_000 }).toBe(true);
     await page.keyboard.press("Enter");
-    await expect(page.locator(".ui-toast").filter({ hasText: "Host connections unlocked" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator(".ui-toast").filter({ hasText: "Device connections unlocked" })).toBeVisible({ timeout: 30_000 });
 }

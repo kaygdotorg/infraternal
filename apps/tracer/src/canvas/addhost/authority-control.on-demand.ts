@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * Unlocking host connections (the CA, D168, D217), shared by every place that can do it. This is the real control; the
+ * Unlocking device connections (the CA, D168, D217), shared by every place that can do it. This is the real control; the
  * canvas holds the thin handle in `authority-unlock.ts` (types, the same calls) and fetches this module when the browser is
  * idle after the first screen, so the status check, the inbox card and their code stay out of the deferred transfer
  * (D188, #322). A call made before it has arrived waits for it.
  *
  * After a server restart the certificate authority is locked until an administrator confirms with a passkey. Three
- * surfaces offer that: the add-host wizard's first step, the command palette and Settings → Hosts. They must behave
+ * surfaces offer that: the add-host wizard's first step, the command palette and Settings → Devices. They must behave
  * identically, so the call and its words live here once:
  *
  * - `runUnlock` (authority-run.on-demand.ts) is the one ceremony call and the one failure wording; the wizard uses it
@@ -25,16 +25,16 @@
  * page becoming visible again, which is how another tab's unlock reaches this one) make the card and the dot
  * vanish by themselves. Nothing polls.
  *
- * The same status carries each CA root's expiry warning level (#285). Administrators see a warning in Settings → Hosts
+ * The same status carries each CA root's expiry warning level (#285). Administrators see a warning in Settings → Devices
  * and as an inbox card at 365, 90, 30 and 7 days before a root expires, once it has expired, and when the server cannot
- * trust its own clock. The card's "Review" opens Settings → Hosts.
+ * trust its own clock. The card's "Review" opens Settings → Devices.
  *
  * A status the server refuses (a non-administrator, a server without the remote component) leaves the state
  * "unknown": no lock or expiry data is shown, because the server is the authority for administrator visibility.
  */
 import type { CoreScreen } from "../../core-screen";
 import type { AuthorityControl, AuthorityOptions, AuthorityState } from "./authority-unlock";
-import { ACTION_UNLOCK, CA_GRANT_WAIT } from "./authority-run.on-demand";
+import { ACTION_UNLOCK, CA_GRANT_WAIT, deviceConnectionsTitle } from "./authority-run.on-demand";
 import type { AuthorityRootStatus, AuthorityStatus } from "./service";
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import type { InboxItem } from "../../../../../packages/ui/src/inbox";
@@ -49,17 +49,18 @@ const RESUME_MS = 5_000;
 /** The sign-in toast waits this long for the person before it hands the item to the inbox. */
 const TOAST_MS = 30_000;
 /** Calm and literal: the lock is routine after every restart, so the words say why and what to do, not "locked". */
-export const LOCKED_TITLE = "The server restarted. Confirm your passkey once to reconnect your hosts.";
+export const LOCKED_TITLE = "The server restarted. Confirm your passkey once to reconnect your devices.";
 /** The inbox line: what the person does, not the state. The toast keeps the state wording. */
-export const UNLOCK_TITLE = "Unlock host connections";
-export const LOCKED_DETAIL = "The server restarted, so it needs your passkey once to reconnect your hosts.";
+export const UNLOCK_TITLE = deviceConnectionsTitle(true);
+/** The detail under the lock card and toast. */
+export const LOCKED_DETAIL = "The server restarted, so it needs your passkey once to reconnect your devices.";
 
 /** A compact countdown for Settings and Inbox, based on the server's remaining lifetime. */
 export function expiryWarningTitle(root: AuthorityRootStatus): string {
-  if (root.warning_level === "expired") return "Host connections have expired";
-  if (root.warning_level === "unknown" || root.remaining_seconds === null) return "Host connections: expiry unknown";
+  if (root.warning_level === "expired") return "Device connections have expired";
+  if (root.warning_level === "unknown" || root.remaining_seconds === null) return "Device connections: expiry unknown";
   const days = Math.max(1, Math.ceil(Math.max(0, root.remaining_seconds) / 86_400));
-  return `Host connections expire in ${days} days`;
+  return `Device connections expire in ${days} days`;
 }
 
 /** `createdAt`: when the handle was made; the first status check keeps its place in time (1.2 s after it) however late this module arrived. */
@@ -106,8 +107,8 @@ export function makeAuthorityControl(core: CoreScreen, options: AuthorityOptions
       icon: ICONS.warning,
       title: expiryWarningTitle(root),
       body: root.warning_level === "unknown" || root.remaining_seconds === null
-        ? "Check server time, then review the root in Settings → Hosts."
-        : "Review the root in Settings → Hosts.",
+        ? "Check server time, then review the root in Settings → Devices."
+        : "Review the root in Settings → Devices.",
       actions: [{ label: "Review", run: review }],
     }));
     if (waiting && canUnlock()) items.unshift({
@@ -116,7 +117,7 @@ export function makeAuthorityControl(core: CoreScreen, options: AuthorityOptions
     });
     if (status?.pending_copy && isAdmin() && !busy) items.unshift({
       id: "authority-pending-copy", icon: ICONS.lock, title: "Set up server unlock",
-      body: canSeal() ? "Confirm with your passkey so you can unlock host connections after a restart." : CA_GRANT_WAIT,
+      body: canSeal() ? "Confirm with your passkey so you can unlock device connections after a restart." : CA_GRANT_WAIT,
       actions: canSeal() ? [{ label: "Set up", primary: true, run: () => { void unlock(); } }] : [],
     });
     const inbox = items.length ? inboxFor(core) : existingInbox(core);
@@ -168,7 +169,7 @@ export function makeAuthorityControl(core: CoreScreen, options: AuthorityOptions
       // A successful ceremony is the answer: say so before the toast, so the palette and Settings never contradict it
       // while the status call below is in flight. That call still confirms (or corrects) the state from the server.
       if (result.ok) { state = "unlocked"; emit(); }
-      if (result.ok && sealing) core.toast.show({ message: "Your passkey can now unlock host connections." });
+      if (result.ok && sealing) core.toast.show({ message: "Your passkey can now unlock device connections." });
       else m.announce(core.toast, result);
     }).catch(() => undefined);
     busy = false;
@@ -179,9 +180,9 @@ export function makeAuthorityControl(core: CoreScreen, options: AuthorityOptions
   const removeProvider = core.addPaletteProvider(() => {
     if (Date.now() - checkedAt > STALE_MS) void refresh();
     if (state !== "locked" || !canUnlock()) return [];
+    const label = deviceConnectionsTitle(status?.initialized === true);
     return [{
-      group: "Actions", glyph: "◇", icon: ICONS.unlock,
-      label: "Unlock host connections", hint: "confirm with your passkey", action: ACTION_UNLOCK,
+      group: "Actions", glyph: "◇", icon: ICONS.unlock, label, hint: "confirm with your passkey", action: ACTION_UNLOCK,
     }];
   });
   const onAction = (event: Event): void => {
