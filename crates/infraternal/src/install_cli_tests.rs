@@ -79,7 +79,15 @@ impl Machine {
 
     /// Publish the running binary with a link step that works.
     fn publish(&self) -> Result<PublishOutcome, InstallError> {
-        publish(&self.binary, &self.layout(), &no_label, &place_release_link)
+        publish(&self.binary, &self.layout(), &steps(&sync_folder))
+    }
+
+    /// The names in the link's folder, to see that no temporary link was left.
+    fn bin_names(&self) -> BTreeSet<String> {
+        fs::read_dir(self.link().parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
     }
 
     /// The names in the copy's folder, to see that no temporary file was left.
@@ -109,10 +117,21 @@ fn no_label(file: &File) -> io::Result<()> {
     file.metadata().map(drop)
 }
 
-/// A link step that fails, as one on a read-only `/usr/local/bin` would, after the copy was
-/// already replaced.
-fn failing_link(_: &Folder) -> io::Result<()> {
-    Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem))
+/// Scratch steps: no label, and `sync` after each step.
+fn steps(sync: &dyn Fn(&Folder, Point) -> io::Result<()>) -> Steps<'_> {
+    Steps {
+        label: &no_label,
+        sync,
+    }
+}
+
+/// A sync that fails in the link's folder, as one on a failing disk would, after the new
+/// link was already renamed over the old one; every other sync is the real one.
+fn failing_link_sync(folder: &Folder, at: Point) -> io::Result<()> {
+    if at == Point::Link {
+        return Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
+    }
+    sync_folder(folder, at)
 }
 
 /// The refusal text of `result`, which must be one.
@@ -390,9 +409,9 @@ fn a_folder_others_can_change_is_refused_before_anything_changes() {
     }
 }
 
-/// A link step that fails after the copy was replaced puts everything back: the earlier copy
-/// and `.previous` (the same files), the link as it was, and no temporary file. The publish
-/// fails, saying the command was left as it was.
+/// A failure after the new link was renamed over the old one (its folder's sync) puts
+/// everything back: the earlier copy and `.previous` (the same files), the old link, and no
+/// temporary file or link. The publish fails, saying the command was left as it was.
 #[test]
 fn a_late_link_failure_puts_back_the_copy_previous_and_link() {
     let machine = Machine::new(b"release one");
@@ -409,8 +428,7 @@ fn a_late_link_failure_puts_back_the_copy_previous_and_link() {
     let text = refusal(publish(
         &machine.binary,
         &machine.layout(),
-        &no_label,
-        &failing_link,
+        &steps(&failing_link_sync),
     ));
 
     assert!(text.contains("left the command as it was"), "{text}");
@@ -426,22 +444,72 @@ fn a_late_link_failure_puts_back_the_copy_previous_and_link() {
         Path::new("/opt/infraternal/infraternal")
     );
     assert_eq!(machine.lib_names(), names);
+    assert_eq!(
+        machine.bin_names(),
+        BTreeSet::from(["infraternal".to_owned()])
+    );
 }
 
-/// The same late failure on a fresh machine leaves no copy and no `.previous`.
+/// The same late failure on a fresh machine leaves no copy, no `.previous` and no link,
+/// not even a dangling one.
 #[test]
 fn a_late_link_failure_on_a_fresh_machine_leaves_no_copy() {
     let machine = Machine::new(b"release one");
     refusal(publish(
         &machine.binary,
         &machine.layout(),
-        &no_label,
-        &failing_link,
+        &steps(&failing_link_sync),
     ));
     assert!(fs::symlink_metadata(machine.active()).is_err());
     assert!(!machine.previous().exists());
     assert_eq!(machine.lib_names(), BTreeSet::new());
     assert!(fs::symlink_metadata(machine.link()).is_err());
+    assert_eq!(machine.bin_names(), BTreeSet::new());
+}
+
+/// When putting the old copy back fails too, the publish says so and names what is left,
+/// and the old copy keeps its only name, `infraternal.previous`: the earlier `.previous` is
+/// never renamed over it.
+#[test]
+fn a_failed_put_back_is_reported_and_keeps_the_old_copy() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    machine.publish().unwrap();
+    fs::remove_file(machine.link()).unwrap();
+    std::os::unix::fs::symlink("/opt/infraternal/infraternal", machine.link()).unwrap();
+    machine.rewrite_binary(b"release three");
+    let active = machine.active();
+    // After the link's rename, something puts a folder full of files where the copy was, so
+    // the old copy can't be renamed back.
+    let blocked = |folder: &Folder, at: Point| {
+        if at == Point::Link {
+            fs::remove_file(&active).unwrap();
+            fs::create_dir(&active).unwrap();
+            fs::write(active.join("file"), b"").unwrap();
+        }
+        failing_link_sync(folder, at)
+    };
+
+    let text = refusal(publish(
+        &machine.binary,
+        &machine.layout(),
+        &steps(&blocked),
+    ));
+
+    assert!(
+        text.contains("putting back what was there failed too"),
+        "{text}"
+    );
+    assert!(!text.contains("left the command as it was"), "{text}");
+    assert_eq!(fs::read(machine.previous()).unwrap(), b"release two");
+    let kept = machine
+        .lib_names()
+        .into_iter()
+        .find(|name| name.starts_with(".infraternal.kept-"))
+        .unwrap();
+    assert_eq!(fs::read(machine.lib().join(&kept)).unwrap(), b"release one");
+    assert!(text.contains(&kept), "{text}");
 }
 
 /// The dry-run line names the copy and the link, and that a conflict stops the real run.
@@ -485,10 +553,11 @@ struct FirewallRun {
     result: Result<(), InstallError>,
 }
 
-/// Publish the copy (with `place_link`) and then a firewall into `machine`'s scratch root.
+/// Publish the copy (with `sync` after each step) and then a firewall into `machine`'s
+/// scratch root.
 fn publish_with_firewall(
     machine: &Machine,
-    place_link: &dyn Fn(&Folder) -> io::Result<()>,
+    sync: &dyn Fn(&Folder, Point) -> io::Result<()>,
 ) -> FirewallRun {
     let policy_path = machine.root.join("host-firewall-server.json");
     let unit_path = machine.root.join("infraternal-firewall.service");
@@ -504,7 +573,7 @@ fn publish_with_firewall(
     let active = machine.active();
     let copy_seen = std::cell::RefCell::new(Vec::new());
     let mut calls = Vec::new();
-    let result = publish_before(&machine.binary, &machine.layout(), place_link, || {
+    let result = publish_before(&machine.binary, &machine.layout(), &steps(sync), || {
         super::super::publish_firewall(
             &firewall,
             &targets,
@@ -531,7 +600,7 @@ fn publish_with_firewall(
 #[test]
 fn the_copy_is_published_before_the_firewall_changes() {
     let machine = Machine::new(b"release one");
-    let run = publish_with_firewall(&machine, &place_release_link);
+    let run = publish_with_firewall(&machine, &sync_folder);
     run.result.unwrap();
     assert_ne!(run.copy_seen, Vec::<bool>::new());
     assert!(
@@ -559,11 +628,11 @@ fn a_refused_or_failed_publish_writes_no_firewall_and_runs_no_systemctl() {
     for late in [false, true] {
         let machine = Machine::new(b"release one");
         let run = if late {
-            publish_with_firewall(&machine, &failing_link)
+            publish_with_firewall(&machine, &failing_link_sync)
         } else {
             fs::create_dir_all(machine.link().parent().unwrap()).unwrap();
             fs::write(machine.link(), b"someone else's program").unwrap();
-            publish_with_firewall(&machine, &place_release_link)
+            publish_with_firewall(&machine, &sync_folder)
         };
 
         let text = refusal(run.result);

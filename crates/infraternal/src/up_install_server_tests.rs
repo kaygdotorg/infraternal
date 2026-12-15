@@ -365,8 +365,10 @@ fn the_command_init_publishes_is_kept_by_up_and_names_nothing() {
     cli::publish(
         &binary,
         &cli::Layout { root, owner },
-        &|_: &fs::File| Ok(()),
-        &cli::place_release_link,
+        &cli::Steps {
+            label: &|_: &fs::File| Ok(()),
+            sync: &cli::sync_folder,
+        },
     )
     .unwrap();
 
