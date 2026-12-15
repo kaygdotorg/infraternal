@@ -430,6 +430,40 @@ fn a_publish_waits_for_the_one_holding_the_folder_lock() {
     assert_eq!(fs::read(machine.active()).unwrap(), b"release two");
 }
 
+/// A failure right after the earlier `.previous` got its kept second name leaves no second
+/// name behind: `.previous` and the copy are exactly as they were.
+#[test]
+fn a_failure_after_keeping_previous_leaves_no_second_name() {
+    let machine = Machine::new(b"release one");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release two");
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"release three");
+    let previous = fs::metadata(machine.previous()).unwrap();
+    let failing_kept_sync = |folder: &Folder, at: Point| {
+        if at == Point::Kept {
+            return Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
+        }
+        sync_folder(folder, at)
+    };
+
+    let text = refusal(publish(
+        &machine.binary,
+        &machine.layout(),
+        &steps(&failing_kept_sync),
+    ));
+
+    assert!(text.contains("left the command as it was"), "{text}");
+    assert_eq!(fs::read(machine.active()).unwrap(), b"release two");
+    let after = fs::metadata(machine.previous()).unwrap();
+    assert_eq!(after.ino(), previous.ino());
+    assert_eq!(after.nlink(), 1, "a second name of .previous is left");
+    assert_eq!(
+        machine.lib_names(),
+        BTreeSet::from(["infraternal".to_owned(), "infraternal.previous".to_owned()])
+    );
+}
+
 /// A root link that only reads like the copy, with a trailing slash or a `.` component,
 /// can't be run, so publish replaces it with the exact absolute link.
 #[test]

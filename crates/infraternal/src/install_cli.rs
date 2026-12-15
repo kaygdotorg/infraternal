@@ -261,7 +261,11 @@ impl Steps<'static> {
 /// Where a publish makes a step durable, so a test can fail exactly there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Point {
-    /// The copy's folder, once the old copy also has the name `infraternal.previous`.
+    /// The copy's folder, once the earlier `infraternal.previous` also has its kept name. The
+    /// production sync does nothing here: the sync at [`Point::Previous`] covers it.
+    Kept,
+    /// The copy's folder, once the old copy also has the name `infraternal.previous` (or, when
+    /// it only stands aside, its temporary second name).
     Previous,
     /// The copy's folder, once the new copy is renamed over `infraternal`.
     Active,
@@ -274,7 +278,10 @@ pub(crate) enum Point {
 ///
 /// # Errors
 /// The sync failed; the publish then puts back what it changed.
-pub(crate) fn sync_folder(folder: &Folder, _: Point) -> io::Result<()> {
+pub(crate) fn sync_folder(folder: &Folder, at: Point) -> io::Result<()> {
+    if at == Point::Kept {
+        return Ok(());
+    }
     fsync(&folder.fd).map_err(io::Error::from)
 }
 
@@ -549,6 +556,7 @@ impl<'a> Swap<'a> {
                 let kept = temporary("kept");
                 linkat(fd, PREVIOUS_NAME, fd, kept.as_str(), AtFlags::empty())?;
                 self.kept_previous = Some(kept);
+                (steps.sync)(self.lib, Point::Kept)?;
             }
             let previous = temporary("previous");
             linkat(fd, ACTIVE_NAME, fd, previous.as_str(), AtFlags::empty())?;
@@ -614,6 +622,16 @@ impl<'a> Swap<'a> {
                     "the earlier infraternal.previous is still at {}",
                     self.lib.path.join(kept).display()
                 ));
+            } else if !self.previous_moved {
+                // `.previous` was never replaced, so the kept name is a second name for the
+                // same file; renaming one name of a file over another does nothing, so it goes.
+                if let Err(error) = unlinkat(fd, kept.as_str(), UnlinkatFlags::NoRemoveDir) {
+                    note(
+                        &mut left,
+                        "removing the second name of infraternal.previous",
+                        error,
+                    );
+                }
             } else if let Err(error) = renameat(fd, kept.as_str(), fd, PREVIOUS_NAME) {
                 note(
                     &mut left,
