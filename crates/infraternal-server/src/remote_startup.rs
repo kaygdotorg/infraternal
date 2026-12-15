@@ -268,7 +268,8 @@ pub(crate) fn listener_address(listen: Option<SocketAddr>) -> SocketAddr {
 ///
 /// - No `--remote-listen`: `None`. The listener is loopback only ([`INTERNAL_LISTENER`]), so
 ///   devices are told nothing and link through the public origin's web port (Q15, #1053).
-/// - Otherwise the bound address, so a configured port 0 names its real port. A wildcard bind
+/// - Otherwise the bound address. [`RemoteStartup::cold_start`] refuses port 0 from the command
+///   line; only tests configure it, and then invitations name the real port. A wildcard bind
 ///   stays unspecified, which devices read as "the public origin's host, this port": behind
 ///   one-to-one NAT that is the only address they can reach (Q16, #1053).
 pub(crate) fn advertised_endpoint(

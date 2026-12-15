@@ -145,6 +145,7 @@ fn the_advertised_endpoint_follows_the_configured_listener() {
     );
     let v6: SocketAddr = "[::]:7444".parse().unwrap();
     assert_eq!(advertised_endpoint(Some(v6), v6), Some(v6));
+    // Port 0 reaches the runtime only from tests (cold_start refuses it); the real port wins.
     assert_eq!(
         advertised_endpoint(Some("127.0.0.1:0".parse().unwrap()), loopback),
         Some(loopback)
