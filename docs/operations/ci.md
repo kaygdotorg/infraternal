@@ -1,14 +1,16 @@
 # CI: the fast gate on build-compute01 (#793)
 
-Slice 1 of the CI plan. One Forgejo Actions runner on one build machine runs
-`scripts/verify fast` for every branch push. There is no cache, no merge
-train, no second host and no second runner yet.
+Slice 1 of the CI plan. Forgejo Actions runners run `scripts/verify fast` in
+lanes: gate refs (`dev`, `main`, `train/*`) run all four lanes, while any
+other branch push except the `wip/**` save points runs only the `scripts`
+lane (#1046). The merge train is described in
+`docs/operations/merge-train.md`.
 
 ## What runs where
 
 | Piece | Where | Defined in |
 | --- | --- | --- |
-| Workflow `Gate` | every push to any branch of `kayg/infraternal` | `.forgejo/workflows/gate.yml` |
+| Workflow `Gate` | every branch push except `wip/**`: gate refs (`dev`, `main`, `train/*`) run all four lanes in `gate.yml`; other branches run scripts only in `gate-branch.yml`; both call `gate-lane.yml` | `.forgejo/workflows/gate.yml`, `.forgejo/workflows/gate-branch.yml`, `.forgejo/workflows/gate-lane.yml` |
 | Runner `forgejo-runner` (label `x86_64`, host executor, 2 jobs at once) | build-compute01, as user `infraternal` (uid/gid 1500), in `infraternal-ci.slice` | `nix/hosts/roles/build-host/system.nix`, `nix/hosts/roles/build-host/home.nix` |
 | Job steps | directly on the host as `infraternal`, no container | the runner's `host` label |
 | Toolchain | the repository's own `nix develop` shell | root `flake.nix` |
@@ -42,15 +44,26 @@ How it fits together:
   host has 82 GB) and `TasksMax=32768`. When the other project gets its
   runner it takes an equal slice; split the memory then so the two caps plus
   the operating system fit in RAM.
-- One push starts four jobs, one per gate lane (`tests`, `host`, `cross`,
-  `scripts`). tests, host and cross run on `x86_64` runners; scripts runs on
-  `gate-any`, a label every runner carries (build-std too), so it takes any
-  free slot. Gate runs (`dev`, `main`, `train/*` and the merge train itself) take
-  the x86 lanes on `x86-gate` instead: each x86 host runs a second runner of
-  capacity 1 with only that label, and its branch runner drops to capacity 1,
-  so a host still runs two jobs at once. Forgejo's queue is first-in,
-  first-out across labels' waiting jobs, so without a runner of their own gate
-  jobs waited p50 41 min behind branch pushes (#798, 2026-12-09). Each job holds a
+- A gate-ref push (`dev`, `main`, `train/*`) starts four jobs, one per gate
+  lane (`tests`, `host`, `cross`, `scripts`); any other branch push except the
+  excluded `wip/**` save points starts only the `scripts` job. The split uses
+  case-sensitive push branch filters because Forgejo folds case for expression
+  equality and `startsWith`. The two entry workflows use distinct per-branch
+  concurrency group prefixes (`gate-full-` and `gate-branch-`), because
+  Forgejo lowercases group names and cancels across workflows, so a push to a
+  mixed-case branch cannot cancel a gate-ref run. tests, host and cross run on
+  `x86-gate`; scripts
+  runs on `gate-any`, a label every runner carries (build-std too), so it takes
+  any free slot. Both compute hosts carry both `gate-any` and `x86-gate`, so a
+  branch push's scripts job can occupy a slot on a compute host alongside a
+  gate job; each x86 host runs its dedicated `x86-gate` runner of capacity 1
+  that only accepts `x86-gate`, plus the shared runner whose capacity drops to
+  1, so a host still runs two jobs at once. The merge train itself also runs on
+  `x86-gate` (`.forgejo/workflows/train.yml`). Lane labels are unchanged.
+  Forgejo's queue is first-in, first-out across labels' waiting jobs, so
+  without a runner of their own gate jobs waited p50 41 min behind branch
+  pushes (#798, 2026-12-09; branch pushes were limited to the scripts lane in
+  #1046). Each job holds a
   warm slot of its lane with `flock`: a lasting checkout and target directory
   in `~/.cache/ci/warm/<lane>/<slot>/{src,target}`, kept between runs so only
   what changed rebuilds (#798). A slot's target starts cold when flake.nix,

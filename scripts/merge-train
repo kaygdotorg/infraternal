@@ -2,8 +2,9 @@
 """The merge train: gated branches reach `dev` in batches, gated once per batch (D481, #790).
 
 Before the train, each job merged current `dev` into its branch and re-ran the full gate on that
-merge, and started again whenever `dev` moved first. Now a job gates its own head once (the
-`Gate` workflow does that on every branch push) and marks it ready:
+merge, and started again whenever `dev` moved first. Now a job gates its own head once (the full
+`scripts/verify fast` locally; the `Gate` workflow runs the scripts lane on every branch push)
+and marks it ready:
 
     scripts/merge-train ready j1234-thing --message-file msg.txt   # job or orchestrator
     scripts/merge-train status                                     # what is ready, what is green
@@ -88,10 +89,12 @@ WARM_GATE_GUESS = 30 * 60
 DRY_DEV = "refs/merge-train/dry-dev"
 # Who the train's merge commits and green tags are from (the repository's one identity).
 IDENTITY = ["-c", "user.name=kayg", "-c", "user.email=mail@kayg.org"]
-# The commit status the branch gate leaves: "<workflow name> / <job name> (<event>)", compared
-# exactly, so a similarly named job or a run for another event never counts as the gate.
-# `MERGE_TRAIN_GATE_CONTEXT` replaces it when the gate workflow or job is renamed.
-GATE_CONTEXT = os.environ.get("MERGE_TRAIN_GATE_CONTEXT", "Gate / verify-fast (push)")
+# The commit status the branch push leaves: "<workflow name> / <job name> (<event>)", compared
+# exactly, so a similarly named job or a run for another event never counts. Branch pushes run
+# only the scripts lane (#1046), so the job is `verify scripts`; the train still runs the full
+# gate on each merged batch. `MERGE_TRAIN_GATE_CONTEXT` replaces it when the workflow or job is
+# renamed.
+GATE_CONTEXT = os.environ.get("MERGE_TRAIN_GATE_CONTEXT", "Gate / verify scripts (push)")
 
 
 class TrainError(Exception):
@@ -236,7 +239,7 @@ class Forge:
         return json.loads(text) if text else None
 
     def gate_state(self, sha):
-        """The branch gate's result for `sha`: success, failure, pending or missing.
+        """The branch push's scripts-lane result for `sha`: success, failure, pending or missing.
 
         Several runs can leave a status on one commit (this train's own run does too, because the
         ready tag points at the branch commit), so only the gate's context is read. The newest

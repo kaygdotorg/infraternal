@@ -295,7 +295,7 @@ def cold_wipe_clears_read_only_folders():
     and against a target that is a link, which must be unlinked without making the folder it
     points at writable.
     """
-    lines = (ROOT / ".forgejo/workflows/gate.yml").read_text().splitlines()
+    lines = (ROOT / ".forgejo/workflows/gate-lane.yml").read_text().splitlines()
     wipe_at = [i for i, line in enumerate(lines) if line.strip() == 'rm -rf -- "$target"']
     assert len(wipe_at) == 1, wipe_at
     wipe = "\n".join(line.strip() for line in lines[wipe_at[0] - 1:wipe_at[0] + 1])
@@ -419,27 +419,110 @@ def reaper_loads_on_old_python_and_spares_pid1():
 def ci_lanes_cover_gate():
     """CI's one-lane jobs together run exactly the rows of `scripts/verify fast` (#798).
 
-    CI runs `scripts/verify lane <name>` once per entry of the gate workflow's matrix. A
-    lane missing from the matrix, a matrix entry that is not a lane, or a row that no lane
-    (or two lanes) runs would quietly change what a green push means, so each one fails here.
+    CI runs `scripts/verify lane <name>` once per lane job. A lane missing from a workflow,
+    a job that is not a lane, or a row that no lane (or two lanes) runs would quietly change
+    what a green push means, so each one fails here. Gate refs run every lane; other branch
+    pushes run only scripts (#1046). The split is in case-sensitive push filters because
+    Forgejo folds case for expression equality and startsWith, so the branch selection is
+    tested with mixed-case refs too.
     """
     lanes = subprocess.run(
         ["bash", "-c", 'source "$1"; printf "%s\\n" "${RUST_LANES[@]}"', "verify-lanes",
          str(ROOT / "scripts/verify.d/rust.sh")],
         cwd=ROOT, capture_output=True, text=True, check=True,
     ).stdout.split()
-    workflow = (ROOT / ".forgejo/workflows/gate.yml").read_text()
-    matrix = [line.split("lane:", 1)[1].strip() for line in workflow.splitlines()
-              if line.strip().startswith("lane: [")]
-    assert len(matrix) == 1, matrix
-    assert sorted(lanes) == sorted(name.strip() for name in matrix[0].strip("[]").split(",")), (lanes, matrix)
-    assert "scripts/verify lane \"$LANE\"" in workflow, "the gate workflow no longer runs one lane per job"
-    # Each lane names its runner, and the lanes that build or test shipped x86_64 binaries
-    # never leave x86_64: on another host the static build row skips its x86-only probes.
-    runners = dict(re.findall(r"-\s*\{lane:\s*([a-z]+),\s*runner:\s*([A-Za-z0-9_-]+)\}", workflow))
-    assert sorted(runners) == sorted(lanes), runners
-    for lane in ("tests", "host", "cross"):
-        assert runners[lane] == "x86_64", runners
+    gate = (ROOT / ".forgejo/workflows/gate.yml").read_text()
+    branch = (ROOT / ".forgejo/workflows/gate-branch.yml").read_text()
+    lane_workflow = (ROOT / ".forgejo/workflows/gate-lane.yml").read_text()
+
+    def branch_patterns(workflow):
+        """Read the one `branches: [...]` push filter, preserving pattern case."""
+        lines = [line.strip() for line in workflow.splitlines()
+                 if line.strip().startswith("branches:")]
+        assert len(lines) == 1, lines
+        value = lines[0].split(":", 1)[1].strip()
+        assert value.startswith("[") and value.endswith("]"), value
+        return [item.strip().strip("'\"") for item in value[1:-1].split(",")]
+
+    def pattern_matches(pattern, ref):
+        """Match one Forgejo workflow pattern: case-sensitive, anchored, ** crosses
+        slashes and a single * or ? stays inside one path segment."""
+        parts = ["\\A"]
+        i = 0
+        while i < len(pattern):
+            char = pattern[i]
+            if char == "*":
+                if i + 1 < len(pattern) and pattern[i + 1] == "*":
+                    parts.append(".*")
+                    i += 2
+                    while i < len(pattern) and pattern[i] == "*":
+                        i += 1
+                    continue
+                parts.append("[^/]*")
+            elif char == "?":
+                parts.append("[^/]")
+            else:
+                parts.append(re.escape(char))
+            i += 1
+        parts.append("\\Z")
+        return re.match("".join(parts), ref) is not None
+
+    def selected(patterns, ref):
+        """Apply the ordered include/exclude patterns with last-match-wins semantics."""
+        chosen = False
+        for pattern in patterns:
+            exclude = pattern.startswith("!")
+            if pattern_matches(pattern[1:] if exclude else pattern, ref):
+                chosen = not exclude
+        return chosen
+
+    assert selected(["train/**"], "train/a/b") and not selected(["train/*"], "train/a/b")
+    gate_patterns = branch_patterns(gate)
+    branch_patterns_list = branch_patterns(branch)
+    for ref in ("dev", "main", "train/t1", "train/a/b"):
+        assert selected(gate_patterns, ref), (ref, gate_patterns)
+        assert not selected(branch_patterns_list, ref), (ref, branch_patterns_list)
+    for ref in ("jci1046", "feature/x", "Dev", "MAIN", "Train/a/b", "WIP/x", "train", "mainline"):
+        assert not selected(gate_patterns, ref), (ref, gate_patterns)
+        assert selected(branch_patterns_list, ref), (ref, branch_patterns_list)
+    for ref in ("wip/x", "wip/a/b"):
+        assert not selected(gate_patterns, ref), (ref, gate_patterns)
+        assert not selected(branch_patterns_list, ref), (ref, branch_patterns_list)
+
+    def concurrency_group(workflow):
+        """Read the one concurrency `group:` expression verbatim."""
+        lines = [line.strip() for line in workflow.splitlines()
+                 if line.strip().startswith("group:")]
+        assert len(lines) == 1, lines
+        return lines[0].split(":", 1)[1].strip()
+
+    gate_group = concurrency_group(gate)
+    branch_group = concurrency_group(branch)
+    assert "${{ forgejo.ref }}" in gate_group and "${{ forgejo.ref }}" in branch_group
+    assert gate_group != branch_group, (gate_group, branch_group)
+    assert gate_group.split("${{ forgejo.ref }}")[0] != branch_group.split("${{ forgejo.ref }}")[0]
+    # Forgejo lowercases concurrency group names and cancels across workflows: a
+    # case-only branch push must not land in the gate-ref workflow's group.
+    for ref in ("refs/heads/dev", "refs/heads/Dev", "refs/heads/MAIN", "refs/heads/Train/x"):
+        gate_key = gate_group.replace("${{ forgejo.ref }}", ref).lower()
+        branch_key = branch_group.replace("${{ forgejo.ref }}", ref).lower()
+        assert gate_key != branch_key, (ref, gate_group, branch_group)
+
+    def lane_inputs(workflow):
+        """The lane inputs of the reusable workflow calls in this workflow."""
+        return re.findall(
+            r"uses:\s*\./\.forgejo/workflows/gate-lane\.yml\s*\n\s*with:\s*\n\s*lane:\s*([a-z]+)",
+            workflow)
+
+    assert sorted(lane_inputs(gate)) == sorted(lanes), (lanes, lane_inputs(gate))
+    assert lane_inputs(branch) == ["scripts"], lane_inputs(branch)
+    assert "name: verify ${{ inputs.lane }}" in lane_workflow, "the lane job display name changed"
+    assert "scripts/verify lane \"$LANE\"" in lane_workflow, "the lane job no longer runs one lane"
+    # The lanes that build or test shipped x86_64 binaries take the x86 gate label; scripts
+    # takes any runner. A different host label would skip the x86-only probes.
+    runs_on = [line.strip() for line in lane_workflow.splitlines()
+               if line.strip().startswith("runs-on:")]
+    assert runs_on == ["runs-on: ${{ inputs.lane == 'scripts' && 'gate-any' || 'x86-gate' }}"], runs_on
     ran = []
     for lane in lanes:
         result = subprocess.run(

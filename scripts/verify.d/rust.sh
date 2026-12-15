@@ -1038,8 +1038,9 @@ test_nightly_browser_reporter() (
 #           ($target/lanes/cross, deleted with the gate's target): compile-outs, macOS,
 #           iOS, Windows, WebAssembly and the two static release builds;
 #   scripts Python, Bun and Nix checks, then the TypeScript gate. They build little.
-# RUST_LANES lists them; a lane added here must be added there and to the CI matrix
-# (.forgejo/workflows/gate.yml); scripts/test-verify-architecture.py checks all three.
+# RUST_LANES lists them; a lane added here must be added there and to the gate
+# workflow callers (.forgejo/workflows/gate.yml and gate-branch.yml);
+# scripts/test-verify-architecture.py checks all three.
 # Mode "final" (scripts/verify fast) is the full gate. Mode "iterate" (scripts/verify
 # iterate) runs every check except the static release builds and what only they can
 # check (linkage, D244 key heap, D243 size) and the other final-only rows below.
