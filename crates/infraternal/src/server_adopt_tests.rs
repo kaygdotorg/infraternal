@@ -39,9 +39,9 @@ fn adopt_publishes_the_cli_copy_through_the_shared_steps() {
 }
 
 /// Adopting replaces trailing-slash, `./` and relative links to the copy with the exact
-/// absolute link, and a link another account owns is never treated as current (#1062).
+/// absolute link (#1062, #1079).
 #[test]
-fn adopt_replaces_noncanonical_links_and_another_owners_link() {
+fn adopt_replaces_noncanonical_links() {
     use std::os::unix::fs::MetadataExt as _;
     let root = std::env::temp_dir().join(format!("adopt-links-{}", uuid::Uuid::new_v4().simple()));
     let paths = cli_link::CliPaths {
@@ -74,11 +74,6 @@ fn adopt_replaces_noncanonical_links_and_another_owners_link() {
             "{target}"
         );
     }
-    let other_owner = nix::unistd::geteuid().as_raw().wrapping_add(1);
-    assert!(matches!(
-        cli_link::check_link_owned_by(&paths, other_owner).unwrap(),
-        cli_link::LinkStatus::Ours(_)
-    ));
     let _ = std::fs::remove_dir_all(&root);
 }
 

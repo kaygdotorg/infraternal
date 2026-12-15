@@ -244,6 +244,7 @@ impl Fixture {
             }),
             relabel: Box::new(|_| Ok(())),
             label_cli: Box::new(|_| Ok(())),
+            cli_labelled: Box::new(|file| file.metadata().map(|_| true)),
             cooldown: Box::new(move |wait| {
                 assert_eq!(wait, COOLDOWN);
                 cooled.set(cooled.get() + 1);
@@ -881,6 +882,7 @@ impl SeedFixture {
             reload_web: Box::new(|| Ok(())),
             relabel: Box::new(|_| Ok(())),
             label_cli: Box::new(|_| Ok(())),
+            cli_labelled: Box::new(|file| file.metadata().map(|_| true)),
             cooldown: Box::new(|_| {}),
             step: Box::new(|_| Ok(())),
         }
@@ -1411,4 +1413,89 @@ fn set_channel_refuses_an_unknown_channel() {
     assert!(set_channel(&releases, "nightly").is_err());
     drop(releases);
     assert_eq!(fixture.installed(), before);
+}
+
+/// The helper passes its real `cli_labelled` check to `cli_link::publish` instead of always
+/// reporting a copy as labelled: an identical `0755` copy whose label check returns `false` is
+/// replaced and relabelled, while one whose check returns `true` keeps its inode (#1077).
+#[test]
+fn publish_cli_link_uses_real_label_check_result() {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut fixture = Fixture::new();
+    let paths = cli_link::CliPaths {
+        lib_dir: fixture.scratch.join("usr/local/lib/infraternal"),
+        path_link: fixture.scratch.join("usr/local/bin/infraternal"),
+    };
+    fixture.layout.cli = Some(paths.clone());
+    let releases = Releases::open_locked(&fixture.layout).unwrap();
+
+    // First publish installs the active copy.
+    let hooks = fixture.hooks();
+    publish_cli_link(&releases, &hooks, OLD).unwrap();
+    let first_ino = std::fs::symlink_metadata(paths.active()).unwrap().ino();
+
+    // When cli_labelled reports true, an identical 0755 copy is left untouched.
+    let label_calls = Rc::new(Cell::new(0usize));
+    let mut hooks = fixture.hooks();
+    let calls = Rc::clone(&label_calls);
+    hooks.label_cli = Box::new(move |_| {
+        calls.set(calls.get() + 1);
+        Ok(())
+    });
+    hooks.cli_labelled = Box::new(|_| Ok(true));
+    publish_cli_link(&releases, &hooks, OLD).unwrap();
+    assert_eq!(label_calls.get(), 0);
+    assert_eq!(
+        std::fs::symlink_metadata(paths.active()).unwrap().ino(),
+        first_ino
+    );
+
+    // When cli_labelled reports false, the identical copy must be replaced and relabelled.
+    let mut hooks = fixture.hooks();
+    let calls = Rc::clone(&label_calls);
+    hooks.label_cli = Box::new(move |_| {
+        calls.set(calls.get() + 1);
+        Ok(())
+    });
+    hooks.cli_labelled = Box::new(|_| Ok(false));
+    publish_cli_link(&releases, &hooks, OLD).unwrap();
+    assert_eq!(
+        label_calls.get(),
+        1,
+        "an unlabelled copy was not relabelled"
+    );
+    assert_ne!(
+        std::fs::symlink_metadata(paths.active()).unwrap().ino(),
+        first_ino,
+        "an unlabelled copy was not replaced by a fresh inode"
+    );
+}
+
+/// `Hooks::production` wires the real `exec_label` labeller and label check rather than no-op
+/// stubs: both attempt to read `security.selinux` via `fgetxattr` (which fails with
+/// `io::ErrorKind::Unsupported` on an `O_PATH` descriptor, whereas a no-op stub returns `Ok`)
+/// (#1077).
+#[test]
+fn production_hooks_use_real_cli_labeller_and_check() {
+    let fixture = Fixture::new();
+    let sample = fixture.scratch.join("sample");
+    file(&sample, b"release-binary", 0o755);
+    let o_path = File::from(
+        rustix::fs::open(&sample, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap(),
+    );
+    let hooks = Hooks::production();
+
+    let label_err = (hooks.label_cli)(&o_path).unwrap_err();
+    assert_eq!(label_err.kind(), io::ErrorKind::Unsupported, "{label_err}");
+    assert!(
+        label_err.to_string().contains("SELinux label"),
+        "{label_err}"
+    );
+
+    let check_err = (hooks.cli_labelled)(&o_path).unwrap_err();
+    assert_eq!(check_err.kind(), io::ErrorKind::Unsupported, "{check_err}");
+    assert!(
+        check_err.to_string().contains("SELinux label"),
+        "{check_err}"
+    );
 }

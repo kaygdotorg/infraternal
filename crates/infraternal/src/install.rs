@@ -1635,6 +1635,23 @@ fn check_this_build(args: &ServerArgs) -> Result<crate::release_install::SeedPla
     })
 }
 
+/// A test-only [`crate::release_install::Layout`] built from `TEST_SEED_BASE` with `root_uid`
+/// set to an account other than the current effective UID, so unit tests exercising
+/// [`seed_from_this_build`] never touch `/var/lib/infraternal` or the real `infraternal-server`
+/// account (#1077).
+#[cfg(all(test, target_os = "linux", feature = "release"))]
+fn test_seed_layout() -> Option<Result<crate::release_install::Layout, String>> {
+    TEST_SEED_BASE.with_borrow(Clone::clone).map(|base| {
+        let uid = nix::unistd::geteuid().as_raw();
+        Ok(crate::release_install::Layout {
+            base,
+            root_uid: uid.wrapping_add(1),
+            server_uid: uid,
+            cli: None,
+        })
+    })
+}
+
 /// Carry out what [`check_this_build`] decided (plan r3 F3, #1066): seed root's release folder
 /// from this build, or say in one line that an unsigned build leaves updates off. Returns the
 /// sentence for the operator.
@@ -1652,7 +1669,11 @@ fn seed_from_this_build(
         return Ok(UNSIGNED_NOTE.to_owned());
     }
     let source = seed_source(args)?;
-    match Layout::system().and_then(|layout| seed(&layout, &source, &Hooks::production())) {
+    #[cfg(test)]
+    let layout = test_seed_layout().unwrap_or_else(Layout::system);
+    #[cfg(not(test))]
+    let layout = Layout::system();
+    match layout.and_then(|layout| seed(&layout, &source, &Hooks::production())) {
         Ok(Seeded::Installed(version) | Seeded::Already(version)) => Ok(format!(
             "Root's release folder holds release {version}; updates are on."
         )),
@@ -2254,6 +2275,74 @@ mod tests {
         assert!(
             text.contains("server init stopped before changing anything"),
             "{text}"
+        );
+    }
+
+    /// #1077: `seed_from_this_build` returns `UNSIGNED_NOTE` without seeding for an unsigned
+    /// release folder, and enters the seed path for a signed release folder.
+    #[cfg(all(target_os = "linux", feature = "release"))]
+    #[test]
+    fn seed_from_this_build_branches_on_unsigned_vs_signed() {
+        /// Restores the thread-local init overrides and removes the scratch folder.
+        struct Restore {
+            /// Scratch folder removed on drop.
+            root: PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::TEST_SERVICE_PROGRAM.set(None);
+                super::TEST_SEED_BASE.set(None);
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+        let root = env::temp_dir().join(format!("init-branch-{}", uuid::Uuid::new_v4().simple()));
+        let release = root.join("release");
+        let base = root.join("base");
+        fs::create_dir_all(&release).unwrap();
+        let program = release.join("infraternal");
+        fs::write(&program, b"server image").unwrap();
+        super::TEST_SERVICE_PROGRAM.set(Some(program));
+        super::TEST_SEED_BASE.set(Some(base));
+        let _restore = Restore { root: root.clone() };
+        let args = ServerArgs {
+            remote: super::super::remote_server::Options::default(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
+            data: PathBuf::from(units::SERVER_DATA),
+            public_origin: Some("https://localhost:47361".to_owned()),
+            passkey_domain: None,
+            web_root: None,
+            tls_cert: None,
+            tls_key: None,
+            behind_proxy: false,
+            trusted_proxies: Vec::new(),
+            host_firewall_listen_interface: None,
+            host_firewall_remote_interface: None,
+            host_firewall_remote_sources: Vec::new(),
+            host_firewall_accept_interfaces: Vec::new(),
+            host_firewall_allow: Vec::new(),
+            host_firewall_off: false,
+        };
+
+        assert_eq!(
+            super::check_this_build(&args).unwrap(),
+            crate::release_install::SeedPlan::Unsigned
+        );
+        assert_eq!(
+            super::seed_from_this_build(&args, crate::release_install::SeedPlan::Unsigned).unwrap(),
+            super::UNSIGNED_NOTE
+        );
+        let text = match super::seed_from_this_build(&args, crate::release_install::SeedPlan::Seed)
+        {
+            Err(InstallError::Hardened(text)) => text,
+            other => panic!("expected signed branch to attempt seeding, got {other:?}"),
+        };
+        assert_eq!(
+            text,
+            format!(
+                "root's release folder could not be set up from {}: seeding the release folder \
+                 needs root; server init stopped before writing any unit.",
+                release.display()
+            )
         );
     }
 

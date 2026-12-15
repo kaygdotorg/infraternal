@@ -98,8 +98,9 @@ pub enum PublishOutcome {
         /// Whether an existing active image was preserved in `infraternal.previous`.
         previous_saved: bool,
     },
-    /// The active CLI image already had identical bytes; ensured permissions, label, and symlink
-    /// without touching `infraternal.previous`.
+    /// The active CLI image already had identical bytes; ensured the `PATH` symlink without
+    /// touching `infraternal.previous`. A copy whose permissions or label did not conform may
+    /// have been replaced by a fresh inode rather than changed in place.
     Unchanged,
 }
 
@@ -204,12 +205,15 @@ thread_local! {
 }
 
 /// Inspect [`CliPaths::path_link`] as [`check_link`] does, treating a symlink owned by `owner`
-/// as this process's own. Production passes the effective UID; tests that stand in for another
-/// account pass its uid.
+/// as this process's own. Production always passes the effective UID via [`check_link`]; crate
+/// tests stand in for another account via `TEST_LINK_OWNER`.
 ///
 /// # Errors
 /// The same refusals as [`check_link`].
-pub fn check_link_owned_by(paths: &CliPaths, owner: u32) -> Result<LinkStatus, CliLinkError> {
+pub(crate) fn check_link_owned_by(
+    paths: &CliPaths,
+    owner: u32,
+) -> Result<LinkStatus, CliLinkError> {
     let active = paths.active();
     match std::fs::symlink_metadata(&paths.path_link) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -323,24 +327,23 @@ fn link_under_lock(paths: &CliPaths) -> Result<Link, CliLinkError> {
     })
 }
 
-/// The two folders a publish writes in, held open: `lib_dir`, and the folder of `path_link`.
+/// The held `lib_dir` and the `PATH` link location a publish writes to.
 struct Folders<'a> {
     /// The paths they were opened from, for messages and the link's target.
     paths: &'a CliPaths,
     /// `lib_dir`, opened without following a link, and checked again on the descriptor.
     lib: OwnedFd,
-    /// The folder holding `path_link`, made `0755` if it was missing.
-    bin: OwnedFd,
-    /// Where `bin` is, for messages.
+    /// Where the `PATH` link's folder is; created and opened only after every refusal check passes.
     bin_path: &'a Path,
-    /// The link's name in `bin`.
+    /// The link's name in `bin_path`.
     link_name: &'a std::ffi::OsStr,
     /// What the link names: [`CliPaths::active`].
     active: PathBuf,
 }
 
 impl<'a> Folders<'a> {
-    /// Open both folders. `lib_dir` must already be safe ([`ensure_lib_dir`]); it is checked
+    /// Open `lib_dir` and validate `path_link`'s parent and name without creating or changing the
+    /// `PATH` link folder yet. `lib_dir` must already be safe ([`ensure_lib_dir`]); it is checked
     /// again on the descriptor, so a swap after that check is refused.
     fn open(paths: &'a CliPaths) -> Result<Self, CliLinkError> {
         let lib = open_folder(&paths.lib_dir, true)
@@ -365,19 +368,9 @@ impl<'a> Folders<'a> {
                 detail: "link path has no parent directory".to_owned(),
             });
         };
-        if std::fs::symlink_metadata(bin_path).is_err() {
-            std::fs::DirBuilder::new()
-                .mode(0o755)
-                .recursive(true)
-                .create(bin_path)
-                .map_err(|error| io_err("could not create CLI PATH link directory", &error))?;
-        }
-        let bin = open_folder(bin_path, false)
-            .map_err(|error| io_err("could not open CLI PATH link directory", &error))?;
         Ok(Self {
             paths,
             lib,
-            bin,
             bin_path,
             link_name,
             active: paths.active(),
@@ -481,6 +474,10 @@ impl<'a> Folders<'a> {
     }
 
     /// Publish `source` over `existing` and point the link at it ([`cli_swap::publish`]).
+    ///
+    /// Every refusal check (`check_link`, `ensure_lib_dir`, `active_copy`) has already passed.
+    /// The `PATH` link folder is created or opened before widening `lib_dir` to `0755`, so a
+    /// failure opening or creating the link folder leaves `lib_dir`'s permissions unchanged.
     fn publish(
         &self,
         source: &File,
@@ -488,10 +485,12 @@ impl<'a> Folders<'a> {
         link: Link,
         steps: &Steps<'_>,
     ) -> Result<PublishOutcome, CliLinkError> {
+        let bin = ensure_bin_dir(self.bin_path)?;
+        widen_lib_dir(&self.lib)?;
         let target = Target {
             lib: self.held_lib(),
             bin: Held {
-                fd: self.bin.as_fd(),
+                fd: bin.as_fd(),
                 path: self.bin_path,
             },
             link_name: self.link_name,
@@ -506,6 +505,40 @@ impl<'a> Folders<'a> {
             Failure::Unrestored(detail) => CliLinkError::Unrestored(detail),
         })
     }
+}
+
+/// Widen an already-open `lib_dir` descriptor to `0755` when its current mode differs.
+fn widen_lib_dir(lib: &OwnedFd) -> Result<(), CliLinkError> {
+    let stat = nix::sys::stat::fstat(lib).map_err(|error| {
+        io_err(
+            "could not inspect CLI image directory",
+            &io::Error::from(error),
+        )
+    })?;
+    if stat.st_mode & 0o777 != 0o755 {
+        nix::sys::stat::fchmod(lib, nix::sys::stat::Mode::from_bits_truncate(0o755)).map_err(
+            |error| {
+                io_err(
+                    "could not set permissions on CLI image directory",
+                    &io::Error::from(error),
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Create `bin_path` (`0755`) if it does not exist yet and open it as a directory.
+fn ensure_bin_dir(bin_path: &Path) -> Result<OwnedFd, CliLinkError> {
+    if std::fs::symlink_metadata(bin_path).is_err() {
+        std::fs::DirBuilder::new()
+            .mode(0o755)
+            .recursive(true)
+            .create(bin_path)
+            .map_err(|error| io_err("could not create CLI PATH link directory", &error))?;
+    }
+    open_folder(bin_path, false)
+        .map_err(|error| io_err("could not open CLI PATH link directory", &error))
 }
 
 /// Open the folder at `path` read-only, as a directory; with `no_follow`, a link as its last
@@ -594,7 +627,9 @@ fn points_at_ours(target: &Path, paths: &CliPaths) -> bool {
         })
 }
 
-/// Ensure `lib_dir` exists as a real `0755` directory owned by this account and not group/world-writable.
+/// Ensure `lib_dir` exists as a real directory owned by this account and not group/world-writable.
+/// A missing directory is created `0755`; an existing directory is only validated here and widened
+/// to `0755` later in [`Folders::publish`] after every refusal check and link-folder open pass.
 fn ensure_lib_dir(lib_dir: &Path) -> Result<(), CliLinkError> {
     match std::fs::symlink_metadata(lib_dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -628,10 +663,6 @@ fn ensure_lib_dir(lib_dir: &Path) -> Result<(), CliLinkError> {
             path: lib_dir.to_owned(),
             reason: "is writable by group or others",
         });
-    }
-    if meta.mode() & 0o777 != 0o755 {
-        std::fs::set_permissions(lib_dir, std::fs::Permissions::from_mode(0o755))
-            .map_err(|err| io_err("could not set permissions on CLI image directory", &err))?;
     }
     Ok(())
 }

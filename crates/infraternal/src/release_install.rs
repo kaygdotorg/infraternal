@@ -189,6 +189,10 @@ pub(crate) type Relabel = dyn Fn(&Path) -> io::Result<()>;
 /// Labels the published CLI image ([`Hooks::label_cli`]).
 pub(crate) type LabelCli = dyn Fn(&File) -> io::Result<()>;
 
+/// Checks whether the published CLI image already carries the executable label
+/// ([`Hooks::cli_labelled`]).
+pub(crate) type HasCliLabel = dyn Fn(&File) -> io::Result<bool>;
+
 /// The points a test can stop the helper at, as if the process were killed there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -209,7 +213,8 @@ pub(crate) enum Step {
 /// Everything the helper does that later slices or tests replace.
 ///
 /// [`Hooks::production`] gives the real verifier, a real sleep, the app file server's
-/// reload, and no-op hooks for the parts that land later (`SELinux` labels).
+/// reload, the real CLI executable labeller and label check (`exec_label`), and a no-op
+/// hook for release-folder `relabel` (`restorecon`).
 pub(crate) struct Hooks {
     /// The signature and digest check for one artifact of a release.
     pub(crate) verify: Box<Verify>,
@@ -223,6 +228,9 @@ pub(crate) struct Hooks {
     pub(crate) relabel: Box<Relabel>,
     /// Label the published CLI image, passed to [`cli_link::publish`].
     pub(crate) label_cli: Box<LabelCli>,
+    /// Check whether the published CLI image already carries the executable label, passed to
+    /// [`cli_link::publish`].
+    pub(crate) cli_labelled: Box<HasCliLabel>,
     /// Wait out [`COOLDOWN`] after a refusal or an error. Tests record instead of sleeping.
     pub(crate) cooldown: Box<dyn Fn(Duration)>,
     /// Called at each [`Step`]; an error stops the helper there with no cleanup, the way
@@ -232,13 +240,15 @@ pub(crate) struct Hooks {
 
 impl Hooks {
     /// The real verifier with the compiled-in release keys, a real sleep, the app file
-    /// server's reload, and no-op hooks for the labels that a later slice fills in.
+    /// server's reload, the real CLI executable labeller and label check, and a no-op hook
+    /// for release-folder `relabel`.
     pub(crate) fn production() -> Self {
         Self {
             verify: Box::new(infraternal_server::release_verify::verify_release_identity),
             reload_web: Box::new(reload_running_web_server),
             relabel: Box::new(|_| Ok(())),
-            label_cli: Box::new(|_| Ok(())),
+            label_cli: Box::new(infraternal_agent::exec_label::executable_label),
+            cli_labelled: Box::new(infraternal_agent::exec_label::has_executable_label),
             cooldown: Box::new(std::thread::sleep),
             step: Box::new(|_| Ok(())),
         }
@@ -1422,10 +1432,12 @@ fn publish_cli_link(
         return Ok(());
     };
     let image = releases.path.join(version).join(IMAGE);
-    // The helper labels nothing yet (`label_cli` is a no-op), so every readable copy counts
-    // as labelled and an identical `0755` copy is left as it is.
-    let labelled = |file: &File| -> io::Result<bool> { file.metadata().map(|_| true) };
-    cli_link::publish(&image, paths, &Steps::new(&*hooks.label_cli, &labelled)).map(|_| ())
+    cli_link::publish(
+        &image,
+        paths,
+        &Steps::new(&*hooks.label_cli, &*hooks.cli_labelled),
+    )
+    .map(|_| ())
 }
 
 /// Drop the trial `version`: clear it in the record, then remove its folder.

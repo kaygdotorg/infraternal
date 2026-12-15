@@ -756,3 +756,127 @@ fn an_update_waits_for_a_shared_lock_holder() {
         b"release-v2-binary"
     );
 }
+
+/// A publish sweeps crash-left temporary files with our exact prefixes in `lib_dir` and leaves
+/// every other file or directory untouched (#1077).
+#[test]
+fn publish_sweeps_only_our_own_crash_temporaries_in_lib_dir() {
+    let f = Fixture::new();
+    let img_a = f.image("v1", b"release-v1-binary");
+    let img_b = f.image("v2", b"release-v2-binary");
+    publish(&img_a, &f.paths, &steps()).unwrap();
+
+    let swept = [
+        ".infraternal.new-0123456789abcdef",
+        ".infraternal.old-0123456789abcdef",
+        ".infraternal.kept-0123456789abcdef",
+        ".infraternal.previous-0123456789abcdef",
+    ];
+    for name in swept {
+        std::fs::write(f.paths.lib_dir.join(name), b"leftover").unwrap();
+    }
+    let kept = [
+        ".infraternal.other-0123456789abcdef",
+        ".infraternal.new",
+        ".infraternal.new-",
+        "unrelated.tmp",
+    ];
+    for name in kept {
+        std::fs::write(f.paths.lib_dir.join(name), b"bystander").unwrap();
+    }
+    let dir_bystander = f.paths.lib_dir.join(".infraternal.new-dir");
+    std::fs::create_dir(&dir_bystander).unwrap();
+    std::fs::write(dir_bystander.join("inside"), b"keep").unwrap();
+    let outside = f.root.join("outside.txt");
+    std::fs::write(&outside, b"outside-target").unwrap();
+    let link_bystander = f.paths.lib_dir.join(".infraternal.old-link");
+    std::os::unix::fs::symlink(&outside, &link_bystander).unwrap();
+
+    publish(&img_b, &f.paths, &steps()).unwrap();
+
+    for name in swept {
+        assert!(
+            !f.paths.lib_dir.join(name).exists(),
+            "crash temporary {name} was not swept"
+        );
+    }
+    for name in kept {
+        assert_eq!(
+            std::fs::read(f.paths.lib_dir.join(name)).unwrap(),
+            b"bystander",
+            "unrelated entry {name} was modified or removed"
+        );
+    }
+    assert!(
+        dir_bystander.is_dir(),
+        "directory with temp prefix was removed"
+    );
+    assert_eq!(
+        std::fs::read(dir_bystander.join("inside")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(
+        std::fs::read_link(&link_bystander).unwrap(),
+        outside,
+        "symlink with temp prefix was removed or changed"
+    );
+    assert_eq!(
+        std::fs::read(&outside).unwrap(),
+        b"outside-target",
+        "symlink target outside lib_dir was modified"
+    );
+}
+
+/// When `active_copy` refuses a foreign entry at `infraternal`, `publish` neither creates a
+/// missing `PATH` link folder nor widens an existing `0700` `lib_dir` (#1079).
+#[test]
+fn publish_does_not_create_path_link_dir_before_active_copy_refuses() {
+    let f = Fixture::new();
+    let img = f.image("v1", b"release-v1-binary");
+    std::fs::create_dir_all(&f.paths.lib_dir).unwrap();
+    std::fs::set_permissions(&f.paths.lib_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&img, f.paths.active()).unwrap();
+    let bin_dir = f.paths.path_link.parent().unwrap();
+    assert!(!bin_dir.exists());
+
+    let err = publish(&img, &f.paths, &steps()).unwrap_err();
+    assert!(matches!(err, CliLinkError::UnsafeImage { .. }), "{err}");
+    assert!(
+        !bin_dir.exists(),
+        "PATH link folder was created before active_copy refused"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&f.paths.lib_dir).unwrap().mode() & 0o777,
+        0o700,
+        "lib_dir permissions were changed before active_copy refused"
+    );
+}
+
+/// When creating or opening the `PATH` link folder fails, `publish` leaves an existing `0700`
+/// `lib_dir`'s permissions unchanged (#1079).
+#[test]
+fn publish_does_not_widen_lib_dir_when_path_link_dir_fails_to_open() {
+    let f = Fixture::new();
+    let img = f.image("v1", b"release-v1-binary");
+    let lib_dir = f.root.join("lib");
+    let readonly_parent = f.root.join("readonly");
+    let paths = CliPaths {
+        lib_dir: lib_dir.clone(),
+        path_link: readonly_parent.join("bin/infraternal"),
+    };
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(&readonly_parent).unwrap();
+    std::fs::set_permissions(&readonly_parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let err = publish(&img, &paths, &steps()).unwrap_err();
+    let mode = std::fs::symlink_metadata(&lib_dir).unwrap().mode() & 0o777;
+    // Restore write permission so `Fixture::drop` can remove the scratch tree cleanly.
+    let _ = std::fs::set_permissions(&readonly_parent, std::fs::Permissions::from_mode(0o755));
+
+    assert!(matches!(err, CliLinkError::Io { .. }), "{err}");
+    assert_eq!(
+        mode, 0o700,
+        "lib_dir was widened before the PATH link folder succeeded"
+    );
+}
