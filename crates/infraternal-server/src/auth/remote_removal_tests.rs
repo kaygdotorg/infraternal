@@ -2941,6 +2941,16 @@ async fn server_agent_host_removal_is_refused() {
             .await,
         Err(crate::auth::Error::ServerAgentProtected)
     ));
+    // Forget in the browser needs a fresh admin window. The calls above at NOW raised the
+    // session clock floor to NOW, so the session must also outlive NOW, or the session read
+    // refuses before the protected-host check is reached.
+    sqlx::query("UPDATE sessions SET fresh=?,expires=? WHERE token_hash=?")
+        .bind(now)
+        .bind(NOW + 3600)
+        .bind(hash(&f.session))
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     assert!(matches!(
         service.forget_browser(&f.session, forgotten, now).await,
         Err(crate::auth::Error::ServerAgentProtected)
@@ -2976,14 +2986,6 @@ async fn server_agent_host_removal_is_refused() {
         "This is the agent on your server, so it can't be removed."
     );
 
-    // Forget's browser route needs a fresh admin window, and still refuses with 409 for the mark.
-    sqlx::query("UPDATE sessions SET fresh=?,expires=? WHERE token_hash=?")
-        .bind(now)
-        .bind(NOW + 3600)
-        .bind(hash(&f.session))
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
     let response = forget_response(&f, forgotten).await;
     assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
     let bytes = axum::body::to_bytes(response.into_body(), 4096)
@@ -3131,7 +3133,10 @@ async fn non_owner_gets_no_server_agent_reason() {
         crate::embedded::EmbeddedAgent::from_test_socket(socket),
     )
     .await
-    .unwrap();
+    .unwrap()
+    // The removal actions only exist with the remote plugin's descriptors; without them
+    // /v1/actions answers 404 before any handler runs and the API half proves nothing.
+    .with_plugin_descriptors(infraternal_agent::plugins::descriptors());
     let api = crate::api_actions::router(
         f.auth.pool.clone(),
         removal(&f),

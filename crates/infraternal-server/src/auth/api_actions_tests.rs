@@ -672,7 +672,10 @@ async fn server_agent_removal_and_forget_dry_runs_answer_conflict_with_reason() 
         EmbeddedAgent::from_test_socket(socket),
     )
     .await
-    .unwrap();
+    .unwrap()
+    // remote.host.remove and remote.host.forget are only in the remote plugin's descriptors;
+    // without them /v1/actions answers 404 before any handler runs.
+    .with_plugin_descriptors(infraternal_agent::plugins::descriptors());
     let app = crate::api_actions::router(
         pool.clone(),
         crate::remote_removal::Removal::new(
