@@ -117,9 +117,10 @@ fn no_label(file: &File) -> io::Result<()> {
     file.metadata().map(drop)
 }
 
-/// Scratch copies count as labelled: scratch roots have no `SELinux` policy.
-fn labelled(_: &File) -> io::Result<bool> {
-    Ok(true)
+/// Scratch copies count as labelled, since scratch roots have no `SELinux` policy; like
+/// [`no_label`], it only checks the copy can still be read.
+fn labelled(file: &File) -> io::Result<bool> {
+    file.metadata().map(|_| true)
 }
 
 /// Scratch steps: no label, every copy already labelled, and `sync` after each step.
