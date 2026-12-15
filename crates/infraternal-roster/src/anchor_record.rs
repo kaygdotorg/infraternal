@@ -570,7 +570,10 @@ fn check_tag<'a>(
     join_link::check(&tag_browser(secret, anchor_record, origin_digest), tag).map_err(
         |e| match e {
             TagError::WrongLength => Refusal::TagLength,
-            TagError::Mismatch => Refusal::TagMismatch,
+            // `check` compares tags and never reports a wiped secret (only
+            // `JoinSecret::from_bytes` does); were it to, refusing as a
+            // mismatch fails closed.
+            TagError::Mismatch | TagError::Wiped => Refusal::TagMismatch,
         },
     )?;
     anchor_record.try_into().map_err(|_| Refusal::AnchorLength)

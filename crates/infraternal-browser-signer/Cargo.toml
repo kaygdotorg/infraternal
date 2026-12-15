@@ -20,6 +20,10 @@ infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", defaul
 infraternal-sig.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+# Derives the signing fixture's public test seed (`signer::tests::fixture_seed`).
+sha2.workspace = true
+
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = "=0.2.130"
 # Browser entropy (Web Crypto) for the seed and the admin ID.

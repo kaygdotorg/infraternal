@@ -41,7 +41,8 @@
 pub mod first_anchor;
 /// The join-link page's check of a host's request (D498): it verifies the offer against the
 /// link's secret, names "which operation" the tab's roster allows, wipes the secret right after
-/// the check, and gives no answer (web never, kayg 2026-12-11 18:20).
+/// the check, and gives no answer itself: the tab's answer (D533) is signed in the roster signer
+/// module.
 pub mod join;
 /// The post-quantum exchange that runs before the first WireGuard handshake: an ML-KEM-1024
 /// key exchange plus a composite node identity proof, which together yield the WireGuard
@@ -52,6 +53,9 @@ pub mod pq;
 pub mod relay;
 /// The tab's roster pin: node identity keys come only from the passkey-signed roster (D449).
 pub mod roster;
+/// Wiping the WebAssembly stack after work that handled a join link's secret (#801, g4r5 review).
+#[cfg(target_arch = "wasm32")]
+mod stack_wipe;
 
 use std::sync::Arc;
 

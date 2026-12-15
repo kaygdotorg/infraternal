@@ -99,6 +99,12 @@ fn refusals_reach_javascript_as_reason_names() {
         "input: secret is not 32 bytes"
     );
     assert_eq!(
+        check_anchor_answer(&[0; 32], origin, &answer)
+            .unwrap_err()
+            .to_js_text(),
+        "input: secret is all zero"
+    );
+    assert_eq!(
         check_anchor_answer(&secret, "https://Mesh.example.org:8443", &answer).unwrap_err(),
         AnchorError::Input("input: origin is not canonical")
     );

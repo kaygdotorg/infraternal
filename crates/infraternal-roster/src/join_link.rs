@@ -121,13 +121,23 @@ impl JoinSecret {
     /// Take a secret from exactly 32 bytes, for example the ones the web
     /// page parsed out of the link. The caller wipes its own copy.
     ///
+    /// All-zero bytes are refused. A real secret is drawn by [`Self::random`]
+    /// and is never all zero (2⁻²⁵⁶). All zeros is exactly what a page holds
+    /// after it wiped its copy, and it is known to everyone, so a hostile
+    /// server could compute every tag under it. Refusing it keeps a wiped
+    /// secret from ever being used as a real one.
+    ///
     /// # Errors
     ///
-    /// [`TagError::WrongLength`] when `bytes` is not 32 bytes long.
+    /// [`TagError::WrongLength`] when `bytes` is not 32 bytes long, and
+    /// [`TagError::Wiped`] when all 32 are zero.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, TagError> {
         let mut out = Zeroizing::new([0; SECRET_BYTES]);
         if bytes.len() != SECRET_BYTES {
             return Err(TagError::WrongLength);
+        }
+        if bytes.iter().all(|byte| *byte == 0) {
+            return Err(TagError::Wiped);
         }
         out.copy_from_slice(bytes);
         Ok(Self(out))
@@ -157,6 +167,9 @@ pub enum TagError {
     /// or the server swapped something.
     #[error("join tag does not match")]
     Mismatch,
+    /// The secret is all zero: a wiped copy, never a drawn secret.
+    #[error("join secret is wiped")]
+    Wiped,
 }
 
 /// Why an offer was refused (§5). The approver shows no Approve control for
@@ -537,8 +550,9 @@ pub fn parse_link(link: &str, origins: &[&str]) -> Result<ParsedLink, LinkError>
 /// that decode to 32 bytes. The first-anchor link shares this rule.
 ///
 /// The decoder refuses non-alphabet bytes and non-zero spare bits, so only
-/// the one canonical text of each secret passes. The error names the rule
-/// that failed, for [`LinkError::Shape`].
+/// the one canonical text of each secret passes. A secret that is all zero
+/// is a wiped copy, never a drawn one, and is refused too. The error names
+/// the rule that failed, for [`LinkError::Shape`].
 pub(crate) fn decode_secret_text(key: &str) -> Result<JoinSecret, &'static str> {
     if key.len() != SECRET_TEXT_BYTES {
         return Err("key length");
@@ -550,7 +564,13 @@ pub(crate) fn decode_secret_text(key: &str) -> Result<JoinSecret, &'static str> 
     if len != SECRET_BYTES {
         return Err("key length");
     }
-    JoinSecret::from_bytes(&bytes[..SECRET_BYTES]).map_err(|_| "key length")
+    JoinSecret::from_bytes(&bytes[..SECRET_BYTES]).map_err(|error| {
+        if error == TagError::Wiped {
+            "key is all zero"
+        } else {
+            "key length"
+        }
+    })
 }
 
 /// True for exactly 16 base64url characters. The first-anchor link's code
