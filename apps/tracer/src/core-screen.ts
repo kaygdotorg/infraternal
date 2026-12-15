@@ -205,7 +205,7 @@ const SCREEN = `
     </div>
     <!-- The one sidebar toggle. It lives outside the top bar so it can travel into the sidebar's
          header when the sidebar opens (see .sidebar-toggle in style.css); a spacer keeps its slot. -->
-    <button class="ui-pill ui-pill-icon sidebar-toggle" id="sidebar-toggle" type="button" aria-label="Show hosts" aria-expanded="false" aria-controls="sidebar">${SVG.menu}</button>
+    <button class="ui-pill ui-pill-icon sidebar-toggle" id="sidebar-toggle" type="button" aria-label="Show devices" aria-expanded="false" aria-controls="sidebar">${SVG.menu}</button>
     <header class="top" aria-label="Terminal controls">
       <span class="top-spacer" aria-hidden="true"></span>
       <button class="ui-pill capsule" id="capsule" type="button" aria-haspopup="dialog" aria-controls="palette">
@@ -412,7 +412,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   // While the sidebar is closed the toggle carries a dot, and its name says why, so a pending item is never out of
   // sight and never only a colour. The card itself is made by the canvas (canvas/inbox-host.ts).
   let pending = 0;
-  const toggleName = (open: boolean): string => `${open ? "Hide hosts" : "Show hosts"}${pending > 0 ? `, ${pending} waiting for you` : ""}`;
+  const toggleName = (open: boolean): string => `${open ? "Hide devices" : "Show devices"}${pending > 0 ? `, ${pending} waiting for you` : ""}`;
   const inboxMount = {
     parent: sidebar, before: sidebarFoot?.root ?? null,
     onCount: (count: number): void => {

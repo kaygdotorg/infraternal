@@ -43,7 +43,7 @@ wanted() { [[ -z "${QA_PHASES:-}" || " $QA_PHASES " == *" $1 "* ]]; }
 run() { wanted "$1" || return 0; ./run.sh run "$theme-$1" "$2" || true; }
 
 # 1. Sign in. With a session already stored this only proves the app opens signed in; without one it does the passkey ceremony.
-run signin "$fresh|tapif~Continue with passkey~5|tapsbif~Use Passkey/Use Selected Passkey~6|face|wait~6|shot~console|exists~Show hosts/Console~console-visible~contains"
+run signin "$fresh|tapif~Continue with passkey~5|tapsbif~Use Passkey/Use Selected Passkey~6|face|wait~6|shot~console|exists~Show devices/Console~console-visible~contains"
 
 # 1a. Pick the theme. An account that has chosen a theme ignores the device's light/dark setting and `?theme=` (D352, D390), so
 # a dark run must pick a dark theme in the app: the palette's colour rows are named by theme ("Mocha" dark, "Latte" light).
