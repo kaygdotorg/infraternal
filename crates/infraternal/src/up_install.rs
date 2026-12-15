@@ -657,8 +657,13 @@ pub(super) fn known_path_link(
     // in the root-made tree up's own install creates and proves, so proving it again here
     // could only turn a leftover own link into a printed move of up's own file. The server's
     // image is in a tree up didn't make, so it is proven before its link is kept.
-    Ok(target == Path::new(SERVICE_BINARY)
-        || (target == Path::new(super::RELEASE_CLI_IMAGE) && release_image_trusted(root, owner)))
+    //
+    // The raw bytes are compared, never `Path`s: `Path` equality skips a trailing slash and
+    // `.` components, and a link to `…/infraternal/` can't be run at all.
+    let target = target.as_os_str();
+    Ok(target == std::ffi::OsStr::new(SERVICE_BINARY)
+        || (target == std::ffi::OsStr::new(super::RELEASE_CLI_IMAGE)
+            && release_image_trusted(root, owner)))
 }
 
 /// Whether [`RELEASE_CLI_IMAGE`] under `root` is a regular file only `owner` (root) can

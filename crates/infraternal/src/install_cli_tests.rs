@@ -406,6 +406,29 @@ fn a_relative_link_to_the_copy_is_replaced_with_the_absolute_one() {
     );
 }
 
+/// A root link that only reads like the copy, with a trailing slash or a `.` component,
+/// can't be run, so publish replaces it with the exact absolute link.
+#[test]
+fn a_link_that_only_reads_like_the_copy_is_replaced() {
+    for target in [
+        "/usr/local/lib/infraternal/infraternal/",
+        "/usr/local/lib/infraternal/./infraternal",
+    ] {
+        let machine = Machine::new(b"release one");
+        machine.publish().unwrap();
+        fs::remove_file(machine.link()).unwrap();
+        machine.link_to(target);
+
+        machine.publish().unwrap();
+
+        assert_eq!(
+            fs::read_link(machine.link()).unwrap().as_os_str(),
+            ACTIVE,
+            "after a link to {target}"
+        );
+    }
+}
+
 /// A link another account owns is never left as it is, even when it names the exact copy:
 /// replaced when it points at one of our releases, refused when it points anywhere else.
 /// (Only root can make a link another account owns, so the owner is what differs here.)

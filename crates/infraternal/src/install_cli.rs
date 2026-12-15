@@ -163,7 +163,9 @@ fn link_state(bin: &Folder, owner: u32) -> Result<LinkState, Conflict> {
         PathBuf::from(readlinkat(&bin.fd, LINK_NAME).map_err(|error| {
             Conflict::Failed(format!("could not read the link {shown}: {error}"))
         })?);
-    if target == active_path() && stat.st_uid == owner {
+    // The raw bytes, never `Path` equality, which skips a trailing slash and `.` components:
+    // a link to `…/infraternal/` names the copy but can't be run, so it is replaced.
+    if target.as_os_str() == active_path().as_os_str() && stat.st_uid == owner {
         return Ok(LinkState::Current);
     }
     if cli_link::is_release_target(Path::new(shown), &target, &CliPaths::system()) {
