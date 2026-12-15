@@ -464,3 +464,73 @@ fn uninstall_refuses_to_delete_binary_and_data_when_unit_fails_proof_and_service
     );
     fs::remove_dir_all(&root).unwrap();
 }
+
+/// Rollback must check `service_stopped` before deleting the binary or enrollment folder
+/// even when the recorded agent unit was replaced at a new inode or deleted (#1075).
+#[test]
+fn rollback_keeps_binary_data_and_journal_when_agent_unit_is_renamed_or_deleted_while_running() {
+    use super::Install;
+
+    let owner = nix::unistd::geteuid().as_raw();
+    for renamed in [true, false] {
+        let fixture = j218_review::Fixture::new();
+        let calls = fixture.0.join("calls");
+        let answer = fixture.0.join("show-answer");
+        let manager = fixture.0.join("rollback-systemctl");
+        crate::test_executable::write(
+            &manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+                calls.display(),
+                answer.display()
+            ),
+            0o700,
+        );
+        let source = fixture.0.join("test-binary");
+        fs::write(&source, b"fixture executable").unwrap();
+        let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
+        let image = install.stage_image(&source).unwrap().copy().unwrap();
+        install.activate_copied_in(image, None).unwrap_err();
+        let _ = fs::remove_file(&calls);
+
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        if renamed {
+            let replacement = fixture.0.join("etc/systemd/system/replacement.service");
+            fs::write(&replacement, b"[Service]\n").unwrap();
+            fs::rename(&replacement, &unit).unwrap();
+        } else {
+            fs::remove_file(&unit).unwrap();
+        }
+
+        fs::write(&answer, "ActiveState=active\nMainPID=4242\n").unwrap();
+        let err = install.rollback().unwrap_err();
+        assert!(
+            err.to_string().contains('→'),
+            "rollback refusal missing next-step arrow: {err}"
+        );
+        let logged = fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !logged.contains(&format!("stop {SERVICE_NAME}")),
+            "rollback stopped a foreign or missing unit: {logged}"
+        );
+        assert!(
+            fixture
+                .0
+                .join("var/lib/infraternal/bin/infraternal")
+                .is_file(),
+            "rollback deleted the binary while the service was still running"
+        );
+        assert!(
+            fixture.0.join("var/lib/infraternal/agent").is_dir(),
+            "rollback deleted the enrollment folder while the service was still running"
+        );
+        assert!(fixture.0.join(journal::NAME).exists());
+        if renamed {
+            assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
+        }
+        drop(install);
+        assert!(fixture.0.join(journal::NAME).exists());
+    }
+}

@@ -2068,6 +2068,26 @@ impl Install {
         // and a reboot may have started it (#901).
         if own_unit {
             run_systemctl(&self.systemctl, &["stop", SERVICE_NAME], None)?;
+        } else if service_recorded(&self.root, &self.created) {
+            match service_stopped(&self.systemctl) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.held = true;
+                    return Err(io::Error::other(format!(
+                        "{} is missing or changed outside infraternal up and {SERVICE_NAME} is still running, so up kept its files and install journal.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, move {} aside if it is still there, then run infraternal up again.",
+                        agent_unit.display(),
+                        agent_unit.display(),
+                    )));
+                }
+                Err(error) => {
+                    self.held = true;
+                    return Err(io::Error::other(format!(
+                        "{} is missing or changed outside infraternal up and up could not confirm {SERVICE_NAME} stopped ({error}), so up kept its files and install journal.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, move {} aside if it is still there, then run infraternal up again.",
+                        agent_unit.display(),
+                        agent_unit.display(),
+                    )));
+                }
+            }
         }
         if self.registered && own_firewall_unit {
             run_systemctl(&self.systemctl, &["stop", HOST_FIREWALL_SERVICE], None)?;
@@ -2744,10 +2764,77 @@ mod tests {
             "rollback stopped a foreign unit: {logged}"
         );
         assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
+        assert!(
+            fixture
+                .0
+                .join("var/lib/infraternal/bin/infraternal")
+                .is_file(),
+            "rollback deleted the binary while the service was still running"
+        );
+        assert!(
+            fixture.0.join("var/lib/infraternal/agent").is_dir(),
+            "rollback deleted the enrollment folder while the service was still running"
+        );
         assert!(fixture.0.join(journal::NAME).exists());
         drop(install);
         assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
+        assert!(
+            fixture
+                .0
+                .join("var/lib/infraternal/bin/infraternal")
+                .is_file()
+        );
+        assert!(fixture.0.join("var/lib/infraternal/agent").is_dir());
         assert!(fixture.0.join(journal::NAME).exists());
+
+        // Once the service is shown stopped, rollback clears the journal but the delete loop
+        // still keeps the same-inode foreign unit file.
+        let stopped_fixture = super::j218_review::Fixture::new();
+        let stopped_calls = stopped_fixture.0.join("calls");
+        let stopped_answer = stopped_fixture.0.join("show-answer");
+        let stopped_manager = stopped_fixture.0.join("rollback-systemctl");
+        crate::test_executable::write(
+            &stopped_manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+                stopped_calls.display(),
+                stopped_answer.display()
+            ),
+            0o700,
+        );
+        let stopped_source = stopped_fixture.0.join("test-binary");
+        fs::write(&stopped_source, b"fixture executable").unwrap();
+        let mut stopped_install =
+            Install::begin(&stopped_fixture.0, owner, &stopped_manager).unwrap();
+        let stopped_image = stopped_install
+            .stage_image(&stopped_source)
+            .unwrap()
+            .copy()
+            .unwrap();
+        stopped_install
+            .activate_copied_in(stopped_image, None)
+            .unwrap_err();
+        let _ = fs::remove_file(&stopped_calls);
+
+        let stopped_unit = stopped_fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        let stopped_before = fs::symlink_metadata(&stopped_unit).unwrap();
+        fs::write(&stopped_unit, b"[Service]\n").unwrap();
+        let stopped_after = fs::symlink_metadata(&stopped_unit).unwrap();
+        assert_eq!(
+            (stopped_before.dev(), stopped_before.ino()),
+            (stopped_after.dev(), stopped_after.ino()),
+            "the replacement did not keep the recorded inode"
+        );
+        fs::write(&stopped_answer, "ActiveState=inactive\nMainPID=0\n").unwrap();
+        stopped_install.rollback().unwrap();
+        let stopped_logged = fs::read_to_string(&stopped_calls).unwrap_or_default();
+        assert!(
+            !stopped_logged.contains(&format!("stop {SERVICE_NAME}")),
+            "rollback stopped a foreign unit: {stopped_logged}"
+        );
+        assert_eq!(fs::read(&stopped_unit).unwrap(), b"[Service]\n");
     }
 
     /// Rollback must neither stop nor delete a foreign firewall unit that kept the recorded
