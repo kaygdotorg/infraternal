@@ -7,6 +7,7 @@
 //! Every socket here is on 127.0.0.1; nothing leaves the host.
 use super::*;
 use infraternal_agent::{
+    remote_client::RemoteIdentity,
     remote_tls::TcpTls,
     remote_websocket::{self, WebSocketCarrier, carrier_config},
     server_leaf_floor::ServerLeafFloor,
@@ -74,6 +75,17 @@ async fn start_server_at(
     )
     .await
     .unwrap();
+    serve_app(listeners, hosts, store, https)
+}
+
+/// Serve `/remote/agent` for `hosts` on a fresh loopback app listener,
+/// terminating TLS with `https` or speaking plain HTTP when it is `None`.
+fn serve_app(
+    listeners: RemoteListeners,
+    hosts: RemoteHosts,
+    store: EnrollmentStore,
+    https: Option<&Identity>,
+) -> Server {
     let app = crate::remote_agent_http::router(hosts, store)
         .into_make_service_with_connect_info::<SocketAddr>();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -452,6 +464,191 @@ async fn without_a_remote_listener_the_web_port_link_admits_the_device() {
         .admitted(server.app, &https.certificate)
         .await
         .expect("the device links through the web port without a remote listener");
+}
+
+/// A server as production starts it with no `--remote-listen` (Q15): its
+/// loopback listeners run the expired-certificate recovery service
+/// (`start_with_recovery`), with a CA that can sign, and a healthy clock.
+struct Recovering {
+    /// The CA every leaf here comes from.
+    material: crate::ca::CaMaterial,
+    /// The deployment root devices trust.
+    root: X509,
+    /// The enrollment ledger, kept across server restarts.
+    store: EnrollmentStore,
+    /// The enrolled device's id.
+    host: Uuid,
+    /// The device's leaf, expired a minute ago, with its key.
+    expired: Identity,
+    /// The certificate the app listener serves.
+    https: Identity,
+    /// The recovery signer, unlocked.
+    source: Arc<dyn crate::ca::CaKeySource>,
+    /// The server's clock health, already healthy.
+    clock: Arc<crate::clock_health::ClockHealth>,
+}
+
+impl Recovering {
+    /// Enroll one device whose leaf has just expired.
+    async fn start() -> Self {
+        let (_, _, root, material) = identities();
+        let signer = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(root.clone()));
+        signer
+            .unlock_from(&RecoveryUnlock(material.clone()))
+            .unwrap();
+        let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+        let (expired, _) = expired_identity(&pool, host, material.clone(), now()).await;
+        let clock = Arc::new(crate::clock_health::ClockHealth::default());
+        clock.start_monitor();
+        wait_for_healthy_clock(&clock).await;
+        Self {
+            material,
+            root,
+            store,
+            host,
+            expired,
+            https: https_certificate(),
+            source: signer,
+            clock,
+        }
+    }
+
+    /// Start the server serving leg-B `leaf`, listeners on loopback as with no
+    /// `--remote-listen`, and the web port's `/remote/agent` over HTTPS.
+    async fn serve(&self, leaf: &Identity) -> Server {
+        let hosts = RemoteHosts::from_source(Some(self.source.clone()));
+        let listeners = RemoteListeners::start_with_recovery(
+            crate::remote_startup::listener_address(None),
+            leaf,
+            std::slice::from_ref(&self.root),
+            self.store.clone(),
+            hosts.clone(),
+            self.source.clone(),
+            self.clock.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(listeners.local_addr().unwrap().ip().is_loopback());
+        serve_app(listeners, hosts, self.store.clone(), Some(&self.https))
+    }
+
+    /// The device's enrollment as the infraternal agent holds it: no direct
+    /// endpoint (the server has no `--remote-listen`), only the public origin.
+    fn device(&self, app: SocketAddr, floor: Arc<ServerLeafFloor>) -> RemoteIdentity {
+        RemoteIdentity {
+            host_id: self.host,
+            identity: copy(&self.expired),
+            roots: vec![self.root.clone()],
+            endpoint: None,
+            server_name: "localhost".into(),
+            public_origin: Some(format!("https://localhost:{}", app.port())),
+            https_root: Some(self.https.certificate.clone()),
+            https_system_roots: false,
+            execution_uid: 1002,
+            server_leaf: floor,
+        }
+    }
+
+    /// Recover the device's certificate the way its infraternal agent does,
+    /// and return the identity it then links with.
+    async fn recover(&self, device: &RemoteIdentity) -> Identity {
+        let renewal = infraternal_agent::remote_renewal::RenewalIdentity::new(
+            &self.expired,
+            std::slice::from_ref(&self.root),
+            Arc::new(RecoveryPublisher::default()),
+        )
+        .with_server_leaf(device.server_leaf.clone());
+        infraternal_agent::remote_client::recover_certificate(device, &renewal)
+            .await
+            .expect("an expired device with no direct endpoint recovers through the web port");
+        let recovered = renewal.current().unwrap();
+        assert!(recovered.key.public_eq(&self.expired.key));
+        assert!(recovered.certificate.not_after() > self.expired.certificate.not_after());
+        recovered
+    }
+
+    /// The agent that links with `identity`. Its floor starts empty: the
+    /// cases check the enrollment's floor themselves.
+    fn agent(&self, identity: Identity) -> Agent {
+        Agent {
+            identity,
+            root: self.root.clone(),
+            floor: ServerLeafFloor::default(),
+        }
+    }
+}
+
+/// The same leaf and key, as a second value.
+fn copy(identity: &Identity) -> Identity {
+    Identity {
+        certificate: identity.certificate.clone(),
+        key: identity.key.clone(),
+    }
+}
+
+/// A device whose leaf expired while it was offline, enrolled with a server
+/// that has no `--remote-listen`, so its enrollment names no direct endpoint
+/// (D237 Q17e, Q15, #1053). Its expired leaf gets no link; it recovers through
+/// the web port's `/remote/agent`, and the recovered leaf links there.
+#[tokio::test]
+async fn an_expired_device_without_a_direct_listener_recovers_through_the_web_port() {
+    let recovering = Recovering::start().await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let floor = Arc::new(ServerLeafFloor::default());
+    let device = recovering.device(server.app, floor.clone());
+    assert!(device.endpoint.is_none());
+    let https = &recovering.https.certificate;
+    assert!(
+        recovering
+            .agent(copy(&recovering.expired))
+            .admitted(server.app, https)
+            .await
+            .is_err(),
+        "an expired leaf gets no link"
+    );
+    let recovered = recovering.recover(&device).await;
+    recovering
+        .agent(recovered)
+        .admitted(server.app, https)
+        .await
+        .expect("the recovered device links through the web port");
+}
+
+/// The server's own device after a long outage: the server was down for
+/// weeks, its leg-B leaf rotated, and the device's leaf expired meanwhile.
+/// The device last accepted the old server leaf, recovers through the web
+/// port of the restarted server (its floor moves to the new leaf), and links.
+#[tokio::test]
+async fn the_servers_own_device_recovers_through_the_web_port_after_a_long_outage() {
+    let recovering = Recovering::start().await;
+    let before =
+        crate::server_leaf::issue(&recovering.material, "localhost", None, now() - 20 * 86_400)
+            .unwrap();
+    let floor = Arc::new(ServerLeafFloor::default());
+    floor.admit(&before.certificate.to_der().unwrap()).unwrap();
+    let after = crate::server_leaf::issue(
+        &recovering.material,
+        "localhost",
+        Some(&before.certificate),
+        now(),
+    )
+    .unwrap();
+    let server = recovering.serve(&after).await;
+    let device = recovering.device(server.app, floor.clone());
+    let recovered = recovering.recover(&device).await;
+    let after_der = after.certificate.to_der().unwrap();
+    assert_eq!(
+        floor.newest(),
+        Some(infraternal_plugin_remote::server_leaf_floor::not_before_seconds(&after_der).unwrap()),
+        "recovery checked and recorded the restarted server's leaf"
+    );
+    recovering
+        .agent(recovered)
+        .admitted(server.app, &recovering.https.certificate)
+        .await
+        .expect("the server's own device links again after the outage");
 }
 
 /// The case J1163 could not close: the server sits behind a TLS-terminating

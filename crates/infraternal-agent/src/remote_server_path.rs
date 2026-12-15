@@ -1328,6 +1328,15 @@ async fn run_https(
     }
 }
 
+/// Whether this device's clock says its current leaf has expired. The clock is
+/// only a hint: the server's answer to recovery decides.
+fn host_clock_expired(renewal: &crate::remote_renewal::RenewalIdentity) -> bool {
+    renewal.current().is_ok_and(|current| {
+        crate::remote_renewal::require_current(&current)
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+    })
+}
+
 /// HTTPS keeps a separate log window so a direct dial refusal cannot hide its advice.
 fn https_link_notes() -> LinkNotes {
     LinkNotes::with_summary("Infraternal agent HTTPS server link", "closes or refusals")
@@ -1377,6 +1386,17 @@ async fn https_once(
         https_notice: None,
         reason: ServerLinkReason::MeshUnavailable,
     };
+    // A leaf that expired while this loop kept retrying (a device asleep or offline for
+    // days) recovers here, through the same web port, before it is offered again
+    // (D237 Q17e, #1053). Only a retirement answer ends the loop.
+    if let Some(renewal) = renewal
+        && host_clock_expired(renewal)
+        && let Err(error) = super::recover_certificate(identity, renewal).await
+        && is_retired(&error)
+    {
+        registry.set_server_link(disconnected.clone());
+        return Err(error);
+    }
     let credentials = match current_credentials(identity, renewal) {
         Ok(refreshed) => refreshed,
         Err(error) => {
