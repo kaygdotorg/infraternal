@@ -682,15 +682,9 @@ test("installs into outer and outer/child serialize, so the parent never deletes
       const parent = await run(parentScript, ["--dir", outer], release.origin);
       expect(parent.code).toBe(0);
       expect(await readFile(join(outer, "VERSION"), "utf8")).toBe("1.4.0\n");
-      const status = (await readFile(childRc, "utf8")).trim();
-      if (status === "0") {
-        // If an ordering lets the child run first, it must still survive the parent's install.
-        expect(await readFile(join(child, "VERSION"), "utf8")).toBe("1.4.0\n");
-      } else {
-        expect(status).toBe("1");
-        expect(await readFile(childErr, "utf8")).toContain("Another install is running");
-        expect(await absent(child)).toBe(true);
-      }
+      expect((await readFile(childRc, "utf8")).trim()).toBe("1");
+      expect(await readFile(childErr, "utf8")).toContain("Another install is running");
+      expect(await absent(child)).toBe(true);
     } finally {
       release.stop();
     }
@@ -712,6 +706,36 @@ test("an install refuses a folder that appeared while it was downloading, and ke
       expect(result.stderr).toContain(`${target} appeared while the installer was running; nothing was replaced\n`);
       expect(await readFile(join(target, "keep"), "utf8")).toBe("mine\n");
       expect(await absent(join(target, "VERSION"))).toBe(true);
+    } finally {
+      release.stop();
+    }
+  });
+});
+
+test("an install refuses an existing marked release replaced while it downloads, and keeps it (#1055)", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      const line = release.key.allowedSignersLine;
+      const script = await standIn(join(dir, "install.sh"), line);
+      const target = join(dir, "opt", "infraternal");
+      release.files = await release.make("1.4.0", "stable");
+      expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
+      // A different complete marked release folder, to swap in while 1.4.1 downloads.
+      const replacement = join(dir, "replacement");
+      await mkdir(replacement, { mode: 0o755 });
+      for (const name of RELEASE_FILES) await writeFile(join(replacement, name), "replacement\n", { mode: 0o644 });
+      await writeFile(join(replacement, INSTALL_MARKER), "", { mode: 0o644 });
+      const savedOld = join(dir, "saved-old");
+      const inject = `    mkdir -- "$release_dir"\n    mv -- '${target}' '${savedOld}'\n    mv -- '${replacement}' '${target}'\n`;
+      const swapped = await standIn(join(dir, "swapped-target.sh"), line, process.getuid!(), [['    mkdir -- "$release_dir"\n', inject]]);
+      release.files = await release.make("1.4.1", "stable");
+      const result = await run(swapped, ["--dir", target], release.origin);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(`${target} changed while the installer was running; nothing was replaced\n`);
+      expect(await readFile(join(target, "VERSION"), "utf8")).toBe("replacement\n");
+      expect(await readFile(join(target, INSTALL_MARKER), "utf8")).toBe("");
+      expect(await readFile(join(savedOld, "VERSION"), "utf8")).toBe("1.4.0\n");
     } finally {
       release.stop();
     }
