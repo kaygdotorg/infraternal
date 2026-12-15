@@ -500,15 +500,18 @@ class ForgeStatusTests(unittest.TestCase):
         self.assertEqual(self.state([]), "missing")
 
     def test_context_is_exact(self):
-        """Only `Gate / verify scripts (push)` counts: not another event, lane or job name."""
+        """Only `Gate / verify scripts (push)` counts: not an event, lane, job or caller status."""
         other_event = {"context": "Gate / verify scripts (pull_request)", "status": "failure"}
         longer = {"context": "Gate / verify scripts-nightly (push)", "status": "failure"}
+        caller = {"context": "Gate / scripts (push)", "status": "failure"}
         other_lanes = [{"context": name, "status": "failure"}
                        for name in ("Gate / verify tests (push)", "Gate / verify host (push)",
                                     "Gate / verify cross (push)")]
         gate = {"context": "Gate / verify scripts (push)", "status": "success"}
-        self.assertEqual(self.state([other_event, longer, *other_lanes, gate]), "success")
-        self.assertEqual(self.state([other_event, longer, *other_lanes]), "missing")
+        self.assertEqual(self.state([other_event, longer, caller, *other_lanes, gate]), "success")
+        self.assertEqual(self.state([other_event, longer, caller, *other_lanes]), "missing")
+        # The reusable workflow's caller status is not the lane gate even when it succeeds.
+        self.assertEqual(self.state([{"context": "Gate / scripts (push)", "status": "success"}]), "missing")
 
     def test_unreachable_forge_or_empty_answer_is_pending_or_missing(self):
         """An API error keeps the branch waiting; an empty or odd answer means no status yet."""
