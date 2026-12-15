@@ -709,10 +709,11 @@ async fn the_running_web_port_link_recovers_a_leaf_that_expired_and_links_again(
     let state = infraternal_agent::sessions::state(Some(state)).unwrap();
     let folder = state.clone();
     let published = Arc::new(RecoveryPublisher::default());
-    let publisher: Arc<dyn infraternal_agent::remote_renewal::CertificatePublisher> =
+    let client_publisher: Arc<dyn infraternal_agent::remote_renewal::CertificatePublisher> =
         published.clone();
     let client = tokio::spawn(async move {
-        infraternal_agent::remote_client::run_with_publisher(&device, Some(state), publisher).await
+        infraternal_agent::remote_client::run_with_publisher(&device, Some(state), client_publisher)
+            .await
     });
     let host = recovering.host;
     until_online(
