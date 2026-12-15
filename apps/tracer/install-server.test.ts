@@ -223,7 +223,6 @@ test("a good release lands whole in a closed folder, and the server init line fo
         [
           `    ${target}/infraternal server init --system \\`,
           "      --public-origin https://<domain> \\",
-          "      --listen '[::]:443' \\",
           "      --tls-cert <certificate.pem> --tls-key <key.pem> \\",
           "      --remote-listen <address>:<port> \\",
           "      --host-firewall-allow '*,*,tcp,2222'",
@@ -465,8 +464,12 @@ test("every option in the printed server init line is one server init accepts", 
     expect(accepted.has(option)).toBe(true);
   }
   // What a reachable, joinable system server needs today (#1055 B2 to B5, B7).
-  expect(printed).toEqual(["system", "public-origin", "listen", "tls-cert", "tls-key", "remote-listen", "host-firewall-allow"]);
-  expect(hints).toEqual(expect.arrayContaining(["dry-run", "behind-proxy", "trusted-proxy", "tls-cert", "tls-key", "listen", "host-firewall-allow"]));
+  // No --listen: 443 belongs to the edge (D537), so the server keeps its default local listener behind a passthrough.
+  expect(printed).toEqual(["system", "public-origin", "tls-cert", "tls-key", "remote-listen", "host-firewall-allow"]);
+  expect(hints).toEqual(["dry-run", "host-firewall-allow"]);
+  const main = await readFile(resolve(REPO_ROOT, "crates/infraternal/src/main.rs"), "utf8");
+  expect(main).toContain("SocketAddr::from(([127, 0, 0, 1], 7443))");
+  expect(script).toContain("The server listens on 127.0.0.1:7443. A reverse proxy in front must pass TCP\nport 443 through to it by name, without decrypting");
   // The firewall rule has the four fields the code parses: INTERFACE,SOURCE,tcp|udp,PORT.
   expect(line![1]).toMatch(/--host-firewall-allow '\*,\*,tcp,\$ssh_port$/);
 });

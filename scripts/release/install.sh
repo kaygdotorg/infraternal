@@ -811,7 +811,9 @@ changing files in ${TMPDIR:-/tmp}" ;;
   # is a shell syntax error, never a wrong setting. Why each option is there:
   #   --system             the unprivileged system service (D436), seeded from $dir
   #   --public-origin      the HTTPS address browsers and devices use (#1053)
-  #   --listen             the default is 127.0.0.1:7443, reachable from this host only
+  # No --listen: port 443 belongs to the edge (D537) and the server never binds it. The
+  # server keeps its default local listener, 127.0.0.1:7443, and still ends TLS itself; a
+  # reverse proxy in front passes TCP 443 through to it by name, without decrypting.
   #   --tls-cert/--tls-key the server refuses to start without TLS or a trusted proxy
   #   --remote-listen      without it devices cannot join (/remote/join answers 503)
   #   --host-firewall-allow  sudo drops SSH_CONNECTION, so init cannot see the SSH
@@ -820,7 +822,6 @@ changing files in ${TMPDIR:-/tmp}" ;;
   ssh_port="$(printf '%s\n' "${SSH_CONNECTION:-}" | awk 'NR == 1 && NF == 4 && $4 ~ /^[0-9]+$/ && $4 + 0 > 0 && $4 + 0 < 65536 { p = $4 + 0 } END { print (p ? p : 22) }')"
   init_line="${as_root}$dir/infraternal server init --system \\
   --public-origin https://<domain> \\
-  --listen '[::]:443' \\
   --tls-cert <certificate.pem> --tls-key <key.pem> \\
   --remote-listen <address>:<port> \\
   --host-firewall-allow '*,*,tcp,$ssh_port'"
@@ -839,8 +840,8 @@ and add --dry-run first to see the plan:"
     printf '    %s%s%s\n' "$st_bold" "$init_part" "$st_reset"
   done
   printf '\n'
-  say_next 1 "Behind a reverse proxy, pass --behind-proxy --trusted-proxy <proxy-address>
-instead of --tls-cert and --tls-key, and --listen on the address the proxy uses"
+  say_next 1 "The server listens on 127.0.0.1:7443. A reverse proxy in front must pass TCP
+port 443 through to it by name, without decrypting"
   say_next 1 "--host-firewall-allow keeps sshd's port $ssh_port open; change $ssh_port if sshd
 listens on another port"
 }
