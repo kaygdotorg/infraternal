@@ -1619,9 +1619,12 @@ mod tests {
     /// high load the scanner thread can sleep through all of a way's tries
     /// (#1068: "never saw sudo" at load 27). So a way keeps getting tries,
     /// up to [`EXTRA_TRIES`] more, until the scanner reports it seen; the
-    /// final check still requires every way seen. The scanner also records
-    /// the name read after the table, since a child read first in its fork
-    /// before exec is renamed by the time it runs the setuid program.
+    /// final check still requires every way seen. A name counts as seen only
+    /// when it was read BEFORE a probe of that child's table, so seeing a
+    /// program always means its table was checked after it was named. When
+    /// the name changes across a probe (the fork before exec became the
+    /// setuid program), the child is probed again under the new name, and
+    /// only then is that name counted.
     ///
     /// The check runs alone, in its own copy of this test binary (#1068, #885).
     /// Every descriptor of the password terminal is close-on-exec from the
@@ -1701,31 +1704,43 @@ mod tests {
             let mut reachable_holders = std::collections::BTreeSet::new();
             while !watching.load(Ordering::Acquire) {
                 for pid in children() {
-                    let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                        .map_or_default(|name| name.trim().to_owned());
-                    // The program is read before and after the descriptor
-                    // table: a child may execute su (and close to this
-                    // account) in between, which leaves no name to read.
-                    // Either name, when readable, must be this binary.
-                    let program = || std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-                    let before = program();
-                    if holds_a_private_terminal(pid) == Some(true) {
-                        for exe in [before, program()].into_iter().flatten() {
-                            // A setuid command caught mid-exec closes its
-                            // table moments later; one that stays open fails.
-                            if exe != own
-                                && !(setuid_programs.contains(&exe)
-                                    && settles_closed(pid, Duration::from_secs(10)))
-                            {
-                                reachable_holders.insert(format!("{name} ({})", exe.display()));
+                    let comm = || {
+                        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                            .map_or_default(|name| name.trim().to_owned())
+                    };
+                    let mut name = comm();
+                    // A child renames itself once, at its exec; the bound
+                    // only guards against a child that keeps renaming.
+                    for _ in 0..4 {
+                        // The program is read before and after the descriptor
+                        // table: a child may execute su (and close to this
+                        // account) in between, which leaves no name to read.
+                        // Either name, when readable, must be this binary.
+                        let program = || std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+                        let before = program();
+                        if holds_a_private_terminal(pid) == Some(true) {
+                            for exe in [before, program()].into_iter().flatten() {
+                                // A setuid command caught mid-exec closes its
+                                // table moments later; one that stays open fails.
+                                if exe != own
+                                    && !(setuid_programs.contains(&exe)
+                                        && settles_closed(pid, Duration::from_secs(10)))
+                                {
+                                    reachable_holders.insert(format!("{name} ({})", exe.display()));
+                                }
                             }
                         }
+                        // `name` was read before the probe just made, so it
+                        // may count as seen.
+                        let after = comm();
+                        seeing
+                            .lock()
+                            .unwrap()
+                            .insert(std::mem::replace(&mut name, after));
+                        if name.is_empty() || seeing.lock().unwrap().contains(&name) {
+                            break;
+                        }
                     }
-                    let after = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                        .map_or_default(|name| name.trim().to_owned());
-                    let mut seeing = seeing.lock().unwrap();
-                    seeing.insert(name);
-                    seeing.insert(after);
                 }
             }
             reachable_holders
