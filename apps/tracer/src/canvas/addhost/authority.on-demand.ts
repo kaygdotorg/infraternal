@@ -59,7 +59,24 @@ export async function deriveCaKey(dek: Uint8Array, salt: Uint8Array, member: str
 }
 
 /** Shown when a passkey proves who you are but cannot give the secret that unlocks your account key (#153). */
-const NO_PRF = "This passkey signed you in, but it can't unlock device connections from here. Try again where your passkey app works directly, such as its browser extension or your own computer, instead of scanning a QR code.";
+export const NO_PRF = "This passkey signed you in, but it can't unlock device connections from here. Try again where your passkey app works directly, such as its browser extension or your own computer, instead of scanning a QR code.";
+/** {@link NO_PRF} on a server whose device connections are not set up yet. */
+export const NO_PRF_SETUP = "This passkey signed you in, but it can't set up device connections from here. Try again where your passkey app works directly, such as its browser extension or your own computer, instead of scanning a QR code.";
+/** Shown when the passkey used has no stored copy of the account key, so it can't open device connections. */
+export const NO_WRAP = "This passkey cannot unlock device connections. Sign in with an administrator passkey and try again.";
+/** {@link NO_WRAP} on a server whose device connections are not set up yet. */
+export const NO_WRAP_SETUP = "This passkey cannot set up device connections. Sign in with an administrator passkey and try again.";
+
+/** Each refusal that says "unlock", with its words for a fresh server, where there is nothing to unlock yet. */
+const SET_UP_WORDS: ReadonlyMap<string, string> = new Map([[UNLOCK_REFUSED, SETUP_REFUSED], [NO_PRF, NO_PRF_SETUP], [NO_WRAP, NO_WRAP_SETUP]]);
+
+/**
+ * The ceremony's failure `message` in the words for a fresh server: a refusal that says "unlock" says "set up"
+ * instead. Any other message (a cancelled prompt, the wrong administrator) comes back as it is.
+ */
+export function inSetUpWords(message: string): string {
+  return SET_UP_WORDS.get(message) ?? message;
+}
 
 /** Sets up or unlocks device connections with the administrator's passkey: the passkey opens the account's key in this browser, and only a key derived for this administrator and membership generation goes to the server. Every secret is zeroed before it returns. Throws a `ServiceError` worded for the person. */
 export async function unlockAuthority(): Promise<void> {
@@ -80,7 +97,7 @@ export async function unlockAuthority(): Promise<void> {
     const wraps = await auth.post<StoredWrap[]>("wraps", {});
     const keyId = auth.base64url(auth.copyBytes(assertion.rawId, "rawId"));
     const entry = wraps.find((wrap) => wrap.kind === "passkey" && wrap.key_id === keyId);
-    if (!entry?.prf_input || !entry.wrap) throw new ServiceError("This passkey cannot unlock device connections. Sign in with an administrator passkey and try again.");
+    if (!entry?.prf_input || !entry.wrap) throw new ServiceError(NO_WRAP);
     input = auth.decodeBase64url(entry.prf_input);
     prf = auth.prfFrom(assertion);
     const requested = publicKey.extensions && (publicKey.extensions as { prf?: unknown }).prf;

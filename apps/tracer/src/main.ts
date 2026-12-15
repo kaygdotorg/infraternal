@@ -763,7 +763,7 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
     // The same ceremony and failure words as the palette row, Settings and the add-device card (authority-run).
     confirm: async () => {
       const result = await run.runUnlock({ unlockAuthority: ceremony.unlockAuthority } as import("./canvas/addhost/service").ProvisioningService);
-      return !result.ok && settingUp && result.message === ceremony.UNLOCK_REFUSED ? { ok: false, message: ceremony.SETUP_REFUSED } : result;
+      return !result.ok && settingUp ? { ok: false, message: ceremony.inSetUpWords(result.message) } : result;
     },
     done: () => {
       leave();

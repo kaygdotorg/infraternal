@@ -132,6 +132,15 @@ test("a server that does not answer in time shows checking, then Try again, whic
   await expect(page.getByRole("alert")).toBeHidden();
 });
 
+test("a passkey with no copy of the account key says it cannot set up device connections on a fresh server", async ({ page }) => {
+  await signUp(page, { locked: true, initialized: false });
+  await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
+  // The server holds no copy of the account key for this passkey, so the ceremony stops before any secret is derived.
+  await page.route("**/auth/wraps", (route) => route.fulfill({ json: [] }), { times: 1 });
+  await page.getByRole("button", { name: "Confirm with passkey" }).click();
+  await expect(page.getByRole("alert")).toHaveText("This passkey cannot set up device connections. Sign in with an administrator passkey and try again.");
+});
+
 test("a restarted server, whose device connections exist but are locked, says unlock in its title and its refusal", async ({ page }) => {
   await signUp(page, { locked: true, initialized: true });
   await expect(page.getByRole("heading", { name: "Unlock device connections" })).toBeVisible();
