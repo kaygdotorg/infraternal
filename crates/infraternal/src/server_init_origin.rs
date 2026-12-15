@@ -489,7 +489,7 @@ mod tests {
             unicode: true,
             color: ColorDepth::None,
             hyperlinks: false,
-            progress: ProgressMode::None,
+            progress: ProgressMode::Off,
         };
         let mut reader =
             Cursor::new(b"https://192.0.2.1\nhttps://ssh.home.example.org\n".as_slice());
