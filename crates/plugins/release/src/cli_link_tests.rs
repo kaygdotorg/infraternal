@@ -724,3 +724,35 @@ fn an_update_waits_for_the_publish_lock() {
         b"release-v2-binary"
     );
 }
+
+/// A publisher takes an exclusive lock: it waits while another account holds only a shared
+/// lock on the copy's folder, and goes on once that lock is released.
+#[test]
+fn an_update_waits_for_a_shared_lock_holder() {
+    let f = Fixture::new();
+    let img_a = f.image("v1", b"release-v1-binary");
+    let img_b = f.image("v2", b"release-v2-binary");
+    publish(&img_a, &f.paths, &steps()).unwrap();
+    let folder = File::open(&f.paths.lib_dir).unwrap();
+    let held = nix::fcntl::Flock::lock(folder, nix::fcntl::FlockArg::LockShared).unwrap();
+
+    std::thread::scope(|scope| {
+        let update = scope.spawn(|| publish(&img_b, &f.paths, &steps()));
+        // sleep: wait past the point where a shared lock would let the update finish.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            !update.is_finished(),
+            "the update did not wait for the shared lock"
+        );
+        assert_eq!(
+            std::fs::read(f.paths.active()).unwrap(),
+            b"release-v1-binary"
+        );
+        drop(held);
+        update.join().unwrap().unwrap();
+    });
+    assert_eq!(
+        std::fs::read(f.paths.active()).unwrap(),
+        b"release-v2-binary"
+    );
+}
