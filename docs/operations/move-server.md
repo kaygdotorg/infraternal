@@ -177,9 +177,14 @@ flags you noted. The examples are for a system install with
    only the units, `host-firewall-server.json` and the `/usr/local/bin` link;
    it leaves the copied state as it is. Then run it again without `--dry-run`
    and with `--yes` (it asks for confirmation otherwise, and refuses without a
-   terminal). Typically the flags are `--tls-cert`/`--tls-key` on the default
-   `127.0.0.1:7443`, behind NEW's TCP 443 pass-through, and the host firewall
-   rules rewritten for NEW's interfaces. If OLD had `--behind-proxy`,
+   terminal). Before you run it, set up the TCP 443 pass-through on NEW (see
+   [Forward port 443 with systemd](../user/10-start/10-install.md#forward-port-443-with-systemd))
+   and get NEW's own certificate for the same name. Typically the flags are
+   `--tls-cert`/`--tls-key` on the default `127.0.0.1:7443`, behind that
+   pass-through, `--host-firewall-allow '*,*,tcp,443'` so NEW's default-drop
+   host firewall admits port 443, and the other host firewall rules rewritten
+   for NEW's interfaces. Without the 443 rule, NEW keeps port 443 closed and
+   the check in step 8 fails. If OLD had `--behind-proxy`,
    `--trusted-proxy` or a `--listen` outside loopback, do not repeat them: a
    proxy that ends TLS in front and a public `--listen` are not for this
    release (D537). Keep an explicit rule for SSH, for example
