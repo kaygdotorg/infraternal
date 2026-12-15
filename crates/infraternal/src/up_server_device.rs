@@ -77,7 +77,7 @@ impl Skip {
                 "To open terminals on this computer, run sudo infraternal up {address} in a terminal here."
             ),
             Self::NoOrigin => format!(
-                "This computer was not set up as a device: the server has no public address. Once it has one, run sudo infraternal up {address} in a terminal here."
+                "This computer was not set up as a device: the server has no public address. Once it has one, run sudo infraternal up {address} in a terminal here.\nPass --public-origin <https-address> to infraternal server init to set it up automatically."
             ),
             Self::NoTerminal => format!(
                 "This computer was not set up as a device: there is no terminal here to show its link. Run sudo infraternal up {address} in a terminal on this computer."

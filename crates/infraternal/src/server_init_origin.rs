@@ -4,6 +4,7 @@
 //! canonicalization, then refuses IPv4 and IPv6 literals (bracketed or not) because browsers
 //! refuse passkeys on an IP address.
 
+use std::io::{BufRead, Write};
 use std::net::{IpAddr, Ipv6Addr};
 
 /// Refusal message when an operator enters an IP address instead of a domain name.
@@ -64,12 +65,60 @@ pub(crate) fn validate(input: &str) -> Result<String, String> {
     }
 }
 
+/// Resolve `--public-origin` for `server init`, prompting interactively when absent (#1053, Q12).
+///
+/// When `existing` is `Some`, validates and canonicalizes it without prompting. When `existing`
+/// is `None` and `interactive` is `true` (both stdin and stdout are terminals), asks once in plain
+/// text and re-asks on invalid answers. When `existing` is `None` and `interactive` is `false`,
+/// returns `Ok(None)` so `server init` keeps its non-interactive behavior.
+///
+/// # Errors
+///
+/// Returns an error if `existing` is invalid, if the prompt or input I/O fails, or if input ends
+/// before a valid address is entered.
+pub(crate) fn resolve(
+    existing: Option<&str>,
+    interactive: bool,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> Result<Option<String>, String> {
+    if let Some(origin) = existing {
+        return validate(origin).map(Some);
+    }
+    if !interactive {
+        return Ok(None);
+    }
+    loop {
+        write!(
+            writer,
+            "Server https address (for example https://ssh.home.example.org): "
+        )
+        .and_then(|()| writer.flush())
+        .map_err(|_| "the server address prompt could not be displayed".to_owned())?;
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|_| "the server address could not be read".to_owned())?;
+        if read == 0 {
+            return Err("setup was cancelled; no server service was created".to_owned());
+        }
+        match validate(&line) {
+            Ok(canonical) => return Ok(Some(canonical)),
+            Err(problem) => {
+                writeln!(writer, "{problem}")
+                    .map_err(|_| "the server address prompt could not be displayed".to_owned())?;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests assert exact validation results")]
 mod tests {
     //! Unit tests for `server init --public-origin` validation (#1053, Q12).
 
-    use super::{IP_ADDRESS_REASON, validate};
+    use super::{IP_ADDRESS_REASON, resolve, validate};
+    use std::io::Cursor;
 
     /// Public and private domain names with optional ports are accepted and canonicalized.
     #[test]
@@ -141,5 +190,74 @@ mod tests {
         ] {
             assert!(validate(input).is_err(), "expected refusal for {input:?}");
         }
+    }
+
+    /// An interactive run with no `--public-origin` shows one plain prompt and accepts a domain.
+    #[test]
+    fn interactive_run_prompts_when_origin_is_absent() {
+        let mut reader = Cursor::new(b"https://ssh.home.example.org\n".as_slice());
+        let mut writer = Vec::new();
+        let origin = resolve(None, true, &mut reader, &mut writer).unwrap();
+        assert_eq!(origin.as_deref(), Some("https://ssh.home.example.org"));
+        let output = String::from_utf8(writer).unwrap();
+        assert!(
+            output.contains("Server https address"),
+            "expected prompt in output: {output:?}"
+        );
+    }
+
+    /// An interactive run refuses an IP address with the passkey reason and re-asks until valid.
+    #[test]
+    fn interactive_run_reasks_on_ip_address() {
+        let mut reader = Cursor::new(
+            b"https://192.0.2.1\nhttps://[2001:db8::1]\nhttps://ssh.home.example.org:8443\n"
+                .as_slice(),
+        );
+        let mut writer = Vec::new();
+        let origin = resolve(None, true, &mut reader, &mut writer).unwrap();
+        assert_eq!(origin.as_deref(), Some("https://ssh.home.example.org:8443"));
+        let output = String::from_utf8(writer).unwrap();
+        assert_eq!(
+            output.matches(IP_ADDRESS_REASON).count(),
+            2,
+            "expected IP refusal twice in output: {output:?}"
+        );
+        assert_eq!(
+            output.matches("Server https address").count(),
+            3,
+            "expected three prompts in output: {output:?}"
+        );
+    }
+
+    /// A non-interactive run with no `--public-origin` does not prompt and returns `None`.
+    #[test]
+    fn non_interactive_run_skips_prompt_when_origin_is_absent() {
+        let mut reader = Cursor::new(b"".as_slice());
+        let mut writer = Vec::new();
+        let origin = resolve(None, false, &mut reader, &mut writer).unwrap();
+        assert_eq!(origin, None);
+        assert!(writer.is_empty());
+    }
+
+    /// An explicit `--public-origin` validates directly without prompting.
+    #[test]
+    fn explicit_origin_validates_without_prompting() {
+        let mut reader = Cursor::new(b"".as_slice());
+        let mut writer = Vec::new();
+        let origin = resolve(
+            Some("https://ssh.home.example.org"),
+            true,
+            &mut reader,
+            &mut writer,
+        )
+        .unwrap();
+        assert_eq!(origin.as_deref(), Some("https://ssh.home.example.org"));
+        assert!(writer.is_empty());
+
+        let mut reader = Cursor::new(b"".as_slice());
+        let mut writer = Vec::new();
+        let error = resolve(Some("https://192.0.2.1"), true, &mut reader, &mut writer).unwrap_err();
+        assert_eq!(error, IP_ADDRESS_REASON);
+        assert!(writer.is_empty());
     }
 }

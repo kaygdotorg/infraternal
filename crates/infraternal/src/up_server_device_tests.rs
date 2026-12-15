@@ -1108,6 +1108,24 @@ fn a_host_with_shell_characters_is_never_printed_in_a_command() {
     );
 }
 
+/// Non-interactive `server init` without `--public-origin` keeps the existing device-skip line
+/// and adds one line naming the `--public-origin` flag (#1053, Q12).
+#[test]
+fn no_origin_skip_text_keeps_existing_line_and_names_public_origin_flag() {
+    let text = Skip::NoOrigin.text(None);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text:?}");
+    assert_eq!(
+        lines[0],
+        "This computer was not set up as a device: the server has no public address. Once it has one, run sudo infraternal up <address> in a terminal here."
+    );
+    let second = lines[1];
+    assert!(
+        second.contains("--public-origin"),
+        "second line must name --public-origin: {second:?}"
+    );
+}
+
 /// Write a program file at `relative` under `root`, mode `mode` whatever the umask, its
 /// folders made by [`PrivateRoot::folders`]. Its path.
 fn program_at(root: &PrivateRoot, relative: &str, mode: u32) -> std::path::PathBuf {
