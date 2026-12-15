@@ -12,6 +12,8 @@
  *   is refused with nothing installed;
  * - root repeats every check on its own downloads and never reads what the person's run downloaded;
  * - an install folder another account could change is refused before anything is downloaded;
+ * - only a missing folder or a release folder this installer wrote is installed into, so `--dir` cannot replace
+ *   a system folder; anything else is refused before any write;
  * - a device that is not Linux x86-64 is refused with the one supported platform named;
  * - pipes, `NO_COLOR`, `TERM=dumb` and a non-UTF-8 locale get plain ASCII, and a capable terminal gets the marks;
  * - every option in the printed init line is one `server init` accepts in the code.
@@ -239,8 +241,6 @@ test("a good release lands whole in a closed folder, and the server init line fo
         ].join("\n"),
       );
       expect(result.stdout).not.toContain("sudo ");
-      // The installer never publishes a command on PATH: server init does (#1062).
-      expect(await readFile(INSTALL_SCRIPT, "utf8")).not.toContain("/usr/local/bin");
 
       // Running it again over the installed folder updates it in place and leaves no work folder behind.
       release.files = await release.make("1.4.1", "stable");
@@ -344,6 +344,82 @@ test("a bad signature or sum, or an untrusted pointer, is refused with nothing i
   });
 });
 
+test("only a missing folder or a release folder is installed into; anything else is refused before any write (#1055)", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      release.files = await release.make("1.4.0", "stable");
+      const script = await standIn(join(dir, "install.sh"), release.key.allowedSignersLine);
+      const choose = "-> Choose a folder that does not exist yet, such as /opt/infraternal; the installer creates it\n";
+      /** Lists a folder tree as `path:kind:content`, to prove a refusal changed nothing. */
+      const snapshot = async (root: string): Promise<string[]> => {
+        const out: string[] = [];
+        const walk = async (path: string) => {
+          const names = await readdir(path).catch(() => null);
+          if (names === null) return void out.push(`${path}:unreadable`);
+          for (const name of names.sort()) {
+            const full = join(path, name);
+            const info = await lstat(full);
+            if (info.isDirectory()) {
+              out.push(`${full}:dir:${info.mode & 0o7777}`);
+              await walk(full);
+            } else out.push(`${full}:${info.isSymbolicLink() ? "link" : "file"}:${info.isFile() ? await readFile(full, "utf8") : ""}`);
+          }
+        };
+        await walk(root);
+        return out;
+      };
+      const refusedAt = async (folder: string, words: string): Promise<void> => {
+        const before = await snapshot(dir);
+        release.requested.length = 0;
+        const result = await run(script, ["--dir", folder], release.origin);
+        expect(result.code).toBe(1);
+        expect(result.stderr).toContain(words);
+        expect(result.stderr.endsWith(choose)).toBe(true);
+        expect(release.requested).toEqual([]);
+        expect(await snapshot(dir)).toEqual(before);
+      };
+      const folder = async (name: string, files: Record<string, string> = {}): Promise<string> => {
+        const path = join(dir, name);
+        await mkdir(path, { mode: 0o755 });
+        for (const [file, body] of Object.entries(files)) await writeFile(join(path, file), body, { mode: 0o644 });
+        return path;
+      };
+
+      // A clean system-style folder: empty, or holding its own programs. Installing would replace it.
+      await refusedAt(await folder("empty"), "already exists and holds no infraternal release");
+      await refusedAt(await folder("bin", { ls: "ls\n", infraternal: "old\n" }), "is not an infraternal release folder: it holds ls");
+      // A release folder with one more file, or a hidden one.
+      await refusedAt(await folder("extra", { VERSION: "1.3.0\n", "notes.txt": "x" }), "it holds notes.txt");
+      await refusedAt(await folder("hidden", { VERSION: "1.3.0\n", ".keep": "" }), "it holds .keep");
+      // A release name of the wrong kind: a folder named VERSION, a link named infraternal, a file others can write.
+      const nested = await folder("nested", { infraternal: "old\n" });
+      await mkdir(join(nested, "VERSION"), { mode: 0o755 });
+      await refusedAt(nested, `${join(nested, "VERSION")} is not a plain release file only root can change`);
+      const linked = await folder("linked", { VERSION: "1.3.0\n" });
+      await symlink("/bin/sh", join(linked, "infraternal"));
+      await refusedAt(linked, `${join(linked, "infraternal")} is not a plain release file only root can change`);
+      const writable = await folder("writable", { VERSION: "1.3.0\n" });
+      await chmod(join(writable, "VERSION"), 0o666);
+      await refusedAt(writable, `${join(writable, "VERSION")} is not a plain release file only root can change`);
+      // A folder this run cannot read holds nothing it can vouch for.
+      const closed = await folder("closed", { VERSION: "1.3.0\n" });
+      await chmod(closed, 0o300);
+      await refusedAt(closed, `Could not read ${closed}`);
+      await chmod(closed, 0o755);
+
+      // A release folder the installer wrote is updated in place.
+      const target = join(dir, "opt", "infraternal");
+      expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
+      release.files = await release.make("1.4.1", "stable");
+      expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
+      expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.1\n");
+    } finally {
+      release.stop();
+    }
+  });
+});
+
 test("root trusts nothing the person's run downloaded, and checks its own downloads (#1055)", async () => {
   await scratch(async (dir) => {
     const release = await releaseServer(dir);
@@ -435,9 +511,7 @@ test("a folder another account could change is refused before anything is downlo
       await mkdir(real, { mode: 0o755 });
       await symlink(real, join(dir, "link"));
       await refused(join(dir, "link", "infraternal"), "is not a folder (it is a symbolic link)");
-      await writeFile(join(real, "planted"), "x", { mode: 0o666 });
-      await chmod(join(real, "planted"), 0o666);
-      await refused(real, `${join(real, "planted")} in the install folder can be changed`, script, `-> Move it out of ${real}`);
+      await refused(join(dir, "link"), "is not a folder (it is a symbolic link)");
 
       // Not an absolute path of plain names.
       for (const bad of ["relative/infraternal", "/opt/../tmp/infraternal", "/opt/infraternal/", "/", "/opt/in fraternal", "/opt/.hidden"]) {

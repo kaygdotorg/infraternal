@@ -322,7 +322,8 @@ main() {
     c_path='' c_rest="${dir#/}"
     c_next=/
     while :; do
-      c_state="$(path_state "$c_next")"
+      c_state="$(path_state "$c_next")" ||
+        fail "Could not inspect $c_next" "Run the installer again, or pass --dir with another folder"
       if [ "$c_state" = missing ]; then
         dir_missing="$dir_missing $c_next"
       else
@@ -348,11 +349,38 @@ main() {
       case "$c_rest" in */*) c_rest="${c_rest#*/}" ;; *) c_rest='' ;; esac
       c_next="$c_path"
     done
-    if [ -z "$dir_missing" ]; then
-      c_bad="$(find "$dir" -mindepth 1 \( \( ! -type f ! -type d \) -o \( ! -user 0 ! -user "$root_uid" \) -o -perm /022 \) -print | head -n 1)"
-      [ -z "$c_bad" ] || fail "$c_bad in the install folder can be changed by an account other than root" \
-        "Move it out of $dir, or pass --dir with another folder"
-    fi
+    [ -n "$dir_missing" ] || check_release_folder "$dir"
+  }
+
+  # The names a release folder holds: the files `server init` seeds root's release folder from.
+  release_names='SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig VERSION infraternal-web.tar infraternal'
+
+  # check_release_folder DIR: refuse DIR unless it is a release folder this installer wrote:
+  # only the release names, each a plain file (no folder, link or anything else) owned by
+  # root and closed to writes by others, VERSION among them. Installing replaces the whole
+  # folder, so anything else in it would be lost; an empty folder is refused too, because
+  # a clean system folder such as /usr/local/bin is empty and would become a release
+  # folder on PATH. Every inspection that fails refuses: a folder this run cannot read
+  # holds nothing it can vouch for.
+  check_release_folder() {
+    c_next_action="Choose a folder that does not exist yet, such as /opt/infraternal; the installer creates it"
+    [ -r "$1" ] && [ -x "$1" ] || fail "Could not read $1" "$c_next_action"
+    c_release=0
+    for c_entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+      [ -e "$c_entry" ] || [ -L "$c_entry" ] || continue
+      case " $release_names " in
+        *" ${c_entry##*/} "*) ;;
+        *) fail "$1 is not an infraternal release folder: it holds ${c_entry##*/}" "$c_next_action" ;;
+      esac
+      c_state="$(path_state "$c_entry")" || fail "Could not inspect $c_entry" "$c_next_action"
+      c_uid="${c_state%% *}" c_mode="${c_state#* }" c_type="${c_mode#* }" c_mode="${c_mode%% *}"
+      if [ "$c_type" != 'regular file' ] && [ "$c_type" != 'regular empty file' ] ||
+         { [ "$c_uid" != 0 ] && [ "$c_uid" != "$root_uid" ]; } || [ "$(( 0$c_mode & 022 ))" != 0 ]; then
+        fail "$c_entry is not a plain release file only root can change" "$c_next_action"
+      fi
+      [ "${c_entry##*/}" != VERSION ] || c_release=1
+    done
+    [ "$c_release" = 1 ] || fail "$1 already exists and holds no infraternal release" "$c_next_action"
   }
 
   # Only a bare host and optional port may reach curl, the CLI or terminal output.
@@ -433,7 +461,7 @@ main() {
       fail "This device is $os $arch; the server runs only on Linux x86-64 (x86_64)" \
         "Run the installer on a Linux x86-64 device"
     fi
-    require_tools find head id sha256sum stat
+    require_tools id sha256sum stat
     dir="${dir:-/opt/infraternal}"
     # A plain absolute path of simple names: safe to print inside a command, to pass to
     # root's step and to quote nowhere. No `.` or `..` part, no hidden part, no doubled or
