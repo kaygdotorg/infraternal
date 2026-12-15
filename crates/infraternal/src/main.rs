@@ -80,6 +80,9 @@ mod restart_image;
     any(feature = "remote", target_os = "linux")
 ))]
 mod server_control;
+/// Validation and prompting for `server init --public-origin` (#1053, Q12).
+#[cfg(feature = "plugin-server")]
+mod server_init_origin;
 /// Detects the login shell and builds safe PATH setup lines for Mac installs.
 #[cfg(any(target_os = "macos", test))]
 mod shell_path;
@@ -2216,6 +2219,19 @@ fn run_server_init(matches: &ArgMatches, json_output: bool) -> ExitCode {
             );
         }
     };
+    if let Some(origin) = args.public_origin.as_deref() {
+        match server_init_origin::validate(origin) {
+            Ok(canonical) => args.public_origin = Some(canonical),
+            Err(error) => {
+                return report_failure(
+                    "server init",
+                    "The server public origin is invalid.",
+                    error,
+                    json_output,
+                );
+            }
+        }
+    }
     let dry_run = matches.get_flag("dry_run");
     let scope = if matches.get_flag("system") {
         install_paths::Scope::System
