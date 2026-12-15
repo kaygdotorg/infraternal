@@ -802,7 +802,27 @@ pub(crate) fn check_seed(
     source: &SeedSource,
     hooks: &Hooks,
 ) -> Result<SeedPlan, String> {
-    let record = layout.base.join(RELEASES_DIR).join(INSTALLED_FILE);
+    check_seed_at(&layout.base, layout.root_uid, source, hooks)
+}
+
+/// The production [`check_seed`] for a first system install (#1066). It uses the fixed base
+/// and root owner without [`Layout::system`], because `server init` runs the check before it
+/// creates the server account, and the check never reads the server account's folder.
+///
+/// # Errors
+/// A plain sentence naming what failed.
+pub(crate) fn check_system_seed(source: &SeedSource, hooks: &Hooks) -> Result<SeedPlan, String> {
+    check_seed_at(Path::new(BASE), 0, source, hooks)
+}
+
+/// [`check_seed`] on one base folder and root owner; see its docs.
+fn check_seed_at(
+    base: &Path,
+    root_uid: u32,
+    source: &SeedSource,
+    hooks: &Hooks,
+) -> Result<SeedPlan, String> {
+    let record = base.join(RELEASES_DIR).join(INSTALLED_FILE);
     if std::fs::symlink_metadata(&record).is_ok() {
         return Ok(SeedPlan::Already);
     }
@@ -817,7 +837,7 @@ pub(crate) fn check_seed(
         Ok(_) => {}
     }
     let folder =
-        crate::trusted_program::trusted_folder(&source.folder, layout.root_uid).map_err(|_| {
+        crate::trusted_program::trusted_folder(&source.folder, root_uid).map_err(|_| {
             format!(
                 "{} is not a release folder only root can change",
                 source.folder.display()
@@ -834,7 +854,7 @@ pub(crate) fn check_seed(
             .iter()
             .find(|(listed, _)| *listed == name)
             .map_or(0, |(_, cap)| *cap);
-        open_root_file(&from, name, cap, layout.root_uid)
+        open_root_file(&from, name, cap, root_uid)
     };
     let required = |name: &str| -> Result<File, String> {
         open(name)?.ok_or_else(|| format!("the signed release has {SUMS} but no {name}"))
@@ -865,7 +885,7 @@ pub(crate) fn check_seed(
                     .to_owned(),
             );
         };
-        crate::trusted_program::trusted_folder(web, layout.root_uid).map_err(|_| {
+        crate::trusted_program::trusted_folder(web, root_uid).map_err(|_| {
             format!(
                 "the web folder {} is not one only root can change",
                 web.display()

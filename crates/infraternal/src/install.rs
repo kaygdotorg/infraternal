@@ -1581,17 +1581,15 @@ fn seed_source(args: &ServerArgs) -> Result<crate::release_install::SeedSource, 
 /// [`InstallError::Hardened`] naming what failed and saying nothing was changed.
 #[cfg(all(target_os = "linux", feature = "release"))]
 fn check_this_build(args: &ServerArgs) -> Result<crate::release_install::SeedPlan, InstallError> {
-    use crate::release_install::{Hooks, Layout, check_seed};
+    use crate::release_install::{Hooks, check_system_seed};
     let source = seed_source(args)?;
-    Layout::system()
-        .and_then(|layout| check_seed(&layout, &source, &Hooks::production()))
-        .map_err(|reason| {
-            InstallError::Hardened(format!(
-                "root's release folder can't be set up from {}: {reason}; server init stopped \
-                 before changing anything.",
-                source.folder.display()
-            ))
-        })
+    check_system_seed(&source, &Hooks::production()).map_err(|reason| {
+        InstallError::Hardened(format!(
+            "root's release folder can't be set up from {}: {reason}; server init stopped \
+             before changing anything.",
+            source.folder.display()
+        ))
+    })
 }
 
 /// Carry out what [`check_this_build`] decided (plan r3 F3, #1066): seed root's release folder
