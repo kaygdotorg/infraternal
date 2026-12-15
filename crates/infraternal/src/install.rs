@@ -2257,6 +2257,73 @@ mod tests {
         );
     }
 
+    /// #1077: `seed_from_this_build` returns `UNSIGNED_NOTE` without seeding for an unsigned
+    /// release folder, and enters the seed path for a signed release folder.
+    #[cfg(all(target_os = "linux", feature = "release"))]
+    #[test]
+    fn seed_from_this_build_branches_on_unsigned_vs_signed() {
+        /// Restores the thread-local init overrides and removes the scratch folder.
+        struct Restore {
+            /// Scratch folder removed on drop.
+            root: PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::TEST_SERVICE_PROGRAM.set(None);
+                super::TEST_SEED_BASE.set(None);
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+        let root = env::temp_dir().join(format!("init-branch-{}", uuid::Uuid::new_v4().simple()));
+        let release = root.join("release");
+        let base = root.join("base");
+        fs::create_dir_all(&release).unwrap();
+        let program = release.join("infraternal");
+        fs::write(&program, b"server image").unwrap();
+        super::TEST_SERVICE_PROGRAM.set(Some(program));
+        super::TEST_SEED_BASE.set(Some(base));
+        let _restore = Restore { root: root.clone() };
+        let args = ServerArgs {
+            remote: super::super::remote_server::Options::default(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
+            data: PathBuf::from(units::SERVER_DATA),
+            public_origin: Some("https://localhost:47361".to_owned()),
+            passkey_domain: None,
+            web_root: None,
+            tls_cert: None,
+            tls_key: None,
+            behind_proxy: false,
+            trusted_proxies: Vec::new(),
+            host_firewall_listen_interface: None,
+            host_firewall_remote_interface: None,
+            host_firewall_remote_sources: Vec::new(),
+            host_firewall_accept_interfaces: Vec::new(),
+            host_firewall_allow: Vec::new(),
+            host_firewall_off: false,
+        };
+
+        assert_eq!(
+            super::check_this_build(&args).unwrap(),
+            crate::release_install::SeedPlan::Unsigned
+        );
+        assert_eq!(
+            super::seed_from_this_build(&args, crate::release_install::SeedPlan::Unsigned).unwrap(),
+            super::UNSIGNED_NOTE
+        );
+        let text = match super::seed_from_this_build(&args, crate::release_install::SeedPlan::Seed)
+        {
+            Err(InstallError::Hardened(text)) => text,
+            other => panic!("expected signed branch to attempt seeding, got {other:?}"),
+        };
+        assert!(
+            text.contains(&format!(
+                "root's release folder could not be set up from {}",
+                release.display()
+            )),
+            "{text}"
+        );
+    }
+
     /// #1062: a foreign unit file refuses a real system install before any account, base
     /// widening or seed can change the host.
     #[cfg(all(target_os = "linux", feature = "release"))]
