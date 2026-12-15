@@ -5,10 +5,10 @@
 #[path = "up_install.rs"]
 mod install;
 /// Folders held open and moves that never follow a link, for setting an install aside on
-/// Linux and macOS (#801 L1, #901).
+/// Linux and macOS (#801 L1, #901), and for `server init`'s system command (#1062).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "up_pinned.rs"]
-mod pinned;
+pub(crate) mod pinned;
 
 #[cfg(target_os = "linux")]
 /// Find and remove Linux installations published by `up`.

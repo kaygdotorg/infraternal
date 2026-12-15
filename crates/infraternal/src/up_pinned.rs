@@ -74,24 +74,64 @@ pub(in crate::up) fn open_join(
 /// A folder held open by a handle, checked once: a real folder (never a link), owned by the
 /// install's owner (root), not writable by group or others. Every later step names entries
 /// relative to the handle.
-pub(in crate::up) struct Folder {
+///
+/// `server init` holds these too, to publish the system command (`install::cli`, #1062).
+pub(crate) struct Folder {
     /// The open folder.
-    pub(in crate::up) fd: OwnedFd,
+    pub(crate) fd: OwnedFd,
     /// Its path, only for messages.
-    pub(in crate::up) path: PathBuf,
+    pub(crate) path: PathBuf,
     /// Its filesystem, to tell a rename from a copy.
     pub(in crate::up) device: u64,
 }
 
 /// The error for a folder or entry that is not what a set aside may trust.
+///
+/// It carries the path as an [`Untrusted`], so a caller other than `up` can find which
+/// folder failed ([`untrusted_path`]) and say so in its own words.
 pub(in crate::up) fn untrusted(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        format!(
-            "{} isn't a folder or file owned by root that only root can change, so up won't set anything aside. Nothing was changed.",
-            path.display()
-        ),
+        Untrusted {
+            path: path.to_owned(),
+        },
     )
+}
+
+/// A folder or entry a walk found that is not one only root can change: a link, not a
+/// folder, another account's, or writable by group or others. Its text is `up`'s sentence.
+#[derive(Debug)]
+pub(crate) struct Untrusted {
+    /// The folder or entry that failed the check.
+    path: PathBuf,
+}
+
+impl std::fmt::Display for Untrusted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} isn't a folder or file owned by root that only root can change, so up won't set anything aside. Nothing was changed.",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for Untrusted {}
+
+/// The folder or entry an error from a walk names as untrusted ([`untrusted`]), or `None`
+/// when the error is any other failure.
+#[cfg_attr(
+    not(all(feature = "release", target_os = "linux")),
+    expect(
+        dead_code,
+        reason = "only a Linux server build publishes the system command (install::cli)"
+    )
+)]
+pub(crate) fn untrusted_path(error: &io::Error) -> Option<&Path> {
+    error
+        .get_ref()?
+        .downcast_ref::<Untrusted>()
+        .map(|untrusted| untrusted.path.as_path())
 }
 
 /// The flags every folder is opened with: read only, a folder, never through a link.
@@ -100,7 +140,7 @@ pub(in crate::up) fn folder_flags() -> OFlag {
 }
 
 /// Whether `stat` is of the kind `kind` (`libc::S_IFDIR` and so on).
-pub(in crate::up) fn is(stat: &FileStat, kind: libc::mode_t) -> bool {
+pub(crate) fn is(stat: &FileStat, kind: libc::mode_t) -> bool {
     stat.st_mode & libc::S_IFMT == kind
 }
 
@@ -128,7 +168,7 @@ pub(in crate::up) fn checked_owned(
 }
 
 /// Open the root folder `root` (`/` in production) as a trusted [`Folder`].
-pub(in crate::up) fn open_root(root: &Path, owner: u32) -> io::Result<Folder> {
+pub(crate) fn open_root(root: &Path, owner: u32) -> io::Result<Folder> {
     open_root_owned(root, &[owner])
 }
 
@@ -166,7 +206,10 @@ pub(in crate::up) fn open_folder_owned(
 }
 
 /// Walk `relative` from `from`, one trusted folder at a time; `None` when one is missing.
-pub(in crate::up) fn walk(from: &Folder, relative: &str, owner: u32) -> io::Result<Option<Folder>> {
+///
+/// Every folder up to the first missing one is checked, so a `None` still means nothing on
+/// the way was a link or a folder another account can change.
+pub(crate) fn walk(from: &Folder, relative: &str, owner: u32) -> io::Result<Option<Folder>> {
     walk_owned(from, relative, &[owner])
 }
 
@@ -190,6 +233,45 @@ pub(in crate::up) fn walk_owned(
         }
     }
     Ok(Some(folder))
+}
+
+/// [`walk`], making each missing folder on the way: `0755`, owned by the account running
+/// this (root in production), and checked as [`open_folder`] checks it once it is there.
+///
+/// `server init` uses it to publish the system command (#1062). A folder that is there but
+/// isn't one only root can change stops the walk before anything below it is made; the
+/// folders made before a later failure stay, empty and root's.
+///
+/// # Errors
+/// A folder on the way is untrusted ([`untrusted_path`] names it), or can't be made or
+/// opened.
+#[cfg_attr(
+    not(all(feature = "release", target_os = "linux")),
+    expect(
+        dead_code,
+        reason = "only a Linux server build publishes the system command (install::cli)"
+    )
+)]
+pub(crate) fn walk_making(from: &Folder, relative: &str, owner: u32) -> io::Result<Folder> {
+    let mut reached: Option<Folder> = None;
+    for name in relative.split('/') {
+        let parent = reached.as_ref().unwrap_or(from);
+        let next = if let Some(next) = open_folder(parent, name, owner)? {
+            next
+        } else {
+            match mkdirat(&parent.fd, name, Mode::from_bits_truncate(0o755)) {
+                Ok(()) => fsync(&parent.fd)?,
+                Err(Errno::EEXIST) => {}
+                Err(errno) => return Err(errno.into()),
+            }
+            let made = open_folder(parent, name, owner)?.ok_or(Errno::ENOENT)?;
+            // A process mask may have taken bits away; others must reach the command.
+            fchmod(&made.fd, Mode::from_bits_truncate(0o755))?;
+            made
+        };
+        reached = Some(next);
+    }
+    reached.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
 }
 
 /// What an install file is, which decides how it may move.
@@ -218,7 +300,7 @@ pub(in crate::up) enum Kind {
 }
 
 /// The entry `name` in `folder`, not following a link, or `None` when there is none.
-pub(in crate::up) fn stat_at(folder: &Folder, name: &str) -> io::Result<Option<FileStat>> {
+pub(crate) fn stat_at(folder: &Folder, name: &str) -> io::Result<Option<FileStat>> {
     match fstatat(&folder.fd, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(stat) => Ok(Some(stat)),
         Err(Errno::ENOENT) => Ok(None),
