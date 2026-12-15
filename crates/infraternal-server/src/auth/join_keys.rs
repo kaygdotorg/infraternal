@@ -302,8 +302,8 @@ impl JoinKeys {
     }
 
     /// Poison the keeper's lock, as a panic while holding it would (tests: a keeper that can
-    /// no longer be read).
-    #[cfg(test)]
+    /// no longer be read). Only the mesh catch-up tests use it, so it builds with `mesh`.
+    #[cfg(all(test, feature = "mesh"))]
     pub(super) fn poison(&self) {
         let held = Arc::clone(&self.keeper);
         let _ = std::thread::spawn(move || {
