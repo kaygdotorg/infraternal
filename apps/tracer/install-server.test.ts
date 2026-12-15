@@ -736,17 +736,18 @@ test("only staging this installer made is cleared; other folders with a similar 
         // No marker; the marker as a folder; marked but open to others; and a link to a marked folder.
         await mkdir(join(opt, ".infraternal.stage.backup"), { mode: 0o700 });
         await writeFile(join(opt, ".infraternal.stage.backup", "keep"), "mine");
-        await mkdir(join(opt, ".infraternal.stage.markdir", "infraternal-install-stage"), { recursive: true, mode: 0o700 });
-        await chmod(join(opt, ".infraternal.stage.markdir"), 0o700);
-        await mkdir(join(opt, ".infraternal.stage.open"), { mode: 0o700 });
-        await writeFile(join(opt, ".infraternal.stage.open", "infraternal-install-stage"), "");
-        await chmod(join(opt, ".infraternal.stage.open"), 0o750);
+        // Six-character suffixes so the exact generated-suffix filter passes and each guard is exercised.
+        await mkdir(join(opt, ".infraternal.stage.markd1", "infraternal-install-stage"), { recursive: true, mode: 0o700 });
+        await chmod(join(opt, ".infraternal.stage.markd1"), 0o700);
+        await mkdir(join(opt, ".infraternal.stage.open12"), { mode: 0o700 });
+        await writeFile(join(opt, ".infraternal.stage.open12", "infraternal-install-stage"), "");
+        await chmod(join(opt, ".infraternal.stage.open12"), 0o750);
         const marked = join(dir, "marked");
         await mkdir(marked, { mode: 0o700 });
         await writeFile(join(marked, "infraternal-install-stage"), "");
-        await symlink(marked, join(opt, ".infraternal.stage.link"));
+        await symlink(marked, join(opt, ".infraternal.stage.link99"));
       };
-      const survivors = [".infraternal.stage.backup", ".infraternal.stage.link", ".infraternal.stage.markdir", ".infraternal.stage.open", "infraternal"];
+      const survivors = [".infraternal.stage.backup", ".infraternal.stage.link99", ".infraternal.stage.markd1", ".infraternal.stage.open12", "infraternal"];
 
       await neighbours();
       release.files = await release.make("1.4.1", "stable");
