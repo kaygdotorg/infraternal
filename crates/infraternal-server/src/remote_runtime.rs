@@ -2322,6 +2322,8 @@ const QUIC_ANSWER_CEILING: std::time::Duration = std::time::Duration::from_secs(
 ///
 /// The device closes a QUIC link it leaves, and a link it left over a silent
 /// path cannot answer, so an answer means the device still holds the link.
+/// The close itself is a new frame from the device, so a close never counts
+/// as an answer ([`answered_since`]).
 async fn quic_link_answers(connection: &quinn::Connection) -> bool {
     if connection.close_reason().is_some() {
         return false;
@@ -2337,7 +2339,7 @@ async fn quic_link_answers(connection: &quinn::Connection) -> bool {
         let mut check = tokio::time::interval(std::time::Duration::from_millis(20));
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            if freshness.observe_change(connection) {
+            if answered_since(&mut freshness, connection) {
                 return true;
             }
             if !retried && started.elapsed() >= wait / 2 {
@@ -2348,9 +2350,21 @@ async fn quic_link_answers(connection: &quinn::Connection) -> bool {
         }
     };
     tokio::select! {
-        answered = tokio::time::timeout(wait, answered) => answered.unwrap_or(false),
+        biased;
         _ = connection.closed() => false,
+        answered = tokio::time::timeout(wait, answered) => answered.unwrap_or(false),
     }
+}
+
+/// Whether the device sent `connection` a new authenticated frame since
+/// `freshness` last looked, and the connection is still open. A device that
+/// leaves its QUIC link sends a close, which is new traffic too, but it is the
+/// opposite of an answer (#1086).
+fn answered_since(
+    freshness: &mut remote_quic::PeerFreshness,
+    connection: &quinn::Connection,
+) -> bool {
+    freshness.observe_change(connection) && connection.close_reason().is_none()
 }
 
 /// Test seam (#1086): hold one host's TCP admission in the gap between its

@@ -691,6 +691,38 @@ async fn a_quic_link_admitted_while_a_web_port_link_waits_is_kept() {
     );
 }
 
+/// A device that leaves its QUIC link sends a close, which is new traffic
+/// from it too. That close never counts as the link answering, so it cannot
+/// make the server refuse the device's next web-port link (#1086).
+#[tokio::test]
+async fn a_closed_quic_link_never_counts_as_answering() {
+    let (_, node, root, material) = identities();
+    let (store, _pool, host, _) = super::revocation::admitted_store(&node, &root).await;
+    let https = https_certificate();
+    let agent = Agent {
+        identity: node,
+        root,
+        floor: ServerLeafFloor::default(),
+    };
+    let leaf = crate::server_leaf::issue(&material, "localhost", None, now()).unwrap();
+    let server = start_server(&leaf, &agent.root, store, Some(&https)).await;
+    let quic = server.listeners.local_addr().unwrap();
+    let (_endpoint, connection, _control) = quic_admitted(quic, &agent).await;
+    let held = server.hosts.0.lock().await[&host]
+        .native
+        .clone()
+        .expect("the host holds the QUIC link it was admitted on");
+    let mut freshness = remote_quic::PeerFreshness::new(&held);
+    connection.close(0u32.into(), b"left the mesh");
+    tokio::time::timeout(Duration::from_secs(5), held.closed())
+        .await
+        .expect("the server sees the device close its QUIC link");
+    assert!(
+        !crate::remote_runtime::answered_since(&mut freshness, &held),
+        "the device's close counted as its QUIC link answering"
+    );
+}
+
 /// A server as production starts it with no `--remote-listen` (Q15): its
 /// loopback listeners run the expired-certificate recovery service
 /// (`start_with_recovery`), with a CA that can sign, and a healthy clock.
