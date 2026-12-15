@@ -596,8 +596,7 @@ async fn an_expired_device_without_a_direct_listener_recovers_through_the_web_po
     let recovering = Recovering::start().await;
     let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
     let server = recovering.serve(&leaf).await;
-    let floor = Arc::new(ServerLeafFloor::default());
-    let device = recovering.device(server.app, floor.clone());
+    let device = recovering.device(server.app, Arc::default());
     assert!(device.endpoint.is_none());
     let https = &recovering.https.certificate;
     assert!(
