@@ -652,6 +652,45 @@ async fn a_quic_link_takes_over_from_the_web_port_and_keeps_the_link() {
     drop(web);
 }
 
+/// The race between a late web-port link and the move onto QUIC: the web-port
+/// link finds no QUIC link to keep, and while it waits for the registry the
+/// device's QUIC link is admitted. The web-port link must not push that QUIC
+/// link aside: the check that found nothing is bound to what it saw (#1086).
+#[tokio::test]
+async fn a_quic_link_admitted_while_a_web_port_link_waits_is_kept() {
+    let (_, node, root, material) = identities();
+    let (store, _pool, host, _) = super::revocation::admitted_store(&node, &root).await;
+    let https = https_certificate();
+    let agent = Agent {
+        identity: node,
+        root,
+        floor: ServerLeafFloor::default(),
+    };
+    let leaf = crate::server_leaf::issue(&material, "localhost", None, now()).unwrap();
+    let server = start_server(&leaf, &agent.root, store, Some(&https)).await;
+    let quic = server.listeners.local_addr().unwrap();
+    let (mut reached, resume) = crate::remote_runtime::admission_gap::arm(host);
+    let web = agent.admitted(server.app, &https.certificate);
+    tokio::pin!(web);
+    tokio::select! {
+        biased;
+        gap = &mut reached => gap.expect("the web-port admission reaches the gap"),
+        linked = &mut web => panic!("the web-port link ended before the gap: {linked:?}"),
+    }
+    let (_endpoint, _connection, _control) = quic_admitted(quic, &agent).await;
+    let on_quic = generation(&server, host).await;
+    resume.send(()).unwrap();
+    assert!(
+        web.await.is_err(),
+        "a web-port link that waited out a QUIC admission is refused"
+    );
+    assert_eq!(
+        generation(&server, host).await,
+        on_quic,
+        "the QUIC link admitted in the gap stays current"
+    );
+}
+
 /// A server as production starts it with no `--remote-listen` (Q15): its
 /// loopback listeners run the expired-certificate recovery service
 /// (`start_with_recovery`), with a CA that can sign, and a healthy clock.
