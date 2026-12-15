@@ -573,6 +573,9 @@ pub(crate) enum Ended {
     /// move it aside (`LinkRefusal::ForeignAgentFolder`, `AgentInstalled` or
     /// `UnknownAgentUnit`; #901, D545).
     ForeignAgent,
+    /// The server is reachable but its device connections are not set up yet, so it refused
+    /// the agent link from the browser (the signed-in owner must finish "Set up device connections").
+    ServerNotReady,
     /// Any other end, with `up`'s own one-line message for the person.
     Other(String),
 }
@@ -585,21 +588,31 @@ const CONTRADICTORY_END: &str =
 /// only its JSON result.
 ///
 /// Both halves of the envelope are read before either is believed: a join is a success exit
-/// with `ok: true` and no `data.link` end, and a link end is a failure that doesn't say
-/// `ok: true`. A result that claims both, or a success exit without `ok: true`, is
-/// [`Ended::Other`], as is any code this doesn't know: unknown stays unknown, and is never
-/// read as a join (#901).
+/// with `ok: true` and no `data.link` or `data.device_connections` end, and a link or
+/// server-not-ready end is a failure that doesn't say `ok: true`. A result that claims both,
+/// or a success exit without `ok: true`, is [`Ended::Other`], as is any code this doesn't
+/// know: unknown stays unknown, and is never read as a join (#901).
 pub(crate) fn read_end(success: bool, stdout: &[u8]) -> Ended {
     let result: Option<Value> = serde_json::from_slice(stdout).ok();
     let ok = result.as_ref().and_then(|value| value["ok"].as_bool());
     let link = result
         .as_ref()
         .and_then(|value| value["data"]["link"].as_str());
-    if link.is_some() && (success || ok == Some(true)) {
+    let not_ready = result
+        .as_ref()
+        .and_then(|value| value["data"]["device_connections"].as_str())
+        == Some("not_ready");
+    if link.is_some() && not_ready {
+        return Ended::Other(CONTRADICTORY_END.to_owned());
+    }
+    if (link.is_some() || not_ready) && (success || ok == Some(true)) {
         return Ended::Other(CONTRADICTORY_END.to_owned());
     }
     if success && ok == Some(true) {
         return Ended::Joined;
+    }
+    if not_ready {
+        return Ended::ServerNotReady;
     }
     let ends = [
         LinkEndKind::Expired,
@@ -641,7 +654,9 @@ pub(crate) trait Person {
 ///
 /// `join` runs one `up`; `facts` reads D's state again after it, with the commands for an
 /// install `up` didn't make ([`Reading`]). A request that ended without a join asks for
-/// Enter again; nothing here starts a request on its own.
+/// Enter again; a server whose device connections are not set up yet tells the person to
+/// finish "Set up device connections" in the browser and waits for Enter again. Nothing here
+/// starts a request on its own.
 ///
 /// Where the state's line points at commands, they are ones setup prints itself, here, from
 /// the read that judged the state: never output of `up`'s that setup only assumes was shown
@@ -677,6 +692,9 @@ pub(crate) fn drive(
             }
             Ok(Ended::Link(LinkEndKind::Ended)) => {
                 prompt = "Your server ended this request. Press Enter for a new link.";
+            }
+            Ok(Ended::ServerNotReady) => {
+                prompt = "Your server isn't ready to add devices yet. In the browser, finish \"Set up device connections\", then press Enter here.";
             }
             Ok(Ended::StartOver) => return State::StartOver,
             Ok(Ended::InstalledStartOver) => return State::InstalledStartOver,

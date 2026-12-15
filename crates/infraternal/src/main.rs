@@ -4210,6 +4210,7 @@ fn run_remote_agent(
                     Some(remote::Failure::Connect) => "CONNECT",
                     Some(remote::Failure::Tls) => "TLS",
                     Some(remote::Failure::Upgrade) => "UPGRADE",
+                    Some(remote::Failure::ServerNotReady) => "NOT-READY",
                     Some(remote::Failure::AgentLink) => "AGENT-LINK",
                     _ => "REFUSED",
                 };
@@ -4339,6 +4340,7 @@ fn run_remote_agent(
                         | remote::Failure::JoinRefused(_)
                         | remote::Failure::SharedFile
                         | remote::Failure::Upgrade
+                        | remote::Failure::ServerNotReady
                         | remote::Failure::AgentLink,
                     )
                     | None => Exit::Failed,

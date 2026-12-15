@@ -225,6 +225,8 @@ pub(crate) enum Failure {
     Refused(JoinRefusalReason),
     Expired,
     Unreachable,
+    /// The server answered, but its device connections are not set up yet.
+    ServerNotReady,
     /// The address answered, but its HTTPS certificate could not be trusted (or it does not
     /// speak HTTPS), so nothing it says can be believed.
     Certificate,
@@ -277,6 +279,7 @@ impl Failure {
             | Self::Expired
             | Self::Unsupported
             | Self::NotInfraternal
+            | Self::ServerNotReady
             | Self::HostFirewall
             | Self::SudoDenied
             | Self::UntrustedTool
@@ -302,6 +305,7 @@ impl Failure {
             Self::Permission
             | Self::Refused(_)
             | Self::Expired
+            | Self::ServerNotReady
             | Self::SudoDenied
             | Self::UntrustedTool
             | Self::InstallConflict
@@ -329,6 +333,7 @@ impl Failure {
             Self::Refused(reason) => reason.plain_message(),
             Self::Expired => "The host join code expired before approval.",
             Self::Unreachable => "Could not reach the server over HTTPS.",
+            Self::ServerNotReady => "Your server isn't ready to add devices yet.",
             Self::Certificate => "Could not verify the server's HTTPS certificate.",
             Self::NotInfraternal => "No infraternal server answered at that address.",
             Self::Partial => "Service setup or private-key cleanup did not finish.",
@@ -384,6 +389,10 @@ impl Failure {
             Self::Unreachable => (
                 "Couldn't reach the server over HTTPS.",
                 "Check the address and open it in your browser before retrying.",
+            ),
+            Self::ServerNotReady => (
+                self.message(),
+                "In the browser, finish \"Set up device connections\", then try again.",
             ),
             Self::Certificate => (
                 "Couldn't verify the server's HTTPS certificate.",
@@ -3108,6 +3117,7 @@ fn map_remote_failure(error: &io::Error) -> Failure {
             | crate::remote::Failure::Upgrade
             | crate::remote::Failure::AgentLink,
         ) => Failure::Unreachable,
+        Some(crate::remote::Failure::ServerNotReady) => Failure::ServerNotReady,
         Some(crate::remote::Failure::JoinRefused(reason)) => Failure::Refused(reason),
         Some(
             crate::remote::Failure::Refused
@@ -3126,6 +3136,7 @@ fn failure_data(failure: Failure) -> serde_json::Value {
         Failure::Refused(reason) => json!({ "reason": reason.as_str() }),
         Failure::Link(refusal) => json!({ "link": refusal.as_str() }),
         Failure::LinkEnded(kind) => json!({ "link": kind.as_str() }),
+        Failure::ServerNotReady => json!({ "device_connections": "not_ready" }),
         _ => json!({}),
     }
 }
@@ -3534,6 +3545,10 @@ mod tests {
         assert_eq!(
             data(Failure::Link(LinkRefusal::InstalledStartOver)),
             json!({ "link": "installed_start_over" })
+        );
+        assert_eq!(
+            data(Failure::ServerNotReady),
+            json!({ "device_connections": "not_ready" })
         );
         assert_eq!(data(Failure::Failed), json!({}));
     }
@@ -4266,6 +4281,23 @@ mod tests {
 
         assert_eq!(failure.exit(), Exit::Failed);
         assert!(failure.message().contains("local"));
+    }
+
+    /// A server without its device connections set up is its own failure, distinct from an
+    /// unreachable server, and its words say device (D469).
+    #[test]
+    fn a_server_not_ready_is_distinct_from_unreachable() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            crate::remote::Failure::ServerNotReady,
+        );
+        let failure = map_remote_failure(&error);
+        assert_eq!(failure, Failure::ServerNotReady);
+        assert_eq!(failure.exit(), Exit::NotAllowed);
+        let (message, next) = failure.text();
+        assert!(message.contains("isn't ready to add devices"), "{message}");
+        assert!(next.contains("Set up device connections"), "{next}");
+        assert!(!format!("{message} {next}").to_lowercase().contains("host"));
     }
 
     /// A missing sudo executable reports which local dependency is unavailable.

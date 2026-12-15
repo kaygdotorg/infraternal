@@ -512,6 +512,22 @@ fn a_child_up_result_is_read_by_its_codes() {
         ),
         Ended::Other("Could not reach the server.".to_owned())
     );
+    // A server that has not set up device connections is its own typed end, never read
+    // from `up`'s message text.
+    assert_eq!(
+        read_end(
+            false,
+            br#"{"ok":false,"message":"Your server isn't ready to add devices yet.","data":{"device_connections":"not_ready"}}"#
+        ),
+        Ended::ServerNotReady
+    );
+    assert_eq!(
+        read_end(
+            false,
+            br#"{"ok":false,"message":"m","data":{"device_connections":"something_else"}}"#
+        ),
+        Ended::Other("m".to_owned())
+    );
     // A success status with an unreadable result is not a join.
     assert!(matches!(read_end(true, b"not json"), Ended::Other(_)));
 }
@@ -522,12 +538,20 @@ fn a_child_up_result_is_read_by_its_codes() {
 #[test]
 fn a_contradictory_up_result_is_an_unknown_end() {
     let contradictory = super::CONTRADICTORY_END.to_owned();
-    let both: [(bool, &[u8]); 3] = [
+    let both: [(bool, &[u8]); 5] = [
         (true, br#"{"ok":true,"data":{"link":"start_over"}}"#),
         (false, br#"{"ok":true,"data":{"link":"expired"}}"#),
         (
             true,
             br#"{"ok":false,"message":"m","data":{"link":"expired"}}"#,
+        ),
+        (
+            true,
+            br#"{"ok":true,"data":{"device_connections":"not_ready"}}"#,
+        ),
+        (
+            false,
+            br#"{"ok":false,"message":"m","data":{"link":"expired","device_connections":"not_ready"}}"#,
         ),
     ];
     for (success, result) in both {
@@ -670,6 +694,42 @@ fn an_expired_link_asks_for_enter_and_runs_up_again() {
     assert_eq!(
         person.shown[1],
         "This link expired. Press Enter for a new one."
+    );
+}
+
+/// A server whose device connections are not set up yet does not end the step: it says to
+/// finish "Set up device connections" in the browser and waits for Enter again (#1073).
+#[test]
+fn a_server_not_ready_asks_for_the_browser_step_and_waits_for_enter() {
+    let joined = Facts {
+        settling: false,
+        journal: true,
+        committed: true,
+        installed: true,
+        enrolled: true,
+        elsewhere: false,
+        foreign: false,
+        packaged: false,
+        active: true,
+    };
+    let mut person = Script {
+        enters: 2,
+        shown: Vec::new(),
+    };
+    let mut runs = vec![Ended::Joined, Ended::ServerNotReady];
+    let state = drive(
+        &mut person,
+        || Ok(runs.pop().unwrap()),
+        || Ok((joined, None)),
+    );
+    assert_eq!(state, State::Joined);
+    assert!(runs.is_empty(), "two Enters, two up runs");
+    assert_eq!(
+        person.shown,
+        [
+            "When setup asks for this computer, press Enter here.",
+            "Your server isn't ready to add devices yet. In the browser, finish \"Set up device connections\", then press Enter here.",
+        ]
     );
 }
 
@@ -821,7 +881,8 @@ fn a_join_without_an_active_service_is_unhealthy() {
     assert_eq!(state, State::Unreadable);
 }
 
-/// Any other end shows `up`'s message and reports what is on disk.
+/// Any other end, including a real unreachable server, shows `up`'s message and ends the
+/// step; only the typed server-not-ready end retries (#1073).
 #[test]
 fn another_end_shows_ups_message_and_reads_the_state() {
     let mut person = Script {

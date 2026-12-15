@@ -57,6 +57,11 @@ const WS_PATH: &str = "/remote/agent";
 /// Inner TLS writes are smaller than this limit. Capping the message and
 /// frame sizes bounds how much an unauthenticated peer can make us buffer.
 pub const CARRIER_MESSAGE_MAX: usize = 64 * 1024;
+/// The HTTP header a server sets on its refusal when it cannot admit a device link yet.
+pub const NOT_READY_HEADER: &str = "x-infraternal-not-ready";
+/// The header value that names unfinished device connections, distinguishing this refusal
+/// from an ordinary 503 from a proxy or an unavailable server.
+pub const NOT_READY_VALUE: &str = "device-connections";
 
 /// The WebSocket settings both ends of the link use.
 #[must_use]
@@ -80,6 +85,9 @@ pub enum PreflightFailure {
     Tls,
     /// The app listener or its proxy did not complete a WebSocket upgrade.
     Upgrade,
+    /// The server refused the upgrade because it has not set up its device connections yet:
+    /// the CA has not been set up, so no TLS acceptor is available for the agent link.
+    ServerNotReady,
     /// The upgraded route did not answer the infraternal agent link: no leg-B
     /// TLS listener behind it.
     Link,
@@ -539,6 +547,10 @@ fn preflight_io(error: PreflightFailure) -> io::Error {
             io::ErrorKind::InvalidData,
             "Ask the server administrator to check that its HTTPS listener and proxy accept WebSocket upgrades at /remote/agent.",
         ),
+        PreflightFailure::ServerNotReady => (
+            io::ErrorKind::NotConnected,
+            "Finish setting up device connections in the browser, then try again.",
+        ),
     };
     io::Error::new(kind, advice)
 }
@@ -632,8 +644,25 @@ async fn upgraded(
     )
     .await
     .map_err(|_| PreflightFailure::Upgrade)?
-    .map_err(|_| PreflightFailure::Upgrade)?;
+    .map_err(upgrade_failure)?;
     Ok((socket, https_notice))
+}
+
+/// Classify a failed outer WebSocket upgrade. The server's 503 carrying
+/// [`NOT_READY_HEADER`] means its device connections are not set up yet; every other
+/// failure is an ordinary upgrade refusal.
+fn upgrade_failure(error: tungstenite::Error) -> PreflightFailure {
+    if let tungstenite::Error::Http(response) = error
+        && response.status() == tungstenite::http::StatusCode::SERVICE_UNAVAILABLE
+        && response
+            .headers()
+            .get(NOT_READY_HEADER)
+            .and_then(|value| value.to_str().ok())
+            == Some(NOT_READY_VALUE)
+    {
+        return PreflightFailure::ServerNotReady;
+    }
+    PreflightFailure::Upgrade
 }
 
 #[cfg(test)]
@@ -859,11 +888,41 @@ mod tests {
                 io::ErrorKind::InvalidData,
                 "WebSocket upgrades at /remote/agent",
             ),
+            (
+                PreflightFailure::ServerNotReady,
+                io::ErrorKind::NotConnected,
+                "Finish setting up device connections in the browser",
+            ),
         ] {
             let error = preflight_io(stage);
             assert_eq!(error.kind(), kind);
             assert!(error.to_string().contains(advice));
         }
+    }
+
+    /// Only the server's marked 503 means unfinished device connections; a plain 503 or
+    /// another HTTP refusal stays an ordinary upgrade failure.
+    #[test]
+    fn upgrade_failure_recognizes_only_the_marked_not_ready_answer() {
+        let response = |status: u16, marked: bool| {
+            let mut builder = tungstenite::http::Response::builder().status(status);
+            if marked {
+                builder = builder.header(NOT_READY_HEADER, NOT_READY_VALUE);
+            }
+            tungstenite::Error::Http(Box::new(builder.body(None).unwrap()))
+        };
+        assert_eq!(
+            upgrade_failure(response(503, true)),
+            PreflightFailure::ServerNotReady
+        );
+        assert_eq!(
+            upgrade_failure(response(503, false)),
+            PreflightFailure::Upgrade
+        );
+        assert_eq!(
+            upgrade_failure(response(502, true)),
+            PreflightFailure::Upgrade
+        );
     }
 
     /// A close ends the stream; a text message is a protocol error.
