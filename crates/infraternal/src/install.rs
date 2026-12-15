@@ -822,6 +822,24 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// A scratch unit folder a Linux test on this thread substitutes for `/etc/systemd/system`
+    /// (#1062).
+    static TEST_UNIT_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The system unit folder `/etc/systemd/system`, or a Linux test's scratch folder.
+#[cfg(target_os = "linux")]
+fn system_unit_dir() -> PathBuf {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(dir) = TEST_UNIT_DIR.with_borrow(Clone::clone) {
+        return dir;
+    }
+    PathBuf::from(units::UNIT_DIR)
+}
+
 /// The running binary: the program the server unit runs, and what a per-user install links
 /// on `PATH` (J719 P2).
 ///
@@ -1350,6 +1368,7 @@ fn install_hardened(
         crate::release_install::SeedPlan::Already => None,
         plan => Some(plan),
     };
+    let _ = unit_set(args, options, origin)?;
     let firewall = plan_firewall(args, options)?;
     let base = open_base(Path::new(units::BASE))?;
     let (folder, found) = inspect_server_folder(&base)?;
@@ -1418,7 +1437,7 @@ fn install_hardened(
         notes.push("Updates stay off: this build has no release support.".to_owned());
     }
     let (plan, rendered, stale) = (&set.plan, &set.rendered, &set.stale);
-    let unit_dir = Path::new(units::UNIT_DIR);
+    let unit_dir = system_unit_dir();
     let writes = set
         .writes
         .iter()
@@ -1536,7 +1555,7 @@ fn unit_set(
 ) -> Result<UnitSet, InstallError> {
     let plan = hardened_plan(args, origin, &units::RootRecord::system())?;
     let rendered = units::render(&plan)?;
-    let unit_dir = Path::new(units::UNIT_DIR);
+    let unit_dir = system_unit_dir();
     let mut writes = Vec::new();
     for (index, unit) in rendered.iter().enumerate() {
         let existing = read_unit_file(&unit_dir.join(unit.name))?;
@@ -1769,11 +1788,12 @@ fn hardened_dry_run(
             "  systemctl enable {FIREWALL_SERVICE}\n  systemctl restart {FIREWALL_SERVICE}\n"
         );
     }
+    let shown_units = system_unit_dir();
     for unit in rendered {
         let _ = write!(
             out,
             "Would write {}:\n{}\n",
-            Path::new(units::UNIT_DIR).join(unit.name).display(),
+            shown_units.join(unit.name).display(),
             unit.text
         );
     }
@@ -1781,7 +1801,7 @@ fn hardened_dry_run(
         let _ = writeln!(
             out,
             "Would stop, disable and remove {}",
-            Path::new(units::UNIT_DIR).join(name).display()
+            shown_units.join(name).display()
         );
     }
     let mut start = rendered
@@ -2235,6 +2255,74 @@ mod tests {
             text.contains("server init stopped before changing anything"),
             "{text}"
         );
+    }
+
+    /// #1062: a foreign unit file refuses a real system install before any account, base
+    /// widening or seed can change the host.
+    #[cfg(all(target_os = "linux", feature = "release"))]
+    #[test]
+    fn system_init_refuses_a_foreign_unit_before_any_change() {
+        /// Restores the thread-local init overrides and removes the scratch folder.
+        struct Restore {
+            /// Scratch folder removed on drop.
+            root: PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::TEST_UNIT_DIR.set(None);
+                super::TEST_SERVICE_PROGRAM.set(None);
+                super::TEST_SEED_BASE.set(None);
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+        let root = env::temp_dir().join(format!("init-unit-{}", uuid::Uuid::new_v4().simple()));
+        let units = root.join("units");
+        let release = root.join("release");
+        let base = root.join("base");
+        fs::create_dir_all(&units).unwrap();
+        fs::create_dir_all(&release).unwrap();
+        let program = release.join("infraternal");
+        fs::write(&program, b"server image").unwrap();
+        let foreign = units.join(units::SERVER_SERVICE);
+        let foreign_text = "[Service]\nExecStart=/usr/bin/foreign server\n";
+        fs::write(&foreign, foreign_text).unwrap();
+        super::TEST_UNIT_DIR.set(Some(units.clone()));
+        super::TEST_SERVICE_PROGRAM.set(Some(program));
+        super::TEST_SEED_BASE.set(Some(base.clone()));
+        let _restore = Restore { root: root.clone() };
+        let args = ServerArgs {
+            remote: super::super::remote_server::Options::default(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
+            data: PathBuf::from(units::SERVER_DATA),
+            public_origin: Some("https://localhost:47361".to_owned()),
+            passkey_domain: None,
+            web_root: None,
+            tls_cert: None,
+            tls_key: None,
+            behind_proxy: false,
+            trusted_proxies: Vec::new(),
+            host_firewall_listen_interface: None,
+            host_firewall_remote_interface: None,
+            host_firewall_remote_sources: Vec::new(),
+            host_firewall_accept_interfaces: Vec::new(),
+            host_firewall_allow: Vec::new(),
+            host_firewall_off: false,
+        };
+        let options = InstallArgs {
+            system: true,
+            user: false,
+            dry_run: false,
+            force: false,
+            name: units::SERVER_NAME.to_owned(),
+        };
+
+        match install(&args, &options) {
+            Err(InstallError::ExistingUnit) => {}
+            other => panic!("expected the foreign unit refusal, got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), foreign_text);
+        assert!(!base.exists(), "the seed base was changed");
+        assert_eq!(fs::read_dir(&units).unwrap().count(), 1);
     }
 
     /// The temporary-folder warning names the link only when the link uses this binary: a
