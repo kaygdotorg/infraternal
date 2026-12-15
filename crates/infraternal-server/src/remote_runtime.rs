@@ -342,6 +342,9 @@ struct Host {
     generation: Uuid,
     changed: tokio::sync::watch::Sender<Uuid>,
     retirement: Retirement,
+    /// The QUIC connection of the link admitted last, when that link is QUIC.
+    /// A link over TCP that arrives while it still answers is stale (#1086).
+    native: Option<quinn::Connection>,
 }
 
 /// The registry owns its one event/deadline waiter. Superseding or dropping a
@@ -735,6 +738,21 @@ impl RemoteHosts {
         Ok(())
     }
 
+    /// Whether host `id`'s last admitted link is QUIC and still answers a
+    /// liveness probe: the device still holds it (#1086).
+    async fn holds_answering_quic(&self, id: Uuid) -> bool {
+        let native = self
+            .0
+            .lock()
+            .await
+            .get(&id)
+            .and_then(|host| host.native.clone());
+        let Some(connection) = native else {
+            return false;
+        };
+        quic_link_answers(&connection).await
+    }
+
     /// Admit a link and update its source only when this transport exposes one.
     /// SSH pipes have no observed socket IP; preserve an existing value or use
     /// the unspecified address until the enrolled network link is admitted.
@@ -760,7 +778,15 @@ impl RemoteHosts {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let id = authority.identity.host;
+        // A device holds one link at a time, so a QUIC link that still answers
+        // means a TCP link arriving now is one the device already left: its
+        // Hello was in flight while the device moved onto QUIC. It must not
+        // push the QUIC link aside (#1086). Asked outside the registry lock.
+        if link.over_tcp() && self.holds_answering_quic(id).await {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         let uid = authority.identity.execution_uid;
+        let native = link.quic_connection();
         let runtime = self.2.lock().await.upgrade();
         let mut hosts = self.0.lock().await;
         if !hosts.contains_key(&id) && hosts.len() >= 10_000 {
@@ -812,6 +838,7 @@ impl RemoteHosts {
             {
                 host.ip = ip.to_canonical();
             }
+            host.native = native;
             host.changed.send_replace(generation);
         } else {
             self.prove_paths(&mut link)?;
@@ -861,6 +888,7 @@ impl RemoteHosts {
                     generation,
                     changed,
                     retirement,
+                    native,
                 },
             );
         }
@@ -2247,6 +2275,49 @@ const MOVE_PUSH_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 /// link is already up; the wait only bounds the task that tells it.
 #[cfg(feature = "mesh")]
 const MESH_PORT_CALL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The shortest wait for a QUIC link to answer before a TCP link of the same
+/// device may replace it (#1086).
+const QUIC_ANSWER_FLOOR: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest such wait, for links with a long round trip.
+const QUIC_ANSWER_CEILING: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether `connection` still answers: one ack-eliciting probe, a second one
+/// halfway, and any newly authenticated frame from the device within the
+/// RTT-scaled wait counts. A closed connection never answers.
+///
+/// The device closes a QUIC link it leaves, and a link it left over a silent
+/// path cannot answer, so an answer means the device still holds the link.
+async fn quic_link_answers(connection: &quinn::Connection) -> bool {
+    if connection.close_reason().is_some() {
+        return false;
+    }
+    let wait = QUIC_ANSWER_FLOOR
+        .max(connection.rtt().saturating_mul(2) + std::time::Duration::from_millis(200))
+        .min(QUIC_ANSWER_CEILING);
+    let mut freshness = remote_quic::PeerFreshness::new(connection);
+    let started = tokio::time::Instant::now();
+    let mut retried = false;
+    remote_quic::probe_liveness(connection);
+    let answered = async {
+        let mut check = tokio::time::interval(std::time::Duration::from_millis(20));
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            if freshness.observe_change(connection) {
+                return true;
+            }
+            if !retried && started.elapsed() >= wait / 2 {
+                retried = true;
+                remote_quic::probe_liveness(connection);
+            }
+            check.tick().await;
+        }
+    };
+    tokio::select! {
+        answered = tokio::time::timeout(wait, answered) => answered.unwrap_or(false),
+        _ = connection.closed() => false,
+    }
+}
 
 /// How long one machine may take to answer `transport.server.origin` before the push moves on.
 /// The worker is shared, so one stuck machine must not hold back the others.
