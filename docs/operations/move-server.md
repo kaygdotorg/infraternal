@@ -25,8 +25,8 @@ Sizes below are from a small single-owner server with a handful of hosts.
   start (`passkey domain settled passkey_domain=...`); note it, and check that
   NEW logs the same (section 4, step 6).
 - **The new machine** runs the same OS family and CPU architecture the release
-  supports, has root, reaches the old machine over SSH, and is reachable by your
-  reverse proxy (or has its own TLS).
+  supports, has root, reaches the old machine over SSH, and can get its own TLS
+  certificate for the public address.
 - **Same release on both machines.** Database migrations only go forward. Read
   the version on the old machine (`/var/lib/infraternal/updates/current` points
   at `releases/<version>/`, or check the binary the unit's `ExecStart` names)
@@ -206,14 +206,14 @@ flags you noted. The examples are for a system install with
    ssh NEW 'sudo infraternal server channel edge --yes'   # or stable
    ```
    Add `--data` when NEW's data folder is not the default.
-7. **Point the name at NEW**: point the TCP 443 pass-through (or DNS) for the
-   public address at NEW.
+7. **Point the name at NEW**: point DNS for the public address, or your
+   router's or hypervisor's TCP 443 forward, at NEW.
 8. **Check from outside** (section 5). Only then call the move done.
 
 ## 5. Checks
 
-- `https://<address>/healthz` answers from NEW (check the proxy's access log or
-  stop the route to OLD to be sure).
+- `https://<address>/healthz` answers from NEW (stop OLD's service, or check
+  that the name resolves or forwards to NEW, to be sure).
 - Sign in with your existing passkey. It works without a new passkey because the
   address did not change.
 - The server starts with its CA locked, as after any cold restart. Unlock it
