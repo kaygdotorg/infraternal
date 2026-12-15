@@ -3305,7 +3305,7 @@ fn read_pty_to_end(master: &mut fs::File) -> String {
             Ok(count) => bytes.extend_from_slice(&chunk[..count]),
             // Linux returns EIO once the last slave descriptor closes.
             Err(error) if error.raw_os_error() == Some(nix::libc::EIO) => break,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => panic!("reading PTY stderr failed: {error}"),
         }
     }
