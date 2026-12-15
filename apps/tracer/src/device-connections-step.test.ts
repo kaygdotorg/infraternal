@@ -136,7 +136,7 @@ test("Not now ends setup, instantly from the keyboard, and only once", () => {
   expect(finished).toEqual([true]);
 });
 
-test("a card the page stopped ignores a ceremony that ends afterwards", async () => {
+test("a card the page stopped ignores a failure that ends afterwards", async () => {
   const { host, byId } = fakeHost();
   const ceremony = heldCeremony();
   let done = 0;
@@ -144,7 +144,21 @@ test("a card the page stopped ignores a ceremony that ends afterwards", async ()
   byId("device-connections-confirm").click();
   stop();
   await ceremony.end({ ok: false, message: "late" });
-  await ceremony.end({ ok: true });
   expect(done).toBe(0);
   expect(byId("device-connections-error").hidden).toBe(true);
+  expect(byId("device-connections-error").textContent).toBe("");
+});
+
+// Its own card and its own ceremony: a promise settles once, so a success after a failure on the same ceremony would
+// never arrive, and the guard on the success path would go untested.
+test("a card the page stopped ignores a success that ends afterwards", async () => {
+  const { host, byId } = fakeHost();
+  const ceremony = heldCeremony();
+  let done = 0;
+  const stop = mountDeviceConnectionsStep(host, { confirm: ceremony.confirm, done: () => { done += 1; }, finish: () => undefined });
+  byId("device-connections-confirm").click();
+  stop();
+  await ceremony.end({ ok: true });
+  expect(ceremony.started()).toBe(1);
+  expect(done).toBe(0);
 });
