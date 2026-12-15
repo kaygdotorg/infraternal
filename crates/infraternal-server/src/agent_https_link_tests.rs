@@ -556,7 +556,8 @@ async fn quic_admitted(
         client_info: MARKER,
     };
     Transmit::default().send(&channel, 0, &hello).await.unwrap();
-    let answer = tokio::time::timeout(Duration::from_secs(5), Receive::default().next(&channel))
+    let mut receive = Receive::default();
+    let answer = tokio::time::timeout(Duration::from_secs(5), receive.next(&channel))
         .await
         .expect("the server answers the QUIC link's Hello")
         .unwrap();
