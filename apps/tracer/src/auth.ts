@@ -404,7 +404,7 @@ export const JOIN_NO_SIGNER = "This passkey can't approve devices. Use the passk
  * @throws {AuthError} with {@link JOIN_NO_SIGNER} when the passkey tapped has no signer wrap or gave no output, or the
  *   approval errors of {@link approveDeviceApproval}.
  */
-export async function approveJoinLinkTap(code: string, signal: AbortSignal | undefined, deadline: number): Promise<Uint8Array> {
+export async function approveJoinLinkTap(code: string, signal: AbortSignal | undefined, deadline: number, ownDevice = false): Promise<Uint8Array> {
   if (!isApprovalName(code, false)) throw invalidDeviceApprovalLink("join_machine");
   let prf: Uint8Array | undefined;
   let seed: Uint8Array | undefined;
@@ -449,6 +449,7 @@ export async function approveJoinLinkTap(code: string, signal: AbortSignal | und
       ...approvalName(code, false),
       ceremony: requiredString(start.ceremony, "approval ceremony"),
       proof: credentialProof(assertion),
+      ...(ownDevice ? { own_device: true } : {}),
     }, {}, signal);
     const opened = seed;
     seed = undefined;

@@ -84,6 +84,8 @@ export interface ApprovalHooks {
    * (`listed`) offer it anyway.
    */
   errorsGoBack?: boolean;
+  /** Record the committed host as the agent on your server (setup step only, #901). */
+  ownDevice?: boolean;
 }
 
 /** The way back an error screen offers: the Inbox's screens and callers that ask for it get one. */
@@ -786,6 +788,7 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
           onSent: () => { status.textContent = `Waiting for ${name}…`; },
           signal: stop.signal,
           deadline: approval.life.deadline,
+          ...(hooks.ownDevice ? { ownDevice: true } : {}),
         });
         // Ended under the approval (deadline, pagehide, Escape): the screen already said so; nothing more to draw.
         if (gone) return;

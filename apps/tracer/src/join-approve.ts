@@ -166,6 +166,8 @@ export interface JoinApproveRequest {
    * every send, so a timer that never ran (a frozen page, a sleeping phone) can't stretch it (#801).
    */
   deadline: number;
+  /** Record the committed host as the agent on your server (setup step only, #901). */
+  ownDevice?: boolean;
 }
 
 /** The request's deadline passed at a use of the secret: the loop stops as if the request ended. */
@@ -288,7 +290,7 @@ export async function approveJoinLink(engine: JoinEngine, transport: LinkTranspo
   if ((request.operation as string) !== "add" && (request.operation as string) !== "replace") return { done: false, reason: "anchor-refused" };
   try {
     stillLive(request);
-    signer = await untilAborted(engine.unlock(request.code, request.signal, request.deadline), request.signal, (late) => late.free());
+    signer = await untilAborted(engine.unlock(request.code, request.signal, request.deadline, request.ownDevice), request.signal, (late) => late.free());
     let resigns = 0;
     let status = readStatus(await answerOnce(engine, signer, request, transport));
     request.onSent?.();

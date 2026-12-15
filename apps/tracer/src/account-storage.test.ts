@@ -1,6 +1,6 @@
 /** Account cache isolation and sign-out cleanup, including offline drawing labels (D245). */
 import { beforeEach, expect, test } from "bun:test";
-import { canvasKey, clearAccountStorage, createAccountNotifications, drawingIdentityKey, inventoryKey, lastAccountKey, ownDeviceKey, tabSessionKey } from "./account-storage";
+import { canvasKey, clearAccountStorage, createAccountNotifications, drawingIdentityKey, inventoryKey, lastAccountKey, tabSessionKey } from "./account-storage";
 
 class FakeStorage {
   private map = new Map<string, string>();
@@ -21,7 +21,6 @@ function fill(account: string): void {
   g.localStorage.setItem(`tracer.look.account.${encodeURIComponent(account)}`, "{}");
   g.localStorage.setItem(drawingIdentityKey(account), "{}");
   g.localStorage.setItem(inventoryKey(account), "[]");
-  g.localStorage.setItem(ownDeviceKey(account), "0b9f8c2e-4a51-4f0e-9d3a-6c1e2b7a8f10");
   g.sessionStorage.setItem(tabSessionKey(account), "s1");
 }
 
@@ -30,7 +29,7 @@ test("clearing one account leaves a second account and device preferences alone"
   g.localStorage.setItem("tracer.theme", "mocha");
   g.localStorage.setItem(lastAccountKey, "a");
   clearAccountStorage("a");
-  expect(g.localStorage.keys()).toEqual([canvasKey("b"), `tracer.look.account.${encodeURIComponent("b")}`, drawingIdentityKey("b"), inventoryKey("b"), ownDeviceKey("b"), "tracer.theme"].sort());
+  expect(g.localStorage.keys()).toEqual([canvasKey("b"), `tracer.look.account.${encodeURIComponent("b")}`, drawingIdentityKey("b"), inventoryKey("b"), "tracer.theme"].sort());
   expect(g.sessionStorage.keys()).toEqual([tabSessionKey("b")]);
 });
 

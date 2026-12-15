@@ -16,8 +16,6 @@ const INVENTORY = "tracer.sessions.";
 const TAB_SESSION = "tracer.session.";
 const LAST_ACCOUNT = "tracer.user-id";
 const HINTS = "tracer.hints.";
-/** localStorage prefix of {@link ownDeviceKey}. */
-const OWN_DEVICE = "tracer.own-device.";
 /** localStorage: the public id of the account that owns the not-yet-migrated device-wide appearance values. */
 export const LEGACY_OWNER_KEY = "tracer.look.legacy-owner";
 /** Device-wide appearance keys of earlier releases; they move into the account look and are removed once the server confirms it. */
@@ -34,11 +32,6 @@ export const drawingIdentityKey = (account: string): string => DRAWING_IDENTITY 
 export const inventoryKey = (account: string): string => INVENTORY + account;
 /** sessionStorage: the public id of the terminal this tab last had open for one account. */
 export const tabSessionKey = (account: string): string => TAB_SESSION + account;
-/**
- * localStorage: the device the person chose as the computer their server runs on (D512, server-own-device.md §7.4), as
- * its installation ID. A pointer, not authority: it only picks which device the server's name opens.
- */
-export const ownDeviceKey = (account: string): string => OWN_DEVICE + account;
 /** Legacy account-scoped hint key, read only for sign-out cleanup. */
 export const hintsKey = (account: string): string => HINTS + account;
 /** localStorage: the public id of the account that last signed in on this device. */
@@ -60,7 +53,6 @@ export function clearAccountStorage(account: string | undefined): boolean {
     sweep(localStorage, INVENTORY, account);
     sweep(localStorage, "tracer.look.account.", account);
     sweep(localStorage, HINTS, account);
-    sweep(localStorage, OWN_DEVICE, account);
     sweep(sessionStorage, TAB_SESSION, account);
     // The marker names the account that owns the unmigrated old appearance values; it must not outlive that account's
     // sign-out (D245). The old values themselves are device-wide choices and stay, like the toolbar override.

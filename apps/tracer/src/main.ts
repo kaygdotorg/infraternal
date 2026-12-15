@@ -768,6 +768,7 @@ async function showOwnDeviceStep(displayName: string, instant: boolean, notice?:
             onCancel: () => again(),
             onLinkEnded: () => again("expired"),
             errorsGoBack: true,
+            ownDevice: true,
             showSuccess: (approved) => {
               if (!current()) return;
               // A device that was already enrolled and came back ("rejoined", #801 slice c) is a success too, with the

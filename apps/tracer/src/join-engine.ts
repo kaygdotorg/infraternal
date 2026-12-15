@@ -148,8 +148,9 @@ export interface JoinEngine {
   /**
    * The Approve tap for request `code`: binds this person to it and opens their signing key (D533). `signal` stops the
    * passkey prompt and the requests; a caller that gives up still frees a signer that arrives late (`untilAborted`).
+   * When `ownDevice` is set, the server records the committed host as the agent on your server (#901).
    */
-  unlock(code: string, signal: AbortSignal | undefined, deadline: number): Promise<JoinSigner>;
+  unlock(code: string, signal: AbortSignal | undefined, deadline: number, ownDevice?: boolean): Promise<JoinSigner>;
 }
 
 /** True only in the preview build (`INFRATERNAL_CLUSTERS_PREVIEW=1`, build.ts); a production build drops the stand-in. */
@@ -213,11 +214,11 @@ function standIn(double: JoinEngine): JoinEngine {
         throw typed(error);
       }
     }, (late) => late.release()),
-    unlock: async (code, signal, deadline) => {
+    unlock: async (code, signal, deadline, ownDevice) => {
       let signer: JoinSigner;
       try {
         checkDeadline(deadline);
-        signer = await double.unlock(code, signal, deadline);
+        signer = await double.unlock(code, signal, deadline, ownDevice);
       } catch (error) {
         throw typed(error);
       }
@@ -600,8 +601,8 @@ const realEngine: JoinEngine = {
     return realRoster(signal, deadline);
   },
 
-  async unlock(code, signal, deadline) {
-    const signer = await unlockInOrder({ load: loadTabSigner, tap: () => approveJoinLinkTap(code, signal, deadline), build: tabSigner }, signal, deadline);
+  async unlock(code, signal, deadline, ownDevice) {
+    const signer = await unlockInOrder({ load: loadTabSigner, tap: () => approveJoinLinkTap(code, signal, deadline, ownDevice), build: tabSigner }, signal, deadline);
     return {
       answer(secret, fields, roster, origin, operation) {
         const { saved } = (roster as RealRoster).verified;

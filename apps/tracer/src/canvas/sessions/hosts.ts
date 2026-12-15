@@ -30,10 +30,12 @@ function page(value: Record<string, unknown>): { hosts: AdmittedHost[]; next: st
     if (r.state !== undefined && r.state !== "pending" && r.state !== "retired-unreachable") return;
     if (r.direct !== undefined && r.direct !== false) return;
     if (r.device !== undefined && r.device !== true) return;
+    if (r.server_agent !== undefined && r.server_agent !== true) return;
     const osPlatform = typeof r.os === "string" ? hostPlatformFromOs(r.os) : undefined;
     const rawOs = typeof r.os === "string" ? r.os.trim() : "";
     hosts.push({
       ...(r.device === true ? { device: true as const } : {}),
+      ...(r.server_agent === true ? { serverAgent: true as const } : {}),
       ...(r.state ? { state: r.state as "pending" | "retired-unreachable" } : {}),
       ...(r.direct === false ? { direct: false as const } : {}),
       ...(r.mode === "rootless" || r.mode === "rootful" ? { mode: r.mode } : {}),

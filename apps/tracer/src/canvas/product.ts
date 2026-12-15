@@ -45,7 +45,6 @@ import { TAKEOVER_COPY, watchTakeover } from "./takeover-notice";
 import { watchSetupNotice } from "./setup-notice";
 import { recheckRosterSetup } from "../roster-setup";
 import { registerExtensionConfirm } from "../browser-extension-confirm";
-import { ownDeviceChoice } from "./sessions/own-device-choice";
 
 /** Startup options for {@link mountProductShell}: host identity, account scope, hooks and deferred-style guard. */
 export interface ProductShellOptions {
@@ -193,7 +192,6 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   const startupHints = createStartupHints(connection, core.toast);
   const sessions = createLiveSessions({
     core, connection, host: embedded,
-    ownDeviceChoice: ownDeviceChoice(options.accountId),
     onStartupSession: (session, hostId, name) => { void startupHints.inspect(session, hostId, name); },
     ...(options.predictiveEcho ? { predictiveEcho: true } : {}),
     ...(options.firstHooks ? { firstHooks: options.firstHooks } : {}),
@@ -465,7 +463,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
       ...(options.containers ? { containers: options.containers } : {}),
       console: {
         sessions, inventory, authority, appWindows, setupHandoffs, canManageHosts: () => removal.label() !== undefined,
-        ownDevice: { name: options.host.name, get: () => sessions.ownDevice(), choose: (id) => sessions.chooseOwnDevice(id) },
+        ownDevice: { get: () => sessions.ownDevice(), ready: () => sessions.hostsLoaded() },
       },
       addHosts: { core, sessions, setupPendingHostIds, setupHandoffs, removal, authority },
       settings: { settings, appWindows, startupHints, authority }, rows: productRows, refreshInbox,
