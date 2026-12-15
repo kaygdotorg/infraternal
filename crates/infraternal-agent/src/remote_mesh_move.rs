@@ -352,6 +352,15 @@ async fn follow(
     let (Connected::Quic(connection), Some(path)) = (&link.connected, link.path.as_ref()) else {
         return (Steered::Ended, ServerLinkReason::MeshInterrupted);
     };
+    // One guard for the whole link, so a repeated notice of the same address
+    // does not restart its silence clock. It returns only when the path stopped
+    // answering or the connection closed.
+    let mut silent = std::pin::pin!(crate::remote_quic::path_interrupted(
+        connection,
+        path,
+        MESH_PROBE_INTERVAL,
+        MESH_PROBE_MARGIN,
+    ));
     loop {
         tokio::select! {
             result = &mut active => {
@@ -368,13 +377,7 @@ async fn follow(
                     return (Steered::Ended, reason);
                 }
             }
-            // The guard returns only when the path stopped answering or closed.
-            _ = crate::remote_quic::path_interrupted(
-                connection,
-                path,
-                MESH_PROBE_INTERVAL,
-                MESH_PROBE_MARGIN,
-            ) => return (Steered::Ended, ServerLinkReason::MeshInterrupted),
+            _ = &mut silent => return (Steered::Ended, ServerLinkReason::MeshInterrupted),
         }
     }
 }
