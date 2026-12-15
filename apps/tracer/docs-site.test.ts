@@ -121,6 +121,8 @@ test("the by-hand check on the install page passes a whole signed release and st
   const dir = await mkdtemp(join(tmpdir(), "manual-check-"));
   try {
     const sh = (command: string, cwd = dir) => Bun.spawnSync(["sh", "-ec", command], { cwd, stdout: "pipe", stderr: "pipe" });
+    // The published block runs as a person pastes it: plain `sh -c`, no `-e` to stop it at a failure.
+    const check = (cwd = dir) => Bun.spawnSync(["sh", "-c", MANUAL_CHECK], { cwd, stdout: "pipe", stderr: "pipe" });
     // A release folder like the site links: six files, the list signed with a key the allowed_signers file names.
     const files: Record<string, string | Buffer> = {
       infraternal: "program",
@@ -132,14 +134,16 @@ test("the by-hand check on the install page passes a whole signed release and st
     expect(sh("sha256sum VERSION infraternal infraternal-web.tar > SHA256SUMS").exitCode).toBe(0);
     expect(sh("ssh-keygen -q -t ed25519 -N '' -f key && ssh-keygen -q -Y sign -f key -n infraternal-release SHA256SUMS").exitCode).toBe(0);
     expect(sh(`printf 'release@infraternal.com %s\\n' "$(cut -d' ' -f1-2 key.pub)" > allowed_signers`).exitCode).toBe(0);
-    const passed = sh(MANUAL_CHECK);
+    const passed = check();
     expect(passed.exitCode).toBe(0);
-    expect(passed.stdout.toString()).toContain("VERSION: OK\ninfraternal: OK\ninfraternal-web.tar: OK\n");
+    expect(passed.stdout.toString()).toContain("VERSION: OK\ninfraternal: OK\ninfraternal-web.tar: OK\nAll six files check out\n");
 
     const fails = async (change: string) => {
       const copy = join(dir, "copy");
       expect(sh(`rm -rf copy && mkdir copy && cp infraternal infraternal-web.tar VERSION SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig allowed_signers copy/ && cd copy && ${change}`).exitCode).toBe(0);
-      expect(sh(MANUAL_CHECK, copy).exitCode).not.toBe(0);
+      const failed = check(copy);
+      expect(failed.exitCode).not.toBe(0);
+      expect(failed.stdout.toString()).not.toContain("All six files check out");
     };
     await fails("rm infraternal-web.tar");
     await fails("rm SHA256SUMS.csig");
