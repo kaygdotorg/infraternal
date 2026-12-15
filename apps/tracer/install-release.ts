@@ -57,7 +57,7 @@ export const JOIN_HINTS: Readonly<Record<InstallPlatform, string>> = {
   macos:
     "Run in Terminal on the Mac and open the link it prints to approve the Mac with your passkey. When macOS then asks, allow infraternal on the Local Network.",
   linux:
-    "Run this block on the Linux device as your account. It downloads the matching binary, asks for sudo itself, and opens the link to approve the device with your passkey.",
+    "Run on the Linux device as your account. It asks for sudo itself, then open the link it prints to approve the device with your passkey.",
 };
 
 /** The web app archive the server serves, published beside the server image in every release. */
@@ -196,51 +196,27 @@ export function installCommandFor(origin: string, channel: ReleaseChannel): stri
 }
 
 /**
- * The Linux join block: pick the release's add-host binary for this device's architecture from the
- * channel pointer, make it executable, and run `./infraternal up <server>` as the person; `up` asks
- * for sudo itself (D532). Kept identical to the block in `docs/user/30-hosts/10-joining.md`.
- */
-function linuxJoinCommand(origin: string, channel: ReleaseChannel, server: string): string {
-  return [
-    "arch=$(uname -m)",
-    'case "$arch" in',
-    "  x86_64) file=infraternal-x86_64-musl ;;",
-    "  aarch64|arm64) file=infraternal-aarch64-musl ;;",
-    '  *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;',
-    "esac",
-    `version=$(curl -fsSL ${origin}/releases/channels/${channel}.json | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')`,
-    `curl -fsSL "${origin}/releases/$version/$file" -o infraternal`,
-    "chmod +x infraternal",
-    `./infraternal up ${shellQuoteArg(server)}`,
-  ].join("\n");
-}
-
-/**
  * Builds the customised, zsh-safe command for the `/install/` web install wizard (#580, #720).
  *
- * Joining a Linux device uses the block shared with the joining guide: it downloads the right
- * architecture's binary, runs `chmod +x`, then `./infraternal up <server>` as the person; `up` asks
- * for sudo itself (D532). The installer's `--join` path adds an Apple silicon Mac only, so no Linux
- * join command passes `--join` to it. On macOS and for server installs this builds the `curl | sh`
- * command; `'=https'` is quoted because zsh (the default macOS shell) expands an unquoted leading
- * `=` word as command-path substitution (`EQUALS`), which fails with `zsh: https not found`. The
+ * Both Linux and Mac joins pipe the signed installer to `sh -s -- --join <server>`: the installer
+ * verifies the release, puts the verified program in a private folder and runs it as the person;
+ * `up` asks for sudo itself (D532). Server installs use the same installer command. Both fetches
+ * pin HTTPS with `--proto '=https'` and refuse redirect downgrades with `--proto-redir '=https'`;
+ * `'=https'` is quoted because zsh (the default macOS shell) expands an unquoted leading `=` word
+ * as command-path substitution (`EQUALS`), which fails with `zsh: https not found`. The
  * user-supplied link is single-quoted via {@link shellQuoteArg}.
  */
 export function buildInstallCommand(siteOrigin: string, state: InstallWizardState): string {
   const cleanOrigin = siteOrigin.replace(/\/+$/, "");
-  if (state.mode === "join" && state.platform === "linux") {
-    const server = state.server.trim() || "https://your-server.example";
-    return linuxJoinCommand(cleanOrigin, state.channel, server);
-  }
   const args: string[] = [];
   if (state.channel === "edge") args.push("--channel", "edge");
   if (state.mode === "join") {
     const server = state.server.trim() || "https://your-server.example";
     args.push("--join", shellQuoteArg(server));
-    // No --name: every Mac joins under the device name it reports (D339, #716), and the installer
-    // refuses options it does not know (#799).
+    // No --name: every device joins under the device name it reports (D339, #716), and the
+    // installer refuses options it does not know (#799).
   }
-  const base = `curl -qfsSL --proto-redir '=https' ${cleanOrigin}/install`;
+  const base = `curl -qfsSL --proto '=https' --proto-redir '=https' ${cleanOrigin}/install`;
   return args.length ? `${base} | sh -s -- ${args.join(" ")}` : `${base} | sh`;
 }
 

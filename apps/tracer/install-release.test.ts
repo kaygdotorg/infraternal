@@ -7,7 +7,7 @@
  * tampered signature / untrusted key / wrong namespace refusal, and tampered `VERSION` / manifest refusal.
  */
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -486,6 +486,20 @@ const WIZARD_COMMANDS: readonly WizardCommandCase[] = [
     expectedShArgs: ["--channel", "edge", "--join", "https://ssh.example.test"],
   },
   {
+    label: "Wizard join Linux (stable)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "linux", channel: "stable", server: "https://ssh.example.test" }),
+    expectProtoRedir: true,
+    expectedUrl: "https://infraternal.com/install",
+    expectedShArgs: ["--join", "https://ssh.example.test"],
+  },
+  {
+    label: "Wizard join Linux (edge, server with an apostrophe)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "linux", channel: "edge", server: "https://kay's.example.test" }),
+    expectProtoRedir: true,
+    expectedUrl: "https://infraternal.com/install",
+    expectedShArgs: ["--channel", "edge", "--join", "https://kay's.example.test"],
+  },
+  {
     label: "Landing / static fallback (stable)",
     command: installCommandFor(DEFAULT_SITE_ORIGIN, "stable"),
     expectProtoRedir: false,
@@ -515,6 +529,9 @@ test("every web install wizard command parses and runs cleanly under zsh, bash, 
       expect(result.curlArgv).toContain(entry.expectedUrl);
       expect(result.shArgv).toEqual(entry.expectedShArgs);
       if (entry.expectProtoRedir) {
+        const protoIndex = result.curlArgv.indexOf("--proto");
+        expect(protoIndex).toBeGreaterThanOrEqual(0);
+        expect(result.curlArgv[protoIndex + 1]).toBe("=https");
         const flagIndex = result.curlArgv.indexOf("--proto-redir");
         expect(flagIndex).toBeGreaterThanOrEqual(0);
         expect(result.curlArgv[flagIndex + 1]).toBe("=https");
@@ -523,105 +540,41 @@ test("every web install wizard command parses and runs cleanly under zsh, bash, 
   }
 });
 
-test("the Linux join block matches the guide and downloads, chmods, and runs up as the person (D532)", () => {
-  const stable = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
+test("the Linux join line matches the guide and pipes to install.sh --join (D532)", () => {
+  const edge = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
     mode: "join",
     platform: "linux",
-    channel: "stable",
+    channel: "edge",
     server: "https://infra.example.org",
   });
   const guide = readFileSync(join(import.meta.dirname, "../../docs/user/30-hosts/10-joining.md"), "utf8");
   const section = guide.slice(guide.indexOf("## Running `infraternal up`"));
   const block = /```sh\n([\s\S]*?)\n```/.exec(section)?.[1];
   expect(block).toBeDefined();
-  expect(stable).toBe(block!);
-  expect(stable).not.toMatch(/\bsudo\b|--join|--root|--channel/);
-  expect(stable).toContain("chmod +x infraternal");
-  expect(stable).toContain("x86_64) file=infraternal-x86_64-musl");
-  expect(stable).toContain("aarch64|arm64) file=infraternal-aarch64-musl");
-
-  const edge = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
+  expect(edge).toBe(block!);
+  expect(edge).toBe(
+    "curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install | sh -s -- --channel edge --join 'https://infra.example.org'",
+  );
+  expect(edge).not.toMatch(/\bsudo\b|--root/);
+  expect(guide).toContain("sudo apt install curl");
+  // The same kind of one-liner as the Mac join, using the wizard's channel value.
+  const mac = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
+    mode: "join",
+    platform: "macos",
+    channel: "edge",
+    server: "https://infra.example.org",
+  });
+  expect(edge).toBe(mac);
+  const stable = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
     mode: "join",
     platform: "linux",
-    channel: "edge",
-    server: "https://kay's.example.test",
+    channel: "stable",
+    server: "https://infra.example.org",
   });
-  expect(edge).toContain("/releases/channels/edge.json");
-  expect(edge).toContain(`./infraternal up 'https://kay'\\''s.example.test'`);
-
-  const dir = mkdtempSync(join(tmpdir(), "infraternal-linux-join-"));
-  try {
-    const bin = join(dir, "bin");
-    const work = join(dir, "work");
-    mkdirSync(bin);
-    mkdirSync(work);
-    const binary = join(dir, "binary");
-    writeFileSync(binary, ["#!/usr/bin/env sh", "printf '%s\\n' \"$@\" > \"$ARGV_FILE\"", ""].join("\n"), "utf8");
-    writeFileSync(join(bin, "uname"), ["#!/bin/sh", "printf '%s\\n' \"$STUB_ARCH\"", ""].join("\n"), { mode: 0o755 });
-    writeFileSync(
-      join(bin, "curl"),
-      [
-        "#!/bin/sh",
-        "out=''",
-        "url=''",
-        "while [ $# -gt 0 ]; do",
-        "  case \"$1\" in",
-        "    -o) out=$2; shift 2 ;;",
-        "    -fsSL) shift ;;",
-        "    *) url=$1; shift ;;",
-        "  esac",
-        "done",
-        "printf '%s\\n' \"$url\" >> \"$URL_FILE\"",
-        "case \"$url\" in",
-        "  */releases/channels/*.json) printf '%s\\n' '{\"version\":\"1.4.0\",\"channel\":\"stable\"}' ;;",
-        "  */releases/1.4.0/*) cat \"$STUB_BINARY\" > \"$out\" ;;",
-        "  *) exit 22 ;;",
-        "esac",
-        "",
-      ].join("\n"),
-      { mode: 0o755 },
-    );
-    for (const arch of ["x86_64", "aarch64"] as const) {
-      for (const shell of ["zsh", "bash", "sh"] as const) {
-        const argvFile = join(work, `argv-${arch}-${shell}`);
-        const urlFile = join(work, `url-${arch}-${shell}`);
-        assertShellSyntax(shell, stable);
-        const proc = Bun.spawnSync([shell, "-c", stable], {
-          cwd: work,
-          stdout: "pipe",
-          stderr: "pipe",
-          env: {
-            ...process.env,
-            PATH: `${bin}:${process.env.PATH ?? ""}`,
-            STUB_ARCH: arch,
-            STUB_BINARY: binary,
-            ARGV_FILE: argvFile,
-            URL_FILE: urlFile,
-          },
-        });
-        expect({ shell, arch, exitCode: proc.exitCode, stderr: proc.stderr.toString("utf8") }).toEqual({
-          shell,
-          arch,
-          exitCode: 0,
-          stderr: "",
-        });
-        expect(readFileSync(argvFile, "utf8")).toBe("up\nhttps://infra.example.org\n");
-        const urls = readFileSync(urlFile, "utf8");
-        expect(urls).toContain("https://infraternal.com/releases/channels/stable.json\n");
-        expect(urls).toContain(`https://infraternal.com/releases/1.4.0/infraternal-${arch}-musl\n`);
-      }
-    }
-    const unsupported = Bun.spawnSync(["sh", "-c", stable], {
-      cwd: work,
-      stdout: "pipe",
-      stderr: "pipe",
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}`, STUB_ARCH: "riscv64" },
-    });
-    expect(unsupported.exitCode).not.toBe(0);
-    expect(unsupported.stderr.toString("utf8")).toContain("Unsupported architecture: riscv64");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  expect(stable).toBe(
+    "curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install | sh -s -- --join 'https://infra.example.org'",
+  );
+  expect(stable).not.toContain("/releases/channels/stable.json");
 });
 
 test("unquoted --proto-redir =https fails under zsh EQUALS expansion (J1499 regression guard)", () => {
@@ -639,5 +592,5 @@ test("unquoted --proto-redir =https fails under zsh EQUALS expansion (J1499 regr
 
 test("the join hints call the computer a device, never a host (D469)", () => {
   for (const hint of Object.values(JOIN_HINTS)) expect(hint).not.toMatch(/\bhosts?\b/i);
-  expect(JOIN_HINTS.linux).toBe("Run this block on the Linux device as your account. It downloads the matching binary, asks for sudo itself, and opens the link to approve the device with your passkey.");
+  expect(JOIN_HINTS.linux).toBe("Run on the Linux device as your account. It asks for sudo itself, then open the link it prints to approve the device with your passkey.");
 });
