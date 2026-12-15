@@ -634,6 +634,27 @@ test("only staging this installer made is cleared; other folders with a similar 
       expect(await readFile(join(otherStage, "release", "VERSION"), "utf8")).toBe("9.9.9\n");
       expect((await lstat(otherLock)).isDirectory()).toBe(true);
       expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.3\n");
+
+      // A leftover staging folder that cannot be cleared at once (here a folder inside it this account may not empty)
+      // keeps its marker, so the install goes on and a later run clears the rest. Root can always remove it; the test
+      // account cannot, which stands in for a removal that stops part way.
+      if (process.getuid!() !== 0) {
+        const stuck = join(opt, ".infraternal.stage.Stuck1");
+        await mkdir(join(stuck, "release"), { recursive: true, mode: 0o700 });
+        await chmod(stuck, 0o700);
+        await writeFile(join(stuck, "infraternal-install-stage"), "", { mode: 0o600 });
+        await writeFile(join(stuck, "release", "infraternal"), "partial");
+        await chmod(join(stuck, "release"), 0o500);
+        release.files = await release.make("1.4.4", "stable");
+        const blocked = await run(script, ["--dir", target], release.origin);
+        expect(blocked.code).toBe(0);
+        expect(blocked.stderr).toContain(`-> Could not remove ${stuck}; the next install tries again\n`);
+        expect(await readdir(stuck)).toContain("infraternal-install-stage");
+        await chmod(join(stuck, "release"), 0o700);
+        release.files = await release.make("1.4.5", "stable");
+        expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
+        expect(await absent(stuck)).toBe(true);
+      }
     } finally {
       release.stop();
     }

@@ -455,6 +455,18 @@ main() {
       { [ "$c_uid" = 0 ] || [ "$c_uid" = "$root_uid" ]; }
   }
 
+  # remove_stage DIR: remove a staging folder, its marker last, so a removal that stops part
+  # way leaves a folder the next run still knows as the installer's and clears. Returns
+  # false, with the marker still there, when anything inside could not be removed.
+  remove_stage() {
+    for c_part in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+      [ -e "$c_part" ] || [ -L "$c_part" ] || continue
+      [ "$c_part" != "$1/$stage_marker" ] || continue
+      rm -rf -- "$c_part" 2>/dev/null || return 1
+    done
+    rm -f -- "$1/$stage_marker" && rmdir -- "$1"
+  }
+
   # Only a bare host and optional port may reach curl, the CLI or terminal output.
   # HTTP is only for the installer test mirror on IPv4 loopback.
   valid_origin() {
@@ -628,7 +640,8 @@ listens on another port"
     if [ "$switching" = 1 ] && [ ! -e "$dir" ] && [ ! -L "$dir" ] && [ -d "$previous" ]; then
       mv -- "$previous" "$dir" || :
     fi
-    [ -z "$staging" ] || rm -rf -- "$staging"
+    [ -z "$staging" ] || remove_stage "$staging" ||
+      say_next 2 "Could not remove $staging; the next install removes it"
     [ "$locked" = 0 ] || rmdir -- "$lock" 2>/dev/null || :
     if [ "$published" = 0 ]; then
       for c_created in $created_parents; do rmdir -- "$c_created" 2>/dev/null || :; done
@@ -686,7 +699,7 @@ then run the installer again"
         *) continue ;;
       esac
       is_stage "$c_stale" || continue
-      rm -rf -- "$c_stale"
+      remove_stage "$c_stale" || say_next 2 "Could not remove $c_stale; the next install tries again"
     done
     # A run killed between the two renames of the switch left the old release as
     # $previous and no $dir: put it back first. A run killed after the switch, before the
