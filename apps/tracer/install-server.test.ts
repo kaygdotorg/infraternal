@@ -598,6 +598,11 @@ test("a folder another account could change is refused before anything is downlo
       await refused(join(open, "infraternal"), `${open} can be changed by an account other than root`);
       await chmod(open, 0o1777);
       await refused(open, `${open} can be changed by an account other than root`);
+      // A sticky folder others can write, such as /tmp, as the install folder's parent: root would make its lock,
+      // staging and old release there, and another account could put its own folder at the install path between
+      // the switch's renames. Refused before any write.
+      await refused(join(open, "infraternal"), `${open} can be changed by an account other than root`);
+      expect(await readdir(open)).toEqual([]);
 
       // A link on the way, and a writable file already inside.
       const real = join(dir, "real");

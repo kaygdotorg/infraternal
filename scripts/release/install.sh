@@ -328,15 +328,21 @@ main() {
   # check_install_dir: refuse an install folder that anyone but root could change, before
   # anything is downloaded. It is the rule `server init --system` holds the folder of the
   # program it installs to (trusted_program.rs): every folder from `/` down is a real folder
-  # (no link) owned by root; the folders above the install folder may be written only by
-  # root, unless sticky like /tmp, and the install folder and everything inside it not by
-  # group or others at all, with no link or special file inside. Missing folders are listed
+  # (no link) owned by root; the folders above the install folder's parent may be written
+  # only by root, unless sticky like /tmp; the parent, the install folder and everything
+  # inside it not by group or others at all, sticky or not, with no link or special file
+  # inside. The parent is held to the strict rule because root works in it: the lock, the
+  # staging folder, the old release and both renames of the switch happen there, and in a
+  # folder others can write (even a sticky one such as /tmp) another account could put its
+  # own folder at the install path between the renames. Missing folders are listed
   # in `dir_missing`, top first, for root's step to create; only the parts below the
   # deepest existing folder can be missing, so nobody else can create them first.
   check_install_dir() {
     dir_missing=''
     c_path='' c_rest="${dir#/}"
     c_next=/
+    c_strict_parent="${dir%/*}"
+    c_strict_parent="${c_strict_parent:-/}"
     while :; do
       c_state="$(path_state "$c_next")" ||
         fail "Could not inspect $c_next" "Run the installer again, or pass --dir with another folder"
@@ -350,7 +356,7 @@ main() {
             "Pass --dir with a folder only root can change, such as /opt/infraternal"
         fi
         c_open=$(( 0$c_mode & 022 ))
-        if [ "$c_next" = "$dir" ]; then
+        if [ "$c_next" = "$dir" ] || [ "$c_next" = "$c_strict_parent" ]; then
           c_sticky=0
         else
           c_sticky=$(( 0$c_mode & 01000 ))
