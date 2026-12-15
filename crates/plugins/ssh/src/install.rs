@@ -2160,6 +2160,9 @@ fn parse_join_key_receipt(bytes: &[u8]) -> Result<[u8; 32], Failure> {
         "PREPARE-REFUSED UPGRADE\n" => {
             "The infraternal agent on this host reached the server over HTTPS, but the WebSocket upgrade failed. Allow WebSocket upgrades through the HTTPS proxy."
         }
+        "PREPARE-REFUSED NOT-READY\n" => {
+            "This server isn't ready to add devices yet. Finish \"Set up device connections\" in the browser, then try again."
+        }
         "PREPARE-REFUSED AGENT-LINK\n" => {
             "The infraternal agent reached the server over HTTPS, but no infraternal agent link answered inside the WebSocket. Deploy a server build that matches this infraternal agent."
         }
@@ -2635,5 +2638,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A server whose device connections are not set up yet returns a plain device-worded
+    /// explanation pointing at the browser step instead of failing as an invalid receipt (#1073).
+    #[test]
+    fn parse_join_key_receipt_explains_not_ready() {
+        let failure = parse_join_key_receipt(b"PREPARE-REFUSED NOT-READY\n").unwrap_err();
+        assert_eq!(failure.kind, crate::model::FailureKind::Install);
+        assert!(matches!(failure.failed_step, Some(InstallStep::Connect)));
+        assert!(
+            failure.message.contains("Set up device connections"),
+            "{}",
+            failure.message
+        );
+        let lower = failure.message.to_lowercase();
+        assert!(
+            !lower.contains("host") && !lower.contains("machine"),
+            "{}",
+            failure.message
+        );
     }
 }
