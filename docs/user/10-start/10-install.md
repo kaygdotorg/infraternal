@@ -104,14 +104,14 @@ sudo /opt/infraternal/infraternal server init --system \
 
 - `<domain>` is the domain name above, without `https://`.
 - `<certificate.pem>` and `<key.pem>` are the full paths to the certificate chain and private key.
-- The first firewall rule keeps sshd's port `22` open; change it if sshd listens on another port. Always pass it, even over SSH: `sudo` drops the SSH connection details, so `server init` cannot find sshd's port itself. You need it only until the server's own infraternal agent has joined in step 5: after that you can reach the server's shell through the mesh instead.
+- The first firewall rule keeps sshd's port `22` open; change it if sshd listens on another port. Always pass it, even over SSH: `sudo` drops the SSH connection details, so `server init` cannot find sshd's port itself. Keep this rule for as long as sshd is installed: every time `server init` writes the firewall, and every time it loads at boot, it checks that sshd's port stays open, and it refuses a policy without that rule.
 - The second firewall rule opens TCP port 443 in the server's default-drop host firewall (re-running `server init` updates the firewall policy without wiping data).
 
 The server needs one public web port. Devices' infraternal agents join and connect through it, so you open no other port for them, and the devices themselves need no open ports at all. Every server also runs a relay on UDP port 443, which `server init` opens in its own firewall. Devices that cannot reach each other directly pass traffic through it; without it they still connect, only more slowly. If your provider or router has its own firewall, open these there too:
 
 - TCP 443, the web port.
 - UDP 443, for the relay.
-- TCP 22 for SSH, until you use the mesh instead.
+- TCP 22 for SSH. Once the server's own infraternal agent has joined in step 5 and you reach the server's shell through the mesh, you can close TCP 22 in the provider or router firewall. Keep the server's own rule from `server init` either way.
 
 As an optional speed-up, `--remote-listen 0.0.0.0:<port>` adds a direct device port; on a cloud server behind NAT, use `0.0.0.0` rather than the public address, and devices are told to dial your domain with that port. Open that port for TCP and UDP in your provider's firewall too.
 
