@@ -249,14 +249,17 @@ never binds port 443 itself.
 
 ### Ports come from systemd
 
-systemd binds every port named by `--listen` (default `127.0.0.1:7443`) and the
-optional `--remote-listen` and hands the open sockets to the server, so the server never
-needs root to listen on 443. The client's real address reaches the server
-unchanged, so rate limits per source address keep working. Each socket uses
-`FreeBind=yes`, so an address the device does not have yet at boot is still
-bound. The server checks that each socket it receives is the address its flags
-name. When a socket is missing or wrong, the server refuses to start rather
-than bind something else.
+systemd binds `--listen` (default `127.0.0.1:7443`), the optional
+`--remote-listen` and the relay's UDP port (`0.0.0.0:443` unless `--relay-port`
+says otherwise), and hands the open sockets to the server. So the server never
+needs root, even for the relay on UDP 443. It never binds TCP 443: the TCP 443
+pass-through in front of `127.0.0.1:7443` does (D537). Connections through that
+local pass-through reach the server from `127.0.0.1`, so per-address rate limits
+see one address for them; the optional `--remote-listen` socket sees each
+device's real address. Each socket uses `FreeBind=yes`, so an address the
+device does not have yet at boot is still bound. The server checks that each
+socket it receives is the address its flags name. When a socket is missing or
+wrong, the server refuses to start rather than bind something else.
 
 `systemctl reload infraternal-server` and the update switch are warm restarts:
 the new process gets the same sockets, so no connection attempt is refused
