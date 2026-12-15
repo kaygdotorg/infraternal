@@ -479,18 +479,18 @@ main() {
   }
 
   # remove_private_dir DIR: remove a non-root private work folder under /tmp without following a
-  # link at DIR. DIR must be a real 0700 folder owned by this account; then step into it with
-  # cd -P and require pwd -P to be the canonical /tmp path before touching entries, so a swapped
-  # symlink can never make the globs walk someone else's folder. Returns false and removes
-  # nothing when DIR is not our folder.
+  # link at DIR. POSIX test only (Mac join reaches this, where stat has no GNU -c): DIR must be a
+  # real folder owned by this account (mktemp under umask 077 made it 0700); then step into it
+  # with cd -P and require pwd -P to be the canonical /tmp path before touching entries, so a
+  # swapped symlink can never make the globs walk someone else's folder. Returns false and
+  # removes nothing when DIR is not our folder.
   remove_private_dir() {
     case "$1" in
       /tmp/infraternal-install.??????) ;;
       *) return 1 ;;
     esac
-    c_state="$(path_state "$1")" || return 1
-    path_fields "$c_state"
-    [ "$c_type" = directory ] && [ "$c_uid" = "$(id -u)" ] && [ "$(( 0$c_mode & 077 ))" = 0 ] || return 1
+    # shellcheck disable=SC3067 # -O is supported by dash, bash and BSD sh; the Mac join cannot use stat
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] || return 1
     c_real_tmp="$(cd -P -- /tmp 2>/dev/null && pwd -P)" || return 1
     (
       cd -P -- "$1" 2>/dev/null || exit 1

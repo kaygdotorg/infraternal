@@ -12,7 +12,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { APPLE_TEAM_PLACEHOLDER, publishedInstaller } from "./site-build";
@@ -234,6 +234,47 @@ test("a Mac join cleans only its private staging, even if the folder becomes a l
     expect(staged.startsWith("/tmp/infraternal-install.")).toBe(true);
     expect((await lstat(staged)).isSymbolicLink()).toBe(true);
     await rm(staged, { force: true });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Mac join's cleanup uses no GNU-only stat and removes its /tmp work folder (#1055)", async () => {
+  const published = publishedInstaller(await readFile(INSTALL_SCRIPT, "utf8"), TEAM);
+  const root = await mkdtemp(join(tmpdir(), "mac-stat-"));
+  try {
+    const bin = join(root, "bin");
+    await mkdir(bin, { mode: 0o755 });
+    await writeFile(
+      join(bin, "stat"),
+      [
+        "#!/bin/sh",
+        "for arg do",
+        '  if [ "$arg" = -c ]; then printf "stat: illegal option -- c\\n" >&2; exit 1; fi',
+        "done",
+        'exec /usr/bin/stat "$@"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const edits: [string, string][] = [
+      [
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin",
+        `PATH='${bin}':/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin`,
+      ],
+      ["  PATH=/usr/bin:/bin:/usr/sbin:/sbin\n", `  PATH='${bin}':/usr/bin:/bin:/usr/sbin:/sbin\n`],
+    ];
+    const before = new Set((await readdir("/tmp")).filter((name) => name.startsWith("infraternal-install.")));
+    const result = await runMacJoin(published, TEAM, [], edits);
+    const fresh = (await readdir("/tmp")).filter((name) => name.startsWith("infraternal-install.") && !before.has(name));
+    try {
+      expect(result.stderr).toContain("Run this command in Terminal to continue.");
+      expect(result.stderr).not.toContain("illegal option");
+      expect(result.stderr).not.toContain("Could not remove");
+      expect(fresh).toEqual([]);
+    } finally {
+      for (const name of fresh) await rm(join("/tmp", name), { recursive: true, force: true });
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
