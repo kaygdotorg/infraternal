@@ -475,11 +475,17 @@ main() {
     hash_tool=sha256sum
   fi
   umask 077
-  staging='' created_parents='' published=0
+  staging='' created_parents='' published=0 locked=0 switching=0
+  lock="$dir.lock" previous="$dir.previous"
   # shellcheck disable=SC2329 # run by the EXIT trap below
   cleanup() {
     progress_stop
+    # Stopped between the two renames of the switch: put the old release back.
+    if [ "$switching" = 1 ] && [ ! -e "$dir" ] && [ ! -L "$dir" ] && [ -d "$previous" ]; then
+      mv -- "$previous" "$dir" || :
+    fi
     [ -z "$staging" ] || rm -rf -- "$staging"
+    [ "$locked" = 0 ] || rmdir -- "$lock" 2>/dev/null || :
     if [ "$published" = 0 ]; then
       for c_created in $created_parents; do rmdir -- "$c_created" 2>/dev/null || :; done
     fi
@@ -501,11 +507,39 @@ main() {
       fi
       created_parents="$c_missing $created_parents"
     done
+    # One install into a folder at a time. The lock is a folder beside it: mkdir either
+    # makes it or fails, never both. The trap removes it; a run that was killed leaves it,
+    # and the next run refuses until someone who knows no install is running removes it.
+    if ! mkdir -m 0700 -- "$lock" 2>/dev/null; then
+      fail "Another install into $dir is running, or one was stopped before it finished" \
+        "If no installer is running, remove $lock (sudo rmdir $lock),
+then run the installer again"
+    fi
+    locked=1
+    # A run killed between the two renames of the switch left the old release as
+    # $previous and no $dir: put it back first. A run killed after the switch, before its
+    # cleanup, left both: the old one is no longer needed.
+    if [ -e "$previous" ] || [ -L "$previous" ]; then
+      check_release_folder "$previous"
+      if [ -e "$dir" ] || [ -L "$dir" ]; then
+        rm -rf -- "$previous"
+      else
+        mv -- "$previous" "$dir"
+        say_next 2 "Restored $dir, which an install stopped while it switched releases"
+      fi
+    fi
+    # A killed run also left its staging folder: under the lock, nothing else uses one.
+    c_parent="${dir%/*}"
+    for c_stale in "${c_parent:-}/.${dir##*/}.stage."*; do
+      [ -d "$c_stale" ] && [ ! -L "$c_stale" ] || continue
+      rm -rf -- "$c_stale"
+    done
+    # The folder again, under the lock: this is the check root acts on.
+    check_install_dir
     # Root's private staging: made by root, mode 0700, beside the install folder so the
     # finished release moves into place by rename, and never under TMPDIR, which the
     # person controls. Every downloaded file lands in `release/` inside it.
-    c_parent="${dir%/*}"
-    staging="$(mktemp -d "${c_parent:-/}/.infraternal-stage.XXXXXX")" ||
+    staging="$(mktemp -d "${c_parent:-}/.${dir##*/}.stage.XXXXXX")" ||
       fail "Could not make a private work folder beside $dir" "Run the installer again"
     release_dir="$staging/release"
     mkdir -- "$release_dir"
@@ -893,14 +927,20 @@ do not trust this release source"
   chmod 0755 -- "$release_dir/infraternal"
   chmod 0755 -- "$release_dir"
   chown -- "$root_uid:$root_gid" "$release_dir"
+  # The switch: the whole verified folder replaces the old one in two renames, under the
+  # lock, so a reader sees the old release or the new one, never a mix. If anything stops
+  # the run between them, the trap renames the old release back; a run killed outright
+  # leaves it as $previous, which the next run restores before anything else.
+  [ ! -e "$previous" ] && [ ! -L "$previous" ] || fail "$previous is in the way" "Run the installer again"
   if [ -e "$dir" ] || [ -L "$dir" ]; then
-    for name in SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig VERSION infraternal-web.tar infraternal; do
-      mv -f -- "$release_dir/$name" "$dir/$name"
-    done
-  else
-    mv -- "$release_dir" "$dir"
+    switching=1
+    mv -- "$dir" "$previous"
   fi
-  published=1
+  # (The only moment $dir is missing.)
+  : between-switch-renames
+  mv -- "$release_dir" "$dir"
+  switching=0 published=1
+  rm -rf -- "$previous" || say_next 2 "Could not remove $previous; the next install removes it"
   # Check what landed: the folder and everything in it must now be root's and closed.
   check_install_dir
   [ -z "$dir_missing" ] || fail "$dir was not created" "Run the installer again"
