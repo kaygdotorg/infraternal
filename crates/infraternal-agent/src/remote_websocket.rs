@@ -900,27 +900,36 @@ mod tests {
         }
     }
 
-    /// Only the server's marked 503 means unfinished device connections; a plain 503 or
-    /// another HTTP refusal stays an ordinary upgrade failure.
+    /// Only the server's marked 503 means unfinished device connections; a plain 503,
+    /// a 503 with a different marker value, or another HTTP refusal stays an ordinary
+    /// upgrade failure.
     #[test]
     fn upgrade_failure_recognizes_only_the_marked_not_ready_answer() {
-        let response = |status: u16, marked: bool| {
+        let response = |status: u16, marker: Option<&str>| {
             let mut builder = tungstenite::http::Response::builder().status(status);
-            if marked {
-                builder = builder.header(NOT_READY_HEADER, NOT_READY_VALUE);
+            if let Some(value) = marker {
+                builder = builder.header(NOT_READY_HEADER, value);
             }
             tungstenite::Error::Http(Box::new(builder.body(None).unwrap()))
         };
         assert_eq!(
-            upgrade_failure(response(503, true)),
+            upgrade_failure(response(503, Some(NOT_READY_VALUE))),
             PreflightFailure::ServerNotReady
         );
         assert_eq!(
-            upgrade_failure(response(503, false)),
+            upgrade_failure(response(503, None)),
             PreflightFailure::Upgrade
         );
         assert_eq!(
-            upgrade_failure(response(502, true)),
+            upgrade_failure(response(503, Some("other"))),
+            PreflightFailure::Upgrade
+        );
+        assert_eq!(
+            upgrade_failure(response(503, Some("device-connections-extra"))),
+            PreflightFailure::Upgrade
+        );
+        assert_eq!(
+            upgrade_failure(response(502, Some(NOT_READY_VALUE))),
             PreflightFailure::Upgrade
         );
     }
