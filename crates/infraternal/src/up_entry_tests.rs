@@ -207,7 +207,7 @@ fn closed_pipe_helper_child() {
     let Ok((read, write)) = nix::unistd::pipe() else {
         return;
     };
-    io::Write::flush(&mut io::stdout()).ok();
+    let _ = io::Write::flush(&mut io::stdout());
     drop(read);
     nix::unistd::dup2_stdout(&write).unwrap();
     drop(write);
