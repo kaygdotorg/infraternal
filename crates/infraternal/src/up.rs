@@ -3256,6 +3256,13 @@ pub(crate) fn command_address(server: &str) -> Option<String> {
 #[path = "up_entry_tests.rs"]
 mod entry_tests;
 
+/// A first join's data folder, `/var/lib/infraternal` (#1061): made as the installer makes it,
+/// never left stuck by a cut-off run, refused where it can't be made safely or where another
+/// account could change it.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "up_data_folder_tests.rs"]
+mod data_folder_tests;
+
 /// Local enrollment, privilege, and transactional installation regressions.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
