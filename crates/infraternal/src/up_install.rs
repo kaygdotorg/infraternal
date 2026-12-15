@@ -334,6 +334,43 @@ fn service_recorded(root: &Path, created: &[Created]) -> bool {
         .any(|entry| entry.path == unit || entry.path == enabled)
 }
 
+/// Whether the agent unit under `root` is still the file this install published: its
+/// device and inode are recorded in `created`, and its bytes are one of the texts `up`
+/// writes ([`set_aside::known_agent_unit`]). Device and inode alone are not proof:
+/// a remove and rewrite can reuse the recorded inode, so the bytes are checked too.
+fn own_agent_unit(root: &Path, created: &[Created]) -> bool {
+    use std::io::Read as _;
+    let unit = root.join("etc/systemd/system").join(SERVICE_NAME);
+    let Ok(Some(metadata)) = existing(&unit) else {
+        return false;
+    };
+    if !metadata.is_file()
+        || !created
+            .iter()
+            .any(|entry| entry.path == unit && entry.identity == (metadata.dev(), metadata.ino()))
+    {
+        return false;
+    }
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
+        .open(&unit)
+    else {
+        return false;
+    };
+    let Ok(opened) = file.metadata() else {
+        return false;
+    };
+    if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 {
+        return false;
+    }
+    set_aside::known_agent_unit(&bytes)
+}
+
 /// Stop the infraternal agent service a registered install may have started, and prove it
 /// stopped, before any key moves (#901). Shared by a join
 /// settle's recovery ([`hold_for_recovery`]) and a failed activation ([`Install::quiesce`]).
@@ -347,15 +384,7 @@ fn service_recorded(root: &Path, created: &[Created]) -> bool {
 /// The stop failed, or the service cannot be shown to be stopped. The text says how to stop
 /// it by hand.
 fn stop_agent_service(root: &Path, systemctl: &Path, created: &[Created]) -> io::Result<()> {
-    let unit = root.join("etc/systemd/system/infraternal-agent.service");
-    let own_unit = created.iter().any(|entry| {
-        entry.path == unit
-            && existing(&unit)
-                .ok()
-                .flatten()
-                .is_some_and(|metadata| entry.identity == (metadata.dev(), metadata.ino()))
-    });
-    if own_unit {
+    if own_agent_unit(root, created) {
         run_systemctl(systemctl, &["stop", SERVICE_NAME], None)?;
     }
     if service_stopped(systemctl)? {
@@ -2044,16 +2073,7 @@ impl Install {
             ));
         }
         let mut failure = None;
-        let unit = self
-            .root
-            .join("etc/systemd/system/infraternal-agent.service");
-        let own_unit = self.created.iter().any(|entry| {
-            entry.path == unit
-                && existing(&unit)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|metadata| entry.identity == (metadata.dev(), metadata.ino()))
-        });
+        let own_unit = own_agent_unit(&self.root, &self.created);
         // Rollback is not feature-gated: it undoes what the journal records, and
         // a journal written by a build with the host firewall code may be
         // recovered by a host payload built without it (#530).
@@ -2578,6 +2598,45 @@ mod tests {
         }
         fs::remove_file(&units).unwrap();
         fs::rename(&kept, &units).unwrap();
+    }
+
+    /// A replacement unit can reuse the inode the journal recorded (#1075): rewriting the
+    /// unit in place forces that condition, and recovery must not stop the service for a
+    /// unit it does not own.
+    #[test]
+    fn recovery_does_not_stop_a_replacement_in_the_recorded_inode() {
+        let fixture = super::j218_review::Fixture::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        super::cut_off_before_commit(&fixture.0);
+        let calls = fixture.0.join("calls");
+        let answer = fixture.0.join("show-answer");
+        let manager = fixture.0.join("recovery-systemctl");
+        crate::test_executable::write(
+            &manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+                calls.display(),
+                answer.display()
+            ),
+            0o700,
+        );
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        let before = fs::symlink_metadata(&unit).unwrap();
+        fs::write(&unit, b"[Service]\n").unwrap();
+        let after = fs::symlink_metadata(&unit).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino()),
+            (after.dev(), after.ino()),
+            "the replacement did not keep the recorded inode"
+        );
+        fs::write(&answer, "ActiveState=active\nMainPID=4242\n").unwrap();
+        assert!(super::hold_for_recovery(&fixture.0, owner, &manager).is_err());
+        assert_eq!(
+            fs::read_to_string(&calls).unwrap(),
+            format!("show --property=ActiveState --property=MainPID {SERVICE_NAME}\n")
+        );
     }
 
     /// The `Registered` record is durable before the service's unit or

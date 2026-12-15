@@ -102,6 +102,13 @@ const KNOWN_UNITS: [(&str, &str); 3] = [
     ),
 ];
 
+/// Whether `bytes` are exactly one of the unit texts `up` writes ([`KNOWN_UNITS`]).
+pub(in crate::up) fn known_agent_unit(bytes: &[u8]) -> bool {
+    KNOWN_UNITS
+        .iter()
+        .any(|(_, known)| bytes == known.as_bytes())
+}
+
 /// What a set aside moved, for `up` to say where it went.
 #[derive(Debug)]
 pub(in crate::up) struct SetAside {
