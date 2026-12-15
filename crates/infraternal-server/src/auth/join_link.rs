@@ -1467,6 +1467,19 @@ impl Auth {
                 .await?
                 .rows_affected();
             Some(changed == 1)
+        } else if grant.own_device {
+            // A key replacement keeps the installation ID, so the mark stays where it was. The
+            // approver hears whether it already names this host, read in this transaction: setup
+            // retries ask again for the device it already marked, and must not be told to remove
+            // a device that can't be removed.
+            Some(
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT COALESCE(server_agent_host_id=?,0) FROM server_settings WHERE id=1",
+                )
+                .bind(host.as_slice())
+                .fetch_one(&mut *tx)
+                .await?,
+            )
         } else {
             None
         };

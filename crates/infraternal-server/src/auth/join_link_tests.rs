@@ -2196,6 +2196,44 @@ async fn own_device_mark_skips_revoked_and_foreign_host_rows() {
     }
 }
 
+/// Replace the key of `host`, already in the roster, through a join link the owner taps with
+/// `own_device` set, and see the keeper commit it. Returns the request's code for a status read.
+async fn replace_key(f: &mut Fixture, approver: &Approver, host: &Host) -> String {
+    let again = reinstalled(host);
+    let view = approver.view();
+    let (poll, code) = start(f, &again, true).await;
+    tap_with_own_device(f, &code, true).await.unwrap();
+    let pin = Checkpoint::encode(&view).1;
+    let operation = Operation::ReplaceMachineKey(again.offer.replacement());
+    let proposal = join_link::propose_join(&view, operation.clone(), &approver.admin).unwrap();
+    let tag = join_link::tag_approver(
+        &again.secret,
+        &join_link::offer_digest(&again.offer.to_bytes()),
+        &pin,
+        &approver.genesis_pin.digest,
+        &proposal.id(),
+        &origin_digest(),
+    );
+    let answer = LinkPropose {
+        code: code.clone(),
+        proposal: Some(B64.encode(proposal.to_bytes())),
+        tag_approver: Some(B64.encode(tag)),
+        tag_anchor: None,
+        pin: B64.encode(pin.to_bytes()),
+        genesis_digest: B64.encode(approver.genesis_pin.digest.0),
+    };
+    f.auth.link_propose(&f.session, answer, NOW).await.unwrap();
+    let proof = prove_possession(&approver.genesis_pin.deployment, &operation, &again.key).unwrap();
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &B64.encode(&proof.0[..]), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    code
+}
+
 /// A key replacement approval with `own_device` never writes the server agent mark; only an
 /// `AddMachine` commit can set or move it (#901).
 #[tokio::test]
@@ -2225,38 +2263,7 @@ async fn own_device_on_key_replacement_leaves_the_server_agent_mark() {
     approver.changes.push(B64.decode(change).unwrap());
     enroll(&f, &host, false).await;
 
-    let again = reinstalled(&host);
-    let view = approver.view();
-    let (poll, code) = start(&f, &again, true).await;
-    tap_with_own_device(&mut f, &code, true).await.unwrap();
-    let pin = Checkpoint::encode(&view).1;
-    let operation = Operation::ReplaceMachineKey(again.offer.replacement());
-    let proposal = join_link::propose_join(&view, operation.clone(), &approver.admin).unwrap();
-    let tag = join_link::tag_approver(
-        &again.secret,
-        &join_link::offer_digest(&again.offer.to_bytes()),
-        &pin,
-        &approver.genesis_pin.digest,
-        &proposal.id(),
-        &origin_digest(),
-    );
-    let answer = LinkPropose {
-        code: code.clone(),
-        proposal: Some(B64.encode(proposal.to_bytes())),
-        tag_approver: Some(B64.encode(tag)),
-        tag_anchor: None,
-        pin: B64.encode(pin.to_bytes()),
-        genesis_digest: B64.encode(approver.genesis_pin.digest.0),
-    };
-    f.auth.link_propose(&f.session, answer, NOW).await.unwrap();
-    let proof = prove_possession(&approver.genesis_pin.deployment, &operation, &again.key).unwrap();
-    assert_eq!(
-        f.auth
-            .link_subject(&poll, 1, &B64.encode(&proof.0[..]), NOW)
-            .await
-            .unwrap(),
-        LinkSubjectReply::Committed
-    );
+    let code = replace_key(&mut f, &approver, &host).await;
     assert_eq!(
         server_agent_host_id(&f.auth).await,
         Some(old_mark),
@@ -2436,4 +2443,27 @@ async fn own_device_mark_skips_a_host_pending_removal_cleanup() {
         .unwrap();
     assert_eq!(status["state"], "committed");
     assert_eq!(status["server_agent_marked"], false);
+}
+
+/// Replacing the key of the host that already carries the server agent mark, with `own_device`
+/// set (as setup does on a retry), keeps the mark and says it names this device: the page must
+/// not tell the owner to remove a device that can't be removed (#901).
+#[tokio::test]
+async fn key_replacement_of_the_marked_host_reports_it_marked() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let marked = Host::new("srv-01");
+    join_host_with_own_device(&mut f, &mut approver, &marked, true).await;
+    let mark = Some(marked.id.as_bytes().to_vec());
+    assert_eq!(server_agent_host_id(&f.auth).await, mark);
+    enroll(&f, &marked, false).await;
+
+    let code = replace_key(&mut f, &approver, &marked).await;
+    assert_eq!(server_agent_host_id(&f.auth).await, mark);
+    let status = f
+        .auth
+        .link_status(&f.session, &code, NOW, None)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "committed");
+    assert_eq!(status["server_agent_marked"], true);
 }
