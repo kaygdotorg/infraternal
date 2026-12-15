@@ -49,7 +49,9 @@ fn manual_foreign_paths_names_same_inode_foreign_unit_and_accepts_own_bytes_at_n
                 "same-inode foreign unit was omitted from manual move paths: {entries:?}"
             );
         }
-        other => panic!("expected manual move paths for foreign unit, got {other:?}"),
+        manual::Found::Name(text) => {
+            panic!("expected manual move paths for foreign unit, got name: {text}")
+        }
     }
 
     // Rewrite with our own bytes at a fresh inode: treated as ours, no UNKNOWN_AGENT_UNIT loop.
@@ -73,7 +75,9 @@ fn manual_foreign_paths_names_same_inode_foreign_unit_and_accepts_own_bytes_at_n
                 "own unit bytes at a new inode should be treated as ours: {entries:?}"
             );
         }
-        other => panic!("expected no named foreign item after own unit bytes, got {other:?}"),
+        manual::Found::Name(text) => {
+            panic!("expected no named foreign item after own unit bytes, got name: {text}")
+        }
     }
     inspect::installed_services(&fixture.0, owner, &fixture.0.join("systemctl"), &recovery)
         .unwrap();
@@ -274,7 +278,7 @@ fn uninstall_refuses_to_delete_binary_and_data_when_unit_fails_proof_and_service
     let journal_meta = fs::symlink_metadata(root.join(journal::NAME)).unwrap();
     let anchor = format!("{}:{}", journal_meta.dev(), journal_meta.ino());
     // Interrupt at agent-stop so the journal records Uninstalling(host_id).
-    let interrupted = uninstall::remove_at(
+    let interrupted = uninstall::remove_at_with_stop_check(
         &root,
         owner,
         host_id,
@@ -284,6 +288,7 @@ fn uninstall_refuses_to_delete_binary_and_data_when_unit_fails_proof_and_service
             ["stop", SERVICE_NAME] => Err(io::ErrorKind::Interrupted.into()),
             _ => Ok(()),
         },
+        || Ok(true),
         |_, _| Ok((Vec::new(), false)),
     )
     .unwrap_err();

@@ -213,32 +213,12 @@ pub(crate) fn remove(expected: Uuid, keep: bool, anchor: &str) -> io::Result<Vec
     )
 }
 
-/// The whole system uninstall: the journaled removal, then the unit that a server's Remove
-/// may have set up (#715). That unit goes last, once nothing is left for it to resume.
-pub(super) fn remove_system(
-    root: &Path,
-    owner: u32,
-    expected: Uuid,
-    keep: bool,
-    anchor: &str,
-    manager: impl Fn(&[&str]) -> io::Result<()>,
-    retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
-) -> io::Result<Vec<String>> {
-    remove_system_with_stop_check(
-        root,
-        owner,
-        expected,
-        keep,
-        anchor,
-        manager,
-        || Ok(true),
-        retire,
-    )
-}
-
-/// System uninstall with an explicit service-stopped check for when the unit fails the
-/// ownership proof (#1075).
-fn remove_system_with_stop_check(
+/// The whole system uninstall with an explicit service-stopped check: journaled removal,
+/// then the unit that a server's Remove may have set up (#715). That unit goes last, once
+/// nothing is left for it to resume. When the agent unit fails the ownership proof and is
+/// not stopped, uninstall refuses to delete the binary or data until the service is shown
+/// stopped (#1075).
+pub(super) fn remove_system_with_stop_check(
     root: &Path,
     owner: u32,
     expected: Uuid,
@@ -263,30 +243,8 @@ fn remove_system_with_stop_check(
 }
 
 /// Remove the reviewed join in restartable order. Callbacks keep fixtures off the real systemd and kernel.
-pub(super) fn remove_at(
-    root: &Path,
-    owner: u32,
-    expected: Uuid,
-    keep: bool,
-    anchor: &str,
-    manager: impl Fn(&[&str]) -> io::Result<()>,
-    retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
-) -> io::Result<Vec<String>> {
-    remove_at_with_stop_check(
-        root,
-        owner,
-        expected,
-        keep,
-        anchor,
-        manager,
-        || Ok(true),
-        retire,
-    )
-}
-
-/// Remove the reviewed join with an explicit `service_stopped` check: when the agent unit
-/// fails the ownership proof and is not stopped, uninstall refuses to delete the binary or
-/// data until the service is shown stopped (#1075).
+/// The explicit `service_stopped` check refuses to delete the binary or data while the
+/// agent unit fails the ownership proof and the service is not shown stopped (#1075).
 pub(super) fn remove_at_with_stop_check(
     root: &Path,
     owner: u32,
@@ -586,13 +544,14 @@ pub(in crate::up) mod tests {
         host: Uuid,
     ) -> io::Result<Vec<String>> {
         let anchor = fs::symlink_metadata(root.join(journal::NAME))?;
-        remove_system(
+        remove_system_with_stop_check(
             root,
             owner,
             host,
             false,
             &format!("{}:{}", anchor.dev(), anchor.ino()),
             |_| Ok(()),
+            || Ok(true),
             |_, _| Ok((Vec::new(), false)),
         )
     }
@@ -632,7 +591,7 @@ pub(in crate::up) mod tests {
                     Ok(())
                 }
             };
-            let interrupted = remove_at(
+            let interrupted = remove_at_with_stop_check(
                 &trial,
                 owner,
                 host,
@@ -644,6 +603,7 @@ pub(in crate::up) mod tests {
                     ["daemon-reload"] => cut("manager-reload"),
                     _ => panic!("unexpected service action {args:?}"),
                 },
+                || Ok(true),
                 |_, _| cut("kernel").map(|()| (Vec::new(), false)),
             )
             .unwrap_err();
@@ -658,13 +618,14 @@ pub(in crate::up) mod tests {
                 assert!(!trial.join(UNIT).exists());
                 assert!(backup.join("enrollment/identity.json").is_file());
             }
-            remove_at(
+            remove_at_with_stop_check(
                 &trial,
                 owner,
                 host,
                 true,
                 &anchor,
                 |_| Ok(()),
+                || Ok(true),
                 |_, _| Ok((Vec::new(), false)),
             )
             .unwrap();
@@ -732,7 +693,7 @@ pub(in crate::up) mod tests {
         let metadata = fs::symlink_metadata(root.join(journal::NAME)).unwrap();
         let anchor = format!("{}:{}", metadata.dev(), metadata.ino());
         let calls = std::cell::RefCell::new(Vec::<String>::new());
-        let left = remove_at(
+        let left = remove_at_with_stop_check(
             &root,
             owner,
             host,
@@ -742,6 +703,7 @@ pub(in crate::up) mod tests {
                 calls.borrow_mut().push(args.join(" "));
                 Ok(())
             },
+            || Ok(true),
             |_, _| Ok((Vec::new(), false)),
         )
         .unwrap();

@@ -486,7 +486,7 @@ mod tests {
                 Duration::ZERO,
                 |anchor| {
                     ran.set(true);
-                    uninstall::remove_at(
+                    uninstall::remove_at_with_stop_check(
                         &self.root,
                         self.owner,
                         self.host,
@@ -498,6 +498,7 @@ mod tests {
                             }
                             Ok(())
                         },
+                        || Ok(true),
                         |_, _| Ok((Vec::new(), false)),
                     )
                 },
@@ -677,7 +678,7 @@ mod tests {
             .unwrap();
         let local_calls = Cell::new(0);
         let keep = || {
-            uninstall::remove_at(
+            uninstall::remove_at_with_stop_check(
                 &remote_first.root,
                 remote_first.owner,
                 remote_first.host,
@@ -687,6 +688,7 @@ mod tests {
                     local_calls.set(local_calls.get() + 1);
                     Ok(())
                 },
+                || Ok(true),
                 |_, _| unreachable!("a competing keep must not retire resources"),
             )
         };
@@ -719,7 +721,7 @@ mod tests {
             .unwrap();
         let request = Installed::request(local_first.host, false);
         let reply_during_keep = Cell::new(false);
-        let interrupted = uninstall::remove_at(
+        let interrupted = uninstall::remove_at_with_stop_check(
             &local_first.root,
             local_first.owner,
             local_first.host,
@@ -734,6 +736,7 @@ mod tests {
                 }
                 Ok(())
             },
+            || Ok(true),
             |_, _| unreachable!("keep stopped before retiring resources"),
         );
         assert_eq!(interrupted.unwrap_err().kind(), io::ErrorKind::Interrupted);
@@ -787,7 +790,7 @@ mod tests {
             .install_unit(&fixture.host.simple().to_string())
             .unwrap();
         let calls = std::cell::RefCell::new(Vec::new());
-        let stopped = uninstall::remove_at(
+        let stopped = uninstall::remove_at_with_stop_check(
             &fixture.root,
             fixture.owner,
             fixture.host,
@@ -803,6 +806,7 @@ mod tests {
                 }
                 Ok(())
             },
+            || Ok(true),
             |_, _| Ok((Vec::new(), false)),
         );
         assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
@@ -901,13 +905,14 @@ mod tests {
             .install_unit(&fixture.host.simple().to_string())
             .unwrap();
         assert!(fixture.root.join(UNIT).exists());
-        uninstall::remove_system(
+        uninstall::remove_system_with_stop_check(
             &fixture.root,
             fixture.owner,
             fixture.host,
             false,
             &fixture.anchor(),
             |_| Ok(()),
+            || Ok(true),
             |_, _| Ok((Vec::new(), false)),
         )
         .unwrap();
@@ -921,13 +926,14 @@ mod tests {
         let fixture = Installed::new();
         fixture.accept();
         let journal = fs::symlink_metadata(fixture.root.join(".infraternal-up.journal")).unwrap();
-        uninstall::remove_at(
+        uninstall::remove_at_with_stop_check(
             &fixture.root,
             fixture.owner,
             fixture.host,
             false,
             &format!("{}:{}", journal.dev(), journal.ino()),
             |_| Ok(()),
+            || Ok(true),
             |_, _| Ok((Vec::new(), false)),
         )
         .unwrap();
