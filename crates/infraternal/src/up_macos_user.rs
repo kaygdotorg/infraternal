@@ -1659,6 +1659,8 @@ struct Install {
     /// Set when [`Install::quiesce`] could not show the agent stopped: rollback then changes
     /// nothing, so the agent's files and this device's keys stay for the next `up`.
     held: bool,
+    /// Lines naming paths rollback deliberately left behind (for example a non-empty folder).
+    left: Vec<String>,
 }
 
 impl Install {
@@ -1672,6 +1674,7 @@ impl Install {
             agent_loaded: false,
             committed: false,
             held: false,
+            left: Vec::new(),
         }
     }
 
@@ -1932,7 +1935,8 @@ impl Install {
     /// Remove this run's paths newest first, leaving replacements in place.
     fn rollback_paths(&mut self) -> bool {
         let entries = std::mem::take(&mut self.created);
-        entries.into_iter().rev().fold(true, |removed, created| {
+        let mut kept = Vec::new();
+        let all_removed = entries.into_iter().rev().fold(true, |removed, created| {
             let path = created.path;
             let result = match fs::symlink_metadata(&path) {
                 Ok(metadata) if (metadata.dev(), metadata.ino()) != created.identity => {
@@ -1959,7 +1963,13 @@ impl Install {
                         // A created folder may hold a foreign file rollback left in place; keep
                         // the non-empty folder rather than deleting the foreign file.
                         match fs::remove_dir(&path) {
-                            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => Ok(()),
+                            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => {
+                                kept.push(format!(
+                                    "Left {} because it contains other files.",
+                                    path.display()
+                                ));
+                                Ok(())
+                            }
                             result => result,
                         }
                     }
@@ -1969,7 +1979,9 @@ impl Install {
                 Err(error) => Err(error),
             };
             removed & result.is_ok()
-        })
+        });
+        self.left = kept;
+        all_removed
     }
 
     /// Publish the helper and capture app beside the CLI as one signed release set.
@@ -2043,6 +2055,12 @@ impl Drop for Install {
             remove_registered_helper()?;
             Ok::<_, io::Error>(true)
         });
+        if local_removed && !self.left.is_empty() && helper_removed.is_ok() {
+            for line in &self.left {
+                eprintln!("{line}");
+            }
+            return;
+        }
         let result = match (local_removed, helper_removed) {
             (true, Ok(true)) => {
                 "Removed the unfinished user-mode installation and its mesh helper."
@@ -3123,5 +3141,31 @@ mod agent_status_tests {
         assert!(!status.loaded && !status.running && status.pid.is_none());
         assert!(agent_status_from(false, b"", b"Operation not permitted\n").is_err());
         assert!(agent_status_from(false, b"", b"").is_err());
+    }
+
+    /// Keeping a non-empty created folder records the `Left <path>` line so `Drop` does not
+    /// print a contradictory removal summary (#1075).
+    #[test]
+    fn rollback_paths_records_non_empty_folder_in_left() {
+        let dir = std::env::temp_dir().join(format!("mu-left-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = dir.join("extra");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("keep.txt"), b"foreign").unwrap();
+        let meta = std::fs::symlink_metadata(&folder).unwrap();
+        let mut install = super::Install::new(super::Paths::for_home(&dir), 501, false);
+        install.record(folder.clone(), &meta);
+
+        assert!(install.rollback_paths());
+        assert!(folder.is_dir());
+        assert_eq!(
+            install.left,
+            vec![format!(
+                "Left {} because it contains other files.",
+                folder.display()
+            )]
+        );
+        install.committed = true;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

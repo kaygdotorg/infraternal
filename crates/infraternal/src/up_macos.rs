@@ -673,7 +673,6 @@ impl Install {
             return;
         }
         let mut removed = true;
-        let mut left = Vec::new();
         if self.service {
             // Bootout and disable; a job that never loaded is already stopped.
             removed = self
@@ -687,42 +686,11 @@ impl Install {
                 return;
             }
         }
-        for entry in self.created.drain(..).rev() {
-            // Skip a path that is gone or now names another inode: not ours to remove.
-            let Some(metadata) = existing(&entry.path)
-                .ok()
-                .flatten()
-                .filter(|metadata| (metadata.dev(), metadata.ino()) == entry.identity)
-            else {
-                continue;
-            };
-            // Linux systemd unit ownership lives in `up_install.rs` / `up_set_aside.rs`
-            // (Linux-only); macOS LaunchDaemon rollback enforces the same bytes, owner,
-            // mode and link-count proof before deleting the plist (#1075).
-            if entry.path == Path::new(PLIST) && !own_plist().unwrap_or(false) {
-                removed = false;
-                continue;
-            }
-            let result = if metadata.is_dir() && entry.recursive {
-                fs::remove_dir_all(&entry.path)
-            } else if metadata.is_dir() {
-                // A created folder may hold a foreign file rollback left in place; a non-empty
-                // folder is expected and must not be emptied by deleting the foreign file.
-                match fs::remove_dir(&entry.path) {
-                    Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                        left.push(format!(
-                            "Left {} because it contains other files.",
-                            entry.path.display()
-                        ));
-                        Ok(())
-                    }
-                    result => result,
-                }
-            } else {
-                fs::remove_file(&entry.path)
-            };
-            removed &= result.is_ok();
-        }
+        let (entries_removed, left) =
+            rollback_entries(std::mem::take(&mut self.created), Path::new(PLIST), || {
+                own_plist().unwrap_or(false)
+            });
+        removed &= entries_removed;
         if removed {
             // Everything the journal lists is gone; a journal left after a failure lets the
             // next `up` finish the removal.
@@ -739,11 +707,86 @@ impl Install {
                 }
             }
         } else {
+            for line in &left {
+                eprintln!("{line}");
+            }
             eprintln!(
                 "Some system installation files remain. Remove the unfinished installation before retrying."
             );
         }
     }
+}
+
+/// Remove `created` paths newest first, keeping replaced paths and non-empty folders (#1075).
+///
+/// Returns `(all_removed, left)`:
+/// - `Ok(None)` (`NotFound`) is already gone.
+/// - `Err(_)` from `existing()` sets `all_removed = false` so the journal stays.
+/// - An inode mismatch keeps the path, records `Left <path> because it belongs to another
+///   installation.`, and sets `all_removed = false` when the path is `plist_path` so the
+///   journal stays for a renamed foreign plist.
+/// - A same-inode `plist_path` failing `plist_is_ours` keeps the plist and journal and
+///   records the same `Left <path>` line.
+/// - `DirectoryNotEmpty` keeps the folder and records `Left <path> because it contains other
+///   files.`.
+fn rollback_entries(
+    created: Vec<Created>,
+    plist_path: &Path,
+    plist_is_ours: impl Fn() -> bool,
+) -> (bool, Vec<String>) {
+    let mut removed = true;
+    let mut left = Vec::new();
+    for entry in created.into_iter().rev() {
+        let metadata = match existing(&entry.path) {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => continue,
+            Err(_) => {
+                removed = false;
+                continue;
+            }
+        };
+        if (metadata.dev(), metadata.ino()) != entry.identity {
+            if entry.path == plist_path {
+                removed = false;
+            }
+            left.push(format!(
+                "Left {} because it belongs to another installation.",
+                entry.path.display()
+            ));
+            continue;
+        }
+        // Linux systemd unit ownership lives in `up_install.rs` / `up_set_aside.rs`
+        // (Linux-only); macOS LaunchDaemon rollback enforces the same bytes, owner,
+        // mode and link-count proof before deleting the plist (#1075).
+        if entry.path == plist_path && !plist_is_ours() {
+            removed = false;
+            left.push(format!(
+                "Left {} because it belongs to another installation.",
+                entry.path.display()
+            ));
+            continue;
+        }
+        let result = if metadata.is_dir() && entry.recursive {
+            fs::remove_dir_all(&entry.path)
+        } else if metadata.is_dir() {
+            // A created folder may hold a foreign file rollback left in place; a non-empty
+            // folder is expected and must not be emptied by deleting the foreign file.
+            match fs::remove_dir(&entry.path) {
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                    left.push(format!(
+                        "Left {} because it contains other files.",
+                        entry.path.display()
+                    ));
+                    Ok(())
+                }
+                result => result,
+            }
+        } else {
+            fs::remove_file(&entry.path)
+        };
+        removed &= result.is_ok();
+    }
+    (removed, left)
 }
 
 /// Check that the code at `path` has a valid, strict signature that meets

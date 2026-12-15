@@ -534,3 +534,58 @@ fn an_untrusted_program_is_replaced_from_the_installer() {
         r"/a\nb/infraternal"
     );
 }
+
+/// Replacing the `LaunchDaemon` plist at a new inode or failing `existing()` keeps the
+/// journal (`removed == false`) and reports the replaced path in `left` (#1075).
+#[test]
+fn rollback_entries_keeps_journal_on_renamed_plist_and_stat_error() {
+    let dir = std::env::temp_dir().join(format!("ms-rb-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&dir).unwrap();
+    let plist = dir.join("agent.plist");
+    fs::write(&plist, b"original").unwrap();
+    let orig = fs::symlink_metadata(&plist).unwrap();
+    let fresh = dir.join("fresh.plist");
+    fs::write(&fresh, b"foreign").unwrap();
+    fs::rename(&fresh, &plist).unwrap();
+
+    let (removed, left) = super::rollback_entries(
+        vec![super::Created {
+            path: plist.clone(),
+            identity: (orig.dev(), orig.ino()),
+            recursive: false,
+        }],
+        &plist,
+        || true,
+    );
+    assert!(!removed, "renamed foreign plist cleared the journal");
+    assert_eq!(fs::read(&plist).unwrap(), b"foreign");
+    assert_eq!(
+        left,
+        vec![format!(
+            "Left {} because it belongs to another installation.",
+            plist.display()
+        )]
+    );
+
+    if nix::unistd::geteuid().as_raw() != 0 {
+        let locked = dir.join("locked");
+        fs::create_dir(&locked).unwrap();
+        let entry = locked.join("file");
+        fs::write(&entry, b"ours").unwrap();
+        let meta = fs::symlink_metadata(&entry).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let (stat_removed, _) = super::rollback_entries(
+            vec![super::Created {
+                path: entry,
+                identity: (meta.dev(), meta.ino()),
+                recursive: false,
+            }],
+            &plist,
+            || true,
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!stat_removed, "stat error cleared the journal");
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+}
