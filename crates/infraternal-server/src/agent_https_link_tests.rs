@@ -2089,6 +2089,11 @@ async fn a_recovery_peer_ping_flood_ends_at_its_read_budget() {
     /// More pings than the budget can hold: 1500 frames of 131 bytes are
     /// about 192 KiB, more than twice the at most 88 KiB allowed.
     const PINGS: usize = 1500;
+    /// More than the handshake's own read budget allows, so the budget must
+    /// have been raised for the exchange.
+    const RAISED_AT_LEAST: usize = 32 * 1024;
+    /// A margin over the 88 KiB the handshake and recovery budgets allow.
+    const RAISED_AT_MOST: usize = 96 * 1024;
     let recovering = Recovering::start_locked(now() + 3600).await;
     let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
     let server = recovering
@@ -2120,11 +2125,6 @@ async fn a_recovery_peer_ping_flood_ends_at_its_read_budget() {
             }
         }
     }
-    /// More than the handshake's own read budget allows, so the budget must
-    /// have been raised for the exchange.
-    const RAISED_AT_LEAST: usize = 32 * 1024;
-    /// A margin over the 88 KiB the handshake and recovery budgets allow.
-    const RAISED_AT_MOST: usize = 96 * 1024;
     assert!(
         pongs < PINGS,
         "every ping was answered: the budget was lifted"
