@@ -464,6 +464,119 @@ test("a Linux --join validates HOME and its ancestors before downloading, and ac
   }
 });
 
+test("a Linux --join refuses root, --root, invalid server origins, unknown CPUs and missing HOME before downloading (#1055)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const root = await makeSafeHomeRoot("linux-join-guards-");
+  try {
+    const home = join(root, "home");
+    await mkdir(home, { mode: 0o700 });
+    await chmod(home, 0o700);
+
+    // Running as root (id -u returning 0) is refused before any HTTP request (D532).
+    const bin = join(root, "bin");
+    await mkdir(bin, { mode: 0o755 });
+    await writeFile(join(bin, "id"), "#!/bin/sh\nprintf '0\\n'\n", { mode: 0o755 });
+    const rootEdits: [string, string][] = [
+      [
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin",
+        `PATH='${bin}':/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin`,
+      ],
+      ["  PATH=/usr/bin:/bin:/usr/sbin:/sbin\n", `  PATH='${bin}':/usr/bin:/bin:/usr/sbin:/sbin\n`],
+    ];
+    const asRoot = await runLinuxJoin(script, { home, record: join(root, "rec-uid0"), edits: rootEdits });
+    expect(asRoot.code).not.toBe(0);
+    expect(asRoot.stderr).toContain("Run this command as your Linux account without sudo.");
+    expect(asRoot.requested).toEqual([]);
+
+    // --root is Mac-only; on Linux --join it is a usage error before any HTTP request.
+    const withRootFlag = await runLinuxJoin(script, {
+      home,
+      record: join(root, "rec-rootflag"),
+      extraArgs: ["--root"],
+    });
+    expect(withRootFlag.code).toBe(2);
+    expect(withRootFlag.stderr).toContain("usage: install.sh");
+    expect(withRootFlag.requested).toEqual([]);
+
+    // Invalid server origins (HTTP or path) fail valid_origin before any HTTP request.
+    for (const badServer of ["http://server.example", "https://server.example/path"]) {
+      const badOrigin = await runLinuxJoin(script, {
+        home,
+        record: join(root, "rec-origin"),
+        server: badServer,
+      });
+      expect(badOrigin.code).toBe(2);
+      expect(badOrigin.stderr).toContain("Use an HTTPS server address without a path.");
+      expect(badOrigin.requested).toEqual([]);
+    }
+
+    // Unsupported Linux CPU architecture is refused before any HTTP request.
+    const badArch = await runLinuxJoin(script, {
+      home,
+      record: join(root, "rec-arch"),
+      arch: "riscv64",
+    });
+    expect(badArch.code).not.toBe(0);
+    expect(badArch.stderr).toContain("Joining this Linux device needs x86_64 or aarch64, not riscv64");
+    expect(badArch.requested).toEqual([]);
+
+    // Missing HOME is refused before any HTTP request.
+    const missingHome = await runLinuxJoin(script, {
+      home: join(root, "nonexistent"),
+      record: join(root, "rec-nohome"),
+    });
+    expect(missingHome.code).not.toBe(0);
+    expect(missingHome.stderr).toContain("writable home folder");
+    expect(missingHome.requested).toEqual([]);
+
+    expect(await readdir(home)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Linux --join supports --channel edge and never follows a swapped staging link on cleanup (#1055)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const root = await makeSafeHomeRoot("linux-join-edge-");
+  try {
+    const home = join(root, "home");
+    await mkdir(home, { mode: 0o700 });
+    await chmod(home, 0o700);
+
+    // --channel edge fetches edge.json and the signed edge payload.
+    const edgeRecord = join(root, "rec-edge");
+    const edgeRes = await runLinuxJoin(script, { home, record: edgeRecord, channel: "edge" });
+    expect(edgeRes.code).toBe(0);
+    expect(edgeRes.requested).toContain("/releases/channels/edge.json");
+    expect(edgeRes.requested).toContain("/releases/edge-20261215T000000Z/infraternal-x86_64-musl");
+    expect(await readFile(edgeRecord, "utf8")).toContain("arg:up\n");
+    expect(await readdir(home)).toEqual([]);
+
+    // Swapping $staging under HOME for a symlink before EXIT must leave the link target untouched.
+    const keep = join(root, "keep");
+    await mkdir(keep, { mode: 0o755 });
+    await writeFile(join(keep, "keep"), "mine\n", { mode: 0o644 });
+    const stagePathFile = join(root, "staging-path");
+    const swapEdit: [string, string] = [
+      `  if [ "$join" -eq 1 ]; then\n    if [ "$os" = Darwin ]; then\n      join_mac\n    else\n      join_linux\n    fi\n    exit\n  fi`,
+      `  if [ "$join" -eq 1 ]; then\n    join_linux || :\n    printf '%s\\n' "$staging" > '${stagePathFile}'\n    rm -rf -- "$staging"\n    ln -s '${keep}' "$staging"\n    exit 0\n  fi`,
+    ];
+    const swapRes = await runLinuxJoin(script, {
+      home,
+      record: join(root, "rec-swap"),
+      edits: [swapEdit],
+    });
+    expect(swapRes.code).toBe(0);
+    expect(await readFile(join(keep, "keep"), "utf8")).toBe("mine\n");
+    const staged = (await readFile(stagePathFile, "utf8")).trim();
+    expect(staged.startsWith(`${home}/infraternal.`)).toBe(true);
+    expect((await lstat(staged)).isSymbolicLink()).toBe(true);
+    await rm(staged, { force: true });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("the published installer adds a Mac only when its programs are signed by our Apple team", async () => {
   const published = publishedInstaller(await readFile(INSTALL_SCRIPT, "utf8"), TEAM);
 
