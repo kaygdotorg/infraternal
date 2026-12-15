@@ -1582,6 +1582,12 @@ mod tests {
         }
     }
 
+    /// How many tries a way gets beyond its usual count while the scanner of
+    /// [`only_the_agent_and_the_setuid_command_hold_the_password_terminal`]
+    /// has not yet seen its program. A try types nothing, so more of them
+    /// spend no password attempt.
+    const EXTRA_TRIES: u32 = 20;
+
     /// J701 F1 (#399, D274, D376): the only processes that ever hold the
     /// password terminal are the infraternal agent (with its own fork before
     /// exec) and the setuid elevation command: su, sudo and doas, each one
@@ -1606,12 +1612,62 @@ mod tests {
     /// is executed the table must be closed (a setuid program caught in the
     /// middle of its exec gets a moment to close it, see [`settles_closed`]). It also checks it saw each
     /// program it ran, so a scanner that sees nothing can't pass. It covers
-    /// direct children only; the setuid program's own children run as root. (Run it alone: another test's private
-    /// terminal could also be seen.)
+    /// direct children only; the setuid program's own children run as root.
+    ///
+    /// Seeing each program is a race the scanner can lose: a try with no
+    /// secret ends at the prompt, so sudo may live only milliseconds, and at
+    /// high load the scanner thread can sleep through all of a way's tries
+    /// (#1068: "never saw sudo" at load 27). So a way keeps getting tries,
+    /// up to [`EXTRA_TRIES`] more, until the scanner reports it seen; the
+    /// final check still requires every way seen. A name counts as seen only
+    /// when it was read BEFORE a probe of that child's table, so seeing a
+    /// program always means its table was checked after it was named. When
+    /// the name changes across a probe (the fork before exec became the
+    /// setuid program), the child is probed again under the new name, and
+    /// only then is that name counted.
+    ///
+    /// The check runs alone, in its own copy of this test binary (#1068, #885).
+    /// Every descriptor of the password terminal is close-on-exec from the
+    /// moment it exists, but a fork copies close-on-exec descriptors too, and
+    /// the kernel closes them only partway through `execve`: after it points
+    /// `/proc/<pid>/exe` at the new program and before it renames the process.
+    /// So when another test in this process runs `/bin/sh` while a try holds
+    /// the terminal, the scanner can read that child for an instant as
+    /// "<test thread> (/usr/bin/dash)" with the terminal still open, and
+    /// fail. That moment is not reachable in the infraternal agent: the child
+    /// keeps the agent's non-dumpable flag until after those descriptors are
+    /// closed, and `pidfd_getfd` waits for the exec to finish. Here the test
+    /// binary is dumpable, which is why the scanner can read its children at
+    /// all. Alone, the only children are this check's own, so the rule stays
+    /// as strict as before.
     #[tokio::test]
     async fn only_the_agent_and_the_setuid_command_hold_the_password_terminal() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        /// Set in the copy of the test binary that runs the check alone.
+        const ALONE: &str = "INFRATERNAL_PASSWORD_TERMINAL_CHECK_ALONE";
+        /// This test's full name, for `--exact`.
+        const NAME: &str = "privilege_elevate::tests::only_the_agent_and_the_setuid_command_hold_the_password_terminal";
         let _watch = PASSWORD_TERMINAL_WATCH.lock().await;
+        if std::env::var_os(ALONE).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .await
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "the check failed in its own process:\n{stdout}{stderr}"
+            );
+            // An exit 0 that ran nothing (a wrong name) must not pass.
+            assert!(
+                stdout.contains(&format!("test {NAME} ... ok")) && stdout.contains(" 1 passed;"),
+                "the check did not run in its own process:\n{stdout}{stderr}"
+            );
+            return;
+        }
         // J716 C: every way in that prompts here, not only su. They share
         // the spawn code, but each setuid program is checked for itself.
         let ways: Vec<Way> = [Way::Su, Way::Sudo, Way::Doas]
@@ -1640,35 +1696,54 @@ mod tests {
             .collect();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let watching = stop.clone();
+        // The names the scanner has seen, shared so a way can get more tries
+        // until it shows up here.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let seeing = seen.clone();
         let scanner = std::thread::spawn(move || {
             let mut reachable_holders = std::collections::BTreeSet::new();
-            let mut seen = std::collections::BTreeSet::new();
             while !watching.load(Ordering::Acquire) {
                 for pid in children() {
-                    let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                        .map_or_default(|name| name.trim().to_owned());
-                    // The program is read before and after the descriptor
-                    // table: a child may execute su (and close to this
-                    // account) in between, which leaves no name to read.
-                    // Either name, when readable, must be this binary.
-                    let program = || std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-                    let before = program();
-                    if holds_a_private_terminal(pid) == Some(true) {
-                        for exe in [before, program()].into_iter().flatten() {
-                            // A setuid command caught mid-exec closes its
-                            // table moments later; one that stays open fails.
-                            if exe != own
-                                && !(setuid_programs.contains(&exe)
-                                    && settles_closed(pid, Duration::from_secs(10)))
-                            {
-                                reachable_holders.insert(format!("{name} ({})", exe.display()));
+                    let comm = || {
+                        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                            .map_or_default(|name| name.trim().to_owned())
+                    };
+                    let mut name = comm();
+                    // A child renames itself once, at its exec; the bound
+                    // only guards against a child that keeps renaming.
+                    for _ in 0..4 {
+                        // The program is read before and after the descriptor
+                        // table: a child may execute su (and close to this
+                        // account) in between, which leaves no name to read.
+                        // Either name, when readable, must be this binary.
+                        let program = || std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+                        let before = program();
+                        if holds_a_private_terminal(pid) == Some(true) {
+                            for exe in [before, program()].into_iter().flatten() {
+                                // A setuid command caught mid-exec closes its
+                                // table moments later; one that stays open fails.
+                                if exe != own
+                                    && !(setuid_programs.contains(&exe)
+                                        && settles_closed(pid, Duration::from_secs(10)))
+                                {
+                                    reachable_holders.insert(format!("{name} ({})", exe.display()));
+                                }
                             }
                         }
+                        // `name` was read before the probe just made, so it
+                        // may count as seen.
+                        let after = comm();
+                        seeing
+                            .lock()
+                            .unwrap()
+                            .insert(std::mem::replace(&mut name, after));
+                        if name.is_empty() || seeing.lock().unwrap().contains(&name) {
+                            break;
+                        }
                     }
-                    seen.insert(name);
                 }
             }
-            (reachable_holders, seen)
+            reachable_holders
         });
         for way in &ways {
             // su prompts at once. sudo may take seconds (it can look up the
@@ -1678,7 +1753,8 @@ mod tests {
             } else {
                 (3, Duration::from_secs(15))
             };
-            for _ in 0..tries {
+            let mut made = 0;
+            loop {
                 let attempt = elevate(
                     *way,
                     None,
@@ -1693,10 +1769,16 @@ mod tests {
                 )
                 .await;
                 assert!(attempt.is_ok_and(|done| done.elevated.is_none()));
+                made += 1;
+                let saw = seen.lock().unwrap().contains(way.word());
+                if made >= tries && (saw || made >= tries + EXTRA_TRIES) {
+                    break;
+                }
             }
         }
         stop.store(true, Ordering::Release);
-        let (reachable_holders, seen) = scanner.join().unwrap();
+        let reachable_holders = scanner.join().unwrap();
+        let seen = seen.lock().unwrap();
         assert!(
             reachable_holders.is_empty(),
             "a program this account can reach held the password terminal: {reachable_holders:?}"

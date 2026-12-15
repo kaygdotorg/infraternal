@@ -411,6 +411,34 @@ mod tests {
         );
     }
 
+    /// #1068: both sides of the terminal, and the copies `elevate` hands to
+    /// the command as its stdio, are close-on-exec.
+    ///
+    /// The infraternal agent is multithreaded, and any of its threads may
+    /// fork and execute a program while a try holds the terminal. The child
+    /// of that fork gets a copy of every descriptor; only close-on-exec keeps
+    /// the terminal out of the program it runs. The flag must be there from
+    /// the moment each descriptor exists (`O_CLOEXEC` on `posix_openpt` and
+    /// `TIOCGPTPEER`, `F_DUPFD_CLOEXEC` in `try_clone`), never set later, or a
+    /// fork in between would carry it. This test pins that each one has it.
+    #[test]
+    fn every_terminal_descriptor_closes_on_exec() {
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+        let terminal = open().unwrap();
+        let copy = terminal.slave.try_clone().unwrap();
+        for (side, fd) in [
+            ("master", &terminal.master),
+            ("slave", &terminal.slave),
+            ("slave copy", &copy),
+        ] {
+            let flags = FdFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFD).unwrap());
+            assert!(
+                flags.contains(FdFlag::FD_CLOEXEC),
+                "the terminal's {side} would outlive an exec"
+            );
+        }
+    }
+
     /// Without the mode change no one gets in at all in that moment.
     #[test]
     fn a_locked_down_node_admits_no_opener_before_it_is_exclusive() {
