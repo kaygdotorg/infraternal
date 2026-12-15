@@ -41,7 +41,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -65,17 +65,26 @@ const HANDSHAKE: Duration = Duration::from_secs(5);
 pub(crate) const PROOF_READ_BUDGET: usize = 16 * 1024;
 /// Recovery exchanges the web port runs at once, across all sources. Each may
 /// last up to 20 s, so they get their own pool instead of the 64 link
-/// handshake slots (#1053).
-const RECOVERY_SLOTS: usize = 8;
+/// handshake slots (#1053). Each slot holds one TLS session and at most one
+/// WebSocket message, a few MiB for the whole pool; 32 means a party must
+/// hold 32 separate source networks to fill it.
+pub(crate) const RECOVERY_SLOTS: usize = 32;
 /// Recovery exchanges one source network may run at once: an IPv4 address or
-/// an IPv6 /48 (`runtime::recovery_network`). A device recovers once per
-/// expired leaf, so one is plenty.
+/// an IPv6 /48 (`runtime::recovery_network`). A real exchange takes well under
+/// a second, so devices behind one address take turns.
 const RECOVERY_SOURCE_SLOTS: usize = 1;
+/// How long a recovery peer on the web port may stay silent after its
+/// handshake. A real infraternal agent sends its first request at once, so a
+/// peer that holds a slot without a word loses it after this, and holding it
+/// again costs a fresh handshake and one more of its source's recovery budget.
+pub(crate) const RECOVERY_FIRST_FRAME: Duration = Duration::from_secs(2);
 /// Bytes a recovery peer may make the server read on top of what is left of
 /// [`PROOF_READ_BUDGET`]: two recovery frames of at most 32 KiB each, with the
 /// TLS records and WebSocket headers around them, and room to spare. The peer
 /// never proved a host key, so its pings and empty messages stay counted.
 pub(crate) const RECOVERY_READ_BUDGET: usize = 72 * 1024;
+/// Seconds between two lines about closed recovery peers.
+const RECOVERY_REFUSAL_WINDOW: u64 = 60;
 
 /// Caps how many bytes an unauthenticated `/remote/agent` socket may read
 /// until its host is admitted (#572 finding 6).
@@ -216,6 +225,10 @@ struct Api {
     recovery: Arc<Semaphore>,
     /// Recovery exchanges in flight per source network.
     recovery_sources: Arc<crate::remote_admission::SourceSlots>,
+    /// How long a recovery peer may stay silent after its handshake.
+    recovery_first_frame: Duration,
+    /// Unix second of the last line about a closed recovery peer.
+    recovery_refused: Arc<AtomicU64>,
     /// One described line a minute for each refused peer (#719).
     refusals: Arc<LinkRefusals>,
 }
@@ -223,7 +236,8 @@ struct Api {
 impl Api {
     /// The routes' state with the given link handshake limits and refusal
     /// log, and the fixed recovery pool ([`RECOVERY_SLOTS`] in all,
-    /// [`RECOVERY_SOURCE_SLOTS`] per source network).
+    /// [`RECOVERY_SOURCE_SLOTS`] per source network, [`RECOVERY_FIRST_FRAME`]
+    /// to the first request).
     fn new(
         hosts: RemoteHosts,
         store: EnrollmentStore,
@@ -241,8 +255,31 @@ impl Api {
                 RECOVERY_SOURCE_SLOTS,
                 crate::runtime::recovery_network,
             )),
+            recovery_first_frame: RECOVERY_FIRST_FRAME,
+            recovery_refused: Arc::default(),
             refusals,
         }
+    }
+}
+
+/// Say that a recovery peer was closed unserved, at most once every
+/// [`RECOVERY_REFUSAL_WINDOW`], so an operator can see when the web port's
+/// recovery pool or a source's recovery budget runs out (#1053). Fixed text
+/// only: the peer proved nothing.
+fn log_recovery_refusal(api: &Api, reason: &'static str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let last = api.recovery_refused.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= RECOVERY_REFUSAL_WINDOW
+        && api
+            .recovery_refused
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        eprintln!(
+            "Infraternal agent HTTPS link closed a device's certificate recovery: {reason}. Further closes are not logged for a minute."
+        );
     }
 }
 
@@ -489,18 +526,28 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
                 // 32 KiB, five seconds each, twenty in all, as on the TCP/TLS listener.
                 // That is up to three times as long as a handshake, so the exchange
                 // trades its link handshake slots for recovery slots: recovery pressure
-                // can never starve link admission. The peer never proved a key, so its
-                // read budget is raised for the exchange, not lifted. Without a free
-                // recovery slot the peer is closed, as a refused handshake would be.
+                // can never starve link admission. Taking a slot spends one of the
+                // source's recovery budget, so silent holds are not free; the first
+                // request must come within `RECOVERY_FIRST_FRAME`; and the peer never
+                // proved a key, so its read budget is raised for the exchange, not
+                // lifted. Without budget or a free slot the peer is closed, as a
+                // refused handshake would be.
+                if !service.admit_source(address) {
+                    log_recovery_refusal(&api, "its network's recovery budget is spent");
+                    return Ok(());
+                }
                 let (Some(recovery_source), Ok(recovery)) = (
                     api.recovery_sources.reserve(address),
                     api.recovery.clone().try_acquire_owned(),
                 ) else {
+                    log_recovery_refusal(&api, "no recovery slot is free for it");
                     return Ok(());
                 };
                 drop((source, permit));
                 lift.raise(RECOVERY_READ_BUDGET);
-                service.serve(connection.channel, address).await;
+                service
+                    .serve(connection.channel, address, api.recovery_first_frame)
+                    .await;
                 drop((recovery_source, recovery));
                 return Ok(());
             }

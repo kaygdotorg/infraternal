@@ -353,7 +353,13 @@ async fn handle_tcp_connection(
         match remote_tls::accept_recovery_aware(socket, &tls).await {
             Ok(remote_tls::AcceptedConnection::Host(connection)) => connection,
             Ok(remote_tls::AcceptedConnection::Recovery(connection)) => {
-                service.serve(connection.channel, address).await;
+                service
+                    .serve(
+                        connection.channel,
+                        address,
+                        crate::remote_recovery::FRAME_WAIT,
+                    )
+                    .await;
                 return;
             }
             Err(_) => return,

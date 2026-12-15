@@ -30,9 +30,14 @@ const CHALLENGE_LIFETIME: i64 = 5 * 60;
 /// retries with different CSRs. It is not what keeps other parties out.
 const MAX_PENDING_OPERATIONS_PER_HOST: i64 = 4;
 /// Recovery requests one source address may make per window, before any work.
-const MAX_SOURCE_ATTEMPTS: u16 = 24;
+/// On the web port each recovery handshake is charged once more when it takes
+/// a recovery slot ([`Service::admit_source`]), so a full exchange costs three.
+pub(crate) const MAX_SOURCE_ATTEMPTS: u16 = 24;
 /// Signed recovery requests one host may make per window.
 const MAX_HOST_ATTEMPTS: u16 = 12;
+/// How long the TCP/TLS listener waits for a recovery peer's first request:
+/// the same five seconds every recovery frame gets.
+pub(crate) const FRAME_WAIT: Duration = Duration::from_secs(5);
 /// The rate window for both budgets.
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// Most source addresses tracked at once; past it, only expired buckets are dropped and new sources wait.
@@ -235,11 +240,27 @@ impl Service {
         })
     }
 
-    /// Consume at most one challenge and one proof, then retire the restricted TLS channel.
-    pub(crate) async fn serve(&self, channel: TcpTls, source: IpAddr) {
+    /// Charge `source`'s recovery budget for taking a recovery slot, before the
+    /// peer has sent anything (#1053). Without it a peer that finishes the
+    /// certificate-free handshake and then stays silent would hold a slot for
+    /// free; with it, each hold spends one of the source's
+    /// [`MAX_SOURCE_ATTEMPTS`] a minute. False when the budget is spent.
+    pub(crate) fn admit_source(&self, source: IpAddr) -> bool {
+        self.limiter.admit_source(source)
+    }
+
+    /// Consume at most one challenge and one proof, then retire the restricted
+    /// TLS channel. The first request must arrive within `first_frame` of the
+    /// handshake: a real infraternal agent sends it at once, so a short wait
+    /// frees a silent peer's slot quickly.
+    pub(crate) async fn serve(&self, channel: TcpTls, source: IpAddr, first_frame: Duration) {
         let exchange = async {
-            let request =
-                infraternal_plugin_remote::remote_recovery::read_request(&channel).await?;
+            let request = tokio::time::timeout(
+                first_frame,
+                infraternal_plugin_remote::remote_recovery::read_request(&channel),
+            )
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
             let response = self.process(source, request).await;
             infraternal_plugin_remote::remote_recovery::write_response(&channel, &response).await?;
             if matches!(response, RecoveryResponse::Challenge { .. }) {
