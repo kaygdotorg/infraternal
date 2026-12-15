@@ -90,6 +90,16 @@ fn manual_foreign_paths_names_same_inode_foreign_unit_and_accepts_own_bytes_at_n
 fn rollback_restore_replaced_firewall_leaves_foreign_unit_in_recorded_inode() {
     use super::{Install, Policy};
     const HAND_UNIT: &[u8] = b"[Service]\nExecStart=/nix/store/test-nftables/bin/nft -f /etc/nftables/infraternal-host.nft\n";
+    const STATE_CHANGING: [&str; 8] = [
+        "stop",
+        "disable",
+        "start",
+        "restart",
+        "kill",
+        "mask",
+        "daemon-reload",
+        "reset-failed",
+    ];
 
     let fixture = crate::restart_binary::fixture::Directory::new();
     let owner = nix::unistd::geteuid().as_raw();
@@ -144,16 +154,6 @@ fn rollback_restore_replaced_firewall_leaves_foreign_unit_in_recorded_inode() {
     assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
     assert!(fixture.0.join(journal::NAME).exists());
     let logged = fs::read_to_string(&calls).unwrap_or_default();
-    const STATE_CHANGING: [&str; 8] = [
-        "stop",
-        "disable",
-        "start",
-        "restart",
-        "kill",
-        "mask",
-        "daemon-reload",
-        "reset-failed",
-    ];
     for line in logged.lines() {
         let verb = line.split_whitespace().next().unwrap_or_default();
         assert!(
@@ -334,7 +334,7 @@ fn uninstall_host_names_changed_data_folder_and_next_step() {
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// Rollback tolerates only DirectoryNotEmpty: our own unremovable file or folder still errors
+/// Rollback tolerates only `DirectoryNotEmpty`: our own unremovable file or folder still errors
 /// and keeps the journal (#1075).
 #[test]
 fn rollback_reports_errors_for_unremovable_own_files_and_folders() {
