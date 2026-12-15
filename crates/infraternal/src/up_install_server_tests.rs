@@ -344,3 +344,63 @@ fn the_release_cli_image_is_the_release_plugins_path() {
     );
     assert_eq!(SYSTEM_PATH_LINK, PATH_BINARY);
 }
+
+/// What a system `server init` puts on the PATH (#1062, D532) is a command `up` keeps: init
+/// publishes a copy of its binary in the release layout and links the PATH command to it with
+/// the exact absolute link, so `known_path_link` keeps it, the own-device step finds nothing to
+/// move or name, and the preflight passes. The scratch root stands in for `/`.
+#[cfg(feature = "release")]
+#[test]
+fn the_command_init_publishes_is_kept_by_up_and_names_nothing() {
+    use crate::install::cli;
+    let fixture = crate::restart_binary::fixture::Directory::new();
+    let root = &fixture.0;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+    let binary = root.join("opt/infraternal/infraternal");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::write(&binary, b"server release").unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let owner = nix::unistd::geteuid().as_raw();
+
+    cli::publish(
+        &binary,
+        &cli::Layout { root, owner },
+        &|_: &fs::File| Ok(()),
+        &cli::place_release_link,
+    )
+    .unwrap();
+
+    let link = root.join(PATH_BINARY.trim_start_matches('/'));
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        Path::new(RELEASE_CLI_IMAGE),
+        "init links the copy up keeps"
+    );
+    let metadata = fs::symlink_metadata(&link).unwrap();
+    assert!(known_path_link(root, &link, &metadata, owner).unwrap());
+    assert_eq!(
+        manual::foreign_paths(root, owner, &journal::Snapshot::default()).unwrap(),
+        manual::Found::Move(Vec::new())
+    );
+    preflight(root, owner).unwrap();
+}
+
+/// A PATH command linked straight to an unpacked release (what init made before #1062) is
+/// still an install `up` didn't make, even with a proven server copy beside it: the copy is
+/// kept only through its own exact link.
+#[test]
+fn a_direct_link_to_the_unpacked_release_is_still_foreign() {
+    let fixture = crate::restart_binary::fixture::Directory::new();
+    place_release_image(&fixture.0);
+    let commands = fixture.0.join("usr/local/bin");
+    fs::create_dir_all(&commands).unwrap();
+    let link = commands.join("infraternal");
+    std::os::unix::fs::symlink("/opt/infraternal/infraternal", &link).unwrap();
+    let owner = nix::unistd::geteuid().as_raw();
+    let metadata = fs::symlink_metadata(&link).unwrap();
+    assert!(!known_path_link(&fixture.0, &link, &metadata, owner).unwrap());
+    assert_eq!(
+        manual::foreign_paths(&fixture.0, owner, &journal::Snapshot::default()).unwrap(),
+        manual::Found::Move(vec!["usr/local/bin/infraternal".to_owned()])
+    );
+}
