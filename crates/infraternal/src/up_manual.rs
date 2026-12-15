@@ -54,8 +54,8 @@
 //!    mode: the mode an install gives it, which the preflight requires.
 //!
 //! Paths an unfinished install of `up`'s own records are left to its recovery and never
-//! named, and so is what a server keeps in the data folder (`server`, `join`,
-//! `host-firewall-server.json`).
+//! named, and so is what a server keeps in the data folder: the installer's own list,
+//! [`SERVER_BASE_ENTRIES`](super::SERVER_BASE_ENTRIES), so the two can't drift (#1060).
 
 use super::{
     BASE_DATA, PATH_BINARY, SERVICE_NAME, existing, journal, owns_recovery_path, remaining,
@@ -67,9 +67,6 @@ const SERVICE_FILES: [&str; 2] = [
     "etc/systemd/system/infraternal-agent.service",
     "etc/systemd/system/multi-user.target.wants/infraternal-agent.service",
 ];
-
-/// What a server keeps in the shared data folder: never an agent install's, never named.
-const SERVER_ENTRIES: [&str; 3] = ["server", "join", "host-firewall-server.json"];
 
 /// The data folder entries an agent install makes: the only ones a command moves.
 const AGENT_ENTRIES: [&str; 3] = ["agent", "bin", "host-firewall-agent.json"];
@@ -212,8 +209,10 @@ pub(super) fn foreign_paths(
             for entry in entries {
                 let entry = entry?;
                 let name = entry.file_name();
+                // What a server and a pending join keep there is never an agent install's and
+                // never named: the installer's own list, so the two can't differ (#1060).
                 if owns_recovery_path(root, recovery, &entry.path())
-                    || SERVER_ENTRIES
+                    || super::SERVER_BASE_ENTRIES
                         .iter()
                         .chain(&AGENT_ENTRIES)
                         .any(|known| name.as_os_str() == OsStr::new(known))
@@ -629,6 +628,24 @@ mod tests {
             "{text}"
         );
         assert!(!text.chars().any(char::is_control), "{text:?}");
+    }
+
+    /// What `server init --system` leaves in the data folder (every name the installer's
+    /// list keeps there) is no install `up` stops for: `up` on a fresh server finds nothing
+    /// to move or name, so the server's own device can be added (#1060).
+    #[test]
+    fn a_fresh_server_init_layout_is_not_foreign() {
+        let root = scratch();
+        for folder in ["server", "releases/current/web", "tls", "join"] {
+            folders(&root, &format!("var/lib/infraternal/{folder}"));
+        }
+        fs::write(root.join("var/lib/infraternal/host-firewall-server.json"), "{}").unwrap();
+        let none = super::journal::Snapshot::default();
+        assert_eq!(
+            super::foreign_paths(&root, owner(), &none).unwrap(),
+            Found::Move(Vec::new())
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// A foreign unit, its link, a drop-in and an agent folder give one command each, in the
