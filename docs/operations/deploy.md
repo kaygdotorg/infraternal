@@ -232,8 +232,11 @@ sudo infraternal server init --system \
   are then told the public origin's host with that port. `server init` opens a
   `--remote-listen` port for TCP and UDP in its own host firewall.
 - **Relay:** every server runs a relay on UDP port 443 unless you pass
-  `--no-relay`, and `server init` opens it in its own host firewall. Devices
-  still connect without it, only more slowly.
+  `--no-relay`, and `server init` opens it in its own host firewall. If UDP 443
+  is closed outside the server, devices reach the relay through the web port
+  instead, more slowly. With `--no-relay`, devices that can't reach each other
+  directly, such as two devices behind hard NAT, have no mesh path between them
+  (D402); terminals through the server still work.
 - **SSH firewall rule (`--host-firewall-allow`):** always pass
   `--host-firewall-allow '*,*,tcp,22'` (or your `sshd` port) on a system
   install, even over SSH, because `sudo` with `env_reset` drops `SSH_CONNECTION`

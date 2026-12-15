@@ -235,8 +235,7 @@ flags you noted. The examples are for a system install with
 - **The relay** runs beside the server on the UDP port `--relay-port` names
   (443 when the flag is absent; none with `--no-relay`). On NEW that port must
   be reachable from outside, for example a UDP forward on your router or
-  hypervisor to NEW, and allowed by NEW's host firewall with an explicit rule
-  in step 5, for example `--host-firewall-allow eth0,*,udp,443`.
+  hypervisor to NEW. `server init` opens it in NEW's host firewall itself.
 - **The mesh port** is UDP 10254 unless OLD's unit set `INFRATERNAL_MESH_PORT`
   (section 1). That setting is not in the data folder: put the same line in
   NEW's unit (`sudo systemctl edit infraternal-server`, then restart).
