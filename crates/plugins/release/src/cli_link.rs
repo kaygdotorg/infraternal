@@ -98,8 +98,9 @@ pub enum PublishOutcome {
         /// Whether an existing active image was preserved in `infraternal.previous`.
         previous_saved: bool,
     },
-    /// The active CLI image already had identical bytes; ensured permissions, label, and symlink
-    /// without touching `infraternal.previous`.
+    /// The active CLI image already had identical bytes; ensured the `PATH` symlink without
+    /// touching `infraternal.previous`. A copy whose permissions or label did not conform may
+    /// have been replaced by a fresh inode rather than changed in place.
     Unchanged,
 }
 
