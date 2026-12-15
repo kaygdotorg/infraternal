@@ -1803,7 +1803,9 @@ async fn recovery_answered(
     let payload = serde_json::to_vec(&request).unwrap();
     let mut frame = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
     frame.extend_from_slice(&payload);
-    if stream.write_all(&frame).await.is_err() {
+    // The carrier buffers writes until a flush, as the TLS channel's own
+    // writer flushes after every frame; without it the request never leaves.
+    if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err() {
         return false;
     }
     let mut length = [0; 4];
