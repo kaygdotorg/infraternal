@@ -244,11 +244,12 @@ export function mountOwnDeviceStep(host: HTMLElement, hooks: OwnDeviceStepHooks,
  * both go on with "Open infraternal". `device` is the name the device sent, shown only after its tag checked; it is
  * only ever set as text.
  */
-export function mountOwnDeviceAdded(host: HTMLElement, device: string, finish: (instant: boolean) => void, rejoined = false): void {
+export function mountOwnDeviceAdded(host: HTMLElement, device: string, finish: (instant: boolean) => void, rejoined = false, serverAgentSkipped = false): void {
   host.innerHTML = `<section class="auth-screen" aria-label="${rejoined ? "Device back" : "Device added"}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="own-device-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <h1 id="own-device-title"></h1>
+      ${serverAgentSkipped ? `<p class="device-approval-note" id="own-device-server-agent-skipped">This device wasn't set as the agent on your server.</p>` : ""}
       <button class="auth-primary auth-login" id="own-device-open" type="button"><span>Open infraternal</span></button>
     </section>
   </section>`;

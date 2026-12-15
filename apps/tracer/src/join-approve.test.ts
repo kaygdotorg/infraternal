@@ -184,9 +184,22 @@ test("readStatus keeps exactly the shape of a relay state", () => {
   expect(readStatus({ state: "stale", resigns_left: 2 })).toEqual({ state: "stale", resigns_left: 2 });
   expect(readStatus({ state: "ended", reason: "expired", extra: true })).toEqual({ state: "ended", reason: "expired" });
   expect(readStatus({ state: "approved" })).toEqual({ state: "approved" });
-  for (const value of [undefined, null, [], "ended", { state: "Ended" }, { state: "ended", resigns_left: "1" }]) {
+  expect(readStatus({ state: "committed", server_agent_marked: false })).toEqual({ state: "committed", server_agent_marked: false });
+  for (const value of [
+    undefined, null, [], "ended", { state: "Ended" }, { state: "ended", resigns_left: "1" },
+    { state: "waiting_host", server_agent_marked: false }, { state: "committed", server_agent_marked: "no" },
+  ]) {
     expect(readStatus(value)).toBeUndefined();
   }
+});
+
+test("a skipped agent-on-your-server mark is reported on the successful join result", async () => {
+  const w = world({ proposes: [{ state: "waiting_host" }], statuses: [{ state: "committed", server_agent_marked: false }] });
+  const result = await approveJoinLink(w.engine, w.transport, {
+    code: CODE, secret: new Uint8Array(SECRET), fields: FIELDS, operation: "add", origin: "https://infra.example",
+    onSent: () => {}, signal: new AbortController().signal, deadline: Date.now() + 60_000, ownDevice: true,
+  });
+  expect(result).toEqual({ done: true, operation: "add", serverAgentSkipped: true });
 });
 
 test("a moved roster is answered again on a newer verified head, at most MAX_RESIGNS times", async () => {

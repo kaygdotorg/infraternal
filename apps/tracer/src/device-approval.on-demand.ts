@@ -61,8 +61,9 @@ export type Approved =
   /**
    * A device, by name: a phone or tablet from its review, or a device whose join link this page approved (D533).
    * `rejoined`: the link brought back a device the server already had, so the screen says it is back (#801 L1 slice c).
+   * `serverAgentSkipped`: the owner asked for the agent-on-your-server mark but the server did not write it (#901).
    */
-  | { kind: "join_machine"; device: string; rejoined?: boolean; back?: () => void };
+  | { kind: "join_machine"; device: string; rejoined?: boolean; serverAgentSkipped?: boolean; back?: () => void };
 
 /** What the page does once the person has decided, or left without deciding. */
 export interface ApprovalHooks {
@@ -328,6 +329,7 @@ export function mountDeviceApprovalSuccess(host: HTMLElement, approved: Approved
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <h1 id="device-approval-title">Device approved</h1>
       <p class="auth-lede device-approval-title"></p>
+      ${phone && approved.serverAgentSkipped ? `<p class="device-approval-note" id="device-approval-server-agent-skipped">This device wasn't set as the agent on your server.</p>` : ""}
       ${approved.back ? BACK : ""}
     </section>
   </section>`;
@@ -801,7 +803,7 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
         // Ended under the approval (deadline, pagehide, Escape): the screen already said so; nothing more to draw.
         if (gone) return;
         if (result.done) {
-          const approved: Approved = { kind: "join_machine", device: name, ...(result.rejoined ? { rejoined: true } : {}) };
+          const approved: Approved = { kind: "join_machine", device: name, ...(result.rejoined ? { rejoined: true } : {}), ...(result.serverAgentSkipped ? { serverAgentSkipped: true } : {}) };
           dispose();
           hooks.onApproved(approved);
           if (hooks.showSuccess) hooks.showSuccess(approved); else mountDeviceApprovalSuccess(host, approved);

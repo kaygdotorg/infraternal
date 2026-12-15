@@ -2264,10 +2264,10 @@ async fn own_device_on_key_replacement_leaves_the_server_agent_mark() {
     );
 }
 
-/// A non-owner approval cannot set the mark, and an owner-only flag on a non-host approval is
-/// refused as invalid.
+/// The host join review reports whether the signed-in session is the server owner, which the
+/// browser uses to decide whether to show the agent-on-your-server choice (#901).
 #[tokio::test]
-async fn own_device_flag_is_only_for_owner_host_adds() {
+async fn host_review_reports_owner_status() {
     // Host review carries the session's owner status for the browser's owner-only choice.
     let (f, _approver) = keeper_fixture().await;
     let host = Host::new("build-01");
@@ -2291,4 +2291,50 @@ async fn own_device_flag_is_only_for_owner_host_adds() {
         .await
         .unwrap();
     assert_eq!(review["owner"], false);
+}
+
+/// When the mark guard skips a revoked or foreign row, the committed status reports that the
+/// server agent mark was not written (#901).
+#[tokio::test]
+async fn skipped_server_agent_mark_is_reported_in_status() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let first = Host::new("srv-01");
+    join_host_with_own_device(&mut f, &mut approver, &first, true).await;
+    let old_mark = first.id.as_bytes().to_vec();
+    let host = Host::with_id(Uuid::new_v4(), "target");
+    sqlx::query(
+        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,revoked_at) \
+         VALUES(?,?,'rootless',1000,1,2)",
+    )
+    .bind(host.id.as_bytes().as_slice())
+    .bind(&f.user)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let (poll, code) = start(&f, &host, true).await;
+    tap_with_own_device(&mut f, &code, true).await.unwrap();
+    f.auth
+        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    let LinkWait::Committed { change } = f.auth.link_wait(&poll, 1, NOW, None).await.unwrap()
+    else {
+        panic!("the host saw no commit");
+    };
+    approver.changes.push(B64.decode(change).unwrap());
+    assert_eq!(server_agent_host_id(&f.auth).await, Some(old_mark));
+    let status = f
+        .auth
+        .link_status(&f.session, &code, NOW, None)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "committed");
+    assert_eq!(status["server_agent_marked"], false);
 }

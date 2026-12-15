@@ -334,6 +334,9 @@ pub(super) struct Relay {
     /// commit for a host with a row frees its place, a key replacement too, but a key
     /// replacement is no re-join.
     rejoined: bool,
+    /// For an owner's own-device add, whether the server agent mark was written on commit (#901).
+    /// `None` means the approval did not ask for the mark.
+    server_agent_marked: Option<bool>,
     /// What the keeper made of each answer, by number, once a proof for it was ordered. Every
     /// decided answer keeps its own, not only the latest, so a retried proof for any older
     /// answer still reads what became of it (`stale`), never another answer's outcome
@@ -559,6 +562,11 @@ fn status(relay: &Relay) -> Value {
     if relay.rejoined && matches!(relay.stage, Stage::Committed(_)) {
         value["rejoined"] = json!(true);
     }
+    if let Some(marked) = relay.server_agent_marked
+        && matches!(relay.stage, Stage::Committed(_))
+    {
+        value["server_agent_marked"] = json!(marked);
+    }
     if let Stage::Ended(reason) = relay.stage {
         value["reason"] = json!(reason);
     }
@@ -741,6 +749,7 @@ impl Auth {
                 // Over for its approver from the start, so it holds none of their places.
                 released: refused,
                 rejoined: false,
+                server_agent_marked: None,
                 outcomes: Vec::new(),
             },
         )
@@ -798,7 +807,9 @@ impl Auth {
             let relay = relays.0.get(&code_hash).unwrap();
             (LinkGrant::of(relay), relay.offer.installation_id.0)
         };
-        self.link_approve(&code_hash, &grant, host, true, now).await
+        self.link_approve(&code_hash, &grant, host, true, now)
+            .await
+            .map(|_| ())
     }
 
     /// Drop the relay of the request `code`, as a full table's eviction does, so a test can
@@ -1317,12 +1328,18 @@ impl Auth {
         // woken before an approval that failed is reported.
         let approved = match grant {
             Some(grant) => self.link_approve(&code_hash, &grant, host, adds, now).await,
-            None => Ok(()),
+            None => Ok(None),
         };
+        if let Ok(Some(marked)) = &approved {
+            let mut relays = self.link_relays.lock().await;
+            if let Some(relay) = relays.0.get_mut(&code_hash) {
+                relay.server_agent_marked = Some(*marked);
+            }
+        }
         self.join_approval_changes.publish(&poll_hash, None);
         self.join_approval_changes
             .publish(&approver_key(&code_hash), None);
-        approved.map(|()| reply)
+        approved.map(|_| reply)
     }
 
     /// The outcome of the answer numbered `seq` whose change another proof already took to the
@@ -1385,7 +1402,7 @@ impl Auth {
         host: [u8; 16],
         adds: bool,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<Option<bool>> {
         let mut tx = self.pool.begin().await?;
         let Some(row) = sqlx::query(
             "UPDATE approvals SET user_id=?,approved_session_hash=? \
@@ -1415,16 +1432,21 @@ impl Auth {
             now,
         )
         .await?;
-        if grant.own_device && adds {
-            sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1 AND NOT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND (revoked_at IS NOT NULL OR owner_id!=?))")
+        let marked = if grant.own_device && adds {
+            let changed = sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1 AND NOT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND (revoked_at IS NOT NULL OR owner_id!=?))")
                 .bind(host.as_slice())
                 .bind(host.as_slice())
                 .bind(&grant.approver)
                 .execute(&mut *tx)
-                .await?;
-        }
+                .await?
+                .rows_affected();
+            Some(changed == 1)
+        } else {
+            None
+        };
         self.commit_device_inbox(tx, false, Some(row.get("token_hash")))
-            .await
+            .await?;
+        Ok(marked)
     }
 }
 

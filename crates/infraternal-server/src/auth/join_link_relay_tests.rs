@@ -29,6 +29,7 @@ fn relay(offer: &Arc<HostOffer>, approver: &str, poll_hash: &str, expires: i64) 
         stage: Stage::Approved,
         released: false,
         rejoined: false,
+        server_agent_marked: None,
         outcomes: Vec::new(),
     }
 }
