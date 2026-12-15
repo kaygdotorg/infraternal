@@ -48,15 +48,15 @@ main() {
 
   channel="stable"
   dir=""
-  # `--root-install ST_ON SE_ON TRUECOLOR CI CHANNEL DIR ORIGIN`: the root step of a server
+  # `--root-install ST_ON SE_ON TRUECOLOR LIGHT CI CHANNEL DIR ORIGIN`: the root step of a server
   # install (see the header). sudo drops the person's environment, so the person's run
   # passes its styling decisions and the values root needs; root checks every one again.
   root_install=0 fail_status=1
   if [ "${1:-}" = --root-install ]; then
-    [ "$#" -eq 8 ] || exit 2
-    root_install=1 st_on="$2" se_on="$3" st_true="$4" CI="$5" channel="$6" dir="$7" root_origin="$8"
-    shift 8
-    for flag in "$st_on" "$se_on" "$st_true"; do
+    [ "$#" -eq 9 ] || exit 2
+    root_install=1 st_on="$2" se_on="$3" color_true="$4" color_light="$5" CI="$6" channel="$7" dir="$8" root_origin="$9"
+    shift 9
+    for flag in "$st_on" "$se_on" "$color_true" "$color_light"; do
       case "$flag" in 0|1) ;; *) exit 2 ;; esac
     done
     # Root's own failures say so themselves; this status tells the person's run not to
@@ -74,8 +74,10 @@ main() {
   # follows the CLI's detection order for each stream on its own: the stream must be a
   # terminal, TERM set and not dumb, NO_COLOR empty and the locale UTF-8, or that stream
   # stays plain ASCII (no marks, no color, `->` for a next action). CI keeps 16 colors
-  # without truecolor. Everything is printf with fixed escape strings; no value from the
-  # network is ever used as a format string.
+  # without truecolor. Without truecolor, a COLORFGBG whose last index is 7 or 15 (a light
+  # background) picks the normal ANSI colors; any other or no background, the bright ones.
+  # Everything is printf with fixed escape strings; no value from the network is ever used
+  # as a format string.
   # style_stream FD: true when FD gets the UTF-8 marks and color.
   style_stream() {
     [ -t "$1" ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] && [ -z "${NO_COLOR:-}" ] && [ "$st_utf8" = 1 ]
@@ -83,13 +85,22 @@ main() {
   style_init() {
     st_links=0
     if [ "$root_install" = 0 ]; then
-      st_on=0 st_true=0 se_on=0
+      st_on=0 se_on=0 color_true=0 color_light=0
       case "$style_locale" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) st_utf8=1 ;; *) st_utf8=0 ;; esac
+      [ -n "${CI:-}" ] || case "${COLORTERM:-}" in truecolor|24bit) color_true=1 ;; esac
+      c_bg="${COLORFGBG:-}"
+      c_bg="${c_bg##*;}"
+      case "$c_bg" in
+        ''|*[!0-9]*) ;;
+        *)
+          while case "$c_bg" in 0?*) true ;; *) false ;; esac; do c_bg="${c_bg#0}"; done
+          case "$c_bg" in 7|15) color_light=1 ;; esac
+          ;;
+      esac
       style_stream 2 && se_on=1
       if style_stream 1; then
         st_on=1
         if [ -z "${CI:-}" ]; then
-          case "${COLORTERM:-}" in truecolor|24bit) st_true=1 ;; esac
           # OSC 8 has no capability query: the same conservative list as the CLI, and never
           # inside a multiplexer, where support depends on its configuration.
           case "${TERM_PROGRAM:-}" in Hyper|iTerm.app|terminology|WezTerm|vscode|Ghostty) st_links=1 ;; esac
@@ -102,8 +113,10 @@ main() {
     fi
     if [ "$se_on" = 1 ]; then
       se_reset="$(printf '\033[0m')" se_bold="$(printf '\033[1m')"
-      if [ -z "${CI:-}" ] && { [ "${COLORTERM:-}" = truecolor ] || [ "${COLORTERM:-}" = 24bit ]; }; then
+      if [ "$color_true" = 1 ]; then
         se_fail="$(printf '\033[38;2;218;54;54m')" se_wait="$(printf '\033[38;2;137;116;34m')"
+      elif [ "$color_light" = 1 ]; then
+        se_fail="$(printf '\033[31m')" se_wait="$(printf '\033[33m')"
       else
         se_fail="$(printf '\033[91m')" se_wait="$(printf '\033[93m')"
       fi
@@ -112,10 +125,13 @@ main() {
     fi
     if [ "$st_on" = 1 ]; then
       st_reset="$(printf '\033[0m')" st_bold="$(printf '\033[1m')"
-      if [ "$st_true" = 1 ]; then
+      if [ "$color_true" = 1 ]; then
         st_label="$(printf '\033[38;2;118;118;118m')" st_good="$(printf '\033[38;2;34;136;42m')"
         st_wait="$(printf '\033[38;2;137;116;34m')" st_link="$(printf '\033[4;38;2;52;117;207m')"
         st_path="$(printf '\033[38;2;169;101;42m')"
+      elif [ "$color_light" = 1 ]; then
+        st_label="$(printf '\033[2m')" st_good="$(printf '\033[32m')" st_wait="$(printf '\033[33m')"
+        st_link="$(printf '\033[4;34m')" st_path="$(printf '\033[33m')"
       else
         st_label="$(printf '\033[2m')" st_good="$(printf '\033[92m')" st_wait="$(printf '\033[93m')"
         st_link="$(printf '\033[4;94m')" st_path="$(printf '\033[93m')"
@@ -704,13 +720,13 @@ do not trust this release source"
     if [ "$(id -u)" = "$root_uid" ]; then
       as_root=''
       /bin/sh -c "$installer_program
-main \"\$@\"" sh --root-install "$st_on" "$se_on" "$st_true" "${CI:+1}" "$channel" "$dir" "$origin" || root_status=$?
+main \"\$@\"" sh --root-install "$st_on" "$se_on" "$color_true" "$color_light" "${CI:+1}" "$channel" "$dir" "$origin" || root_status=$?
     else
       as_root='sudo '
       require_tools sudo
       say_next 2 "Installing into $dir needs root; sudo may ask for your password"
       sudo -- /bin/sh -c "$installer_program
-main \"\$@\"" sh --root-install "$st_on" "$se_on" "$st_true" "${CI:+1}" "$channel" "$dir" "$origin" || root_status=$?
+main \"\$@\"" sh --root-install "$st_on" "$se_on" "$color_true" "$color_light" "${CI:+1}" "$channel" "$dir" "$origin" || root_status=$?
     fi
     case "$root_status" in
       0) ;;

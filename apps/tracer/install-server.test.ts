@@ -638,6 +638,27 @@ test("a capable terminal gets the marks; NO_COLOR, TERM=dumb and a plain locale 
       expect(styled.stdout).not.toContain("->");
       await save("terminal-utf8.txt", styled.stdout);
 
+      // Without truecolor the background picks the palette: a COLORFGBG ending in 7 or 15 is light
+      // and gets the normal colors, any other or none the bright ones. The root step uses the
+      // person's choice: sudo drops COLORFGBG, so it travels with the other style flags.
+      for (const [name, colorfgbg, palette, other] of [
+        ["light", "0;15", "\x1b[32m✓", "\x1b[92m"],
+        ["light-07", "0;default;07", "\x1b[32m✓", "\x1b[92m"],
+        ["dark", "15;0", "\x1b[92m✓", "\x1b[32m"],
+        ["unknown", undefined, "\x1b[92m✓", "\x1b[32m"],
+      ] as const) {
+        const colored = await runOnTerminal(script, ["--dir", target], release.origin, {
+          CI: undefined,
+          NO_COLOR: undefined,
+          COLORTERM: undefined,
+          COLORFGBG: colorfgbg,
+        });
+        expect(colored.code).toBe(0);
+        expect(colored.stdout).toContain(`${palette}\x1b[0m \x1b[1mInstalled infraternal 1.4.0 in ${target}`);
+        expect(colored.stdout).not.toContain(other);
+        await save(`terminal-utf8-${name}.txt`, colored.stdout);
+      }
+
       for (const [name, extra] of [
         ["no-color", { NO_COLOR: "1" }],
         ["term-dumb", { TERM: "dumb" }],
@@ -671,7 +692,8 @@ test("a capable terminal gets the marks; NO_COLOR, TERM=dumb and a plain locale 
       release.stop();
     }
   });
-});
+  // Nine runs on a terminal, each a whole install.
+}, 30_000);
 
 test("any device but Linux x86-64 is refused, naming the one supported platform, before any download", async () => {
   await scratch(async (dir) => {
