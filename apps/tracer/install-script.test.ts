@@ -136,9 +136,10 @@ async function runMacJoin(script: string, signingTeam: string, extraArgs: readon
       .replaceAll("/usr/bin/codesign", codesign)
       .replaceAll("/usr/sbin/spctl", spctl)
       .replace(
-        /cat <<'EOF' > "\$staging\/allowed_signers"[\s\S]*?\nEOF/,
-        `cat <<'EOF' > "$staging/allowed_signers"\n${fixture.allowedSignersLine}\nEOF`,
+        /printf '%s\\n' \\\n(?: {4}'[^'\n]*' \\\n)+ {4}> "\$staging\/allowed_signers"/,
+        `printf '%s\\n' '${fixture.allowedSignersLine}' > "$staging/allowed_signers"`,
       );
+    expect(standIn).toContain(fixture.allowedSignersLine);
     const scriptPath = join(dir, "install.sh");
     await writeFile(scriptPath, standIn, { mode: 0o755 });
 

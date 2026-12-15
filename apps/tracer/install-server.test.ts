@@ -25,6 +25,7 @@ import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -73,7 +74,7 @@ async function standIn(path: string, allowedSignersLine: string, rootUid: number
     .replace('os="$(uname -s)"', "os=Linux")
     .replace('arch="$(uname -m)"', "arch=x86_64")
     .replace("root_uid=0 root_gid=0", `root_uid=${rootUid} root_gid=${rootUid === 0 ? 0 : process.getgid!()}`)
-    .replace(/cat <<'EOF' > "\$staging\/allowed_signers"[\s\S]*?\nEOF/, `cat <<'EOF' > "$staging/allowed_signers"\n${allowedSignersLine}\nEOF`);
+    .replace(/printf '%s\\n' \\\n(?: {4}'[^'\n]*' \\\n)+ {4}> "\$staging\/allowed_signers"/, `printf '%s\\n' '${allowedSignersLine}' > "$staging/allowed_signers"`);
   for (const changed of ["os=Linux", "arch=x86_64", `root_uid=${rootUid} `, allowedSignersLine]) expect(script).toContain(changed);
   let edited = script;
   for (const [from, to] of edits) {
@@ -697,6 +698,45 @@ test("run as root directly, the installer never uses the inherited TMPDIR and re
       expect(asRoot.code).toBe(0);
       expect(release.requested.filter((path) => path === "/releases/channels/stable.json")).toEqual(["/releases/channels/stable.json"]);
       expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.2\n");
+    } finally {
+      release.stop();
+    }
+  });
+});
+
+test("no file of the installer is made under the inherited TMPDIR when it runs as root (#1055)", async () => {
+  // strace shows every file the installer and its children open; without it there is nothing to watch.
+  const strace = ["/usr/bin/strace", "/bin/strace"].find((path) => existsSync(path));
+  if (!strace) return console.warn("strace not found: skipping the TMPDIR trace");
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      release.files = await release.make("1.4.0", "stable");
+      const script = await standIn(join(dir, "install.sh"), release.key.allowedSignersLine);
+      // A TMPDIR the installer could use: a shell would put its program text or the keys in a temporary file here.
+      const tmp = join(dir, "inherited-tmp");
+      await mkdir(tmp, { mode: 0o700 });
+      const trace = join(dir, "trace.txt");
+      const env = runEnv(release.origin, { TMPDIR: tmp });
+      // Whether a shell spills a here-document to a file depends on how much pipe buffer the account has left: once its
+      // quota is used up, new pipes get one page. Holding many pipes open makes that state, so the trace sees what a
+      // busy account would.
+      const holdPipes = [
+        "import os, resource, subprocess, sys",
+        "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)",
+        "resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))",
+        "held = []",
+        "try:",
+        "    for _ in range(1100): held.append(os.pipe())",
+        "except OSError:",
+        "    pass",
+        "sys.exit(subprocess.call(sys.argv[1:], close_fds=True))",
+      ].join("\n");
+      const proc = Bun.spawn(["python3", "-I", "-c", holdPipes, strace, "-f", "-qq", "-e", "trace=openat,open,creat,unlink,unlinkat,rename,renameat,renameat2,mkdir,mkdirat", "-o", trace, "sh", script, "--dir", join(dir, "opt", "infraternal")], { env, stdout: "pipe", stderr: "pipe" });
+      expect(await proc.exited).toBe(0);
+      const touched = (await readFile(trace, "utf8")).split("\n").filter((line) => line.includes(tmp));
+      expect(touched).toEqual([]);
+      expect(await readdir(tmp)).toEqual([]);
     } finally {
       release.stop();
     }

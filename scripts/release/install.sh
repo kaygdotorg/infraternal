@@ -36,7 +36,18 @@
 # The program is kept as text, so the root step can run exactly this text. A fixed system
 # PATH is set first, so no tool from the caller's PATH runs; main narrows it again.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin
-installer_program="$(cat <<'INSTALLER'
+# Some shells write a here-document this large to a temporary file under TMPDIR and read
+# it back by name. TMPDIR comes from the caller, and the text below is what runs (as root,
+# after sudo), so it is captured with TMPDIR set to /tmp, and only when /tmp is a sticky
+# folder that root owns, where no other account can replace a file it did not make. (On a
+# Mac /tmp is root's link to /private/tmp; the trailing slash checks the folder itself.)
+installer_program="$(
+  [ -w /tmp/ ] && [ "$(find /tmp/ -prune -type d -user 0 -perm -1000)" = /tmp/ ] || {
+    printf 'The installer needs /tmp to be a sticky folder owned by root.\n' >&2
+    exit 1
+  }
+  TMPDIR=/tmp
+  cat <<'INSTALLER'
 main() {
   set -eu
   # The person's locale decides whether Unicode marks are safe; read it before LC_ALL=C below.
@@ -696,11 +707,13 @@ then run the installer again"
     release_dir="$staging"
   fi
 
-  # Embedded release signing public keys from release/allowed_signers (D184, D224).
-  cat <<'EOF' > "$staging/allowed_signers"
-release@infraternal.com namespaces="infraternal-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFuyvevVswnws0hN+Ch12peOKEEivKh/FBTN7+SN59HE release-key-1
-release@infraternal.com namespaces="infraternal-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKaaLYxFOfvYIE4SOReWCtfFPuygJh58hbWQGgUVk5Wk release-key-2-spare
-EOF
+  # Embedded release signing public keys from release/allowed_signers (D184, D224). Written
+  # with printf, not a here-document: a shell may put a here-document in a temporary file
+  # under TMPDIR and read it back by name, where another account could swap the keys.
+  printf '%s\n' \
+    'release@infraternal.com namespaces="infraternal-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFuyvevVswnws0hN+Ch12peOKEEivKh/FBTN7+SN59HE release-key-1' \
+    'release@infraternal.com namespaces="infraternal-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKaaLYxFOfvYIE4SOReWCtfFPuygJh58hbWQGgUVk5Wk release-key-2-spare' \
+    > "$staging/allowed_signers"
 
   fetch_bounded() {
     url="$1"
@@ -1053,6 +1066,6 @@ do not trust this release source"
   say_done "Installed infraternal $version in $dir"
 }
 INSTALLER
-)"
+)" || exit 1
 eval "$installer_program"
 main "$@")
