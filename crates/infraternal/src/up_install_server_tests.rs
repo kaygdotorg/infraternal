@@ -396,7 +396,7 @@ fn the_command_init_publishes_is_kept_by_up_and_names_nothing() {
         &cli::Steps {
             label: &|_: &fs::File| Ok(()),
             labelled: &|_: &fs::File| Ok(true),
-            sync: &cli::sync_folder,
+            sync: &infraternal_plugin_release::cli_swap::sync_folder,
         },
     )
     .unwrap();

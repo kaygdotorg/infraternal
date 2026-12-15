@@ -32,6 +32,8 @@
 //!   earlier copy, `infraternal.previous` and the link back as they were, and the install stops.
 //!   Publishes take turns: each holds an exclusive lock on `/usr/local/lib/infraternal` from
 //!   before it reads what is there until it is done, so one never undoes another's change.
+//!   The lock and the steps are the release plugin's `cli_swap`, which server updates and
+//!   rollbacks use too, so both follow the same rules.
 //!
 //! A system install publishes before either host firewall step (saving the policy or, with
 //! `--host-firewall-off`, clearing the server role) and before any unit ([`publish_before`]), so
@@ -45,15 +47,16 @@
 use super::InstallError;
 use crate::up::pinned::{self, Folder};
 use infraternal_plugin_release::cli_link::{
-    self, ACTIVE_NAME, CliPaths, PREVIOUS_NAME, PublishOutcome, SYSTEM_PATH_LINK,
+    self, ACTIVE_NAME, CliPaths, PublishOutcome, SYSTEM_PATH_LINK,
 };
-use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, readlinkat, renameat};
+pub(crate) use infraternal_plugin_release::cli_swap::Steps;
+use infraternal_plugin_release::cli_swap::{self, Failure, Held, Link, Target};
+use nix::fcntl::{OFlag, readlinkat};
 use nix::libc;
-use nix::sys::stat::{FileStat, Mode, fchmod, fstat};
-use nix::unistd::{UnlinkatFlags, fsync, linkat, symlinkat, unlinkat};
+use nix::sys::stat::{FileStat, Mode, fstat};
 use std::fs::File;
 use std::io;
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 
 /// The folder holding the copy, relative to the root it is published under.
@@ -134,25 +137,13 @@ impl Conflict {
     }
 }
 
-/// What is at `/usr/local/bin/infraternal`, when it may stay or be replaced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LinkState {
-    /// Nothing; the link is made.
-    Missing,
-    /// The exact absolute link to the copy, owned by root: left as it is.
-    Current,
-    /// A link to one of our releases (relative, another account's, or to an unpacked release):
-    /// replaced.
-    Ours,
-}
-
 /// The state of the link in `bin`, held open, or the conflict that refuses it.
-fn link_state(bin: &Folder, owner: u32) -> Result<LinkState, Conflict> {
+fn link_state(bin: &Folder, owner: u32) -> Result<Link, Conflict> {
     let shown = SYSTEM_PATH_LINK;
     let Some(stat) = pinned::stat_at(bin, LINK_NAME)
         .map_err(|error| Conflict::Failed(format!("could not inspect {shown}: {error}")))?
     else {
-        return Ok(LinkState::Missing);
+        return Ok(Link::Missing);
     };
     if !pinned::is(&stat, libc::S_IFLNK) {
         return Err(Conflict::Link(format!(
@@ -167,10 +158,10 @@ fn link_state(bin: &Folder, owner: u32) -> Result<LinkState, Conflict> {
     // The raw bytes, never `Path` equality, which skips a trailing slash and `.` components:
     // a link to `…/infraternal/` names the copy but can't be run, so it is replaced.
     if target.as_os_str() == active_path().as_os_str() && stat.st_uid == owner {
-        return Ok(LinkState::Current);
+        return Ok(Link::Current);
     }
     if cli_link::is_release_target(Path::new(shown), &target, &CliPaths::system()) {
-        return Ok(LinkState::Ours);
+        return Ok(Link::Ours);
     }
     Err(Conflict::Link(format!(
         "{shown} is a link to {}, which is not an infraternal release, so it is not the \
@@ -232,63 +223,30 @@ fn check(layout: &Layout<'_>) -> Result<(), Conflict> {
     Ok(())
 }
 
-/// The publish's changes the tests can reach: the labeller and the folder syncs.
-///
-/// Production uses [`Steps::system`]: the `SELinux` labeller a server update uses (so the
-/// command works on an enforcing host) and a plain `fsync` of the folder after each step.
-/// Tests label nothing and make one sync fail, to see a late failure put everything back.
-pub(crate) struct Steps<'a> {
-    /// Gives a staged copy the executable label.
-    pub(crate) label: &'a dyn Fn(&File) -> io::Result<()>,
-    /// Whether a copy already carries that label; nothing is written.
-    pub(crate) labelled: &'a dyn Fn(&File) -> io::Result<bool>,
-    /// Makes one step in a folder durable; called once after each rename, at `Point`.
-    pub(crate) sync: &'a dyn Fn(&Folder, Point) -> io::Result<()>,
+/// The real steps of a system publish ([`Steps`], shared with server updates): the `SELinux`
+/// labeller a server update uses, so the command works on an enforcing host, its read-only
+/// check, and a plain `fsync` of the folder after each step. Tests pass their own [`Steps`]:
+/// no label, and a sync that fails at one `cli_swap::Point`.
+pub(crate) fn system_steps() -> Steps<'static> {
+    Steps::new(
+        &infraternal_agent::exec_label::executable_label,
+        &infraternal_agent::exec_label::has_executable_label,
+    )
 }
 
-impl Steps<'static> {
-    /// The real steps: the executable label and [`sync_folder`].
-    pub(crate) fn system() -> Self {
-        Self {
-            label: &infraternal_agent::exec_label::executable_label,
-            labelled: &infraternal_agent::exec_label::has_executable_label,
-            sync: &sync_folder,
-        }
+/// A folder this publish holds, as the shared publish takes it.
+fn held(folder: &Folder) -> Held<'_> {
+    Held {
+        fd: folder.fd.as_fd(),
+        path: &folder.path,
     }
-}
-
-/// Where a publish makes a step durable, so a test can fail exactly there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Point {
-    /// The copy's folder, once the earlier `infraternal.previous` also has its kept name. The
-    /// production sync does nothing here: the sync at [`Point::Previous`] covers it.
-    Kept,
-    /// The copy's folder, once the old copy also has the name `infraternal.previous` (or, when
-    /// it only stands aside, its temporary second name).
-    Previous,
-    /// The copy's folder, once the new copy is renamed over `infraternal`.
-    Active,
-    /// The link's folder, once the new link is renamed over `infraternal`.
-    Link,
-}
-
-/// Sync `folder` so the rename just made in it survives a crash; the production
-/// [`Steps::sync`].
-///
-/// # Errors
-/// The sync failed; the publish then puts back what it changed.
-pub(crate) fn sync_folder(folder: &Folder, at: Point) -> io::Result<()> {
-    if at == Point::Kept {
-        return Ok(());
-    }
-    fsync(&folder.fd).map_err(io::Error::from)
 }
 
 /// Publish `binary` as the system command's copy under `layout` and point the `PATH` link at
 /// it, or fail with everything it replaced put back.
 ///
 /// Production passes the running binary (`service_program`), [`Layout::system`] and
-/// [`Steps::system`]; tests pass a scratch layout and may pass a sync that fails. See the
+/// [`system_steps`]; tests pass a scratch layout and may pass a sync that fails. See the
 /// module docs for the checks and the order of the steps. When putting things back fails too,
 /// the sentence says so and names what could not be put back.
 ///
@@ -326,10 +284,10 @@ fn publish_steps(
         .map_err(|error| Conflict::from_walk(&error, "make /usr/local/lib/infraternal"))?;
     let bin = pinned::walk_making(&root, BIN, owner)
         .map_err(|error| Conflict::from_walk(&error, "make /usr/local/bin"))?;
-    // One publisher at a time: an exclusive lock on the copy's folder itself, held through the
-    // descriptor this publish walks with and released when it closes. A second init waits here,
-    // before it reads anything, so it never undoes or replaces a change the first one made.
-    rustix::fs::flock(&lib.fd, rustix::fs::FlockOperation::LockExclusive).map_err(|error| {
+    // One publisher at a time, server updates included: the shared lock on the copy's folder
+    // itself, taken before anything is read and released when this returns. A second publish
+    // waits here, so it never undoes or replaces a change the first one made.
+    let _lock = cli_swap::lock(held(&lib)).map_err(|error| {
         Conflict::Failed(format!(
             "could not lock /usr/local/lib/infraternal for this publish: {error}"
         ))
@@ -339,76 +297,24 @@ fn publish_steps(
     let failed = |step: &str, error: &dyn std::fmt::Display| {
         Conflict::Failed(format!("could not {step}: {error}"))
     };
-
     let source = open_source(binary).map_err(|error| failed("open the running binary", &error))?;
-    let wanted = infraternal_plugin_release::apply::digest(&source)
-        .map_err(|error| failed("read the running binary", &error))?;
-    let mut link_swap = LinkSwap::new(&bin, link);
-    let mut old = if existing.is_some() {
-        Old::Previous
-    } else {
-        Old::Missing
+    let current = existing
+        .map(|stat| open_image(&lib, stat))
+        .transpose()
+        .map_err(|error| failed("open the copy", &error))?;
+    let active = active_path();
+    let target = Target {
+        lib: held(&lib),
+        bin: held(&bin),
+        link_name: std::ffi::OsStr::new(LINK_NAME),
+        link_to: &active,
     };
-    if let Some(stat) = existing {
-        let current = open_image(&lib, stat).map_err(|error| failed("open the copy", &error))?;
-        if infraternal_plugin_release::apply::digest(&current).ok() == Some(wanted) {
-            // The same bytes. A copy that already is `0755` and labelled stays exactly as it is,
-            // `.previous` too. Any other copy is never changed in place, where a failure later
-            // could not undo it: a fresh copy replaces it through the same reversible swap,
-            // and the old one only stands aside until the publish is done.
-            let labelled = (steps.labelled)(&current)
-                .map_err(|error| failed("read the copy's label", &error))?;
-            if stat.st_mode & 0o7777 == 0o755 && labelled {
-                if let Err(error) = link_swap.place(steps) {
-                    return Err(undone("link the command", &error, &link_swap.undo()));
-                }
-                link_swap.finish();
-                return Ok(PublishOutcome::Unchanged);
-            }
-            old = Old::Aside;
+    cli_swap::publish(&source, &target, current.as_ref(), link, steps).map_err(|failure| {
+        match failure {
+            Failure::Label(_) | Failure::Failed(_) => Conflict::Failed(failure.to_string()),
+            Failure::Unrestored(why) => Conflict::Unrestored(why),
         }
-    }
-
-    let staged = Staged::new(&lib);
-    stage(&source, &lib, &staged.name, steps.label).map_err(|error| {
-        staged.discard();
-        failed("copy the running binary", &error)
-    })?;
-    let mut swap = Swap::new(&lib, old);
-    let replaced = swap
-        .replace(&staged.name, steps)
-        .and_then(|()| link_swap.place(steps));
-    match replaced {
-        Ok(()) => {
-            swap.finish();
-            link_swap.finish();
-            Ok(match old {
-                Old::Aside => PublishOutcome::Unchanged,
-                Old::Missing | Old::Previous => PublishOutcome::Updated {
-                    previous_saved: old == Old::Previous,
-                },
-            })
-        }
-        Err(error) => {
-            staged.discard();
-            let mut left = link_swap.undo();
-            left.extend(swap.undo());
-            Err(undone("publish the copy and its link", &error, &left))
-        }
-    }
-}
-
-/// The conflict for a `step` that failed with `error` after something was changed and put
-/// back; `left` names each change that could not be put back.
-fn undone(step: &str, error: &io::Error, left: &[String]) -> Conflict {
-    if left.is_empty() {
-        Conflict::Failed(format!("could not {step}: {error}"))
-    } else {
-        Conflict::Unrestored(format!(
-            "could not {step}: {error}, and putting back what was there failed too: {}",
-            left.join("; ")
-        ))
-    }
+    })
 }
 
 /// Open the running binary to copy it: a regular file, the final name never followed.
@@ -442,324 +348,6 @@ fn open_image(lib: &Folder, stat: FileStat) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
-/// A unique name in a folder for one step's temporary file, so a crash leaves nothing that
-/// stops the next run.
-fn temporary(kind: &str) -> String {
-    format!(".infraternal.{kind}-{}", uuid::Uuid::new_v4().simple())
-}
-
-/// The staged new copy's name in the copy's folder, removed again unless it was renamed into
-/// place.
-struct Staged<'a> {
-    /// The folder, held open.
-    lib: &'a Folder,
-    /// The staged file's name in it.
-    name: String,
-}
-
-impl<'a> Staged<'a> {
-    /// A fresh name in `lib`; nothing is made yet.
-    fn new(lib: &'a Folder) -> Self {
-        Self {
-            lib,
-            name: temporary("new"),
-        }
-    }
-
-    /// Remove the staged file if it is still there.
-    fn discard(&self) {
-        let _ = unlinkat(&self.lib.fd, self.name.as_str(), UnlinkatFlags::NoRemoveDir);
-    }
-}
-
-/// Write a `0755` copy of `source` as the new file `name` in `lib` (never over anything),
-/// label it and sync it.
-fn stage(
-    source: &File,
-    lib: &Folder,
-    name: &str,
-    label: &dyn Fn(&File) -> io::Result<()>,
-) -> io::Result<()> {
-    use std::io::Seek as _;
-    let fd = nix::fcntl::openat(
-        &lib.fd,
-        name,
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::from_bits_truncate(0o700),
-    )?;
-    let mut output = File::from(fd);
-    let mut input = source;
-    input.seek(io::SeekFrom::Start(0))?;
-    io::copy(&mut input, &mut output)?;
-    fchmod(&output, Mode::from_bits_truncate(0o755))?;
-    label(&output)?;
-    output.sync_all()
-}
-
-/// Where the copy already in place goes while a new one replaces it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Old {
-    /// There is no copy yet.
-    Missing,
-    /// It becomes `infraternal.previous`, the copy a rollback goes back to.
-    Previous,
-    /// It has the same bytes as the new one, so it only stands aside under a temporary name
-    /// until the publish is done, and `.previous` stays as it is.
-    Aside,
-}
-
-/// The copy's folder while the new copy replaces the old one: what moved, so a later failure
-/// can put it back.
-struct Swap<'a> {
-    /// The copy's folder, held open.
-    lib: &'a Folder,
-    /// Where the copy already in place goes.
-    old: Old,
-    /// The old copy's temporary name while it stands aside ([`Old::Aside`]).
-    aside: Option<String>,
-    /// The earlier `infraternal.previous`, kept under this name until the publish is done.
-    kept_previous: Option<String>,
-    /// Whether the old copy now sits at `infraternal.previous`.
-    previous_moved: bool,
-    /// Whether the new copy is at `infraternal`.
-    replaced: bool,
-}
-
-impl<'a> Swap<'a> {
-    /// Nothing moved yet.
-    fn new(lib: &'a Folder, old: Old) -> Self {
-        Self {
-            lib,
-            old,
-            aside: None,
-            kept_previous: None,
-            previous_moved: false,
-            replaced: false,
-        }
-    }
-
-    /// Keep the earlier `.previous` aside, link the old copy as `.previous` (or, for
-    /// [`Old::Aside`], only under a temporary second name), then rename the staged file
-    /// `staged` over the copy, syncing the folder after each step. Each step is recorded as it
-    /// succeeds.
-    fn replace(&mut self, staged: &str, steps: &Steps<'_>) -> io::Result<()> {
-        let fd = &self.lib.fd;
-        if self.old == Old::Aside {
-            let aside = temporary("old");
-            linkat(fd, ACTIVE_NAME, fd, aside.as_str(), AtFlags::empty())?;
-            self.aside = Some(aside);
-            (steps.sync)(self.lib, Point::Previous)?;
-        }
-        if self.old == Old::Previous {
-            if pinned::stat_at(self.lib, PREVIOUS_NAME)?.is_some() {
-                let kept = temporary("kept");
-                linkat(fd, PREVIOUS_NAME, fd, kept.as_str(), AtFlags::empty())?;
-                self.kept_previous = Some(kept);
-                (steps.sync)(self.lib, Point::Kept)?;
-            }
-            let previous = temporary("previous");
-            linkat(fd, ACTIVE_NAME, fd, previous.as_str(), AtFlags::empty())?;
-            if let Err(error) = renameat(fd, previous.as_str(), fd, PREVIOUS_NAME) {
-                let _ = unlinkat(fd, previous.as_str(), UnlinkatFlags::NoRemoveDir);
-                return Err(error.into());
-            }
-            self.previous_moved = true;
-            (steps.sync)(self.lib, Point::Previous)?;
-        }
-        renameat(fd, staged, fd, ACTIVE_NAME)?;
-        self.replaced = true;
-        (steps.sync)(self.lib, Point::Active)
-    }
-
-    /// Put back what [`Swap::replace`] moved: the old copy (or no copy), then the earlier
-    /// `.previous`. Every step is tried; each one that fails is named in the list returned.
-    ///
-    /// The earlier `.previous` goes back only once the old copy is back at `infraternal`:
-    /// until then `.previous` is the old copy's only name, and renaming over it would lose it.
-    fn undo(&self) -> Vec<String> {
-        let fd = &self.lib.fd;
-        let mut left = Vec::new();
-        let mut copy_back = true;
-        if let Some(aside) = &self.aside {
-            // The old copy stood aside under a second name; it goes back over the new one,
-            // or its second name goes if the new one never got there.
-            let restored = if self.replaced {
-                renameat(fd, aside.as_str(), fd, ACTIVE_NAME)
-            } else {
-                unlinkat(fd, aside.as_str(), UnlinkatFlags::NoRemoveDir)
-            };
-            if let Err(error) = restored {
-                note(&mut left, "putting the old copy back", error);
-            }
-        } else if self.replaced && self.old == Old::Missing {
-            if let Err(error) = unlinkat(fd, ACTIVE_NAME, UnlinkatFlags::NoRemoveDir) {
-                note(&mut left, "removing the new copy", error);
-            }
-        } else if self.replaced {
-            // `.previous` is the old copy's inode: renaming it back restores the copy exactly.
-            if let Err(error) = renameat(fd, PREVIOUS_NAME, fd, ACTIVE_NAME) {
-                note(
-                    &mut left,
-                    "putting the old copy back from infraternal.previous",
-                    error,
-                );
-                copy_back = false;
-            }
-        } else if self.previous_moved {
-            // The copy was never replaced; `.previous` is only a second name for it.
-            if let Err(error) = unlinkat(fd, PREVIOUS_NAME, UnlinkatFlags::NoRemoveDir) {
-                note(
-                    &mut left,
-                    "removing the second name infraternal.previous",
-                    error,
-                );
-            }
-        }
-        if let Some(kept) = &self.kept_previous {
-            if !copy_back {
-                left.push(format!(
-                    "the earlier infraternal.previous is still at {}",
-                    self.lib.path.join(kept).display()
-                ));
-            } else if !self.previous_moved {
-                // `.previous` was never replaced, so the kept name is a second name for the
-                // same file; renaming one name of a file over another does nothing, so it goes.
-                if let Err(error) = unlinkat(fd, kept.as_str(), UnlinkatFlags::NoRemoveDir) {
-                    note(
-                        &mut left,
-                        "removing the second name of infraternal.previous",
-                        error,
-                    );
-                }
-            } else if let Err(error) = renameat(fd, kept.as_str(), fd, PREVIOUS_NAME) {
-                note(
-                    &mut left,
-                    "putting the earlier infraternal.previous back",
-                    error,
-                );
-            }
-        }
-        if let Err(error) = fsync(fd) {
-            note(&mut left, "syncing the copy's folder", error);
-        }
-        left
-    }
-
-    /// The publish is done: drop the earlier `.previous`, which the old copy replaced, or the
-    /// old copy's second name when it only stood aside.
-    fn finish(&self) {
-        if let Some(aside) = &self.aside {
-            let _ = unlinkat(&self.lib.fd, aside.as_str(), UnlinkatFlags::NoRemoveDir);
-            let _ = fsync(&self.lib.fd);
-        }
-        if let Some(kept) = &self.kept_previous {
-            let _ = unlinkat(&self.lib.fd, kept.as_str(), UnlinkatFlags::NoRemoveDir);
-            let _ = fsync(&self.lib.fd);
-        }
-    }
-}
-
-/// Add one step that could not be put back, `what` and the `error` it failed with, to `left`.
-fn note(left: &mut Vec<String>, what: &str, error: Errno) {
-    left.push(format!("{what} ({error})"));
-}
-
-/// The `PATH` link while it is pointed at the copy: what was there, so a later failure can
-/// put it back.
-struct LinkSwap<'a> {
-    /// The link's folder, held open.
-    bin: &'a Folder,
-    /// What was at the link's name before.
-    found: LinkState,
-    /// A second name for the old link, kept until the publish is done.
-    kept: Option<String>,
-    /// The new link's name before its rename, while it is still there.
-    temporary: Option<String>,
-    /// Whether the new link is at `infraternal`.
-    placed: bool,
-}
-
-impl<'a> LinkSwap<'a> {
-    /// Nothing changed yet; `found` is what [`link_state`] found.
-    fn new(bin: &'a Folder, found: LinkState) -> Self {
-        Self {
-            bin,
-            found,
-            kept: None,
-            temporary: None,
-            placed: false,
-        }
-    }
-
-    /// Point `/usr/local/bin/infraternal` at the absolute copy, unless it already is the
-    /// exact link: keep a second name for the old link, make the new link beside it, rename
-    /// it over the old name (so the name is always one or the other) and sync the folder.
-    fn place(&mut self, steps: &Steps<'_>) -> io::Result<()> {
-        let fd = &self.bin.fd;
-        match self.found {
-            LinkState::Current => return Ok(()),
-            LinkState::Missing => {}
-            LinkState::Ours => {
-                // A hard link to the link itself: Linux never follows it without
-                // `AT_SYMLINK_FOLLOW`.
-                let kept = temporary("kept-link");
-                linkat(fd, LINK_NAME, fd, kept.as_str(), AtFlags::empty())?;
-                self.kept = Some(kept);
-            }
-        }
-        let name = temporary("link");
-        symlinkat(active_path().as_os_str(), fd, name.as_str())?;
-        self.temporary = Some(name.clone());
-        renameat(fd, name.as_str(), fd, LINK_NAME)?;
-        self.temporary = None;
-        self.placed = true;
-        (steps.sync)(self.bin, Point::Link)
-    }
-
-    /// Put back what [`LinkSwap::place`] changed: the old link, or no link. Every step is
-    /// tried; each one that fails is named in the list returned.
-    fn undo(&self) -> Vec<String> {
-        let fd = &self.bin.fd;
-        let mut left = Vec::new();
-        if let Some(name) = &self.temporary
-            && let Err(error) = unlinkat(fd, name.as_str(), UnlinkatFlags::NoRemoveDir)
-        {
-            note(&mut left, "removing the new link", error);
-        }
-        match (&self.kept, self.placed) {
-            (Some(kept), true) => {
-                if let Err(error) = renameat(fd, kept.as_str(), fd, LINK_NAME) {
-                    note(&mut left, "putting the old link back", error);
-                }
-            }
-            (None, true) => {
-                if let Err(error) = unlinkat(fd, LINK_NAME, UnlinkatFlags::NoRemoveDir) {
-                    note(&mut left, "removing the new link", error);
-                }
-            }
-            (Some(kept), false) => {
-                // The old link was never replaced; `kept` is only a second name for it.
-                if let Err(error) = unlinkat(fd, kept.as_str(), UnlinkatFlags::NoRemoveDir) {
-                    note(&mut left, "removing a second name for the old link", error);
-                }
-            }
-            (None, false) => {}
-        }
-        if let Err(error) = fsync(fd) {
-            note(&mut left, "syncing the link's folder", error);
-        }
-        left
-    }
-
-    /// The publish is done: drop the second name for the old link.
-    fn finish(&self) {
-        if let Some(kept) = &self.kept {
-            let _ = unlinkat(&self.bin.fd, kept.as_str(), UnlinkatFlags::NoRemoveDir);
-            let _ = fsync(&self.bin.fd);
-        }
-    }
-}
-
 /// Publish the running binary as the system command for real ([`publish`] with
 /// [`Layout::system`]), then run `then`: the host firewall step and everything after it.
 /// A refused or failed publish returns before `then` runs (#1062, #1063).
@@ -770,7 +358,7 @@ pub(crate) fn publish_system_before<T>(
     then: impl FnOnce() -> Result<T, InstallError>,
 ) -> Result<T, InstallError> {
     let binary = super::service_program().map_err(InstallError::Io)?;
-    publish_before(&binary, &Layout::system(), &Steps::system(), then)
+    publish_before(&binary, &Layout::system(), &system_steps(), then)
 }
 
 /// Publish `binary` under `layout` with `steps`, then run `then`; a refused or failed publish

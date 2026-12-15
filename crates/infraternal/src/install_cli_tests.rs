@@ -9,6 +9,7 @@
     reason = "unit tests unwrap fixture setup and assertions"
 )]
 use super::*;
+use infraternal_plugin_release::cli_swap::{Point, sync_folder};
 use std::{
     collections::BTreeSet,
     fs,
@@ -124,7 +125,7 @@ fn labelled(file: &File) -> io::Result<bool> {
 }
 
 /// Scratch steps: no label, every copy already labelled, and `sync` after each step.
-fn steps(sync: &dyn Fn(&Folder, Point) -> io::Result<()>) -> Steps<'_> {
+fn steps(sync: &dyn Fn(Held<'_>, Point) -> io::Result<()>) -> Steps<'_> {
     Steps {
         label: &no_label,
         labelled: &labelled,
@@ -134,7 +135,7 @@ fn steps(sync: &dyn Fn(&Folder, Point) -> io::Result<()>) -> Steps<'_> {
 
 /// A sync that fails in the link's folder, as one on a failing disk would, after the new
 /// link was already renamed over the old one; every other sync is the real one.
-fn failing_link_sync(folder: &Folder, at: Point) -> io::Result<()> {
+fn failing_link_sync(folder: Held<'_>, at: Point) -> io::Result<()> {
     if at == Point::Link {
         return Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
     }
@@ -441,7 +442,7 @@ fn a_failure_after_keeping_previous_leaves_no_second_name() {
     machine.publish().unwrap();
     machine.rewrite_binary(b"release three");
     let previous = fs::metadata(machine.previous()).unwrap();
-    let failing_kept_sync = |folder: &Folder, at: Point| {
+    let failing_kept_sync = |folder: Held<'_>, at: Point| {
         if at == Point::Kept {
             return Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
         }
@@ -499,10 +500,10 @@ fn a_link_another_account_owns_is_replaced_if_ours_and_refused_if_foreign() {
         let root = pinned::open_root(&machine.root, owner()).unwrap();
         pinned::walk(&root, BIN, owner()).unwrap().unwrap()
     };
-    assert_eq!(link_state(&bin, owner()).unwrap(), LinkState::Current);
+    assert_eq!(link_state(&bin, owner()).unwrap(), Link::Current);
     assert_eq!(
         link_state(&bin, owner().wrapping_add(1)).unwrap(),
-        LinkState::Ours
+        Link::Ours
     );
 
     fs::remove_file(machine.link()).unwrap();
@@ -703,7 +704,7 @@ fn a_failed_put_back_is_reported_and_keeps_the_old_copy() {
     let active = machine.active();
     // After the link's rename, something puts a folder full of files where the copy was, so
     // the old copy can't be renamed back.
-    let blocked = |folder: &Folder, at: Point| {
+    let blocked = |folder: Held<'_>, at: Point| {
         if at == Point::Link {
             fs::remove_file(&active).unwrap();
             fs::create_dir(&active).unwrap();
@@ -778,7 +779,7 @@ struct FirewallRun {
 /// scratch root.
 fn publish_with_firewall(
     machine: &Machine,
-    sync: &dyn Fn(&Folder, Point) -> io::Result<()>,
+    sync: &dyn Fn(Held<'_>, Point) -> io::Result<()>,
 ) -> FirewallRun {
     let policy_path = machine.root.join("host-firewall-server.json");
     let unit_path = machine.root.join("infraternal-firewall.service");
