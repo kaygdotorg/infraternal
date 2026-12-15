@@ -316,13 +316,20 @@ main() {
   # root step runs without sudo; production is always root.
   root_uid=0 root_gid=0
 
-  # path_state PATH: `missing`, or `UID MODE TYPE` of PATH itself; a link is never followed.
+  # path_state PATH: `missing`, or `UID MODE LINKS TYPE` of PATH itself (LINKS is its hard
+  # link count); a link is never followed. path_fields splits that into c_uid, c_mode,
+  # c_links and c_type.
   path_state() {
     if [ -e "$1" ] || [ -L "$1" ]; then
-      stat -c '%u %a %F' -- "$1"
+      stat -c '%u %a %h %F' -- "$1"
     else
       printf 'missing\n'
     fi
+  }
+  path_fields() {
+    c_uid="${1%% *}" c_type="${1#* }"
+    c_mode="${c_type%% *}" c_type="${c_type#* }"
+    c_links="${c_type%% *}" c_type="${c_type#* }"
   }
 
   # check_install_dir: refuse an install folder that anyone but root could change, before
@@ -350,7 +357,7 @@ main() {
         dir_missing="$dir_missing $c_next"
       else
         [ -z "$dir_missing" ] || fail "Could not inspect $c_next" "Run the installer again"
-        c_uid="${c_state%% *}" c_mode="${c_state#* }" c_type="${c_mode#* }" c_mode="${c_mode%% *}"
+        path_fields "$c_state"
         if [ "$c_type" != directory ]; then
           fail "$c_next is not a folder (it is a $c_type), so the install folder is not one only root can change" \
             "Pass --dir with a folder only root can change, such as /opt/infraternal"
@@ -378,14 +385,23 @@ main() {
   release_names='SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig VERSION infraternal-web.tar infraternal'
 
   # check_release_folder DIR: refuse DIR unless it is a release folder this installer wrote:
-  # only the release names, each a plain file (no folder, link or anything else) owned by
-  # root and closed to writes by others, VERSION among them. Installing replaces the whole
+  # DIR itself a real folder (not a link) owned by root and closed to writes by others, and
+  # in it only the release names (the files `server init` seeds root's release folder
+  # from), each a plain file (no folder, link or anything else) with one name only (a hard
+  # link to a root file elsewhere would let that file be replaced or removed with the
+  # folder), owned by root and closed to writes by others, VERSION among them. Installing replaces the whole
   # folder, so anything else in it would be lost; an empty folder is refused too, because
   # a clean system folder such as /usr/local/bin is empty and would become a release
   # folder on PATH. Every inspection that fails refuses: a folder this run cannot read
   # holds nothing it can vouch for.
   check_release_folder() {
     c_next_action="Choose a folder that does not exist yet, such as /opt/infraternal; the installer creates it"
+    c_state="$(path_state "$1")" || fail "Could not inspect $1" "$c_next_action"
+    path_fields "$c_state"
+    [ "$c_type" = directory ] || fail "$1 is not a folder (it is a $c_type)" "$c_next_action"
+    if { [ "$c_uid" != 0 ] && [ "$c_uid" != "$root_uid" ]; } || [ "$(( 0$c_mode & 022 ))" != 0 ]; then
+      fail "$1 can be changed by an account other than root" "$c_next_action"
+    fi
     [ -r "$1" ] && [ -x "$1" ] || fail "Could not read $1" "$c_next_action"
     c_release=0
     for c_entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
@@ -395,8 +411,8 @@ main() {
         *) fail "$1 is not an infraternal release folder: it holds ${c_entry##*/}" "$c_next_action" ;;
       esac
       c_state="$(path_state "$c_entry")" || fail "Could not inspect $c_entry" "$c_next_action"
-      c_uid="${c_state%% *}" c_mode="${c_state#* }" c_type="${c_mode#* }" c_mode="${c_mode%% *}"
-      if [ "$c_type" != 'regular file' ] && [ "$c_type" != 'regular empty file' ] ||
+      path_fields "$c_state"
+      if [ "$c_type" != 'regular file' ] && [ "$c_type" != 'regular empty file' ] || [ "$c_links" != 1 ] ||
          { [ "$c_uid" != 0 ] && [ "$c_uid" != "$root_uid" ]; } || [ "$(( 0$c_mode & 022 ))" != 0 ]; then
         fail "$c_entry is not a plain release file only root can change" "$c_next_action"
       fi

@@ -24,7 +24,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -415,6 +415,13 @@ test("only a missing folder or a release folder is installed into; anything else
       const writable = await folder("writable", { VERSION: "1.3.0\n" });
       await chmod(join(writable, "VERSION"), 0o666);
       await refusedAt(writable, `${join(writable, "VERSION")} is not a plain release file only root can change`);
+      // A release file with a second name elsewhere: replacing the folder would leave root's file changeable by
+      // whoever holds the other name, so a hard link is refused like any file that is not the folder's own.
+      const outside = join(dir, "outside-VERSION");
+      await writeFile(outside, "1.3.0\n", { mode: 0o644 });
+      const hardlinked = await folder("hardlinked", { infraternal: "old\n" });
+      await link(outside, join(hardlinked, "VERSION"));
+      await refusedAt(hardlinked, `${join(hardlinked, "VERSION")} is not a plain release file only root can change`);
       // A folder this run cannot read holds nothing it can vouch for.
       const closed = await folder("closed", { VERSION: "1.3.0\n" });
       await chmod(closed, 0o300);
@@ -507,6 +514,29 @@ test("an install switches the whole folder under a lock, and survives being stop
       await serve("1.4.0");
       await installed("1.4.0");
       await rm(lock, { recursive: true });
+
+      // A leftover old release is checked as a folder before its files: a link to a release folder elsewhere, or a
+      // folder another account can write, is refused and neither moved nor removed.
+      const elsewhere = join(dir, "elsewhere");
+      await mkdir(elsewhere, { mode: 0o755 });
+      for (const name of RELEASE_FILES) await writeFile(join(elsewhere, name), "elsewhere\n", { mode: 0o644 });
+      await symlink(elsewhere, previous);
+      const throughLink = await run(script, ["--dir", target], release.origin);
+      expect(throughLink.code).toBe(1);
+      expect(throughLink.stderr).toContain(`${previous} is not a folder (it is a symbolic link)`);
+      expect((await readdir(elsewhere)).sort()).toEqual([...RELEASE_FILES].sort());
+      expect((await lstat(previous)).isSymbolicLink()).toBe(true);
+      await installed("1.4.0");
+      await rm(previous);
+      await mkdir(previous, { mode: 0o755 });
+      for (const name of RELEASE_FILES) await writeFile(join(previous, name), "old\n", { mode: 0o644 });
+      await chmod(previous, 0o775);
+      const openPrevious = await run(script, ["--dir", target], release.origin);
+      expect(openPrevious.code).toBe(1);
+      expect(openPrevious.stderr).toContain(`${previous} can be changed by an account other than root`);
+      expect((await readdir(previous)).sort()).toEqual([...RELEASE_FILES].sort());
+      await installed("1.4.0");
+      await rm(previous, { recursive: true });
     } finally {
       release.stop();
     }
