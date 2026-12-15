@@ -1291,6 +1291,8 @@ async fn run_https(
     let mut net_rx = network_changes.subscribe();
     let mut backoff = Duration::from_millis(200);
     let notes = https_link_notes();
+    // The leaf whose refusal-driven recovery last reached the server.
+    let mut refused_leaf = None;
     loop {
         let started = tokio::time::Instant::now();
         match https_once(
@@ -1316,6 +1318,7 @@ async fn run_https(
             }
             HttpsOutcome::Unreachable => {}
         }
+        recover_refused_leaf(identity, renewal, &mut refused_leaf).await?;
         tokio::select! {
             // sleep: bounded retry backoff between HTTPS reconnects, woken on network change.
             () = tokio::time::sleep(retry_delay(backoff, started.elapsed())) => {
@@ -1335,6 +1338,59 @@ fn host_clock_expired(renewal: &crate::remote_renewal::RenewalIdentity) -> bool 
         crate::remote_renewal::require_current(&current)
             .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
     })
+}
+
+/// Try recovery once for a leaf the server may already call expired, after a
+/// web-port link attempt failed or ended.
+///
+/// The check before each dial ([`host_clock_expired`]) trusts this device's
+/// clock. A device whose clock runs behind the server's (a VM restored from a
+/// snapshot before its clock syncs, say) still calls its leaf current while
+/// the server refuses it, and on the web port that refusal is only a failed or
+/// ended link: it never reaches the recovery that follows a refused direct
+/// dial (#1053). So when this device gives its leaf less than a day, recover
+/// once for that leaf. `tried` holds the fingerprint of the last leaf whose
+/// recovery reached the server, so a link that fails for any other reason
+/// costs at most one recovery exchange per leaf; one that never reached the
+/// server (no network) may run again. Only a retirement answer is an error.
+async fn recover_refused_leaf(
+    identity: &RemoteIdentity,
+    renewal: Option<&crate::remote_renewal::RenewalIdentity>,
+    tried: &mut Option<Vec<u8>>,
+) -> io::Result<()> {
+    let Some(renewal) = renewal else {
+        return Ok(());
+    };
+    let Ok(current) = renewal.current() else {
+        return Ok(());
+    };
+    if !in_last_day(&current) {
+        return Ok(());
+    }
+    let Ok(fingerprint) = current
+        .certificate
+        .digest(openssl::hash::MessageDigest::sha256())
+    else {
+        return Ok(());
+    };
+    if tried.as_deref() == Some(&*fingerprint) {
+        return Ok(());
+    }
+    match super::recover_certificate(identity, renewal).await {
+        Err(error) if is_retired(&error) => Err(error),
+        Err(error) if error.kind() != io::ErrorKind::PermissionDenied => Ok(()),
+        _ => {
+            *tried = Some(fingerprint.to_vec());
+            Ok(())
+        }
+    }
+}
+
+/// Whether this device's clock calls `current` valid, with less than a day left.
+fn in_last_day(current: &remote_tls::Identity) -> bool {
+    crate::remote_renewal::require_current(current).is_ok()
+        && openssl::asn1::Asn1Time::days_from_now(1)
+            .is_ok_and(|day| current.certificate.not_after() <= day.as_ref())
 }
 
 /// HTTPS keeps a separate log window so a direct dial refusal cannot hide its advice.

@@ -407,12 +407,16 @@ async fn run_inner(
             };
             // Host time is only a hint: try recovery early when it calls a leaf
             // expired, but still let ordinary mTLS and the server's clock decide.
+            // Without a direct endpoint the web-port link loop runs this same
+            // check before each dial, so it is not run twice in a row (#1053).
             if let Some(renewal) = renewal {
                 let current = trace_attempt("renewal-current", renewal.current())?;
-                if let Err(error) = trace_attempt(
-                    "certificate-valid",
-                    crate::remote_renewal::require_current(&current),
-                ) {
+                if identity.endpoint.is_some()
+                    && let Err(error) = trace_attempt(
+                        "certificate-valid",
+                        crate::remote_renewal::require_current(&current),
+                    )
+                {
                     if error.kind() != io::ErrorKind::PermissionDenied {
                         return Err(error);
                     }
