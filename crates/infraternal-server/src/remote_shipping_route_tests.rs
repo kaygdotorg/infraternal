@@ -265,7 +265,9 @@ async fn without_a_remote_listener_the_server_serves_devices_on_loopback() {
 /// carry the endpoint the runtime advertises after its listener binds (Q15,
 /// Q16, #1053). The CA is unlocked, as after its administrator unlocks it, so
 /// device-code joins can be approved. `data` holds the CA administration and
-/// trust folders.
+/// trust folders. The CA administration folder is created owner-only (0700),
+/// as a real server creates its CA folder: `CaCopies` refuses a folder that
+/// others can read, and `data` itself is made with the process umask.
 pub(crate) async fn production_remote(
     auth: crate::auth::Auth,
     pool: SqlitePool,
@@ -280,10 +282,14 @@ pub(crate) async fn production_remote(
     let issuer = material.issuer().clone();
     let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(issuer.clone()));
     source.unlock_from(&Unlock(material)).unwrap();
+    let ca = data.join("ca");
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&ca)
+        .unwrap();
     let remote = crate::remote_runtime::RemoteService {
         ca_administration: Some(crate::ca_administration::CaAdministrationConfig::new(
             source.clone(),
-            data.to_path_buf(),
+            ca,
         )),
         enrollment: crate::remote_http::EnrollmentService {
             source,
