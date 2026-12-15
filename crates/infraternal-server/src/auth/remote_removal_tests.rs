@@ -2957,6 +2957,9 @@ async fn server_agent_host_removal_is_refused() {
     ));
 
     // The browser routes answer 409 with the plain reason and a stable code, never 401/403/404.
+    // The server records one agent host, so marking `forgotten` above moved the mark off
+    // `other`; put it back for the removal routes.
+    mark_server_agent(&f, other).await;
     let app = crate::remote_removal_http::router(f.auth.clone(), removal(&f));
     let (status, body) = removal_json(
         &app,
@@ -2986,6 +2989,7 @@ async fn server_agent_host_removal_is_refused() {
         "This is the agent on your server, so it can't be removed."
     );
 
+    mark_server_agent(&f, forgotten).await;
     let response = forget_response(&f, forgotten).await;
     assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
     let bytes = axum::body::to_bytes(response.into_body(), 4096)
