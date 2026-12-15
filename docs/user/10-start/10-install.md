@@ -26,7 +26,7 @@ The installer checks the signed release and puts the server program, web app and
 
 ## 2. Set up the server
 
-You need a domain name for the server, a TLS certificate for that name, and a place for other devices to reach it.
+You need a domain name for the server, a TLS certificate for that name, and one public web port, TCP 443. Devices reach the server through that same port.
 
 - **Domain name:** use a name such as `infra.example.org`. Any domain name works, public or private: for example, a name that resolves only at home is fine. An IP address does not work, because passkeys refuse IP addresses and the web views devices serve need names under the server's.
 - **Certificate:** the server ends TLS itself. Get a certificate for that name from your own ACME client (a program that gets and renews HTTPS certificates), and pass its certificate chain and private key. Keep both files and their folders where only root can change them. A helper running as root watches them: when a renewal replaces the pair with a matching certificate and key, it copies both into `/var/lib/infraternal/tls/` and reloads the running server. You do not need to restart it.
@@ -34,7 +34,7 @@ You need a domain name for the server, a TLS certificate for that name, and a pl
 
 ### Forward port 443 with systemd
 
-When port 443 is dedicated to Infraternal, this `systemd` socket and service pair (used in our release VM test) forwards TCP port 443 straight to `127.0.0.1:7443` without decrypting it. The unit name `infraternal-edge-standin` marks it as your own stand-in unit. `ListenStream=0.0.0.0:443` is the line our test ran and listens on IPv4 only. To accept IPv6 as well, use `ListenStream=443` instead, which listens on both; we have not tested that form. Keep the product name in lower case out of both files, including comments: `infraternal up` reads unit files for it and would treat the stand-in as part of an install.
+When port 443 is dedicated to Infraternal, this `systemd` socket and service pair forwards TCP port 443 straight to `127.0.0.1:7443` without decrypting it. Our release VM test sets up the same pair, with the `ListenStream=0.0.0.0:443` line shown here, which listens on IPv4 only. The unit name `infraternal-edge-standin` marks it as your own stand-in unit. To accept IPv6 as well, use `ListenStream=443` instead, which listens on both; we have not tested that form. Keep the product name in lower case out of both files, including comments: `infraternal up` reads unit files for it and would treat the stand-in as part of an install.
 
 ```sh
 sudo tee /etc/systemd/system/infraternal-edge-standin.socket >/dev/null <<'EOF'
@@ -98,16 +98,22 @@ Run the `server init` command the installer printed, replacing each placeholder.
 sudo /opt/infraternal/infraternal server init --system \
   --public-origin https://<domain> \
   --tls-cert <certificate.pem> --tls-key <key.pem> \
-  --remote-listen <address>:<port> \
   --host-firewall-allow '*,*,tcp,22' \
   --host-firewall-allow '*,*,tcp,443'
 ```
 
 - `<domain>` is the domain name above, without `https://`.
 - `<certificate.pem>` and `<key.pem>` are the full paths to the certificate chain and private key.
-- `<address>:<port>` is an address and port other devices can reach the server on, such as `192.0.2.10:7444`. `server init` opens that port in the firewall, and devices use it to join and connect.
-- The first firewall rule keeps sshd's port `22` open; change it if sshd listens on another port. Always pass it, even over SSH: `sudo` drops the SSH connection details, so `server init` cannot find sshd's port itself.
-- The second firewall rule opens TCP port 443 in the server's default-drop host firewall (the only public web port to open; re-running `server init` updates the firewall policy without wiping data).
+- The first firewall rule keeps sshd's port `22` open; change it if sshd listens on another port. Always pass it, even over SSH: `sudo` drops the SSH connection details, so `server init` cannot find sshd's port itself. You need it only until the server's own infraternal agent has joined in step 5: after that you can reach the server's shell through the mesh instead.
+- The second firewall rule opens TCP port 443 in the server's default-drop host firewall (re-running `server init` updates the firewall policy without wiping data).
+
+The server needs one public web port. Devices' infraternal agents join and connect through it, so you open no other port for them, and the devices themselves need no open ports at all. Every server also runs a relay on UDP port 443, which `server init` opens in its own firewall. Devices that cannot reach each other directly pass traffic through it; without it they still connect, only more slowly. If your provider or router has its own firewall, open these there too:
+
+- TCP 443, the web port.
+- UDP 443, for the relay.
+- TCP 22 for SSH, until you use the mesh instead.
+
+As an optional speed-up, `--remote-listen 0.0.0.0:<port>` adds a direct device port; on a cloud server behind NAT, use `0.0.0.0` rather than the public address, and devices are told to dial your domain with that port. Open that port for TCP and UDP in your provider's firewall too.
 
 Confirm when asked, then `server init` installs and starts the server service. Before it finishes, it sets up the server as a device too and asks you to finish your account first.
 

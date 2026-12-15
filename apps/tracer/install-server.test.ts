@@ -261,7 +261,6 @@ test("a good release lands whole in a closed folder, and the server init line fo
           `    ${target}/infraternal server init --system \\`,
           "      --public-origin https://<domain> \\",
           "      --tls-cert <certificate.pem> --tls-key <key.pem> \\",
-          "      --remote-listen <address>:<port> \\",
           "      --host-firewall-allow '*,*,tcp,2222' \\",
           "      --host-firewall-allow '*,*,tcp,443'",
         ].join("\n"),
@@ -1203,11 +1202,12 @@ test("every option in the printed server init line is one server init accepts", 
   for (const option of [...printed, ...hints]) {
     expect(accepted.has(option)).toBe(true);
   }
-  // What a reachable, joinable system server needs today (#1055 B2 to B5, B7).
+  // What a reachable, joinable system server needs today (#1055 B2, B4, B5, B7). No --remote-listen: devices join
+  // and connect through the web port, and a direct device port is optional (Q15, #1053).
   // No --listen: 443 belongs to the edge (D537), so the server keeps its default local listener behind a passthrough.
   // Two firewall rules: server init's host table drops all input it was not told to open, and opens only the listeners
   // it runs itself (not 443), so sshd's port and the passthrough's 443 each need one.
-  expect(printed).toEqual(["system", "public-origin", "tls-cert", "tls-key", "remote-listen", "host-firewall-allow", "host-firewall-allow"]);
+  expect(printed).toEqual(["system", "public-origin", "tls-cert", "tls-key", "host-firewall-allow", "host-firewall-allow"]);
   expect(hints).toEqual(["dry-run", "host-firewall-allow", "host-firewall-allow"]);
   const main = await readFile(resolve(REPO_ROOT, "crates/infraternal/src/main.rs"), "utf8");
   expect(main).toContain("SocketAddr::from(([127, 0, 0, 1], 7443))");

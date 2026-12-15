@@ -205,7 +205,6 @@ export const SERVER_INIT_COMMAND = [
   "sudo /opt/infraternal/infraternal server init --system \\",
   "  --public-origin https://<domain> \\",
   "  --tls-cert <certificate.pem> --tls-key <key.pem> \\",
-  "  --remote-listen <address>:<port> \\",
   "  --host-firewall-allow '*,*,tcp,22' \\",
   "  --host-firewall-allow '*,*,tcp,443'",
 ].join("\n");

@@ -646,9 +646,10 @@ main \"\$@\"" sh --root-install "$st_on" "$se_on" "$color_true" "$color_light" "
   #   --system             the unprivileged system service (D436), seeded from $dir
   #   --public-origin      the HTTPS address browsers and devices use (#1053)
   #   --tls-cert/--tls-key the server refuses to start without TLS or a trusted proxy
-  #   --remote-listen      without it devices cannot join (/remote/join answers 503)
   #   --host-firewall-allow  sudo drops SSH_CONNECTION, so init cannot see the SSH
   #                        session and refuses without an explicit TCP rule for sshd
+  # No --remote-listen: devices join and connect through the web port (Q15, #1053); a
+  # direct device port is an optional speed-up the person adds on purpose.
   # No --listen: port 443 belongs to the edge (D537) and the server never binds it. The
   # server keeps its default local listener, 127.0.0.1:7443, and still ends TLS itself; a
   # reverse proxy in front passes TCP 443 through to it by name, without decrypting.
@@ -657,7 +658,6 @@ main \"\$@\"" sh --root-install "$st_on" "$se_on" "$color_true" "$color_light" "
   init_line="${as_root}$dir/infraternal server init --system \\
   --public-origin https://<domain> \\
   --tls-cert <certificate.pem> --tls-key <key.pem> \\
-  --remote-listen <address>:<port> \\
   --host-firewall-allow '*,*,tcp,$ssh_port' \\
   --host-firewall-allow '*,*,tcp,443'"
 
