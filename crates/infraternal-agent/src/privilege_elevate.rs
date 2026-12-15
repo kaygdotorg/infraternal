@@ -1582,6 +1582,12 @@ mod tests {
         }
     }
 
+    /// How many tries a way gets beyond its usual count while the scanner of
+    /// [`only_the_agent_and_the_setuid_command_hold_the_password_terminal`]
+    /// has not yet seen its program. A try types nothing, so more of them
+    /// spend no password attempt.
+    const EXTRA_TRIES: u32 = 20;
+
     /// J701 F1 (#399, D274, D376): the only processes that ever hold the
     /// password terminal are the infraternal agent (with its own fork before
     /// exec) and the setuid elevation command: su, sudo and doas, each one
@@ -1607,6 +1613,15 @@ mod tests {
     /// middle of its exec gets a moment to close it, see [`settles_closed`]). It also checks it saw each
     /// program it ran, so a scanner that sees nothing can't pass. It covers
     /// direct children only; the setuid program's own children run as root.
+    ///
+    /// Seeing each program is a race the scanner can lose: a try with no
+    /// secret ends at the prompt, so sudo may live only milliseconds, and at
+    /// high load the scanner thread can sleep through all of a way's tries
+    /// (#1068: "never saw sudo" at load 27). So a way keeps getting tries,
+    /// up to [`EXTRA_TRIES`] more, until the scanner reports it seen; the
+    /// final check still requires every way seen. The scanner also records
+    /// the name read after the table, since a child read first in its fork
+    /// before exec is renamed by the time it runs the setuid program.
     ///
     /// The check runs alone, in its own copy of this test binary (#1068, #885).
     /// Every descriptor of the password terminal is close-on-exec from the
@@ -1678,9 +1693,12 @@ mod tests {
             .collect();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let watching = stop.clone();
+        // The names the scanner has seen, shared so a way can get more tries
+        // until it shows up here.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let seeing = seen.clone();
         let scanner = std::thread::spawn(move || {
             let mut reachable_holders = std::collections::BTreeSet::new();
-            let mut seen = std::collections::BTreeSet::new();
             while !watching.load(Ordering::Acquire) {
                 for pid in children() {
                     let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
@@ -1703,10 +1721,14 @@ mod tests {
                             }
                         }
                     }
-                    seen.insert(name);
+                    let after = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .map_or_default(|name| name.trim().to_owned());
+                    let mut seeing = seeing.lock().unwrap();
+                    seeing.insert(name);
+                    seeing.insert(after);
                 }
             }
-            (reachable_holders, seen)
+            reachable_holders
         });
         for way in &ways {
             // su prompts at once. sudo may take seconds (it can look up the
@@ -1716,7 +1738,8 @@ mod tests {
             } else {
                 (3, Duration::from_secs(15))
             };
-            for _ in 0..tries {
+            let mut made = 0;
+            loop {
                 let attempt = elevate(
                     *way,
                     None,
@@ -1731,10 +1754,16 @@ mod tests {
                 )
                 .await;
                 assert!(attempt.is_ok_and(|done| done.elevated.is_none()));
+                made += 1;
+                let saw = seen.lock().unwrap().contains(way.word());
+                if made >= tries && (saw || made >= tries + EXTRA_TRIES) {
+                    break;
+                }
             }
         }
         stop.store(true, Ordering::Release);
-        let (reachable_holders, seen) = scanner.join().unwrap();
+        let reachable_holders = scanner.join().unwrap();
+        let seen = seen.lock().unwrap();
         assert!(
             reachable_holders.is_empty(),
             "a program this account can reach held the password terminal: {reachable_holders:?}"
