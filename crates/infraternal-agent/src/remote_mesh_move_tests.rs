@@ -358,6 +358,44 @@ async fn a_refusing_mesh_is_not_dialled_in_a_loop() {
     refusing.close(0u32.into(), b"");
 }
 
+/// The web port gets the direct dial's head start only when the mesh can be
+/// dialled now: with no destination, or while the mesh waits out a failure,
+/// it starts at once.
+#[tokio::test(start_paused = true)]
+async fn the_web_port_waits_for_the_mesh_only_when_it_can_be_dialled() {
+    use super::super::mesh_move::{MeshRetry, web_head_start};
+    let destination: SocketAddr = "127.0.0.1:7443".parse().unwrap();
+    let mut retry = MeshRetry::new();
+    assert_eq!(web_head_start(None, &retry), Duration::ZERO);
+    assert_eq!(
+        web_head_start(Some(destination), &retry),
+        super::super::https_race::HEAD_START
+    );
+    retry.dialing(destination);
+    retry.failed();
+    assert_eq!(
+        web_head_start(Some(destination), &retry),
+        Duration::ZERO,
+        "a mesh that waits out a failure does not hold the web port back"
+    );
+}
+
+/// A failed mesh dial ends the web port's head start at once (paused clock:
+/// no time passes), and without one the head start runs to its end.
+#[tokio::test(start_paused = true)]
+async fn a_failed_mesh_dial_ends_the_web_ports_head_start() {
+    use super::super::mesh_move::web_start;
+    let head_start = super::super::https_race::HEAD_START;
+    let failed = tokio::sync::Notify::new();
+    let started = tokio::time::Instant::now();
+    failed.notify_one();
+    web_start(head_start, &failed).await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    let quiet = tokio::sync::Notify::new();
+    web_start(head_start, &quiet).await;
+    assert_eq!(started.elapsed(), head_start);
+}
+
 /// The mesh waits: the first retry waits a second, each failure doubles the
 /// wait up to five minutes, and a link that lasted starts the steps over.
 #[tokio::test(start_paused = true)]

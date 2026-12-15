@@ -136,18 +136,9 @@ pub(super) async fn run(
     loop {
         let mut link = {
             let dial_failed = tokio::sync::Notify::new();
-            // A destination that can be dialled now gets the direct dial's head
-            // start; otherwise the web port starts at once.
-            let head_start = if targets.borrow().is_some() && retry.due() {
-                HEAD_START
-            } else {
-                Duration::ZERO
-            };
+            let head_start = web_head_start(*targets.borrow(), &retry);
             let web = Box::pin(async {
-                tokio::select! {
-                    () = tokio::time::sleep(head_start) => {}
-                    () = dial_failed.notified() => {}
-                }
+                web_start(head_start, &dial_failed).await;
                 super::run_https(
                     identity,
                     state,
@@ -215,6 +206,26 @@ pub(super) async fn run(
         }
         retry.ended(lasted);
         retry.retarget(*targets.borrow());
+    }
+}
+
+/// How long the web port waits for the mesh before it starts: the direct
+/// dial's head start when `destination` can be dialled now, otherwise nothing,
+/// so the mesh never holds the web port back while it waits or is absent.
+pub(super) fn web_head_start(destination: Option<SocketAddr>, retry: &MeshRetry) -> Duration {
+    if destination.is_some() && retry.due() {
+        HEAD_START
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Wait out the web port's `head_start`, or less: a mesh dial that already
+/// failed (`dial_failed`) has nothing left to wait for.
+pub(super) async fn web_start(head_start: Duration, dial_failed: &tokio::sync::Notify) {
+    tokio::select! {
+        () = tokio::time::sleep(head_start) => {}
+        () = dial_failed.notified() => {}
     }
 }
 
