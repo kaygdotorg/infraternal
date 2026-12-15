@@ -531,6 +531,7 @@ async fn a_join_is_refused_while_host_connections_are_locked_and_approves_after(
                 str_field(&start, "ceremony"),
                 proof,
                 JoinSigning::Locked,
+                false,
                 NOW,
             )
             .await,
@@ -558,6 +559,7 @@ async fn a_join_is_refused_while_host_connections_are_locked_and_approves_after(
             str_field(&start, "ceremony"),
             proof,
             JoinSigning::Available,
+            false,
             NOW,
         )
         .await

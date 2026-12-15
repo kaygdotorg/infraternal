@@ -406,6 +406,10 @@ struct ApproveJoin {
     request: Option<String>,
     ceremony: String,
     proof: Value,
+    /// Mark the approved host as the agent on this server. Only the server owner may set this
+    /// (#901).
+    #[serde(default)]
+    own_device: bool,
 }
 /// The one way a body names its request: a code or a list entry, never both or neither.
 fn approval_target<'a>(
@@ -1683,6 +1687,7 @@ async fn execute(
                 &b.ceremony,
                 b.proof,
                 join_signing(state),
+                b.own_device,
                 now,
             )
             .await?;

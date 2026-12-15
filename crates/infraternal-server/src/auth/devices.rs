@@ -843,6 +843,7 @@ impl Auth {
             ceremony,
             proof,
             JoinSigning::Available,
+            false,
             now,
         )
         .await
@@ -852,7 +853,10 @@ impl Auth {
     /// proof of that same ceremony. The ceremony is single use. A machine join
     /// is refused while the certificate authority is locked, for a lock that
     /// came between the start and the tap (#799). The ceremony is spent either way; the approval is
-    /// not, so the same link can be approved again after an unlock.
+    /// not, so the same link can be approved again after an unlock. When `own_device` is set on a
+    /// host join, only the server owner may approve it and the committed host becomes the agent on
+    /// this server (#901).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn device_approve_finish_with<'a>(
         &self,
         session_token: &str,
@@ -860,6 +864,7 @@ impl Auth {
         ceremony: &str,
         proof: Value,
         signing: JoinSigning,
+        own_device: bool,
         now: i64,
     ) -> Result<()> {
         let target = target.into();
@@ -894,12 +899,16 @@ impl Auth {
                         &entry.code_hash,
                         verified.credential(),
                         entry.via,
+                        own_device,
                         now,
                     )
                     .await;
                 #[cfg(not(feature = "remote"))]
                 return Err(Error::LinkRequired);
             }
+        }
+        if own_device {
+            return Err(Error::Invalid);
         }
         self.approve_code(
             session_token,

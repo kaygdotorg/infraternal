@@ -309,6 +309,8 @@ pub(super) struct Relay {
     credential: String,
     /// How the approver reached the request, for the audit record.
     via: &'static str,
+    /// Whether the owner asked to record this committed host as the agent on this server (#901).
+    own_device: bool,
     /// The request's poll-token hash: the host's wake key.
     poll_hash: String,
     /// The host's offer with its full identity key, as the server stored them. The keeper
@@ -634,7 +636,9 @@ impl Auth {
 
     /// Bind a tapped person to a host join request instead of approving it (§7 "Downgrade is
     /// closed"). The passkey ceremony was verified for this session and this request; the
-    /// person may now send answers for it. Refuses a request without join-link fields.
+    /// person may now send answers for it. Refuses a request without join-link fields. When
+    /// `own_device` is set, refuses any approver who is not the server owner (#901).
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn link_bind(
         &self,
         session_token: &str,
@@ -642,6 +646,7 @@ impl Auth {
         code_hash: &str,
         credential: &str,
         via: &'static str,
+        own_device: bool,
         now: i64,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
@@ -679,6 +684,9 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
+        if own_device && !is_server_owner(&mut *tx, user).await? {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         #[cfg(test)]
         test_pause(&self.link_bind_pause).await;
@@ -696,6 +704,7 @@ impl Auth {
                 relay.session_hash = session_hash;
                 credential.clone_into(&mut relay.credential);
                 relay.via = via;
+                relay.own_device = own_device;
                 Ok(())
             } else if relay.session_hash == session_hash {
                 Ok(())
@@ -717,6 +726,7 @@ impl Auth {
                 session_hash: hash(session_token),
                 credential: credential.to_owned(),
                 via,
+                own_device,
                 poll_hash: row.get("token_hash"),
                 offer,
                 expires: row.get("expires"),
@@ -1301,7 +1311,7 @@ impl Auth {
         // The roster took the change whatever happens to the request row, so both sides are
         // woken before an approval that failed is reported.
         let approved = match grant {
-            Some(grant) => self.link_approve(&code_hash, &grant, now).await,
+            Some(grant) => self.link_approve(&code_hash, &grant, host, adds, now).await,
             None => Ok(()),
         };
         self.join_approval_changes.publish(&poll_hash, None);
@@ -1363,7 +1373,14 @@ impl Auth {
     /// A row that is gone (pruned, removed with its person, or already approved) or refused for
     /// good ([`Self::link_refuse`]) is an error, [`Error::Denied`]: the host can never redeem it,
     /// and the caller must not report success.
-    async fn link_approve(&self, code_hash: &str, grant: &LinkGrant, now: i64) -> Result<()> {
+    async fn link_approve(
+        &self,
+        code_hash: &str,
+        grant: &LinkGrant,
+        host: [u8; 16],
+        adds: bool,
+        now: i64,
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let Some(row) = sqlx::query(
             "UPDATE approvals SET user_id=?,approved_session_hash=? \
@@ -1393,6 +1410,12 @@ impl Auth {
             now,
         )
         .await?;
+        if grant.own_device && adds {
+            sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+                .bind(host.as_slice())
+                .execute(&mut *tx)
+                .await?;
+        }
         self.commit_device_inbox(tx, false, Some(row.get("token_hash")))
             .await
     }
@@ -1405,6 +1428,7 @@ struct LinkGrant {
     session_hash: String,
     credential: String,
     via: &'static str,
+    own_device: bool,
 }
 
 impl LinkGrant {
@@ -1415,8 +1439,19 @@ impl LinkGrant {
             session_hash: relay.session_hash.clone(),
             credential: relay.credential.clone(),
             via: relay.via,
+            own_device: relay.own_device,
         }
     }
+}
+
+/// Whether `user` is the live server owner (`users.owner = 1`).
+async fn is_server_owner(conn: &mut sqlx::SqliteConnection, user: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
+    )
+    .bind(user)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// A host's proof whose answer is reserved for ordering ([`Auth::link_order_proof`]).

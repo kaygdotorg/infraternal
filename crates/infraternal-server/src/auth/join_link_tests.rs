@@ -1979,3 +1979,139 @@ async fn a_second_session_takes_over_only_before_an_answer() {
     f.session = first;
     assert!(tap(&mut f, &code).await.is_err());
 }
+
+/// Inspect and tap to approve `code` with an explicit `own_device` flag.
+async fn tap_with_own_device(f: &mut Fixture, code: &str, own_device: bool) -> Result<()> {
+    f.auth.device_inspect(&f.session, code, NOW).await?;
+    let start = f.auth.device_approve_start(&f.session, code, NOW).await?;
+    let proof = f.software.login(&start, ORIGIN, true);
+    f.auth
+        .device_approve_finish_with(
+            &f.session,
+            code,
+            str_field(&start, "ceremony"),
+            proof,
+            crate::auth::devices::JoinSigning::Available,
+            own_device,
+            NOW,
+        )
+        .await
+}
+
+/// Read the stored `server_settings.server_agent_host_id` column.
+async fn server_agent_host_id(auth: &Auth) -> Option<Vec<u8>> {
+    sqlx::query_scalar("SELECT server_agent_host_id FROM server_settings WHERE id=1")
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap()
+}
+
+/// Complete a full `AddMachine` join for `host` with the given `own_device` flag and advance
+/// `approver` to the committed change.
+async fn join_host_with_own_device(
+    f: &mut Fixture,
+    approver: &mut Approver,
+    host: &Host,
+    own_device: bool,
+) {
+    let (poll, code) = start(f, host, true).await;
+    tap_with_own_device(f, &code, own_device).await.unwrap();
+    f.auth
+        .link_propose(&f.session, add_answer(approver, host, &code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(host, approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    let LinkWait::Committed { change } = f.auth.link_wait(&poll, 1, NOW, None).await.unwrap()
+    else {
+        panic!("the host saw no commit");
+    };
+    approver.changes.push(B64.decode(change).unwrap());
+}
+
+/// The server owner approving a join with `own_device: true` records `server_agent_host_id` on
+/// commit, not before, and a later normal host join leaves that mark untouched (#901).
+#[tokio::test]
+async fn owner_join_with_own_device_records_server_agent_on_commit() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let first = Host::new("srv-01");
+    let (poll, code) = start(&f, &first, true).await;
+    tap_with_own_device(&mut f, &code, true).await.unwrap();
+    assert_eq!(server_agent_host_id(&f.auth).await, None);
+    f.auth
+        .link_propose(&f.session, add_answer(&approver, &first, &code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(server_agent_host_id(&f.auth).await, None);
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&first, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    let LinkWait::Committed { change } = f.auth.link_wait(&poll, 1, NOW, None).await.unwrap()
+    else {
+        panic!("the host saw no commit");
+    };
+    approver.changes.push(B64.decode(change).unwrap());
+    assert_eq!(
+        server_agent_host_id(&f.auth).await,
+        Some(first.id.as_bytes().to_vec())
+    );
+
+    let second = Host::new("worker-01");
+    join_host_with_own_device(&mut f, &mut approver, &second, false).await;
+    assert_eq!(
+        server_agent_host_id(&f.auth).await,
+        Some(first.id.as_bytes().to_vec())
+    );
+}
+
+/// A non-owner approver (even an admin who can approve hosts) sending `own_device: true` has the
+/// whole approval refused, not silently downgraded (#901).
+#[tokio::test]
+async fn non_owner_own_device_approval_is_refused() {
+    let (mut f, _approver) = keeper_fixture().await;
+    sqlx::query("UPDATE users SET owner=0, admin=1 WHERE id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let host = Host::new("srv-01");
+    let (_, code) = start(&f, &host, true).await;
+    assert!(matches!(
+        tap_with_own_device(&mut f, &code, true).await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        f.auth.link_status(&f.session, &code, NOW, None).await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(server_agent_host_id(&f.auth).await, None);
+    tap_with_own_device(&mut f, &code, false).await.unwrap();
+}
+
+/// The server owner can move the `server_agent_host_id` mark to a new host through the same
+/// passkey-approved join path, clearing the previous host (#901).
+#[tokio::test]
+async fn owner_can_move_server_agent_mark_to_a_new_host() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let first = Host::new("srv-01");
+    let second = Host::new("srv-02");
+    join_host_with_own_device(&mut f, &mut approver, &first, true).await;
+    assert_eq!(
+        server_agent_host_id(&f.auth).await,
+        Some(first.id.as_bytes().to_vec())
+    );
+    join_host_with_own_device(&mut f, &mut approver, &second, true).await;
+    assert_eq!(
+        server_agent_host_id(&f.auth).await,
+        Some(second.id.as_bytes().to_vec())
+    );
+}
