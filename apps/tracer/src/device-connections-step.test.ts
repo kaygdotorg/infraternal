@@ -21,7 +21,7 @@ class FakeElement {
   hidden = false;
   disabled = false;
   readonly attributes = new Set<string>();
-  readonly listeners = new Map<string, Array<{ fn: (event: { detail: number }) => void; signal?: AbortSignal }>>();
+  readonly listeners = new Map<string, Array<{ fn: (event: { detail: number }) => void; signal: AbortSignal | undefined }>>();
   readonly span?: FakeElement;
   /** A plain element; the confirm button also gets the `span` that holds its words. */
   constructor(withSpan = false) { if (withSpan) this.span = new FakeElement(); }
