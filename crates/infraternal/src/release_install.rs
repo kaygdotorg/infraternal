@@ -68,6 +68,7 @@ use infraternal_plugin_api::release_version;
 use infraternal_plugin_release::{
     SIGNATURE_BYTES, SIGNATURE_FILE,
     cli_link::{self, CliPaths},
+    cli_swap::Steps,
     installed::{
         Answer, CURRENT_LINK, INSTALLED_FILE, Installed, LOCK_FILE, MAX_RECORD, Op, REQUEST_FILE,
         RESULT_FILE, Request, TEMP_PREFIX, Verdict,
@@ -1300,7 +1301,10 @@ fn publish_cli_link(
         return Ok(());
     };
     let image = releases.path.join(version).join(IMAGE);
-    cli_link::publish(&image, paths, |file| (hooks.label_cli)(file)).map(|_| ())
+    // The helper labels nothing yet (`label_cli` is a no-op), so every copy counts as
+    // labelled and an identical `0755` copy is left as it is.
+    let labelled = |_: &File| -> io::Result<bool> { Ok(true) };
+    cli_link::publish(&image, paths, &Steps::new(&*hooks.label_cli, &labelled)).map(|_| ())
 }
 
 /// Drop the trial `version`: clear it in the record, then remove its folder.

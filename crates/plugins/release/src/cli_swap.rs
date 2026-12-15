@@ -400,10 +400,12 @@ impl<'a> Swap<'a> {
             }
             let previous = temporary("previous");
             linkat(fd, ACTIVE_NAME, fd, previous.as_str(), AtFlags::empty())?;
-            if let Err(error) = renameat(fd, previous.as_str(), fd, PREVIOUS_NAME) {
-                let _ = unlinkat(fd, previous.as_str(), UnlinkatFlags::NoRemoveDir);
-                return Err(error.into());
-            }
+            let moved = renameat(fd, previous.as_str(), fd, PREVIOUS_NAME);
+            // When `.previous` already was a second name of the copy (a stop between the two
+            // steps of an earlier publish), the rename does nothing and leaves the temporary
+            // name; it goes either way.
+            let _ = unlinkat(fd, previous.as_str(), UnlinkatFlags::NoRemoveDir);
+            moved?;
             self.previous_moved = true;
             (steps.sync)(self.lib, Point::Previous)?;
         }
@@ -472,12 +474,17 @@ impl<'a> Swap<'a> {
                         error,
                     );
                 }
-            } else if let Err(error) = renameat(fd, kept.as_str(), fd, PREVIOUS_NAME) {
-                note(
-                    &mut left,
-                    "putting the earlier infraternal.previous back",
-                    error,
-                );
+            } else {
+                if let Err(error) = renameat(fd, kept.as_str(), fd, PREVIOUS_NAME) {
+                    note(
+                        &mut left,
+                        "putting the earlier infraternal.previous back",
+                        error,
+                    );
+                }
+                // A rename onto another name of the same file does nothing; the kept name
+                // goes either way once `.previous` names that file again.
+                let _ = unlinkat(fd, kept.as_str(), UnlinkatFlags::NoRemoveDir);
             }
         }
         if let Err(error) = fsync(fd) {

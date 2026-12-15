@@ -385,7 +385,10 @@ async fn adopt_server(
     cli_link::publish(
         &installed.image,
         &cli_paths,
-        infraternal_agent::exec_label::executable_label,
+        &infraternal_plugin_release::cli_swap::Steps::new(
+            &infraternal_agent::exec_label::executable_label,
+            &infraternal_agent::exec_label::has_executable_label,
+        ),
     )
     .map_err(|error| {
         Refusal::failed(

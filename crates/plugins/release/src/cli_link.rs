@@ -22,18 +22,19 @@
 //!   `infraternal`, `live`, or `current` inside the CLI image folder or a system install folder such
 //!   as `/opt/infraternal`, judged by full path, never by folder name; #805). A regular file,
 //!   directory, or symlink to a foreign target is refused loudly and left untouched.
-//! - New copies are streamed into a `create_new` (`O_NOFOLLOW`) temporary file in the target
-//!   directory, explicitly `fchmod`ed to `0755` (independent of process umask), passed to the
-//!   caller's `SELinux` labeler (`bin_t` on enforcing hosts), `fsync`ed, and published with one
-//!   atomic `rename`.
-//! - The previous active image is preserved via hard link + atomic rename into `infraternal.previous`
-//!   before replacement, and re-publishing identical bytes is a no-op that never clobbers
-//!   `infraternal.previous`.
+//! - Every write goes through [`crate::cli_swap`], the publish a system `server init` uses too:
+//!   one publish at a time under an `flock` of `lib_dir`, a fresh `0755`, labelled, synced copy
+//!   renamed into place, the replaced copy kept as `infraternal.previous`, and every change put
+//!   back if a later step fails. A copy with the same bytes that already is `0755` and labelled
+//!   is never touched, and `infraternal.previous` is never clobbered by an identical copy; any
+//!   other identical copy is replaced by a fresh one, never `chmod`ed or relabelled in place.
+use crate::cli_swap::{self, Failure, Held, Link, Steps, Target};
 use std::{
     fmt,
     fs::File,
-    io::{self, Write},
-    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    io,
+    os::fd::{AsFd as _, OwnedFd},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -133,6 +134,8 @@ pub enum CliLinkError {
     },
     /// Labeling the staged executable for `SELinux` (`bin_t`) failed.
     Label(String),
+    /// A step failed, and putting back what it changed failed too; the text names both.
+    Unrestored(String),
     /// A filesystem operation failed.
     Io {
         /// Which step failed.
@@ -152,6 +155,7 @@ impl fmt::Display for CliLinkError {
                 write!(f, "refusing to use {}: {reason}", path.display())
             }
             Self::Label(detail) => write!(f, "could not label CLI image for SELinux: {detail}"),
+            Self::Unrestored(detail) => f.write_str(detail),
             Self::Io { context, detail } => write!(f, "{context}: {detail}"),
         }
     }
@@ -202,114 +206,219 @@ pub fn check_link(paths: &CliPaths) -> Result<LinkStatus, CliLinkError> {
     }
 }
 
-/// Publish `source` as a world-executable (`0755`) copy at [`CliPaths::active`], preserve any
-/// prior active copy at [`CliPaths::previous`], label it via `label`, and ensure
-/// [`CliPaths::path_link`] points to it.
+/// Publish `source` as a world-executable (`0755`) copy at [`CliPaths::active`], keep any
+/// prior active copy at [`CliPaths::previous`], label it via `steps`, and ensure
+/// [`CliPaths::path_link`] points to it, through [`cli_swap::publish`].
 ///
 /// Checks [`check_link`] first so a foreign `/usr/local/bin/infraternal` aborts loudly before any
-/// directory or file is touched. Re-publishing identical bytes leaves `infraternal.previous`
-/// untouched.
+/// directory or file is touched, then again under the publish lock. Re-publishing identical
+/// bytes over a conforming copy leaves it and `infraternal.previous` untouched.
 /// # Errors
 /// Returns [`CliLinkError`] if `path_link` is foreign, `lib_dir` is unsafe, labeling fails, or
-/// any filesystem step fails.
-pub fn publish<F>(source: &Path, paths: &CliPaths, label: F) -> Result<PublishOutcome, CliLinkError>
-where
-    F: Fn(&File) -> io::Result<()>,
-{
+/// any filesystem step fails (with [`CliLinkError::Unrestored`] when undoing it failed too).
+pub fn publish(
+    source: &Path,
+    paths: &CliPaths,
+    steps: &Steps<'_>,
+) -> Result<PublishOutcome, CliLinkError> {
     check_link(paths)?;
     ensure_lib_dir(&paths.lib_dir)?;
-
     let source_file = open_regular_nofollow(source, "could not open release image")?;
-    let source_digest = crate::apply::digest(&source_file).map_err(|reason| CliLinkError::Io {
-        context: "could not hash release image",
-        detail: reason.to_owned(),
-    })?;
-
-    let active = paths.active();
-    if let Some(existing) = open_owned_regular_if_present(&active)? {
-        let existing_digest = crate::apply::digest(&existing).ok();
-        if existing_digest.as_deref() == Some(source_digest.as_str()) {
-            ensure_mode_and_label(&existing, &label)?;
-            install_symlink(&paths.path_link, &active)?;
-            return Ok(PublishOutcome::Unchanged);
-        }
-    }
-
-    let staged = stage_copy(&source_file, &paths.lib_dir, &label)?;
-    let previous_saved =
-        match preserve_active_as_previous(&paths.lib_dir, &active, &paths.previous()) {
-            Ok(saved) => saved,
-            Err(error) => {
-                let _ = std::fs::remove_file(&staged);
-                return Err(error);
-            }
-        };
-    if let Err(error) = std::fs::rename(&staged, &active) {
-        let _ = std::fs::remove_file(&staged);
-        return Err(io_err("could not replace active CLI image", &error));
-    }
-    sync_dir(&paths.lib_dir)?;
-    install_symlink(&paths.path_link, &active)?;
-    Ok(PublishOutcome::Updated { previous_saved })
+    let folders = Folders::open(paths)?;
+    let _lock = folders.lock()?;
+    let link = link_under_lock(paths)?;
+    let existing = folders.owned(ACTIVE_NAME)?;
+    folders.publish(&source_file, existing.as_ref(), link, steps)
 }
 
-/// Restore the previous CLI image on rollback.
+/// Restore the previous CLI image on rollback, through [`cli_swap::publish`].
 ///
 /// Checks [`check_link`] first and refuses foreign entries loudly without modifying anything.
-/// When [`CliPaths::previous`] exists as a regular file owned by this account, it is atomically
-/// installed over [`CliPaths::active`] via hard link + rename. Otherwise, if `fallback_source`
-/// is provided (for example `<data>/updates/previous/infraternal`, covering the first rollback
-/// after upgrading from a release that predated this feature), that image is copied into
-/// [`CliPaths::active`] without overwriting `previous`.
+/// When [`CliPaths::previous`] exists as a regular file owned by this account, a fresh copy of
+/// it replaces [`CliPaths::active`], and the image rolled back from becomes the new
+/// `infraternal.previous`. Otherwise, if `fallback_source` is provided (for example
+/// `<data>/updates/previous/infraternal`, covering the first rollback after upgrading from a
+/// release that predated this feature), that image is published the same way.
 /// # Errors
 /// Returns [`CliLinkError`] if `path_link` is foreign, `lib_dir` is unsafe, labeling fails, or
 /// any filesystem step fails.
-pub fn restore<F>(
+pub fn restore(
     paths: &CliPaths,
     fallback_source: Option<&Path>,
-    label: F,
-) -> Result<RestoreOutcome, CliLinkError>
-where
-    F: Fn(&File) -> io::Result<()>,
-{
+    steps: &Steps<'_>,
+) -> Result<RestoreOutcome, CliLinkError> {
     check_link(paths)?;
-    let active = paths.active();
-    let previous = paths.previous();
+    let fallback = fallback_source.filter(|source| std::fs::symlink_metadata(source).is_ok());
+    if fallback.is_none() && open_owned_regular_if_present(&paths.previous())?.is_none() {
+        return Ok(RestoreOutcome::NoPrevious);
+    }
+    ensure_lib_dir(&paths.lib_dir)?;
+    let folders = Folders::open(paths)?;
+    let _lock = folders.lock()?;
+    let link = link_under_lock(paths)?;
+    let (source, outcome) = match (folders.owned(PREVIOUS_NAME)?, fallback) {
+        (Some(previous), _) => (previous, RestoreOutcome::RestoredPrevious),
+        (None, Some(source)) => (
+            open_regular_nofollow(source, "could not open fallback previous image")?,
+            RestoreOutcome::RestoredFromFallback,
+        ),
+        (None, None) => return Ok(RestoreOutcome::NoPrevious),
+    };
+    let existing = folders.owned(ACTIVE_NAME)?;
+    folders.publish(&source, existing.as_ref(), link, steps)?;
+    Ok(outcome)
+}
 
-    if let Some(prev_file) = open_owned_regular_if_present(&previous)? {
-        ensure_lib_dir(&paths.lib_dir)?;
-        ensure_mode_and_label(&prev_file, &label)?;
-        let temp = paths.lib_dir.join(format!(
-            ".infraternal.restore-{}",
-            uuid::Uuid::new_v4().hyphenated()
-        ));
-        std::fs::hard_link(&previous, &temp)
-            .map_err(|error| io_err("could not stage previous CLI image for rollback", &error))?;
-        if let Err(error) = std::fs::rename(&temp, &active) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(io_err("could not restore previous CLI image", &error));
+/// [`check_link`] again under the publish lock, as the link step needs it.
+fn link_under_lock(paths: &CliPaths) -> Result<Link, CliLinkError> {
+    Ok(match check_link(paths)? {
+        LinkStatus::Missing => Link::Missing,
+        LinkStatus::Current => Link::Current,
+        LinkStatus::Ours(_) => Link::Ours,
+    })
+}
+
+/// The two folders a publish writes in, held open: `lib_dir`, and the folder of `path_link`.
+struct Folders<'a> {
+    /// The paths they were opened from, for messages and the link's target.
+    paths: &'a CliPaths,
+    /// `lib_dir`, opened without following a link, and checked again on the descriptor.
+    lib: OwnedFd,
+    /// The folder holding `path_link`, made `0755` if it was missing.
+    bin: OwnedFd,
+    /// Where `bin` is, for messages.
+    bin_path: &'a Path,
+    /// The link's name in `bin`.
+    link_name: &'a std::ffi::OsStr,
+    /// What the link names: [`CliPaths::active`].
+    active: PathBuf,
+}
+
+impl<'a> Folders<'a> {
+    /// Open both folders. `lib_dir` must already be safe ([`ensure_lib_dir`]); it is checked
+    /// again on the descriptor, so a swap after that check is refused.
+    fn open(paths: &'a CliPaths) -> Result<Self, CliLinkError> {
+        let lib = open_folder(&paths.lib_dir, true)
+            .map_err(|error| io_err("could not open CLI image directory", &error))?;
+        let stat = nix::sys::stat::fstat(&lib).map_err(|error| {
+            io_err(
+                "could not inspect CLI image directory",
+                &io::Error::from(error),
+            )
+        })?;
+        if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o022 != 0 {
+            return Err(CliLinkError::UnsafeDir {
+                path: paths.lib_dir.clone(),
+                reason: "changed while it was checked",
+            });
         }
-        sync_dir(&paths.lib_dir)?;
-        install_symlink(&paths.path_link, &active)?;
-        return Ok(RestoreOutcome::RestoredPrevious);
+        let (Some(bin_path), Some(link_name)) =
+            (paths.path_link.parent(), paths.path_link.file_name())
+        else {
+            return Err(CliLinkError::Io {
+                context: "could not create CLI PATH link",
+                detail: "link path has no parent directory".to_owned(),
+            });
+        };
+        if std::fs::symlink_metadata(bin_path).is_err() {
+            std::fs::DirBuilder::new()
+                .mode(0o755)
+                .recursive(true)
+                .create(bin_path)
+                .map_err(|error| io_err("could not create CLI PATH link directory", &error))?;
+        }
+        let bin = open_folder(bin_path, false)
+            .map_err(|error| io_err("could not open CLI PATH link directory", &error))?;
+        Ok(Self {
+            paths,
+            lib,
+            bin,
+            bin_path,
+            link_name,
+            active: paths.active(),
+        })
     }
 
-    if let Some(source) = fallback_source
-        && std::fs::symlink_metadata(source).is_ok()
-    {
-        ensure_lib_dir(&paths.lib_dir)?;
-        let source_file = open_regular_nofollow(source, "could not open fallback previous image")?;
-        let staged = stage_copy(&source_file, &paths.lib_dir, &label)?;
-        if let Err(error) = std::fs::rename(&staged, &active) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(io_err("could not install fallback CLI image", &error));
-        }
-        sync_dir(&paths.lib_dir)?;
-        install_symlink(&paths.path_link, &active)?;
-        return Ok(RestoreOutcome::RestoredFromFallback);
+    /// Take the publish lock on `lib_dir`, shared with `server init` ([`cli_swap::lock`]).
+    fn lock(&self) -> Result<cli_swap::Lock, CliLinkError> {
+        cli_swap::lock(self.held_lib())
+            .map_err(|error| io_err("could not lock CLI image directory", &error))
     }
 
-    Ok(RestoreOutcome::NoPrevious)
+    /// `lib_dir` as the shared publish takes it.
+    fn held_lib(&self) -> Held<'_> {
+        Held {
+            fd: self.lib.as_fd(),
+            path: &self.paths.lib_dir,
+        }
+    }
+
+    /// `name` in `lib_dir` when it is a regular file owned by this account, opened without
+    /// following a link; `None` for anything else.
+    fn owned(&self, name: &str) -> Result<Option<File>, CliLinkError> {
+        use nix::fcntl::OFlag;
+        let fd = match nix::fcntl::openat(
+            &self.lib,
+            name,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(nix::errno::Errno::ENOENT | nix::errno::Errno::ELOOP) => return Ok(None),
+            Err(error) => {
+                return Err(io_err(
+                    "could not open existing CLI image",
+                    &io::Error::from(error),
+                ));
+            }
+        };
+        let file = File::from(fd);
+        let meta = file
+            .metadata()
+            .map_err(|error| io_err("could not inspect existing CLI image", &error))?;
+        Ok((meta.is_file() && meta.uid() == nix::unistd::geteuid().as_raw()).then_some(file))
+    }
+
+    /// Publish `source` over `existing` and point the link at it ([`cli_swap::publish`]).
+    fn publish(
+        &self,
+        source: &File,
+        existing: Option<&File>,
+        link: Link,
+        steps: &Steps<'_>,
+    ) -> Result<PublishOutcome, CliLinkError> {
+        let target = Target {
+            lib: self.held_lib(),
+            bin: Held {
+                fd: self.bin.as_fd(),
+                path: self.bin_path,
+            },
+            link_name: self.link_name,
+            link_to: &self.active,
+        };
+        cli_swap::publish(source, &target, existing, link, steps).map_err(|failure| match failure {
+            Failure::Label(detail) => CliLinkError::Label(detail),
+            Failure::Failed(detail) => CliLinkError::Io {
+                context: "could not publish CLI image",
+                detail,
+            },
+            Failure::Unrestored(detail) => CliLinkError::Unrestored(detail),
+        })
+    }
+}
+
+/// Open the folder at `path` read-only, as a directory; with `no_follow`, a link as its last
+/// part is refused.
+fn open_folder(path: &Path, no_follow: bool) -> io::Result<OwnedFd> {
+    let mut flags = nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC;
+    if no_follow {
+        flags |= nix::libc::O_NOFOLLOW;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map(OwnedFd::from)
 }
 
 /// Whether a link at `link` whose raw target is `target` points at an infraternal release,
@@ -468,139 +577,6 @@ fn open_owned_regular_if_present(path: &Path) -> Result<Option<File>, CliLinkErr
     } else {
         Ok(None)
     }
-}
-
-/// Ensure an open regular file has mode `0755` and its `SELinux` executable label.
-fn ensure_mode_and_label<F>(file: &File, label: &F) -> Result<(), CliLinkError>
-where
-    F: Fn(&File) -> io::Result<()>,
-{
-    let meta = file
-        .metadata()
-        .map_err(|error| io_err("could not inspect CLI image permissions", &error))?;
-    if meta.mode() & 0o777 != 0o755 {
-        file.set_permissions(std::fs::Permissions::from_mode(0o755))
-            .map_err(|error| io_err("could not set CLI image permissions", &error))?;
-    }
-    label(file).map_err(|error| CliLinkError::Label(error.to_string()))
-}
-
-/// Stream `source` into a fresh `0755` temporary file in `lib_dir`, label it, and `fsync` it.
-fn stage_copy<F>(source: &File, lib_dir: &Path, label: &F) -> Result<PathBuf, CliLinkError>
-where
-    F: Fn(&File) -> io::Result<()>,
-{
-    let staged = lib_dir.join(format!(
-        ".infraternal.tmp-{}",
-        uuid::Uuid::new_v4().hyphenated()
-    ));
-    let mut target = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o755)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(&staged)
-        .map_err(|error| io_err("could not create staged CLI image", &error))?;
-
-    let copy_result = (|| -> Result<(), CliLinkError> {
-        let mut buffer = vec![0u8; 1 << 16];
-        let mut offset = 0u64;
-        loop {
-            let count = source
-                .read_at(&mut buffer, offset)
-                .map_err(|error| io_err("could not read release image", &error))?;
-            if count == 0 {
-                break;
-            }
-            offset = offset.saturating_add(count as u64);
-            if offset > crate::update::MAX_IMAGE {
-                return Err(CliLinkError::Io {
-                    context: "could not stage CLI image",
-                    detail: "release image exceeds maximum allowed size".to_owned(),
-                });
-            }
-            target
-                .write_all(&buffer[..count])
-                .map_err(|error| io_err("could not write staged CLI image", &error))?;
-        }
-        // Apply 0755 explicitly on the open descriptor so a restrictive umask cannot hide it
-        // from non-root users.
-        target
-            .set_permissions(std::fs::Permissions::from_mode(0o755))
-            .map_err(|error| io_err("could not set staged CLI image permissions", &error))?;
-        label(&target).map_err(|error| CliLinkError::Label(error.to_string()))?;
-        target
-            .sync_all()
-            .map_err(|error| io_err("could not flush staged CLI image", &error))?;
-        Ok(())
-    })();
-
-    if let Err(error) = copy_result {
-        let _ = std::fs::remove_file(&staged);
-        return Err(error);
-    }
-    Ok(staged)
-}
-
-/// Hard-link `active` into `previous` atomically when `active` is a regular file owned by us.
-fn preserve_active_as_previous(
-    lib_dir: &Path,
-    active: &Path,
-    previous: &Path,
-) -> Result<bool, CliLinkError> {
-    if open_owned_regular_if_present(active)?.is_none() {
-        return Ok(false);
-    }
-    let temp = lib_dir.join(format!(
-        ".infraternal.prev-{}",
-        uuid::Uuid::new_v4().hyphenated()
-    ));
-    std::fs::hard_link(active, &temp)
-        .map_err(|error| io_err("could not preserve previous CLI image", &error))?;
-    if let Err(error) = std::fs::rename(&temp, previous) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(io_err("could not save previous CLI image", &error));
-    }
-    sync_dir(lib_dir)?;
-    Ok(true)
-}
-
-/// Atomically create or re-point symlink `link` to `target`.
-fn install_symlink(link: &Path, target: &Path) -> Result<(), CliLinkError> {
-    if std::fs::symlink_metadata(link).is_ok_and(|meta| meta.file_type().is_symlink())
-        && resolve_link_target(link).as_deref() == Some(target)
-    {
-        return Ok(());
-    }
-    let parent = link.parent().ok_or(CliLinkError::Io {
-        context: "could not create CLI PATH link",
-        detail: "link path has no parent directory".to_owned(),
-    })?;
-    if std::fs::symlink_metadata(parent).is_err() {
-        std::fs::DirBuilder::new()
-            .mode(0o755)
-            .recursive(true)
-            .create(parent)
-            .map_err(|error| io_err("could not create CLI PATH link directory", &error))?;
-    }
-    let temp = parent.join(format!(
-        ".infraternal.link-{}",
-        uuid::Uuid::new_v4().hyphenated()
-    ));
-    std::os::unix::fs::symlink(target, &temp)
-        .map_err(|error| io_err("could not stage CLI PATH symlink", &error))?;
-    if let Err(error) = std::fs::rename(&temp, link) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(io_err("could not install CLI PATH symlink", &error));
-    }
-    sync_dir(parent)
-}
-
-/// Flush directory `path` so renames inside it survive a crash.
-fn sync_dir(path: &Path) -> Result<(), CliLinkError> {
-    File::open(path)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|error| io_err("could not sync directory", &error))
 }
 
 /// Wrap an `io::Error` into [`CliLinkError::Io`].

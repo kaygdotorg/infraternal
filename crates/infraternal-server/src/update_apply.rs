@@ -1733,7 +1733,10 @@ fn publish_cli_link(data: &Path, version: &str, artifact: &str) {
     match cli_link::publish(
         &source,
         &paths,
-        infraternal_agent::exec_label::executable_label,
+        &infraternal_plugin_release::cli_swap::Steps::new(
+            &infraternal_agent::exec_label::executable_label,
+            &infraternal_agent::exec_label::has_executable_label,
+        ),
     ) {
         Ok(outcome) => tracing::info!(
             version,
@@ -1760,7 +1763,10 @@ fn restore_cli_link(data: &Path, artifact: &str) {
     match cli_link::restore(
         &paths,
         Some(&fallback),
-        infraternal_agent::exec_label::executable_label,
+        &infraternal_plugin_release::cli_swap::Steps::new(
+            &infraternal_agent::exec_label::executable_label,
+            &infraternal_agent::exec_label::has_executable_label,
+        ),
     ) {
         Ok(outcome) => tracing::info!(
             path = %paths.active().display(),
