@@ -684,7 +684,7 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
-        if own_device && !is_server_owner(&mut *tx, user).await? {
+        if own_device && !is_server_owner(&mut tx, user).await? {
             return Err(Error::Denied);
         }
         tx.commit().await?;
@@ -792,8 +792,12 @@ impl Auth {
     #[cfg(test)]
     pub(super) async fn link_approve_for_test(&self, code: &str, now: i64) -> Result<()> {
         let code_hash = hash(code);
-        let grant = LinkGrant::of(self.link_relays.lock().await.0.get(&code_hash).unwrap());
-        self.link_approve(&code_hash, &grant, now).await
+        let (grant, host) = {
+            let relays = self.link_relays.lock().await;
+            let relay = relays.0.get(&code_hash).unwrap();
+            (LinkGrant::of(relay), relay.offer.installation_id.0)
+        };
+        self.link_approve(&code_hash, &grant, host, true, now).await
     }
 
     /// Drop the relay of the request `code`, as a full table's eviction does, so a test can
