@@ -213,7 +213,8 @@ pub(crate) enum Step {
 /// Everything the helper does that later slices or tests replace.
 ///
 /// [`Hooks::production`] gives the real verifier, a real sleep, the app file server's
-/// reload, and no-op hooks for the parts that land later (`SELinux` labels).
+/// reload, the real CLI executable labeller and label check (`exec_label`), and a no-op
+/// hook for release-folder `relabel` (`restorecon`).
 pub(crate) struct Hooks {
     /// The signature and digest check for one artifact of a release.
     pub(crate) verify: Box<Verify>,
@@ -239,7 +240,8 @@ pub(crate) struct Hooks {
 
 impl Hooks {
     /// The real verifier with the compiled-in release keys, a real sleep, the app file
-    /// server's reload, and no-op hooks for the labels that a later slice fills in.
+    /// server's reload, the real CLI executable labeller and label check, and a no-op hook
+    /// for release-folder `relabel`.
     pub(crate) fn production() -> Self {
         Self {
             verify: Box::new(infraternal_server::release_verify::verify_release_identity),

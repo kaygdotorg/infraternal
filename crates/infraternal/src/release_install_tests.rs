@@ -1470,3 +1470,32 @@ fn publish_cli_link_uses_real_label_check_result() {
         "an unlabelled copy was not replaced by a fresh inode"
     );
 }
+
+/// `Hooks::production` wires the real `exec_label` labeller and label check rather than no-op
+/// stubs: both attempt to read `security.selinux` via `fgetxattr` (which fails with
+/// `io::ErrorKind::Unsupported` on an `O_PATH` descriptor, whereas a no-op stub returns `Ok`)
+/// (#1077).
+#[test]
+fn production_hooks_use_real_cli_labeller_and_check() {
+    let fixture = Fixture::new();
+    let sample = fixture.scratch.join("sample");
+    file(&sample, b"release-binary", 0o755);
+    let o_path = File::from(
+        rustix::fs::open(&sample, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap(),
+    );
+    let hooks = Hooks::production();
+
+    let label_err = (hooks.label_cli)(&o_path).unwrap_err();
+    assert_eq!(label_err.kind(), io::ErrorKind::Unsupported, "{label_err}");
+    assert!(
+        label_err.to_string().contains("SELinux label"),
+        "{label_err}"
+    );
+
+    let check_err = (hooks.cli_labelled)(&o_path).unwrap_err();
+    assert_eq!(check_err.kind(), io::ErrorKind::Unsupported, "{check_err}");
+    assert!(
+        check_err.to_string().contains("SELinux label"),
+        "{check_err}"
+    );
+}
