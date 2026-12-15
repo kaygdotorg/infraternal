@@ -276,6 +276,59 @@ async fn a_silent_mesh_falls_back_to_the_web_port_and_returns() {
     let _ = supervisor.await;
 }
 
+/// One silence guard watches the whole mesh link. A notice that lands back on
+/// the same mesh address (here the link port is announced away and back, with
+/// no await between, every 40 ms) wakes the link's loop but must not restart
+/// the guard's silence clock: a silent mesh still hands the link back to the
+/// web port, although the guard's 200 ms never pass without such a notice.
+#[tokio::test]
+async fn a_renewed_notice_of_the_same_address_does_not_hide_a_silent_mesh() {
+    let ca = root();
+    let roots = std::slice::from_ref(&ca.certificate);
+    let leg_b = leaf(&ca, true);
+    let mut server = Server::new(&leg_b, roots, "127.0.0.1:0".parse().unwrap());
+    let mesh = server.endpoint.local_addr().unwrap();
+    let mut web = WebPort::start(&leg_b, roots, mesh.port(), 0, 0).await;
+    let registry = registry();
+    preference(&registry, Some(mesh.ip())).await;
+    let (supervisor, _directory) = supervise(web.device(&ca), &registry);
+    assert_eq!(
+        web.next("first web-port link").await,
+        WebPortEvent::Admitted(0)
+    );
+    let _moved = mesh_admitted(&mut server, "the move onto the mesh").await;
+    on_mesh_at(&registry, mesh).await;
+    assert_eq!(
+        web.next("first web-port close").await,
+        WebPortEvent::Closed(0)
+    );
+    let port = mesh.port();
+    let same = format!(r#"{{"port":{port}}}"#);
+    let mut renewals = tokio::time::interval(Duration::from_millis(40));
+    // Silently stop answering: no close, no reset.
+    server
+        .dropping
+        .store(true, std::sync::atomic::Ordering::Release);
+    let fallback = tokio::time::timeout(STEP, async {
+        loop {
+            tokio::select! {
+                event = web.events.recv() => return event,
+                _ = renewals.tick() => {
+                    // Away and back with no await between: the loop wakes and
+                    // finds the address it is on.
+                    assert!(registry.announce_link_port(br#"{"port":9}"#));
+                    assert!(registry.announce_link_port(same.as_bytes()));
+                }
+            }
+        }
+    })
+    .await
+    .expect("a silent mesh behind renewed notices still hands the link back");
+    assert_eq!(fallback, Some(WebPortEvent::Admitted(1)));
+    supervisor.abort();
+    let _ = supervisor.await;
+}
+
 /// The mesh proposes another server address mid-session: the device leaves the
 /// old one and moves onto the new one at once, without waiting out a backoff.
 #[tokio::test]
