@@ -422,6 +422,8 @@ def ci_lanes_cover_gate():
     CI runs `scripts/verify lane <name>` once per entry of the gate workflow's matrix. A
     lane missing from the matrix, a matrix entry that is not a lane, or a row that no lane
     (or two lanes) runs would quietly change what a green push means, so each one fails here.
+    Gate refs run every lane; other branch pushes run only scripts (#1046), so the matrix is
+    checked for both lists.
     """
     lanes = subprocess.run(
         ["bash", "-c", 'source "$1"; printf "%s\\n" "${RUST_LANES[@]}"', "verify-lanes",
@@ -429,17 +431,24 @@ def ci_lanes_cover_gate():
         cwd=ROOT, capture_output=True, text=True, check=True,
     ).stdout.split()
     workflow = (ROOT / ".forgejo/workflows/gate.yml").read_text()
-    matrix = [line.split("lane:", 1)[1].strip() for line in workflow.splitlines()
-              if line.strip().startswith("lane: [")]
+    matrix = [line.strip() for line in workflow.splitlines()
+              if line.strip().startswith("lane: ${{")]
     assert len(matrix) == 1, matrix
-    assert sorted(lanes) == sorted(name.strip() for name in matrix[0].strip("[]").split(",")), (lanes, matrix)
+    gate_refs = ("forgejo.ref == 'refs/heads/dev' || forgejo.ref == 'refs/heads/main' || "
+                 "startsWith(forgejo.ref, 'refs/heads/train/')")
+    match = re.search(
+        r"lane: \$\{\{(?P<condition>.+?) && fromJSON\('(?P<gate>\[[^']*\])'\) \|\| "
+        r"fromJSON\('(?P<branch>\[[^']*\])'\) \}\}", matrix[0])
+    assert match, matrix[0]
+    assert gate_refs in match["condition"], match["condition"]
+    assert sorted(lanes) == sorted(json.loads(match["gate"])), (lanes, match["gate"])
+    assert json.loads(match["branch"]) == ["scripts"], match["branch"]
+    assert "branches: ['**', '!wip/**']" in workflow, "worktree save branches must stay excluded"
     assert "scripts/verify lane \"$LANE\"" in workflow, "the gate workflow no longer runs one lane per job"
-    # Each lane names its runner, and the lanes that build or test shipped x86_64 binaries
-    # never leave x86_64: on another host the static build row skips its x86-only probes.
-    runners = dict(re.findall(r"-\s*\{lane:\s*([a-z]+),\s*runner:\s*([A-Za-z0-9_-]+)\}", workflow))
-    assert sorted(runners) == sorted(lanes), runners
-    for lane in ("tests", "host", "cross"):
-        assert runners[lane] == "x86_64", runners
+    # The lanes that build or test shipped x86_64 binaries take the x86 gate label; scripts
+    # takes any runner. A different host label would skip the x86-only probes.
+    runs_on = [line.strip() for line in workflow.splitlines() if line.strip().startswith("runs-on:")]
+    assert runs_on == ["runs-on: ${{ matrix.lane == 'scripts' && 'gate-any' || 'x86-gate' }}"], runs_on
     ran = []
     for lane in lanes:
         result = subprocess.run(

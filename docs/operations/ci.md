@@ -1,14 +1,15 @@
 # CI: the fast gate on build-compute01 (#793)
 
-Slice 1 of the CI plan. One Forgejo Actions runner on one build machine runs
-`scripts/verify fast` for every branch push. There is no cache, no merge
-train, no second host and no second runner yet.
+Slice 1 of the CI plan. Forgejo Actions runners run `scripts/verify fast` in
+lanes: gate refs (`dev`, `main`, `train/*`) run all four lanes, while any
+other branch push runs only the `scripts` lane (#1046). The merge train is
+described in `docs/operations/merge-train.md`.
 
 ## What runs where
 
 | Piece | Where | Defined in |
 | --- | --- | --- |
-| Workflow `Gate` | every push to any branch of `kayg/infraternal` | `.forgejo/workflows/gate.yml` |
+| Workflow `Gate` | every push to any branch of `kayg/infraternal`: all four lanes on `dev`, `main` and `train/*`, scripts only on other branches | `.forgejo/workflows/gate.yml` |
 | Runner `forgejo-runner` (label `x86_64`, host executor, 2 jobs at once) | build-compute01, as user `infraternal` (uid/gid 1500), in `infraternal-ci.slice` | `nix/hosts/roles/build-host/system.nix`, `nix/hosts/roles/build-host/home.nix` |
 | Job steps | directly on the host as `infraternal`, no container | the runner's `host` label |
 | Toolchain | the repository's own `nix develop` shell | root `flake.nix` |
@@ -42,15 +43,18 @@ How it fits together:
   host has 82 GB) and `TasksMax=32768`. When the other project gets its
   runner it takes an equal slice; split the memory then so the two caps plus
   the operating system fit in RAM.
-- One push starts four jobs, one per gate lane (`tests`, `host`, `cross`,
-  `scripts`). tests, host and cross run on `x86_64` runners; scripts runs on
+- A gate-ref push (`dev`, `main`, `train/*`) starts four jobs, one per gate
+  lane (`tests`, `host`, `cross`, `scripts`); any other branch push starts only
+  the `scripts` job. tests, host and cross run on `x86-gate`; scripts runs on
   `gate-any`, a label every runner carries (build-std too), so it takes any
-  free slot. Gate runs (`dev`, `main`, `train/*` and the merge train itself) take
-  the x86 lanes on `x86-gate` instead: each x86 host runs a second runner of
-  capacity 1 with only that label, and its branch runner drops to capacity 1,
-  so a host still runs two jobs at once. Forgejo's queue is first-in,
-  first-out across labels' waiting jobs, so without a runner of their own gate
-  jobs waited p50 41 min behind branch pushes (#798, 2026-12-09). Each job holds a
+  free slot. Gate runs take the x86 lanes on `x86-gate` instead of the branch
+  runner: each x86 host runs a second runner of capacity 1 with only that
+  label, and its branch runner drops to capacity 1, so a host still runs two
+  jobs at once. The merge train itself also runs on `x86-gate`
+  (`.forgejo/workflows/train.yml`). Forgejo's queue is first-in, first-out
+  across labels' waiting jobs, so without a runner of their own gate jobs
+  waited p50 41 min behind branch pushes (#798, 2026-12-09; branch pushes were
+  limited to the scripts lane in #1046). Each job holds a
   warm slot of its lane with `flock`: a lasting checkout and target directory
   in `~/.cache/ci/warm/<lane>/<slot>/{src,target}`, kept between runs so only
   what changed rebuilds (#798). A slot's target starts cold when flake.nix,

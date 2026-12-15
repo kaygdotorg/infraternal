@@ -15,8 +15,9 @@ Everything is in two files:
 
 ## For a job: getting a branch onto `dev`
 
-1. Push the branch. The `Gate` workflow runs `scripts/verify fast` on its
-   head (docs/operations/ci.md).
+1. Push the branch. The `Gate` workflow runs the `scripts` lane on its head;
+   a full gate for the branch is still run locally before it is marked ready
+   (docs/operations/ci.md, #1046).
 2. When that gate is green, mark the branch ready with its merge message.
    If the branch changes `.forgejo/workflows/train.yml`, wait for the
    orchestrator's review first (see "Trust boundary" below).
