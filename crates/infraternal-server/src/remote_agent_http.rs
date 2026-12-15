@@ -41,7 +41,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -71,6 +71,11 @@ const RECOVERY_SLOTS: usize = 8;
 /// an IPv6 /48 (`runtime::recovery_network`). A device recovers once per
 /// expired leaf, so one is plenty.
 const RECOVERY_SOURCE_SLOTS: usize = 1;
+/// Bytes a recovery peer may make the server read on top of what is left of
+/// [`PROOF_READ_BUDGET`]: two recovery frames of at most 32 KiB each, with the
+/// TLS records and WebSocket headers around them, and room to spare. The peer
+/// never proved a host key, so its pings and empty messages stay counted.
+pub(crate) const RECOVERY_READ_BUDGET: usize = 72 * 1024;
 
 /// Caps how many bytes an unauthenticated `/remote/agent` socket may read
 /// until its host is admitted (#572 finding 6).
@@ -80,8 +85,9 @@ const RECOVERY_SOURCE_SLOTS: usize = 1;
 /// could be made to buffer a full WebSocket message for the 5 s handshake
 /// deadline before TLS rejected anything. A read past the budget fails with
 /// `InvalidData`, which ends the handshake. [`BudgetLift::lift`] removes the
-/// cap once the host is admitted; the handle is shared because by then the
-/// socket is owned by the TLS channel.
+/// cap once the host is admitted, and [`BudgetLift::raise`] adds a bounded
+/// amount for a peer that may send more but never proved a key; the handle is
+/// shared because by then the socket is owned by the TLS channel.
 pub(crate) struct ProofBudget<S> {
     /// The upgraded connection.
     inner: S,
@@ -89,15 +95,30 @@ pub(crate) struct ProofBudget<S> {
     remaining: usize,
     /// Set by the [`BudgetLift`] handle once the host is admitted.
     lifted: Arc<AtomicBool>,
+    /// Bytes the [`BudgetLift`] handle added that `remaining` has not taken yet.
+    raised: Arc<AtomicUsize>,
 }
 
-/// Lifts a [`ProofBudget`]: the peer has proved it holds an enrolled host key.
-pub(crate) struct BudgetLift(Arc<AtomicBool>);
+/// Lifts or raises a [`ProofBudget`] from outside the socket.
+pub(crate) struct BudgetLift {
+    /// Shared with the budget's `lifted`.
+    lifted: Arc<AtomicBool>,
+    /// Shared with the budget's `raised`.
+    raised: Arc<AtomicUsize>,
+}
 
 impl BudgetLift {
-    /// Let the socket read without limit from now on.
+    /// Let the socket read without limit from now on: the peer has proved it
+    /// holds an enrolled key.
     pub(crate) fn lift(&self) {
-        self.0.store(true, Ordering::Release);
+        self.lifted.store(true, Ordering::Release);
+    }
+
+    /// Let the socket read `bytes` more before the cap applies again, for a
+    /// peer with bounded work left that never proved a key (a certificate
+    /// recovery, #1053).
+    pub(crate) fn raise(&self, bytes: usize) {
+        self.raised.fetch_add(bytes, Ordering::AcqRel);
     }
 }
 
@@ -106,13 +127,15 @@ impl<S> ProofBudget<S> {
     /// handle lifts the cap.
     pub(crate) fn new(inner: S, budget: usize) -> (Self, BudgetLift) {
         let lifted = Arc::new(AtomicBool::new(false));
+        let raised = Arc::new(AtomicUsize::new(0));
         (
             Self {
                 inner,
                 remaining: budget,
                 lifted: lifted.clone(),
+                raised: raised.clone(),
             },
-            BudgetLift(lifted),
+            BudgetLift { lifted, raised },
         )
     }
 }
@@ -130,6 +153,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProofBudget<S> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        // One swap per read, and only while the peer is unproved.
+        this.remaining = this
+            .remaining
+            .saturating_add(this.raised.swap(0, Ordering::AcqRel));
         if this.remaining == 0 {
             return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
         }
@@ -462,8 +489,9 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
                 // 32 KiB, five seconds each, twenty in all, as on the TCP/TLS listener.
                 // That is up to three times as long as a handshake, so the exchange
                 // trades its link handshake slots for recovery slots: recovery pressure
-                // can never starve link admission. Without a free recovery slot the
-                // peer is closed, as a refused handshake would be.
+                // can never starve link admission. The peer never proved a key, so its
+                // read budget is raised for the exchange, not lifted. Without a free
+                // recovery slot the peer is closed, as a refused handshake would be.
                 let (Some(recovery_source), Ok(recovery)) = (
                     api.recovery_sources.reserve(address),
                     api.recovery.clone().try_acquire_owned(),
@@ -471,7 +499,7 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
                     return Ok(());
                 };
                 drop((source, permit));
-                lift.lift();
+                lift.raise(RECOVERY_READ_BUDGET);
                 service.serve(connection.channel, address).await;
                 drop((recovery_source, recovery));
                 return Ok(());
@@ -939,6 +967,25 @@ pub(crate) mod tests {
         lift.lift();
         assert_eq!(budget.read(&mut read).await.unwrap(), 4);
         assert_eq!(&read[..4], b"efgh");
+    }
+
+    /// A raise lets an unproved peer read exactly that many more bytes, then
+    /// the cap applies again; only a lift removes it (#1053).
+    #[tokio::test]
+    async fn proof_budget_raise_adds_a_bounded_amount() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut peer, local) = tokio::io::duplex(64);
+        let (mut budget, lift) = ProofBudget::new(local, 2);
+        peer.write_all(b"abcdefgh").await.unwrap();
+        let mut read = [0; 8];
+        assert_eq!(budget.read(&mut read).await.unwrap(), 2);
+        lift.raise(3);
+        assert_eq!(budget.read(&mut read).await.unwrap(), 3);
+        assert_eq!(&read[..3], b"cde");
+        assert_eq!(
+            budget.read(&mut read).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     /// #572 finding 6: a peer that has not been admitted may not make the
