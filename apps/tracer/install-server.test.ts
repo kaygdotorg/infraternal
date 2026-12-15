@@ -405,6 +405,8 @@ test("only a missing folder or a release folder is installed into; anything else
       // A release folder with one more file, or a hidden one.
       await refusedAt(await folder("extra", { VERSION: "1.3.0\n", "notes.txt": "x" }), "it holds notes.txt");
       await refusedAt(await folder("hidden", { VERSION: "1.3.0\n", ".keep": "" }), "it holds .keep");
+      // A name made of two release names is not a release name: names match whole, not as part of a list.
+      await refusedAt(await folder("joined", { VERSION: "1.3.0\n", "VERSION infraternal-web.tar": "" }), "it holds VERSION infraternal-web.tar");
       // A release name of the wrong kind: a folder named VERSION, a link named infraternal, a file others can write.
       const nested = await folder("nested", { infraternal: "old\n" });
       await mkdir(join(nested, "VERSION"), { mode: 0o755 });

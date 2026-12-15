@@ -381,9 +381,6 @@ main() {
     [ -n "$dir_missing" ] || check_release_folder "$dir"
   }
 
-  # The names a release folder holds: the files `server init` seeds root's release folder from.
-  release_names='SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig VERSION infraternal-web.tar infraternal'
-
   # check_release_folder DIR: refuse DIR unless it is a release folder this installer wrote:
   # DIR itself a real folder (not a link) owned by root and closed to writes by others, and
   # in it only the release names (the files `server init` seeds root's release folder
@@ -406,8 +403,8 @@ main() {
     c_release=0
     for c_entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
       [ -e "$c_entry" ] || [ -L "$c_entry" ] || continue
-      case " $release_names " in
-        *" ${c_entry##*/} "*) ;;
+      case "${c_entry##*/}" in
+        SHA256SUMS|SHA256SUMS.sig|SHA256SUMS.csig|VERSION|infraternal-web.tar|infraternal) ;;
         *) fail "$1 is not an infraternal release folder: it holds ${c_entry##*/}" "$c_next_action" ;;
       esac
       c_state="$(path_state "$c_entry")" || fail "Could not inspect $c_entry" "$c_next_action"
