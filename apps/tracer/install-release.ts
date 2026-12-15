@@ -52,6 +52,9 @@ export const RELEASE_SIGNER_PRINCIPAL = "release@infraternal.com";
 /** The server image filename offered on `/install/` (x86-64 Linux only, J1134/J1135). */
 export const SERVER_IMAGE_NAME = "infraternal";
 
+/** The web app archive the server serves, published beside the server image in every release. */
+export const WEB_ARCHIVE_NAME = "infraternal-web.tar";
+
 /** Maximum byte size accepted for `pointer.json` and `SHA256SUMS`, matching `crates/plugins/release/src/latest.rs`. */
 const MAX_MANIFEST_BYTES = 65_536;
 
@@ -509,7 +512,9 @@ export async function verifyReleaseMetadata(
   await verifySshSignature(sumsBytes, signatureText, trustedPubBlobs);
   const sums = parseSha256Sums(decoder.decode(sumsBytes));
   const expectedVersionDigest = sums.get("VERSION");
-  if (!expectedVersionDigest || !sums.has(SERVER_IMAGE_NAME)) {
+  // The three files a server install checks against the list: VERSION, the program and the web archive (#1055).
+  // Names in the list are distinct (parseSha256Sums refuses a repeat), so each has exactly one digest.
+  if (!expectedVersionDigest || !sums.has(SERVER_IMAGE_NAME) || !sums.has(WEB_ARCHIVE_NAME)) {
     throw new Error("release manifest is missing required files");
   }
 
@@ -595,7 +600,7 @@ export async function resolveChannelRelease(options: ResolveChannelOptions): Pro
       version,
       baseUrl,
       binaryUrl: `${baseUrl}/${SERVER_IMAGE_NAME}`,
-      webUrl: `${baseUrl}/infraternal-web.tar`,
+      webUrl: `${baseUrl}/${WEB_ARCHIVE_NAME}`,
       versionUrl: `${baseUrl}/VERSION`,
       sumsUrl: `${baseUrl}/SHA256SUMS`,
       signatureUrl: `${baseUrl}/SHA256SUMS.sig`,

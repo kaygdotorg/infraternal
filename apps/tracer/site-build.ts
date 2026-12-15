@@ -128,12 +128,14 @@ function downloads(): string {
  * The by-hand check on the install page (#1055): all six release files present, the signed list verified against the
  * published keys, the program, web app and VERSION checked against it with no file skipped (no `--ignore-missing`), and the
  * composite signature held to its fixed length, the same checks `scripts/release/install.sh` makes before it installs.
+ * The signed list must name each of the three files once, so a list that leaves one out cannot pass with the other two.
  * The steps are joined with `&&`, so a pasted block stops at the first failure, its status is every step's, and the
  * closing line is printed only when all of them passed.
  */
 export const MANUAL_CHECK = [
   "ls infraternal infraternal-web.tar VERSION SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig",
   "ssh-keygen -Y verify -f allowed_signers -I release@infraternal.com -n infraternal-release -s SHA256SUMS.sig < SHA256SUMS",
+  "test \"$(grep -E '  (VERSION|infraternal|infraternal-web\\.tar)$' SHA256SUMS | sort -u -k2 | wc -l)\" -eq 3",
   "grep -E '  (VERSION|infraternal|infraternal-web\\.tar)$' SHA256SUMS | sha256sum --check",
   'test "$(wc -c < SHA256SUMS.csig)" -eq 3373 && echo "All six files check out"',
 ].join(" &&\n");
@@ -169,7 +171,7 @@ function install(): string {
 <p>Or download the server files by hand:</p>
 ${downloads()}
 <p class="install-status" data-install-status aria-live="polite"></p>
-<p>Download all six files above and <a href="/allowed_signers">allowed_signers</a> into one folder, and check them there before you run anything. Paste the whole block: each step runs only if the one before passed, and the block ends with <code>All six files check out</code> only when every check passed. <code>server init</code> checks <code>SHA256SUMS.csig</code> itself; here you can only check its length.</p>
+<p>Download all six files above and <a href="/allowed_signers">allowed_signers</a> into one folder, and check them there before you run anything. Paste the whole block: each step runs only if the one before passed, the signed list must name all three of VERSION, the program and the web app, and the block ends with <code>All six files check out</code> only when every check passed. <code>server init</code> checks <code>SHA256SUMS.csig</code> itself; here you can only check its length.</p>
 ${command(MANUAL_CHECK)}
 <h2>2. Set up the server</h2>
 <p>The installer puts the signed release in <code>/opt/infraternal</code>, a folder only root can change, and prints the command that sets up the server, the same as below. Replace each <code>&lt;…&gt;</code> with your own value, and add <code>--dry-run</code> first to see the plan.</p>

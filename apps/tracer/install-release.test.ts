@@ -104,15 +104,20 @@ async function createTestSigner(): Promise<TestSigner> {
   };
 }
 
-/** Builds a complete in-memory release fixture signed by `signer`. */
+/**
+ * Builds a complete in-memory release fixture signed by `signer`: its SHA256SUMS lists VERSION, the server program and
+ * the web archive, the three files a server install needs. `withWeb = false` leaves the web archive out of the list.
+ */
 async function signedReleaseFiles(
   signer: TestSigner,
   version: string,
   channel: "stable" | "edge",
   binaryText = "fake-server-binary",
+  withWeb = true,
 ): Promise<Map<string, string>> {
   const versionText = `${version}\n`;
-  const sumsText = `${await sha256Hex(enc.encode(versionText))}  VERSION\n${await sha256Hex(enc.encode(binaryText))}  infraternal\n`;
+  const web = withWeb ? `${await sha256Hex(enc.encode("fake-web-archive"))}  infraternal-web.tar\n` : "";
+  const sumsText = `${await sha256Hex(enc.encode(versionText))}  VERSION\n${await sha256Hex(enc.encode(binaryText))}  infraternal\n${web}`;
   const sigText = await signer.sign(enc.encode(sumsText));
   const pointer = JSON.stringify({ version, channel, files: ["VERSION", "infraternal"] });
   return new Map<string, string>([
@@ -294,7 +299,7 @@ test("refuses a tampered signature, untrusted signing key, and wrong namespace",
   expect(crlfSig.state).toBe("refused");
 });
 
-test("refuses a signed VERSION mismatch or a manifest missing the server binary", async () => {
+test("refuses a signed VERSION mismatch or a manifest missing the server binary or the web archive", async () => {
   const signer = await createTestSigner();
   const version = "edge-20261125T050000Z";
 
@@ -326,6 +331,16 @@ test("refuses a signed VERSION mismatch or a manifest missing the server binary"
     fetchFn: mockFetch(missingServerFiles).fetchFn,
   });
   expect(missingServer.state).toBe("refused");
+
+  // 3. Signed manifest listing VERSION and the program but not the web archive: a by-hand install would have an
+  // archive nothing checks, so the release gets no download links (#1055).
+  const noWebFiles = await signedReleaseFiles(signer, version, "edge", "fake-server-binary", false);
+  const noWeb = await resolveChannelRelease({
+    channel: "edge",
+    allowedSigners: signer.allowedSigners,
+    fetchFn: mockFetch(noWebFiles).fetchFn,
+  });
+  expect(noWeb).toEqual({ state: "refused", channel: "edge", message: expect.stringContaining("missing required files") });
 });
 
 /** One printed install command case with its expected `curl` and `sh` argument invariants. */
