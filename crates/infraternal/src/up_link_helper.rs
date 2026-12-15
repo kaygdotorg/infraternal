@@ -1520,25 +1520,139 @@ pub(super) fn open_join_folder(join: &Path) -> io::Result<()> {
     }
 }
 
-/// Make the shared data folder `base` when it is missing, as the installer makes it
-/// (`Install::directory`): created private, then given [`DATA_FOLDER_MODE`], owned by this
-/// account (root in production), with its parent synced. Only the one folder: its parent
-/// (`/var/lib`) is the system's and is never made here. A folder already there is left as it
-/// is; the join folder's own checks, the preflight and the installer judge it.
+/// The one name, beside the shared data folder in `/var/lib`, under which
+/// [`make_data_folder`] stages it before publishing it. A fixed name, so a run cut off before
+/// the publish leaves something the next run knows and can remove: an empty folder of this
+/// account's, never anything else.
+#[cfg(target_os = "linux")]
+const DATA_FOLDER_STAGING: &str = ".infraternal-up-data.pending";
+
+/// Make the shared data folder `base` when it is missing, as the installer makes its folders
+/// (`Install::directory`): staged privately beside it under [`DATA_FOLDER_STAGING`], given
+/// [`DATA_FOLDER_MODE`] and synced there, then published under its final name with the same
+/// no-replace rename the installer uses (`infraternal_shim::publish_install_directory`), and
+/// the parent synced. So, where the filesystem has that rename, the folder never exists under
+/// its name with any other mode: a run cut off at any point leaves either no folder or the
+/// right one, never a 0700 one the preflight's exact check would refuse on every retry
+/// (#1061). Owned by this account (root in
+/// production). Only the one folder: its parent (`/var/lib`) is the system's and never made
+/// here.
+///
+/// A folder already there, or one that appears before the publish, is never replaced: it is
+/// left as it is, and the join folder's own checks, the preflight and the installer judge it.
+/// An empty staging folder of this account's that an earlier, cut-off run left is removed
+/// first; anything else under that name is refused, never removed.
+///
+/// The installer's journal is not shared: the join runs before any install opens one, so the
+/// staging name, not a journal record, is what lets the next run clean up.
 ///
 /// # Errors
-/// A filesystem error, such as a missing parent.
+/// A filesystem error, such as a missing parent, or something under the staging name that
+/// this run did not leave.
 #[cfg(target_os = "linux")]
 fn make_data_folder(base: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-    match std::fs::DirBuilder::new().mode(0o700).create(base) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+    match std::fs::symlink_metadata(base) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    std::fs::set_permissions(base, std::fs::Permissions::from_mode(DATA_FOLDER_MODE))?;
-    if let Some(parent) = base.parent() {
-        std::fs::File::open(parent)?.sync_all()?;
+    let parent = base
+        .parent()
+        .ok_or_else(|| io::Error::other("the data folder has no parent"))?;
+    let staging = parent.join(DATA_FOLDER_STAGING);
+    clear_data_folder_staging(&staging)?;
+    std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(DATA_FOLDER_MODE))?;
+    std::fs::File::open(&staging)?.sync_all()?;
+    #[cfg(test)]
+    stop_data_folder_before_publish()?;
+    publish_data_folder(&staging, base)?;
+    std::fs::File::open(parent)?.sync_all()
+}
+
+/// Publish the staged data folder `staging` as `base` without replacing anything there. A
+/// `base` that appeared meanwhile wins: the staging folder is removed and `base` is left to
+/// the usual checks. Where the filesystem has no no-replace rename, `base` is made in place
+/// the way the installer's own fallback makes a folder (`Install::publish_directory`), and the
+/// staging folder removed.
+///
+/// # Errors
+/// A filesystem error.
+#[cfg(target_os = "linux")]
+fn publish_data_folder(staging: &Path, base: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    match infraternal_shim::publish_install_directory(staging, base) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => std::fs::remove_dir(staging),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(nix::libc::ENOSYS | nix::libc::EINVAL | nix::libc::EOPNOTSUPP)
+            ) =>
+        {
+            std::fs::remove_dir(staging)?;
+            match std::fs::DirBuilder::new().mode(0o700).create(base) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+                Err(error) => return Err(error),
+            }
+            std::fs::set_permissions(base, std::fs::Permissions::from_mode(DATA_FOLDER_MODE))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove what a cut-off [`make_data_folder`] left at `staging`: an empty folder of this
+/// account's, never a link, never a folder with anything in it (`remove_dir` refuses those).
+/// Anything else there is refused.
+///
+/// # Errors
+/// Something at `staging` this account didn't leave, or a filesystem error.
+#[cfg(target_os = "linux")]
+fn clear_data_folder_staging(staging: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    match std::fs::symlink_metadata(staging) {
+        Ok(metadata)
+            if metadata.file_type().is_dir()
+                && metadata.uid() == nix::unistd::geteuid().as_raw() =>
+        {
+            std::fs::remove_dir(staging)
+        }
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a folder an earlier infraternal up left; move it aside, then run infraternal up again",
+                staging.display()
+            ),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+std::thread_local! {
+    /// Test seam: stop [`make_data_folder`] after the staging folder is ready and before it is
+    /// published, as a kill there would.
+    static DATA_FOLDER_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test seam: make this thread's next [`make_data_folder`] calls stop just before the publish
+/// (`true`), or run through (`false`).
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn stop_data_folder_before_publish_set(stop: bool) {
+    DATA_FOLDER_STOP.with(|cell| cell.set(stop));
+}
+
+/// The stop [`stop_data_folder_before_publish_set`] asked for, as an error.
+#[cfg(all(test, target_os = "linux"))]
+fn stop_data_folder_before_publish() -> io::Result<()> {
+    if DATA_FOLDER_STOP.with(std::cell::Cell::get) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "stopped before the data folder was published",
+        ));
     }
     Ok(())
 }

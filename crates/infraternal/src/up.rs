@@ -3974,6 +3974,57 @@ mod tests {
         assert_eq!(mode(&base.join("agent")), 0o700);
     }
 
+    /// A first join cut off after the data folder was staged and before it was published
+    /// (#1061 review): nothing exists under `/var/lib/infraternal`, only the staging folder,
+    /// already 0711, so no folder with a wrong mode can stop every later run. The next run
+    /// removes that leftover, publishes the folder 0711 and leaves no staging entry behind.
+    /// Anything under the staging name that is not an empty folder of this account's is
+    /// refused and left as it is.
+    #[test]
+    fn a_first_join_cut_off_before_the_data_folder_is_published_recovers() {
+        let temporary = TemporaryDirectory::new();
+        fs::create_dir_all(temporary.0.join("var/lib")).unwrap();
+        let base = temporary.0.join("var/lib/infraternal");
+        let join = base.join("join");
+        let staging = temporary.0.join("var/lib/.infraternal-up-data.pending");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+        crate::up_link_helper::stop_data_folder_before_publish_set(true);
+        let stopped = crate::up_link_helper::open_join_folder(&join);
+        crate::up_link_helper::stop_data_folder_before_publish_set(false);
+        assert_eq!(stopped.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(
+            fs::symlink_metadata(&base).is_err(),
+            "nothing is under the data folder's name before the publish"
+        );
+        assert_eq!(mode(&staging), 0o711, "staged with its final mode");
+
+        crate::up_link_helper::open_join_folder(&join).unwrap();
+        assert_eq!(mode(&base), 0o711);
+        assert_eq!(mode(&join), 0o700);
+        assert!(
+            fs::symlink_metadata(&staging).is_err(),
+            "no staging entry is left"
+        );
+        let names: Vec<_> = fs::read_dir(temporary.0.join("var/lib"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("infraternal")]);
+
+        // Something under the staging name that no cut-off run left is refused, never removed.
+        let other = TemporaryDirectory::new();
+        fs::create_dir_all(other.0.join("var/lib")).unwrap();
+        let foreign = other.0.join("var/lib/.infraternal-up-data.pending");
+        fs::create_dir(&foreign).unwrap();
+        fs::write(foreign.join("kept"), b"").unwrap();
+        let refused =
+            crate::up_link_helper::open_join_folder(&other.0.join("var/lib/infraternal/join"));
+        assert!(refused.is_err());
+        assert!(foreign.join("kept").exists());
+        assert!(fs::symlink_metadata(other.0.join("var/lib/infraternal")).is_err());
+    }
+
     /// A fresh install exposes its CLI while keeping enrollment state private.
     #[test]
     fn the_path_command_is_reachable_by_other_users_while_state_stays_private() {
