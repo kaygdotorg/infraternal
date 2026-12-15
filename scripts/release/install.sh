@@ -62,6 +62,9 @@ main() {
   fi
   LC_ALL=C
   export PATH LC_ALL
+  # A CDPATH from the person's shell makes `cd -P` print the folder it entered, so
+  # `$(cd -P "$HOME" && pwd -P)` would hold the path twice. Resolving paths must not depend on it.
+  unset CDPATH
 
   channel="stable"
   dir=""
