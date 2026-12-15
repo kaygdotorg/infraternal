@@ -305,7 +305,7 @@ pub(super) fn hold_for_recovery(
     if state == crate::up_link_helper::InstallState::Unfinished
         && service_recorded(root, &recovery.created)
     {
-        stop_agent_service(root, systemctl, &recovery.created).map_err(|error| {
+        stop_agent_service(root, owner, systemctl, &recovery.created).map_err(|error| {
             io::Error::other(format!("An earlier install of this device: {error}"))
         })?;
     }
@@ -338,31 +338,32 @@ fn service_recorded(root: &Path, created: &[Created]) -> bool {
 /// stopped, before any key moves (#901). Shared by a join
 /// settle's recovery ([`hold_for_recovery`]) and a failed activation ([`Install::quiesce`]).
 ///
-/// The service is stopped only when the unit file is the one `created` records, so a unit
-/// someone else wrote is never touched. Either way the service manager must then report it
-/// `inactive` or `failed` with no main process ([`service_stopped`]): a service can outlive
-/// its unit file, so the file alone proves nothing.
+/// The service is stopped only when the unit file is recorded in `created` and still holds
+/// bytes, owner and mode `up` wrote ([`set_aside::owns_unit`]), so a unit someone else wrote
+/// is never touched. Either way the service manager must then report it `inactive` or `failed`
+/// with no main process ([`service_stopped`]): a service can outlive its unit file, so the
+/// file alone proves nothing.
 ///
 /// # Errors
 /// The stop failed, or the service cannot be shown to be stopped. The text says how to stop
 /// it by hand.
-fn stop_agent_service(root: &Path, systemctl: &Path, created: &[Created]) -> io::Result<()> {
-    let unit = root.join("etc/systemd/system/infraternal-agent.service");
-    let own_unit = created.iter().any(|entry| {
-        entry.path == unit
-            && existing(&unit)
-                .ok()
-                .flatten()
-                .is_some_and(|metadata| entry.identity == (metadata.dev(), metadata.ino()))
-    });
-    if own_unit {
+fn stop_agent_service(
+    root: &Path,
+    owner: u32,
+    systemctl: &Path,
+    created: &[Created],
+) -> io::Result<()> {
+    let unit = set_aside::ManagedUnit::Agent.path(root);
+    if created.iter().any(|entry| entry.path == unit)
+        && set_aside::owns_unit(&unit, owner, set_aside::ManagedUnit::Agent)
+    {
         run_systemctl(systemctl, &["stop", SERVICE_NAME], None)?;
     }
     if service_stopped(systemctl)? {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "{SERVICE_NAME} is still running. Stop it with sudo systemctl stop {SERVICE_NAME}, then run infraternal up again."
+            "{SERVICE_NAME} is still running, so up kept its install records.\n→ Run sudo systemctl stop {SERVICE_NAME}, then run infraternal up again."
         )))
     }
 }
@@ -1219,6 +1220,9 @@ pub(super) struct Install {
     held: bool,
     /// A scoped signal listener requests rollback even during synchronous activation.
     interrupted: Option<Arc<AtomicBool>>,
+    /// Plain lines for each path the last successful rollback deliberately kept, printed instead
+    /// of the "Removed the unfinished system installation." summary.
+    left: Vec<String>,
     /// The agent's host policy is held until its protected file is published with the unit.
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
     host_firewall_policy: Option<Policy>,
@@ -1273,6 +1277,7 @@ impl Install {
             committed: false,
             held: false,
             interrupted: None,
+            left: Vec::new(),
             #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
             host_firewall_policy: None,
             #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
@@ -1772,10 +1777,12 @@ impl Install {
         if self.committed || !service_recorded(&self.root, &self.created) {
             return Ok(());
         }
-        stop_agent_service(&self.root, &self.systemctl, &self.created).map_err(|error| {
-            self.held = true;
-            io::Error::other(ServiceStillRunning(error))
-        })
+        stop_agent_service(&self.root, self.owner, &self.systemctl, &self.created).map_err(
+            |error| {
+                self.held = true;
+                io::Error::other(ServiceStillRunning(error))
+            },
+        )
     }
 
     /// Keep everything this install wrote, its journal included, for the next `up`: its
@@ -2034,6 +2041,8 @@ impl Install {
 
 impl Install {
     /// Recover only unchanged journaled inodes; keep the journal if any cleanup operation fails.
+    /// Nothing is deleted until the infraternal agent service is shown stopped when its unit is
+    /// recorded but not ours (#1075).
     fn rollback(&mut self) -> io::Result<()> {
         if self.committed {
             return Ok(());
@@ -2044,35 +2053,38 @@ impl Install {
             ));
         }
         let mut failure = None;
-        let unit = self
-            .root
-            .join("etc/systemd/system/infraternal-agent.service");
-        let own_unit = self.created.iter().any(|entry| {
-            entry.path == unit
-                && existing(&unit)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|metadata| entry.identity == (metadata.dev(), metadata.ino()))
-        });
+        self.left.clear();
+        let mut kept = Vec::new();
+        let agent_unit = set_aside::ManagedUnit::Agent.path(&self.root);
+        let firewall_unit = set_aside::ManagedUnit::Firewall.path(&self.root);
+        let own_unit = self.created.iter().any(|entry| entry.path == agent_unit)
+            && set_aside::owns_unit(&agent_unit, self.owner, set_aside::ManagedUnit::Agent);
         // Rollback is not feature-gated: it undoes what the journal records, and
         // a journal written by a build with the host firewall code may be
         // recovered by a host payload built without it (#530).
-        let own_firewall_unit = self.created.iter().any(|entry| {
-            entry.path
-                == self
-                    .root
-                    .join("etc/systemd/system/infraternal-firewall.service")
-                && existing(&entry.path)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|metadata| entry.identity == (metadata.dev(), metadata.ino()))
-        });
+        let own_firewall_unit = self.created.iter().any(|entry| entry.path == firewall_unit)
+            && set_aside::owns_unit(&firewall_unit, self.owner, set_aside::ManagedUnit::Firewall);
         // Stop affects runtime state only. Disable would also delete administrator-owned
         // unit aliases; the inode journal already owns our sole enablement link. Our own unit
         // is stopped even without a `Registered` record: an older build published it first,
         // and a reboot may have started it (#901).
         if own_unit {
             run_systemctl(&self.systemctl, &["stop", SERVICE_NAME], None)?;
+        } else if service_recorded(&self.root, &self.created) {
+            // Nothing is deleted until the infraternal agent service is shown stopped: a
+            // renamed or deleted unit never reaches the post-loop guard below (#1075).
+            match service_stopped(&self.systemctl) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.held = true;
+                    return Err(io::Error::other(format!(
+                        "{} is missing or changed outside infraternal up and {SERVICE_NAME} is still running, so up kept its files and install journal.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, move {} aside if it is still there, then run infraternal up again.",
+                        agent_unit.display(),
+                        agent_unit.display(),
+                    )));
+                }
+                Err(error) => return self.hold_unconfirmed_stop(&agent_unit, &error),
+            }
         }
         if self.registered && own_firewall_unit {
             run_systemctl(&self.systemctl, &["stop", HOST_FIREWALL_SERVICE], None)?;
@@ -2093,6 +2105,7 @@ impl Install {
             }
         }
         self.restore_replaced_units()?;
+        let mut foreign_agent_unit = false;
         for created in self.created.iter().rev() {
             let metadata = match fs::symlink_metadata(&created.path) {
                 Ok(metadata) => metadata,
@@ -2103,12 +2116,59 @@ impl Install {
                 }
             };
             if (metadata.dev(), metadata.ino()) != created.identity {
+                kept.push(format!(
+                    "Left {} because it belongs to another installation.",
+                    created.path.display()
+                ));
+                continue;
+            }
+            if created.path == agent_unit
+                && !set_aside::safe_to_delete(
+                    &created.path,
+                    &self.created,
+                    self.owner,
+                    set_aside::ManagedUnit::Agent,
+                )
+            {
+                foreign_agent_unit = true;
+                kept.push(format!(
+                    "Left {} because it belongs to another installation.",
+                    created.path.display()
+                ));
+                continue;
+            }
+            // The firewall unit is a oneshot with RemainAfterExit, so nothing long-running
+            // is orphaned if a foreign file is left in place; only the agent unit below
+            // requires a service_stopped hold.
+            if created.path == firewall_unit
+                && !set_aside::safe_to_delete(
+                    &created.path,
+                    &self.created,
+                    self.owner,
+                    set_aside::ManagedUnit::Firewall,
+                )
+            {
+                kept.push(format!(
+                    "Left {} because it belongs to another installation.",
+                    created.path.display()
+                ));
                 continue;
             }
             let result = if created.enrollment {
                 fs::remove_dir_all(&created.path)
             } else if metadata.is_dir() {
-                fs::remove_dir(&created.path)
+                // A created folder may still hold a foreign file rollback left in place. Keep
+                // the non-empty folder; never delete the foreign file to make it empty.
+                match fs::remove_dir(&created.path) {
+                    Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                        kept.push(format!(
+                            "Left {} because it contains other files.",
+                            created.path.display()
+                        ));
+                        Ok(())
+                    }
+                    result => result,
+                }
             } else {
                 fs::remove_file(&created.path)
             };
@@ -2152,11 +2212,47 @@ impl Install {
         if let Some(error) = failure {
             return Err(error);
         }
+        if foreign_agent_unit {
+            match service_stopped(&self.systemctl) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.held = true;
+                    return Err(io::Error::other(format!(
+                        "{} was changed outside infraternal up and {SERVICE_NAME} is still running, so up kept the file and install journal.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, move {} aside, then run infraternal up again.",
+                        agent_unit.display(),
+                        agent_unit.display(),
+                    )));
+                }
+                Err(error) => {
+                    self.held = true;
+                    return Err(io::Error::other(format!(
+                        "{} was changed outside infraternal up and up could not confirm {SERVICE_NAME} stopped ({error}), so up kept the file and install journal.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, move {} aside, then run infraternal up again.",
+                        agent_unit.display(),
+                        agent_unit.display(),
+                    )));
+                }
+            }
+        }
         self.journal.clear()?;
         self.created.clear();
         self.replaced.clear();
         self.registered = false;
+        self.left = kept;
+        for line in &self.left {
+            eprintln!("{line}");
+        }
         Ok(())
+    }
+
+    /// Hold rollback and return a plain refusal when `service_stopped` could not confirm the
+    /// infraternal agent service stopped (#1075).
+    fn hold_unconfirmed_stop(&mut self, agent_unit: &Path, error: &io::Error) -> io::Result<()> {
+        self.held = true;
+        Err(io::Error::other(format!(
+            "{} is missing or changed outside infraternal up and up could not confirm {SERVICE_NAME} stopped ({error}), so up kept its files and install journal.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, move {} aside if it is still there, then run infraternal up again.",
+            agent_unit.display(),
+            agent_unit.display(),
+        )))
     }
 
     /// Restore hard-linked hand units only when the destination is still ours or already original.
@@ -2171,7 +2267,7 @@ impl Install {
                     let backup = fs::symlink_metadata(&replaced.backup)?;
                     if (backup.dev(), backup.ino()) != replaced.identity {
                         return Err(refused(
-                            "The saved host firewall unit changed during rollback. Keep the install journal and inspect it as root.",
+                            "The saved host firewall unit changed during rollback, so up left it and the install journal in place.\n→ Inspect the saved firewall unit and the install journal as root before running infraternal up again.",
                         ));
                     }
                     fs::remove_file(&replaced.backup)?;
@@ -2179,25 +2275,38 @@ impl Install {
                 continue;
             }
             if let Some(metadata) = current {
-                let product_inode = self.created.iter().any(|entry| {
-                    entry.path == replaced.path
-                        && entry.identity == (metadata.dev(), metadata.ino())
-                });
-                if !product_inode {
-                    return Err(refused(
-                        "The host firewall unit changed during rollback. Keep the install journal and inspect it as root.",
-                    ));
+                let is_firewall_unit =
+                    replaced.path == set_aside::ManagedUnit::Firewall.path(&self.root);
+                let safe = if is_firewall_unit {
+                    set_aside::safe_to_delete(
+                        &replaced.path,
+                        &self.created,
+                        self.owner,
+                        set_aside::ManagedUnit::Firewall,
+                    )
+                } else {
+                    self.created.iter().any(|entry| {
+                        entry.path == replaced.path
+                            && entry.identity == (metadata.dev(), metadata.ino())
+                    })
+                };
+                if !safe {
+                    return Err(refused(format!(
+                        "{} changed during rollback, so up left it and the install journal in place.\n→ Inspect {} as root and move it aside if it is no longer needed, then run infraternal up again.",
+                        replaced.path.display(),
+                        replaced.path.display(),
+                    )));
                 }
                 fs::remove_file(&replaced.path)?;
             }
             let backup = fs::symlink_metadata(&replaced.backup).map_err(|_| {
                 refused(
-                    "The saved host firewall unit is missing during rollback. Keep the install journal and inspect it as root.",
+                    "The saved host firewall unit is missing during rollback, so up left the install journal in place.\n→ Inspect the install journal and the saved firewall unit as root before running infraternal up again.",
                 )
             })?;
             if (backup.dev(), backup.ino()) != replaced.identity {
                 return Err(refused(
-                    "The saved host firewall unit changed during rollback. Keep the install journal and inspect it as root.",
+                    "The saved host firewall unit changed during rollback, so up left it and the install journal in place.\n→ Inspect the saved firewall unit and the install journal as root before running infraternal up again.",
                 ));
             }
             fs::hard_link(&replaced.backup, &replaced.path)?;
@@ -2217,12 +2326,19 @@ impl Install {
 impl Drop for Install {
     /// Normal errors and handled signals use the same cleanup as next-run durable recovery.
     fn drop(&mut self) {
+        if self.held {
+            return;
+        }
         let started = !self.created.is_empty();
-        if self.rollback().is_err() {
-            eprintln!(
-                "Could not finish rollback of this infraternal installation. Retry infraternal up to recover its private journal."
-            );
-        } else if started && !self.committed {
+        if let Err(error) = self.rollback() {
+            if self.held {
+                eprintln!("{error}");
+            } else {
+                eprintln!(
+                    "Could not finish rollback of this infraternal installation. Retry infraternal up to recover its private journal."
+                );
+            }
+        } else if started && !self.committed && self.left.is_empty() {
             eprintln!("Removed the unfinished system installation.");
         }
     }
@@ -2578,6 +2694,263 @@ mod tests {
         }
         fs::remove_file(&units).unwrap();
         fs::rename(&kept, &units).unwrap();
+    }
+
+    /// A replacement unit can reuse the inode the journal recorded (#1075): rewriting the
+    /// unit in place forces that condition, and recovery must not stop the service for a
+    /// unit it does not own.
+    #[test]
+    fn recovery_does_not_stop_a_replacement_in_the_recorded_inode() {
+        let fixture = super::j218_review::Fixture::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        super::cut_off_before_commit(&fixture.0);
+        let calls = fixture.0.join("calls");
+        let answer = fixture.0.join("show-answer");
+        let manager = fixture.0.join("recovery-systemctl");
+        crate::test_executable::write(
+            &manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+                calls.display(),
+                answer.display()
+            ),
+            0o700,
+        );
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        let before = fs::symlink_metadata(&unit).unwrap();
+        fs::write(&unit, b"[Service]\n").unwrap();
+        let after = fs::symlink_metadata(&unit).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino()),
+            (after.dev(), after.ino()),
+            "the replacement did not keep the recorded inode"
+        );
+        fs::write(&answer, "ActiveState=active\nMainPID=4242\n").unwrap();
+        assert!(super::hold_for_recovery(&fixture.0, owner, &manager).is_err());
+        assert_eq!(
+            fs::read_to_string(&calls).unwrap(),
+            format!("show --property=ActiveState --property=MainPID {SERVICE_NAME}\n")
+        );
+    }
+
+    /// Rollback must neither stop nor delete a foreign agent unit that kept the recorded
+    /// inode, and must keep the journal while the service is not shown stopped (#1075).
+    #[test]
+    fn rollback_keeps_a_foreign_agent_unit_and_journal_in_the_recorded_inode() {
+        let fixture = super::j218_review::Fixture::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        let calls = fixture.0.join("calls");
+        let answer = fixture.0.join("show-answer");
+        let manager = fixture.0.join("rollback-systemctl");
+        crate::test_executable::write(
+            &manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+                calls.display(),
+                answer.display()
+            ),
+            0o700,
+        );
+        let source = fixture.0.join("test-binary");
+        fs::write(&source, b"fixture executable").unwrap();
+        let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
+        let image = install.stage_image(&source).unwrap().copy().unwrap();
+        install.activate_copied_in(image, None).unwrap_err();
+        let _ = fs::remove_file(&calls);
+
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        let before = fs::symlink_metadata(&unit).unwrap();
+        fs::write(&unit, b"[Service]\n").unwrap();
+        let after = fs::symlink_metadata(&unit).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino()),
+            (after.dev(), after.ino()),
+            "the replacement did not keep the recorded inode"
+        );
+        fs::write(&answer, "ActiveState=active\nMainPID=4242\n").unwrap();
+        assert!(install.rollback().is_err());
+        let logged = fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !logged.contains(&format!("stop {SERVICE_NAME}")),
+            "rollback stopped a foreign unit: {logged}"
+        );
+        assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
+        assert!(
+            fixture
+                .0
+                .join("var/lib/infraternal/bin/infraternal")
+                .is_file(),
+            "rollback deleted the binary while the service was still running"
+        );
+        assert!(
+            fixture.0.join("var/lib/infraternal/agent").is_dir(),
+            "rollback deleted the enrollment folder while the service was still running"
+        );
+        assert!(fixture.0.join(journal::NAME).exists());
+        drop(install);
+        assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
+        assert!(
+            fixture
+                .0
+                .join("var/lib/infraternal/bin/infraternal")
+                .is_file()
+        );
+        assert!(fixture.0.join("var/lib/infraternal/agent").is_dir());
+        assert!(fixture.0.join(journal::NAME).exists());
+
+        // Once the service is shown stopped, rollback clears the journal but the delete loop
+        // still keeps the same-inode foreign unit file.
+        let stopped_fixture = super::j218_review::Fixture::new();
+        let stopped_calls = stopped_fixture.0.join("calls");
+        let stopped_answer = stopped_fixture.0.join("show-answer");
+        let stopped_manager = stopped_fixture.0.join("rollback-systemctl");
+        crate::test_executable::write(
+            &stopped_manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+                stopped_calls.display(),
+                stopped_answer.display()
+            ),
+            0o700,
+        );
+        let stopped_source = stopped_fixture.0.join("test-binary");
+        fs::write(&stopped_source, b"fixture executable").unwrap();
+        let mut stopped_install =
+            Install::begin(&stopped_fixture.0, owner, &stopped_manager).unwrap();
+        let stopped_image = stopped_install
+            .stage_image(&stopped_source)
+            .unwrap()
+            .copy()
+            .unwrap();
+        stopped_install
+            .activate_copied_in(stopped_image, None)
+            .unwrap_err();
+        let _ = fs::remove_file(&stopped_calls);
+
+        let stopped_unit = stopped_fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        let stopped_before = fs::symlink_metadata(&stopped_unit).unwrap();
+        fs::write(&stopped_unit, b"[Service]\n").unwrap();
+        let stopped_after = fs::symlink_metadata(&stopped_unit).unwrap();
+        assert_eq!(
+            (stopped_before.dev(), stopped_before.ino()),
+            (stopped_after.dev(), stopped_after.ino()),
+            "the replacement did not keep the recorded inode"
+        );
+        fs::write(&stopped_answer, "ActiveState=inactive\nMainPID=0\n").unwrap();
+        stopped_install.rollback().unwrap();
+        let stopped_logged = fs::read_to_string(&stopped_calls).unwrap_or_default();
+        assert!(
+            !stopped_logged.contains(&format!("stop {SERVICE_NAME}")),
+            "rollback stopped a foreign unit: {stopped_logged}"
+        );
+        assert_eq!(fs::read(&stopped_unit).unwrap(), b"[Service]\n");
+        assert!(
+            !super::has_install_records(&stopped_fixture.0).unwrap(),
+            "rollback did not clear the journal once the service was shown stopped"
+        );
+    }
+
+    /// Rollback must neither stop nor delete a foreign firewall unit that kept the recorded
+    /// inode (#1075).
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn rollback_does_not_stop_or_delete_a_foreign_firewall_unit_in_the_recorded_inode() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        let calls = fixture.0.join("calls");
+        let manager = fixture.0.join("rollback-systemctl");
+        crate::test_executable::write(
+            &manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                calls.display()
+            ),
+            0o700,
+        );
+        let mut install = Install::begin(&fixture.0, owner, &manager)
+            .unwrap()
+            .with_host_firewall_policy(Policy::default())
+            .unwrap();
+        install.journal.register().unwrap();
+        install.registered = true;
+        install.install_host_firewall().unwrap();
+        let _ = fs::remove_file(&calls);
+
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-firewall.service");
+        let before = fs::symlink_metadata(&unit).unwrap();
+        fs::write(&unit, b"[Service]\n").unwrap();
+        let after = fs::symlink_metadata(&unit).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino()),
+            (after.dev(), after.ino()),
+            "the replacement did not keep the recorded inode"
+        );
+        install.rollback().unwrap();
+        let folder = unit.parent().unwrap().to_owned();
+        assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
+        assert!(
+            folder.is_dir(),
+            "rollback removed the folder holding the foreign firewall unit"
+        );
+        assert!(
+            !super::has_install_records(&fixture.0).unwrap(),
+            "rollback kept the journal after leaving the foreign firewall unit"
+        );
+        assert!(
+            install.left.iter().any(|line| line
+                == &format!(
+                    "Left {} because it belongs to another installation.",
+                    unit.display()
+                )),
+            "rollback did not report the kept firewall unit: {:?}",
+            install.left
+        );
+        assert!(
+            install.left.iter().any(|line| line
+                == &format!("Left {} because it contains other files.", folder.display())),
+            "rollback did not report the kept folder: {:?}",
+            install.left
+        );
+        let logged = fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !logged.contains(&format!("stop {HOST_FIREWALL_SERVICE}")),
+            "rollback stopped a foreign firewall unit: {logged}"
+        );
+    }
+
+    /// Preflight must refuse a foreign agent unit that kept the unfinished journal's
+    /// recorded inode instead of treating it as owned by recovery (#1075).
+    #[test]
+    fn preflight_refuses_a_foreign_agent_unit_in_the_recorded_inode() {
+        let fixture = super::j218_review::Fixture::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        super::cut_off_before_commit(&fixture.0);
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        let before = fs::symlink_metadata(&unit).unwrap();
+        fs::write(&unit, b"[Service]\n").unwrap();
+        let after = fs::symlink_metadata(&unit).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino()),
+            (after.dev(), after.ino()),
+            "the replacement did not keep the recorded inode"
+        );
+        let recovery = journal::inspect(&fixture.0, owner).unwrap();
+        assert!(!recovery.owns_unit(&fixture.0, owner, set_aside::ManagedUnit::Agent));
+        let error =
+            inspect::installed_services(&fixture.0, owner, &fixture.0.join("systemctl"), &recovery)
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains(UNKNOWN_AGENT_UNIT), "{error}");
     }
 
     /// The `Registered` record is durable before the service's unit or
@@ -3164,3 +3537,8 @@ done
 #[cfg(test)]
 #[path = "j218_review_tests.rs"]
 mod j218_review;
+
+/// Same-inode foreign-unit ownership and safe-to-delete proofs (#1075).
+#[cfg(test)]
+#[path = "up_unit_ownership_tests.rs"]
+mod unit_ownership_tests;

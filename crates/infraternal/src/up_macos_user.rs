@@ -1659,6 +1659,8 @@ struct Install {
     /// Set when [`Install::quiesce`] could not show the agent stopped: rollback then changes
     /// nothing, so the agent's files and this device's keys stay for the next `up`.
     held: bool,
+    /// Lines naming paths rollback deliberately left behind (for example a non-empty folder).
+    left: Vec<String>,
 }
 
 impl Install {
@@ -1672,6 +1674,7 @@ impl Install {
             agent_loaded: false,
             committed: false,
             held: false,
+            left: Vec::new(),
         }
     }
 
@@ -1889,12 +1892,60 @@ impl Install {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
+    /// Whether the `LaunchAgent` plist at `self.paths.launch_agent` still matches `expected`
+    /// `(dev, ino)` and holds the exact bytes, owner, mode and link count this run wrote (#1075).
+    /// Linux systemd units use the shared ownership proof in `up_install.rs` and
+    /// `up_set_aside.rs` (Linux-only); this `LaunchAgent` plist enforces the same bytes, owner,
+    /// mode, link-count and identity rule here.
+    fn own_launch_agent_plist(&self, expected: (u64, u64)) -> bool {
+        use std::io::Read as _;
+        let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
+            .open(&self.paths.launch_agent)
+        else {
+            return false;
+        };
+        let Ok(opened) = file.metadata() else {
+            return false;
+        };
+        if !opened.is_file()
+            || (opened.dev(), opened.ino()) != expected
+            || opened.uid() != self.uid
+            || opened.mode() & 0o022 != 0
+            || opened.nlink() != 1
+            || opened.len() > 64 * 1024
+        {
+            return false;
+        }
+        let log = self.paths.logs.join("agent.log");
+        let expected_plist = macos_user_mode::agent_plist(
+            &self.paths.binary.to_string_lossy(),
+            &self.paths.data.to_string_lossy(),
+            &self.paths.state.to_string_lossy(),
+            &log.to_string_lossy(),
+        );
+        let mut bytes = Vec::new();
+        if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() {
+            return false;
+        }
+        bytes == expected_plist.as_bytes()
+    }
+
     /// Remove this run's paths newest first, leaving replacements in place.
     fn rollback_paths(&mut self) -> bool {
-        self.created.drain(..).rev().fold(true, |removed, created| {
+        let entries = std::mem::take(&mut self.created);
+        let mut kept = Vec::new();
+        let all_removed = entries.into_iter().rev().fold(true, |removed, created| {
             let path = created.path;
             let result = match fs::symlink_metadata(&path) {
                 Ok(metadata) if (metadata.dev(), metadata.ino()) != created.identity => {
+                    return false;
+                }
+                Ok(_)
+                    if path == self.paths.launch_agent
+                        && !self.own_launch_agent_plist(created.identity) =>
+                {
                     return false;
                 }
                 Ok(metadata) if metadata.is_dir() => {
@@ -1909,7 +1960,18 @@ impl Install {
                     {
                         fs::remove_dir_all(&path)
                     } else {
-                        fs::remove_dir(&path)
+                        // A created folder may hold a foreign file rollback left in place; keep
+                        // the non-empty folder rather than deleting the foreign file.
+                        match fs::remove_dir(&path) {
+                            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => {
+                                kept.push(format!(
+                                    "Left {} because it contains other files.",
+                                    path.display()
+                                ));
+                                Ok(())
+                            }
+                            result => result,
+                        }
                     }
                 }
                 Ok(_) => fs::remove_file(&path),
@@ -1917,7 +1979,9 @@ impl Install {
                 Err(error) => Err(error),
             };
             removed & result.is_ok()
-        })
+        });
+        self.left = kept;
+        all_removed
     }
 
     /// Publish the helper and capture app beside the CLI as one signed release set.
@@ -1991,6 +2055,11 @@ impl Drop for Install {
             remove_registered_helper()?;
             Ok::<_, io::Error>(true)
         });
+        if helper_removed.is_ok() {
+            for line in &self.left {
+                eprintln!("{line}");
+            }
+        }
         let result = match (local_removed, helper_removed) {
             (true, Ok(true)) => {
                 "Removed the unfinished user-mode installation and its mesh helper."
@@ -1998,6 +2067,7 @@ impl Drop for Install {
             (true, Ok(false)) if self.helper_existed => {
                 "Kept the existing mesh helper. Run infraternal up again to reuse it."
             }
+            (true, Ok(false)) if !self.left.is_empty() => return,
             (true, Ok(false)) => "No user-mode installation was left by this attempt.",
             (false, Ok(_)) => {
                 "Some user-mode files remain. Remove the unfinished installation before retrying."
@@ -3071,5 +3141,31 @@ mod agent_status_tests {
         assert!(!status.loaded && !status.running && status.pid.is_none());
         assert!(agent_status_from(false, b"", b"Operation not permitted\n").is_err());
         assert!(agent_status_from(false, b"", b"").is_err());
+    }
+
+    /// Keeping a non-empty created folder records the `Left <path>` line so `Drop` does not
+    /// print a contradictory removal summary (#1075).
+    #[test]
+    fn rollback_paths_records_non_empty_folder_in_left() {
+        let dir = std::env::temp_dir().join(format!("mu-left-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = dir.join("extra");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("keep.txt"), b"foreign").unwrap();
+        let meta = std::fs::symlink_metadata(&folder).unwrap();
+        let mut install = super::Install::new(super::Paths::from_home(dir.clone()), 501, false);
+        install.record(folder.clone(), &meta);
+
+        assert!(install.rollback_paths());
+        assert!(folder.is_dir());
+        assert_eq!(
+            install.left,
+            vec![format!(
+                "Left {} because it contains other files.",
+                folder.display()
+            )]
+        );
+        install.committed = true;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

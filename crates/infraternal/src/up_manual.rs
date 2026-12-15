@@ -170,7 +170,13 @@ pub(super) fn foreign_paths(
 ) -> io::Result<Found> {
     let mut paths = Vec::new();
     for relative in SERVICE_FILES {
-        if remaining(&root.join(relative), recovery)?.is_some() {
+        let candidate = root.join(relative);
+        let is_ours = if relative == SERVICE_FILES[0] {
+            recovery.owns_unit(root, owner, super::set_aside::ManagedUnit::Agent)
+        } else {
+            recovery.owns(&candidate)
+        };
+        if !is_ours && existing(&candidate)?.is_some() {
             paths.push(relative.to_owned());
         }
     }
@@ -326,7 +332,7 @@ fn manager_steps(answer: &str, exists: impl Fn(&Path) -> bool) -> (bool, bool, b
 /// its recovery deals with that one. Nothing when there is no trusted manager or it can't
 /// answer.
 fn manager_state(root: &Path, recovery: &journal::Snapshot) -> (bool, bool, bool) {
-    if root != Path::new("/") || recovery.owns(&root.join(SERVICE_FILES[0])) {
+    if root != Path::new("/") || recovery.owns_unit(root, 0, super::set_aside::ManagedUnit::Agent) {
         return (false, false, false);
     }
     let Ok(systemctl) = super::super::trusted_tool(
