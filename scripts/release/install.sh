@@ -1,10 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Installs the signed Linux x86-64 server or joins an Apple silicon Mac.
-# Stable is the default release channel. Use --channel edge to opt into edge.
-# Both paths check the signed channel pointer, version and payload checksum.
-# Mac join also checks Apple signatures and notarization before it runs up.
+# Installs the signed Linux x86-64 server, or joins a Linux device or an
+# Apple silicon Mac to a server. Stable is the default release channel. Use
+# --channel edge to opt into edge. Both paths check the signed channel pointer,
+# version and payload checksum. Mac join also checks Apple signatures and
+# notarization before it runs up.
 #
 # The server path installs the whole signed release (program, web app archive,
 # signed list and both signatures) into a folder only root can change,
@@ -325,7 +326,7 @@ main() {
         "Install $tool with your package manager, then run the installer again"
     done
   }
-  require_tools awk cat cmp curl find fold mktemp mv rm sed ssh-keygen tr uname wc
+  require_tools awk cat chmod cmp curl find fold mktemp mv rm sed ssh-keygen tr uname wc
 
   # The account trusted besides uid 0 to own the install folder and everything above it, and
   # the owner root's step gives the files. Tests point both at their own account, so the
@@ -478,23 +479,24 @@ main() {
     rm -f -- "$1/$stage_marker" && rmdir -- "$1"
   }
 
-  # remove_private_dir DIR: remove a non-root private work folder under /tmp without following a
-  # link at DIR. POSIX test only (Mac join reaches this, where stat has no GNU -c): DIR must be a
-  # real folder owned by this account (mktemp under umask 077 made it 0700); then step into it
-  # with cd -P and require pwd -P to be the canonical /tmp path before touching entries, so a
-  # swapped symlink can never make the globs walk someone else's folder. Returns false and
-  # removes nothing when DIR is not our folder.
+  # remove_private_dir DIR: remove a non-root private work folder without following a link at DIR.
+  # POSIX test only (Mac join reaches this, where stat has no GNU -c): DIR must be a real folder
+  # owned by this account (mktemp under umask 077 made it 0700); then step into it with cd -P
+  # and require pwd -P to be the canonical parent path before touching entries, so a swapped
+  # symlink can never make the globs walk someone else's folder. Handles the /tmp work folder and
+  # the Linux join folder under HOME. Returns false and removes nothing when DIR is not ours.
   remove_private_dir() {
     case "$1" in
-      /tmp/infraternal-install.??????) ;;
+      /tmp/infraternal-install.??????) c_parent=/tmp ;;
+      */infraternal.??????) c_parent="${1%/*}" ;;
       *) return 1 ;;
     esac
     # shellcheck disable=SC3067 # -O is supported by dash, bash and BSD sh; the Mac join cannot use stat
     [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] || return 1
-    c_real_tmp="$(cd -P -- /tmp 2>/dev/null && pwd -P)" || return 1
+    c_real_parent="$(cd -P -- "$c_parent" 2>/dev/null && pwd -P)" || return 1
     (
       cd -P -- "$1" 2>/dev/null || exit 1
-      [ "$(pwd -P)" = "$c_real_tmp/${1##*/}" ] || exit 1
+      [ "$(pwd -P)" = "$c_real_parent/${1##*/}" ] || exit 1
       for c_part in * .[!.]* ..?*; do
         [ -e "$c_part" ] || [ -L "$c_part" ] || continue
         rm -rf -- "$c_part" 2>/dev/null || exit 1
@@ -547,33 +549,52 @@ main() {
     printf 'Using release origin: %s\n' "$origin" >&2
   fi
 
-  # Only a Mac join has a system mode (`up --system`).
+  # Only a Mac join has a system mode (`--root`).
   [ "$root" -eq 0 ] || [ "$join" -eq 1 ] || usage
   os="$(uname -s)"
   arch="$(uname -m)"
   if [ "$join" -eq 1 ]; then
     [ -z "$dir" ] || usage
-    # Rosetta reports x86_64 in a translated shell on Apple silicon.
-    if [ "$os" != Darwin ] ||
-       { [ "$arch" != arm64 ] && [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" != 1 ]; }; then
-      printf 'Adding a Mac with this command requires Apple silicon.\n' >&2
-      exit 1
+    if [ "$os" = Darwin ]; then
+      # Rosetta reports x86_64 in a translated shell on Apple silicon.
+      if [ "$arch" != arm64 ] &&
+         [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" != 1 ]; then
+        printf 'Adding a Mac with this command requires Apple silicon.\n' >&2
+        exit 1
+      fi
+      require_tools id shasum /usr/bin/ditto /usr/bin/codesign /usr/sbin/spctl
+      [ "$(id -u)" != 0 ] || { printf 'Run this command as your Mac account without sudo.\n' >&2; exit 1; }
+      valid_origin "$server" 0 || { printf 'Use an HTTPS server address without a path.\n' >&2; exit 2; }
+      # An Apple team ID is ten capital letters or digits. Anything else would
+      # change the signing requirement below, so stop before any download.
+      # awk in the C locale, so a letter range never follows the user's collation.
+      if ! printf '%s\n' "$apple_team" |
+        LC_ALL=C awk 'length($0) == 10 && $0 !~ /[^A-Z0-9]/ { ok = 1 } END { exit(!ok) }'; then
+        printf 'This installer cannot check who signed the Mac programs. Use the command from the Add devices screen.\n' >&2
+        exit 1
+      fi
+      server="${server%/}"
+      payload=infraternal-macos-arm64.zip
+      web_payload=''
+      hash_tool=shasum
+    elif [ "$os" = Linux ]; then
+      [ "$root" -eq 0 ] || usage
+      case "$arch" in
+        x86_64) payload=infraternal-x86_64-musl ;;
+        aarch64|arm64) payload=infraternal-aarch64-musl ;;
+        *) fail "Joining this Linux device needs x86_64 or aarch64, not $arch" \
+             "Run the installer on an x86-64 or aarch64 Linux device" ;;
+      esac
+      require_tools id sha256sum
+      [ "$(id -u)" != 0 ] || { printf 'Run this command as your Linux account without sudo.\n' >&2; exit 1; }
+      valid_origin "$server" 0 || { printf 'Use an HTTPS server address without a path.\n' >&2; exit 2; }
+      server="${server%/}"
+      web_payload=''
+      hash_tool=sha256sum
+    else
+      fail "Joining this device needs Linux or an Apple silicon Mac" \
+        "Run the installer on the Linux device you want to join"
     fi
-    require_tools id shasum /usr/bin/ditto /usr/bin/codesign /usr/sbin/spctl
-    [ "$(id -u)" != 0 ] || { printf 'Run this command as your Mac account without sudo.\n' >&2; exit 1; }
-    valid_origin "$server" 0 || { printf 'Use an HTTPS server address without a path.\n' >&2; exit 2; }
-    # An Apple team ID is ten capital letters or digits. Anything else would
-    # change the signing requirement below, so stop before any download.
-    # awk in the C locale, so a letter range never follows the user's collation.
-    if ! printf '%s\n' "$apple_team" |
-      LC_ALL=C awk 'length($0) == 10 && $0 !~ /[^A-Z0-9]/ { ok = 1 } END { exit(!ok) }'; then
-      printf 'This installer cannot check who signed the Mac programs. Use the command from the Add devices screen.\n' >&2
-      exit 1
-    fi
-    server="${server%/}"
-    payload=infraternal-macos-arm64.zip
-    web_payload=''
-    hash_tool=shasum
   else
     if [ "$os" != Linux ] || [ "$arch" != x86_64 ]; then
       # Only an x86-64 Linux server image is published; the other musl builds are payloads
@@ -793,15 +814,28 @@ then run the installer again"
     release_dir="$staging/release"
     mkdir -- "$release_dir"
   else
-    # The person's preflight and the Mac join write only under /tmp when it is a writable sticky
-    # folder root owns (the same check as the script text capture), never under the inherited
-    # TMPDIR, where another account could replace the staging folder with a link.
-    [ -w /tmp/ ] && [ "$(find /tmp/ -prune -type d -user 0 -perm -1000)" = /tmp/ ] || {
-      fail "The installer needs /tmp to be a sticky folder owned by root." \
-        "Run the installer on a system with a root-owned sticky /tmp"
-    }
-    staging="$(mktemp -d /tmp/infraternal-install.XXXXXX)" ||
-      fail "Could not make a private work folder under /tmp" "Run the installer again"
+    if [ "$join" -eq 1 ] && [ "$os" = Linux ]; then
+      # up's trusted_image walks every folder from / down through pinned::walk_owned, and
+      # pinned::checked_owned refuses a folder with group or other write bits (st_mode & 0o022).
+      # /tmp is mode 1777 even with the sticky bit, so a program under /tmp would be refused.
+      # Use a private 0700 folder under HOME, the same shape as up's own fresh-copy folder: on a
+      # normal account its ancestors are root- or person-owned and not group/other writable.
+      [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ] ||
+        fail "Joining a Linux device needs a writable home folder for its private work folder" \
+          "Run the installer as your account with HOME set to your home folder"
+      staging="$(mktemp -d "$HOME/infraternal.XXXXXX")" ||
+        fail "Could not make a private work folder in $HOME" "Run the installer again"
+    else
+      # The person's preflight and the Mac join write only under /tmp when it is a writable sticky
+      # folder root owns (the same check as the script text capture), never under the inherited
+      # TMPDIR, where another account could replace the staging folder with a link.
+      [ -w /tmp/ ] && [ "$(find /tmp/ -prune -type d -user 0 -perm -1000)" = /tmp/ ] || {
+        fail "The installer needs /tmp to be a sticky folder owned by root." \
+          "Run the installer on a system with a root-owned sticky /tmp"
+      }
+      staging="$(mktemp -d /tmp/infraternal-install.XXXXXX)" ||
+        fail "Could not make a private work folder under /tmp" "Run the installer again"
+    fi
     release_dir="$staging"
   fi
 
@@ -1101,8 +1135,35 @@ do not trust this release source"
     fi
   }
 
+  # Linux join: verify the complete signed release (including SHA256SUMS.csig), put the verified
+  # program in the private folder under HOME, and run it as the person; up asks for sudo itself.
+  join_linux() {
+    style_step "Downloading $version for Linux $arch…"
+    fetch_bounded "$base/SHA256SUMS.csig" "$release_dir/SHA256SUMS.csig" 3373
+    fetch_bounded "$base/$payload" "$release_dir/infraternal" 134217728
+    csig_bytes="$(wc -c < "$release_dir/SHA256SUMS.csig" | tr -d ' ')"
+    [ "$csig_bytes" = 3373 ] ||
+      fail "The release's composite signature (SHA256SUMS.csig) is $csig_bytes bytes, not 3373" \
+        "Nothing was installed. Run the installer again later"
+    check_digest "$binary_sha" "$release_dir/infraternal" ||
+      fail "The program's checksum does not match the signed list" "Nothing was installed. Run the installer again later"
+    chmod 0755 -- "$release_dir/infraternal"
+    style_done "Verified infraternal $version ($channel) for Linux $arch"
+    # Keep the controlling terminal when there is one, so approval prompts and sudo can read it
+    # even when the installer itself came through a pipe.
+    if ( : < /dev/tty ) 2>/dev/null; then
+      "$release_dir/infraternal" up "$server" < /dev/tty
+    else
+      "$release_dir/infraternal" up "$server"
+    fi
+  }
+
   if [ "$join" -eq 1 ]; then
-    join_mac
+    if [ "$os" = Darwin ]; then
+      join_mac
+    else
+      join_linux
+    fi
     exit
   fi
 

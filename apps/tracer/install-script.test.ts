@@ -14,7 +14,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { APPLE_TEAM_PLACEHOLDER, publishedInstaller } from "./site-build";
 
 /** Repository root resolved from `apps/tracer/`. */
@@ -178,6 +178,181 @@ async function runMacJoin(script: string, signingTeam: string, extraArgs: readon
   }
 }
 
+/**
+ * Runs the Linux join of `script` on any build host against a signed loopback release. The signed
+ * payload is a shell script that records its argument count, argv, uid and path in `record`, then
+ * exits with `exitCode`; options can break the signature, signed sum, payload bytes or composite
+ * signature length before the program runs. Returns the output and requested release paths.
+ */
+async function runLinuxJoin(
+  script: string,
+  options: {
+    arch?: "x86_64" | "aarch64";
+    channel?: "stable" | "edge";
+    home: string;
+    record: string;
+    exitCode?: number;
+    badSignature?: boolean;
+    badSum?: boolean;
+    badPayload?: boolean;
+    badCsig?: boolean;
+  },
+): Promise<{ code: number; stdout: string; stderr: string; requested: string[] }> {
+  const dir = await mkdtemp(join(tmpdir(), "install-linux-"));
+  try {
+    const fixture = await createFixture(dir);
+    const version = "1.4.0";
+    const arch = options.arch ?? "x86_64";
+    const channel = options.channel ?? "stable";
+    const payloadName = arch === "aarch64" ? "infraternal-aarch64-musl" : "infraternal-x86_64-musl";
+    const payload = [
+      "#!/bin/sh",
+      `printf '%s\\n' "$#" > '${options.record}'`,
+      `for arg do printf 'arg:%s\\n' "$arg" >> '${options.record}'; done`,
+      `printf 'uid:%s\\n' "$(id -u)" >> '${options.record}'`,
+      `printf 'path:%s\\n' "$0" >> '${options.record}'`,
+      `exit ${options.exitCode ?? 0}`,
+      "",
+    ].join("\n");
+    const versionText = `${version}\n`;
+    const payloadDigest = options.badSum ? sha256("not the payload") : sha256(payload);
+    const sums = `${sha256(versionText)}  VERSION\n${payloadDigest}  ${payloadName}\n`;
+    const sumsPath = join(dir, "SHA256SUMS");
+    await writeFile(sumsPath, sums);
+    let signingKey = fixture;
+    if (options.badSignature) {
+      const otherDir = join(dir, "other");
+      await mkdir(otherDir);
+      signingKey = await createFixture(otherDir);
+    }
+    const sumsSig = await signingKey.sign(sumsPath);
+    const pointerPath = join(dir, "pointer");
+    await writeFile(pointerPath, `${channel}\n${version}\n`);
+    const pointerSignature = (await fixture.sign(pointerPath, "infraternal-channel")).trim().split("\n").slice(1, -1).join("");
+    const standIn = script
+      .replace('os="$(uname -s)"', "os=Linux")
+      .replace('arch="$(uname -m)"', `arch=${arch}`)
+      .replace(
+        /printf '%s\\n' \\\n(?: {4}'[^'\n]*' \\\n)+ {4}> "\$staging\/allowed_signers"/,
+        `printf '%s\\n' '${fixture.allowedSignersLine}' > "$staging/allowed_signers"`,
+      );
+    expect(standIn).toContain(fixture.allowedSignersLine);
+    const scriptPath = join(dir, "install.sh");
+    await writeFile(scriptPath, standIn, { mode: 0o755 });
+    const base = `/releases/${version}`;
+    const pointerPathname = `/releases/channels/${channel}.json`;
+    const files = new Map<string, string | Buffer>([
+      [pointerPathname, JSON.stringify({ version, channel })],
+      [`${base}/SHA256SUMS`, sums],
+      [`${base}/SHA256SUMS.sig`, sumsSig],
+      [`${base}/VERSION`, versionText],
+      [`${base}/${payloadName}`, options.badPayload ? "#!/bin/sh\nexit 99\n" : payload],
+      [`${base}/SHA256SUMS.csig`, options.badCsig ? Buffer.alloc(3372, "csig") : Buffer.alloc(3373, `csig ${version}`)],
+    ]);
+    const requested: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const pathname = new URL(req.url).pathname;
+        requested.push(pathname);
+        const body = files.get(pathname);
+        if (body === undefined) return new Response("not found", { status: 404 });
+        const headers = pathname === pointerPathname ? { "X-Infraternal-Channel-Signature": pointerSignature } : undefined;
+        return new Response(typeof body === "string" ? body : new Uint8Array(body), headers ? { headers } : {});
+      },
+    });
+    try {
+      const proc = Bun.spawn(["sh", scriptPath, "--join", "https://server.example"], {
+        env: { ...process.env, HOME: options.home, INFRATERNAL_RELEASE_ORIGIN: `http://127.0.0.1:${server.port}` },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [code, stdout, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      return { code, stdout, stderr, requested };
+    } finally {
+      server.stop(true);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("a Linux --join verifies the signed release and runs up as the person, then removes its folder (#1055)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const root = await mkdtemp(join(tmpdir(), "linux-join-"));
+  try {
+    const home = join(root, "home");
+    await mkdir(home, { mode: 0o700 });
+    for (const arch of ["x86_64", "aarch64"] as const) {
+      const record = join(root, `record-${arch}`);
+      const result = await runLinuxJoin(script, { arch, home, record });
+      expect({ arch, code: result.code }).toEqual({ arch, code: 0 });
+      expect(result.stderr).not.toContain("Could not remove");
+      const lines = (await readFile(record, "utf8")).trimEnd().split("\n");
+      expect(lines[0]).toBe("2");
+      expect(lines[1]).toBe("arg:up");
+      expect(lines[2]).toBe("arg:https://server.example");
+      expect(lines[3]).toBe(`uid:${process.getuid!()}`);
+      const executable = lines[4]!.replace(/^path:/, "");
+      expect(executable.startsWith(`${home}/infraternal.`)).toBe(true);
+      expect(executable).toMatch(/\/infraternal\.[A-Za-z0-9]{6}\/infraternal$/);
+      expect(await lstat(dirname(executable)).then(() => true, () => false)).toBe(false);
+      expect(await readdir(home)).toEqual([]);
+      const payload = arch === "aarch64" ? "infraternal-aarch64-musl" : "infraternal-x86_64-musl";
+      expect(result.requested).toContain(`/releases/1.4.0/${payload}`);
+      expect(result.requested).toContain("/releases/1.4.0/SHA256SUMS.csig");
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Linux --join refuses a bad signature, sum, payload or composite signature before up runs (#1055)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const root = await mkdtemp(join(tmpdir(), "linux-join-bad-"));
+  try {
+    const home = join(root, "home");
+    await mkdir(home, { mode: 0o700 });
+    const cases = [
+      { name: "signature", options: { badSignature: true }, words: "The release signature could not be verified" },
+      { name: "sum", options: { badSum: true }, words: "The program's checksum does not match the signed list" },
+      { name: "payload", options: { badPayload: true }, words: "The program's checksum does not match the signed list" },
+      { name: "csig", options: { badCsig: true }, words: "composite signature (SHA256SUMS.csig) is 3372 bytes, not 3373" },
+    ] as const;
+    for (const item of cases) {
+      const record = join(root, `record-${item.name}`);
+      const result = await runLinuxJoin(script, { home, record, ...item.options });
+      expect({ name: item.name, code: result.code }).not.toEqual({ name: item.name, code: 0 });
+      expect(result.stderr).toContain(item.words);
+      expect(await lstat(record).then(() => true, () => false)).toBe(false);
+      expect(await readdir(home)).toEqual([]);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Linux --join removes its private folder when up fails (#1055)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const root = await mkdtemp(join(tmpdir(), "linux-join-fail-"));
+  try {
+    const home = join(root, "home");
+    await mkdir(home, { mode: 0o700 });
+    const record = join(root, "record");
+    const result = await runLinuxJoin(script, { home, record, exitCode: 7 });
+    expect(result.code).toBe(7);
+    expect(await readFile(record, "utf8")).toContain("arg:up\n");
+    expect(await readdir(home)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("the published installer adds a Mac only when its programs are signed by our Apple team", async () => {
   const published = publishedInstaller(await readFile(INSTALL_SCRIPT, "utf8"), TEAM);
 
@@ -224,7 +399,7 @@ test("a Mac join cleans only its private staging, even if the folder becomes a l
     await writeFile(join(keep, "keep"), "mine\n", { mode: 0o644 });
     const record = join(root, "staging-path");
     const swapped: [string, string] = [
-      `  if [ "$join" -eq 1 ]; then\n    join_mac\n    exit\n  fi`,
+      `  if [ "$join" -eq 1 ]; then\n    if [ "$os" = Darwin ]; then\n      join_mac\n    else\n      join_linux\n    fi\n    exit\n  fi`,
       `  if [ "$join" -eq 1 ]; then\n    join_mac || :\n    printf '%s\\n' "$staging" > '${record}'\n    rm -rf -- "$staging"\n    ln -s '${keep}' "$staging"\n    exit 0\n  fi`,
     ];
     const result = await runMacJoin(published, TEAM, [], [swapped]);
