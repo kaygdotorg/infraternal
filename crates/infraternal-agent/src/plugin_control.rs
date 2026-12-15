@@ -627,9 +627,19 @@ impl Registry {
             *link = value;
         }
     }
+    /// The server's mesh address the mesh proposes now, if any: what the
+    /// supervisor of an enrollment with a direct endpoint moves onto.
     #[cfg(any(test, feature = "remote"))]
     pub(crate) fn server_paths(&self) -> tokio::sync::watch::Receiver<Option<std::net::IpAddr>> {
         self.paths.subscribe()
+    }
+    /// Where this device can dial the server over the mesh: `Some(mesh address:port)` once
+    /// the mesh proposes the address and the server has announced the port (#1086).
+    #[cfg(feature = "remote")]
+    pub(crate) fn server_destination(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<std::net::SocketAddr>> {
+        self.destination.0.watch.subscribe()
     }
     /// Keep the port the server announced for its link listener on its mesh address
     /// (`transport.server.link_port {"port": P}`, #1086). Returns whether `input` was a valid

@@ -2688,3 +2688,7 @@ fn only_a_recovery_that_reached_the_service_spends_the_attempt() {
     );
     assert!(!counts_as_tried(&failure(io::ErrorKind::BrokenPipe, true)));
 }
+
+/// The move of a web-port device onto the mesh and back (#1086).
+#[path = "remote_mesh_move_tests.rs"]
+mod mesh_move;
