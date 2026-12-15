@@ -103,14 +103,19 @@ const KNOWN_UNITS: [(&str, &str); 3] = [
     ),
 ];
 
-/// Every host firewall unit text `up` has written (#1075).
-///
-/// The brief unmarked dev unit from commit `8206f4864f` (replaced 6 hours later by
-/// `35b8df5678`) was never shipped and is intentionally omitted (D548).
-const KNOWN_FIREWALL_UNITS: [(&str, &str); 1] = [(
-    "current",
-    "# Managed by infraternal: host-firewall/v1\n[Unit]\nDescription=infraternal host input firewall\nDefaultDependencies=no\nAfter=local-fs.target\nBefore=network-pre.target\nWants=network-pre.target\n\n[Service]\nType=oneshot\nExecStart=/var/lib/infraternal/bin/infraternal __host-firewall-apply\nRemainAfterExit=yes\n\n[Install]\nWantedBy=network-pre.target\n",
-)];
+/// Every host firewall unit text `up` has written (#1075): the current marked unit, and
+/// the unmarked unit text from commit `8206f4864f`, which is still up's own text even
+/// though the same series replaced it with the marked unit.
+const KNOWN_FIREWALL_UNITS: [(&str, &str); 2] = [
+    (
+        "current",
+        "# Managed by infraternal: host-firewall/v1\n[Unit]\nDescription=infraternal host input firewall\nDefaultDependencies=no\nAfter=local-fs.target\nBefore=network-pre.target\nWants=network-pre.target\n\n[Service]\nType=oneshot\nExecStart=/var/lib/infraternal/bin/infraternal __host-firewall-apply\nRemainAfterExit=yes\n\n[Install]\nWantedBy=network-pre.target\n",
+    ),
+    (
+        "8206f4864f",
+        "[Unit]\nDescription=infraternal host input firewall\nDefaultDependencies=no\nAfter=local-fs.target\nBefore=network-pre.target\nWants=network-pre.target\n\n[Service]\nType=oneshot\nExecStart=/var/lib/infraternal/bin/infraternal __host-firewall-apply\nRemainAfterExit=yes\n\n[Install]\nWantedBy=network-pre.target\n",
+    ),
+];
 
 /// The current firewall unit text for test fixtures when firewall features are off.
 #[cfg(test)]
