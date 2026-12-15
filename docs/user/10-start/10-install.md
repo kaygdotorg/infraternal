@@ -139,6 +139,10 @@ This prints a one-time setup code that lasts 30 minutes. Running it again replac
 
 Open `https://<domain>` in a browser on your own device. Enter the setup code and follow the setup pages: choose your username and display name, create a passkey (a sign-in key kept on your own device), and save the 24 recovery words somewhere safe and offline.
 
+Setup then goes straight on to **Set up device connections**: "Confirm with your passkey so this server can connect to your devices, starting with the computer it runs on." Select **Confirm with passkey** and confirm with the passkey you just made. Until this is done, the server can't add any device, not even its own computer. If you choose **Not now** instead, setup ends there. You can do the step later from the command palette or from Settings → Devices, and if you press Enter in step 5 before then, `server init` asks you to finish "Set up device connections" in the browser first.
+
+The next page, **Add your server's computer**, tells you to go back to the terminal and press Enter.
+
 ## 5. Approve the server's own device
 
 Return to the terminal running `server init`. It is waiting at:
@@ -167,4 +171,4 @@ Macs can join from the next release.
 
 ---
 
-Behind this page: D291, D477, D532, D537, D544, #1053, #1055 and #1057.
+Behind this page: D291, D477, D532, D537, D544, #1053, #1055, #1057 and #1073.
