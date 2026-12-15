@@ -3206,3 +3206,35 @@ fn server_init_and_up_keep_the_servers_published_command() {
     assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
     assert!(base.join("server").is_dir());
 }
+
+/// Every printed recovery command downloads over HTTPS only: each `curl` line in the
+/// ways out [`super::fresh_copy_step`], [`super::installed_start_over_steps`] and
+/// [`super::installed_preflight_steps`] print must refuse any other scheme and any
+/// redirect off HTTPS (#1080).
+#[test]
+fn every_printed_recovery_curl_forces_https() {
+    super::TEST_ARCH.set(Some("x86_64"));
+    let installed = Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
+    let printed = [
+        super::fresh_copy_step(),
+        super::printed_steps(installed, "https://infra.example.org").unwrap(),
+        super::installed_preflight_steps(),
+    ];
+    super::TEST_ARCH.set(None);
+    let mut curls = 0;
+    for text in printed {
+        for line in text.lines().map(str::trim_start) {
+            if let Some(rest) = line.strip_prefix("curl ") {
+                curls += 1;
+                assert!(
+                    rest.starts_with("-qfsSL --proto '=https' --proto-redir '=https' "),
+                    "{line}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        curls, 3,
+        "each printed way out must carry its download command"
+    );
+}

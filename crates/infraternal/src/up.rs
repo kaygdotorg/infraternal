@@ -2353,9 +2353,8 @@ fn running_image() -> io::Result<fs::Metadata> {
 /// runs only when the one before it worked:
 /// 1. a new folder only the person can open, under their home, with a name nobody chose
 ///    before (`mktemp -d`), so the copy never replaces anything already there;
-/// 2. the documented installer, saved to a file there; `curl -qfsSL --proto '=https'`
-///    `--proto-redir '=https'` fails on any error and refuses a redirect off HTTPS, where
-///    `curl | sh` would hand `sh` nothing, which exits 0 and lets the next command run;
+/// 2. the installer saved to a file; `curl -qfsSL --proto '=https' --proto-redir '=https'`
+///    fails on errors and non-HTTPS redirects, where `curl | sh` hands `sh` nothing (exit 0);
 /// 3. a check that the installer isn't empty: an answer of 200 with no body saves an empty
 ///    file, which `sh` runs as nothing and exits 0;
 /// 4. the installer, which checks the signed channel and the payload's checksum and fails
@@ -4606,37 +4605,5 @@ mod tests {
         assert!(headline.contains("certificate_not_yet_valid"), "{headline}");
         assert!(headline.contains("clock"), "{headline}");
         assert!(next.contains("clock"), "{next}");
-    }
-
-    /// Every printed recovery command downloads over HTTPS only: each `curl` line in the
-    /// ways out [`super::fresh_copy_step`], [`super::installed_start_over_steps`] and
-    /// [`super::installed_preflight_steps`] print must refuse any other scheme and any
-    /// redirect off HTTPS (#1080).
-    #[test]
-    fn every_printed_recovery_curl_forces_https() {
-        super::TEST_ARCH.set(Some("x86_64"));
-        let installed = Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
-        let printed = [
-            super::fresh_copy_step(),
-            super::printed_steps(installed, "https://infra.example.org").unwrap(),
-            super::installed_preflight_steps(),
-        ];
-        super::TEST_ARCH.set(None);
-        let mut curls = 0;
-        for text in printed {
-            for line in text.lines().map(str::trim_start) {
-                if let Some(rest) = line.strip_prefix("curl ") {
-                    curls += 1;
-                    assert!(
-                        rest.starts_with("-qfsSL --proto '=https' --proto-redir '=https' "),
-                        "{line}"
-                    );
-                }
-            }
-        }
-        assert_eq!(
-            curls, 3,
-            "each printed way out must carry its download command"
-        );
     }
 }
