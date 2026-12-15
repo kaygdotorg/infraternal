@@ -10,27 +10,16 @@
 //! infraternal agent os=linux
 //! ```
 //!
-//! An agent whose enrollment carried no direct server address (enrolled before
-//! every invitation named the server's QUIC listener) adds ` direct=none`:
+//! The server still reads an optional ` direct=none` suffix (an enrollment
+//! with no direct server address, #146, D349), but no agent sends it any more:
+//! a device enrolled without a direct address links over the web port and moves
+//! onto the server's mesh address, where App Windows lanes run (#1086). The
+//! reader and the canvas copy it drives are left for their own cleanup.
 //!
-//! ```text
-//! infraternal agent os=macos direct=none
-//! ```
-//!
-//! Such a host can only ever link over the public HTTPS origin, and App
-//! Windows lanes exist only on QUIC, so the canvas tells the person to add the
-//! Mac again rather than suggesting it is asleep (#146, D349). The suffix
-//! describes the enrollment, not the current link: a host that has the address
-//! but whose QUIC dial failed this time says nothing, because its next dial may
-//! succeed.
-//!
-//! Old servers ignore the text and old agents send plain `infraternal agent`,
-//! so both directions stay compatible. The server accepts only
-//! `infraternal agent os=<token>` with a token from the closed OS table, optionally
-//! followed by ` direct=none` ([`reported`]); anything else counts as "not
-//! said", so a host cannot store arbitrary text this way.
-
-use std::sync::atomic::{AtomicBool, Ordering};
+//! The server accepts only `infraternal agent os=<token>` with a token from the
+//! closed OS table, optionally followed by ` direct=none` ([`reported`]);
+//! anything else counts as "not said", so a host cannot store arbitrary text
+//! this way.
 
 /// Every OS token this module can report, with the name the server stores and the canvas shows.
 ///
@@ -55,45 +44,20 @@ const KNOWN_OS: &[(&str, &str)] = &[
     ("aix", "AIX"),
 ];
 
-/// The marker an agent whose enrollment has no direct server address adds after its OS token.
+/// The marker the server reads after an OS token for an enrollment with no
+/// direct server address. No agent sends it (#1086).
 const WITHOUT_DIRECT: &str = " direct=none";
 
-/// Set once at start by the remote client when the stored identity has no
-/// direct server address. One agent process serves exactly one enrolled
-/// identity, so a process-wide flag is that identity's fact; it saves
-/// threading the enrollment through every Hello writer.
-static ENROLLED_WITHOUT_DIRECT: AtomicBool = AtomicBool::new(false);
-
-/// Record that this process's enrollment named no direct server address.
-///
-/// Call it before the first link, from the code that loaded the identity. The
-/// fact comes from the stored enrollment, never from a failed name lookup or
-/// dial, which are temporary.
-pub fn enrolled_without_direct_endpoint() {
-    ENROLLED_WITHOUT_DIRECT.store(true, Ordering::Release);
-}
-
 /// The `client_info` this build of the infraternal agent sends in its Hello:
-/// `infraternal agent os=<target>`, plus ` direct=none` after
-/// [`enrolled_without_direct_endpoint`].
+/// `infraternal agent os=<target>`, whatever its enrollment names (#1086).
 ///
 /// Every build sends its own OS, in user mode and root mode alike, since both send this text. Only the
-/// `LazyLock`s make it a `&'static str` (the Hello borrows its strings); each text never changes at run time.
+/// `LazyLock` makes it a `&'static str` (the Hello borrows its strings); the text never changes at run time.
 #[must_use]
 pub fn client_info() -> &'static str {
     static TEXT: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| format!("infraternal agent os={}", std::env::consts::OS));
-    static WITHOUT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!(
-            "infraternal agent os={}{WITHOUT_DIRECT}",
-            std::env::consts::OS
-        )
-    });
-    if ENROLLED_WITHOUT_DIRECT.load(Ordering::Acquire) {
-        WITHOUT.as_str()
-    } else {
-        TEXT.as_str()
-    }
+    TEXT.as_str()
 }
 
 /// What a Hello's `client_info` says about the host, as the server keeps it.
@@ -205,6 +169,9 @@ mod tests {
             .map(|(_, name)| *name);
         assert_eq!(reported_os(client_info()), expected);
         assert!(client_info().starts_with("infraternal agent os="));
+        // A device enrolled without a direct address moves onto the mesh and
+        // gets App Windows there, so the Hello never refuses them (#1086).
+        assert!(!client_info().ends_with(WITHOUT_DIRECT));
         let without = format!("{}{WITHOUT_DIRECT}", client_info());
         assert_eq!(
             reported(&without).map(|r| (r.os, r.direct_endpoint)),
