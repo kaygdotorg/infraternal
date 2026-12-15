@@ -547,7 +547,7 @@ mod tests {
         let mut writer = Vec::new();
         let origin = resolve(None, false, plain_style(), &mut reader, &mut writer).unwrap();
         assert_eq!(origin, None);
-        assert!(writer.is_empty());
+        assert_eq!(writer, Vec::<u8>::new(), "nothing is written");
     }
 
     /// An explicit `--public-origin` validates directly without prompting.
@@ -564,7 +564,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(origin.as_deref(), Some("https://ssh.home.example.org"));
-        assert!(writer.is_empty());
+        assert_eq!(writer, Vec::<u8>::new(), "nothing is written");
 
         let mut reader = Cursor::new(b"".as_slice());
         let mut writer = Vec::new();
@@ -577,6 +577,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, ResolveError::Invalid(IP_ADDRESS_REASON.to_owned()));
-        assert!(writer.is_empty());
+        assert_eq!(writer, Vec::<u8>::new(), "nothing is written");
     }
 }
