@@ -24,7 +24,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -403,7 +403,9 @@ test("only a missing folder or a release folder is installed into; anything else
       };
 
       // A clean system-style folder: empty, or holding its own programs. Installing would replace it.
-      await refusedAt(await folder("empty"), "already exists and holds no infraternal release");
+      await refusedAt(await folder("empty"), "already exists and holds no complete infraternal release (0 of its 6 files)");
+      // A folder with some release names is not a release: all six files must be there.
+      await refusedAt(await folder("version-only", { VERSION: "1.3.0\n" }), "holds no complete infraternal release (1 of its 6 files)");
       await refusedAt(await folder("bin", { ls: "ls\n", infraternal: "old\n" }), "is not an infraternal release folder: it holds ls");
       // A release folder with one more file, or a hidden one.
       await refusedAt(await folder("extra", { VERSION: "1.3.0\n", "notes.txt": "x" }), "it holds notes.txt");
@@ -542,6 +544,79 @@ test("an install switches the whole folder under a lock, and survives being stop
       expect((await readdir(previous)).sort()).toEqual([...RELEASE_FILES].sort());
       await installed("1.4.0");
       await rm(previous, { recursive: true });
+
+      // An old release whose removal stopped half way: with the current release in place it is taken away with the
+      // staging; with nothing in place it cannot be put back, and the refusal says how to clear it.
+      await mkdir(previous, { mode: 0o755 });
+      await writeFile(join(previous, "infraternal"), "old\n", { mode: 0o644 });
+      await serve("1.4.1");
+      const partialLeft = await run(script, ["--dir", target], release.origin);
+      expect(partialLeft.code).toBe(0);
+      await installed("1.4.1");
+      expect((await readdir(join(dir, "opt"))).sort()).toEqual(["infraternal"]);
+      await rename(target, previous);
+      await rm(join(previous, "SHA256SUMS.csig"));
+      const nothingBack = await run(script, ["--dir", target], release.origin);
+      expect(nothingBack.code).toBe(1);
+      expect(nothingBack.stderr).toContain(`${previous} holds part of an old release and ${target} is missing, so there is nothing to put back\n`);
+      expect(nothingBack.stderr).toContain(`-> Remove ${previous} (sudo rm -r ${previous}), then run the installer again\n`);
+      expect((await readdir(previous)).length).toBe(5);
+      await rm(previous, { recursive: true });
+    } finally {
+      release.stop();
+    }
+  });
+});
+
+test("only staging this installer made is cleared; other folders with a similar name survive success and failure (#1055)", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      const script = await standIn(join(dir, "install.sh"), release.key.allowedSignersLine);
+      const opt = join(dir, "opt");
+      const target = join(opt, "infraternal");
+      release.files = await release.make("1.4.0", "stable");
+      expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
+      /** Lays out the neighbours: one real leftover staging folder and four that are not the installer's. */
+      const neighbours = async (): Promise<void> => {
+        const stale = join(opt, ".infraternal.stage.Stale1");
+        await mkdir(stale, { mode: 0o700 });
+        await writeFile(join(stale, "infraternal-install-stage"), "", { mode: 0o600 });
+        await mkdir(join(stale, "release"));
+        // No marker; the marker as a folder; marked but open to others; and a link to a marked folder.
+        await mkdir(join(opt, ".infraternal.stage.backup"), { mode: 0o700 });
+        await writeFile(join(opt, ".infraternal.stage.backup", "keep"), "mine");
+        await mkdir(join(opt, ".infraternal.stage.markdir", "infraternal-install-stage"), { recursive: true, mode: 0o700 });
+        await chmod(join(opt, ".infraternal.stage.markdir"), 0o700);
+        await mkdir(join(opt, ".infraternal.stage.open"), { mode: 0o700 });
+        await writeFile(join(opt, ".infraternal.stage.open", "infraternal-install-stage"), "");
+        await chmod(join(opt, ".infraternal.stage.open"), 0o750);
+        const marked = join(dir, "marked");
+        await mkdir(marked, { mode: 0o700 });
+        await writeFile(join(marked, "infraternal-install-stage"), "");
+        await symlink(marked, join(opt, ".infraternal.stage.link"));
+      };
+      const survivors = [".infraternal.stage.backup", ".infraternal.stage.link", ".infraternal.stage.markdir", ".infraternal.stage.open", "infraternal"];
+
+      await neighbours();
+      release.files = await release.make("1.4.1", "stable");
+      expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
+      expect((await readdir(opt)).sort()).toEqual(survivors);
+      expect(await readFile(join(opt, ".infraternal.stage.backup", "keep"), "utf8")).toBe("mine");
+      expect(await readdir(join(dir, "marked"))).toEqual(["infraternal-install-stage"]);
+
+      // A failed install (a program that does not match the signed list) leaves them alone too.
+      await rm(join(dir, "marked"), { recursive: true });
+      for (const name of survivors.filter((name) => name !== "infraternal")) await rm(join(opt, name), { recursive: true, force: true });
+      await neighbours();
+      const bad = await release.make("1.4.2", "stable");
+      bad.set("/releases/1.4.2/infraternal", "#!/bin/sh\necho changed\n");
+      release.files = bad;
+      const failed = await run(script, ["--dir", target], release.origin);
+      expect(failed.code).toBe(1);
+      expect(failed.stderr).toContain("The program's checksum does not match the signed list");
+      expect((await readdir(opt)).sort()).toEqual(survivors);
+      expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.1\n");
     } finally {
       release.stop();
     }

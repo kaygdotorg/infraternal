@@ -383,12 +383,14 @@ main() {
     [ -n "$dir_missing" ] || check_release_folder "$dir"
   }
 
-  # check_release_folder DIR: refuse DIR unless it is a release folder this installer wrote:
+  # check_release_folder DIR [part]: refuse DIR unless it is a release folder this installer wrote:
   # DIR itself a real folder (not a link) owned by root and closed to writes by others, and
   # in it only the release names (the files `server init` seeds root's release folder
   # from), each a plain file (no folder, link or anything else) with one name only (a hard
   # link to a root file elsewhere would let that file be replaced or removed with the
-  # folder), owned by root and closed to writes by others, VERSION among them. Installing replaces the whole
+  # folder), owned by root and closed to writes by others, and all six of them. With
+  # `part`, some may be missing (what an interrupted removal leaves); c_complete says
+  # whether all six are there. Installing replaces the whole
   # folder, so anything else in it would be lost; an empty folder is refused too, because
   # a clean system folder such as /usr/local/bin is empty and would become a release
   # folder on PATH. Every inspection that fails refuses: a folder this run cannot read
@@ -402,7 +404,7 @@ main() {
       fail "$1 can be changed by an account other than root" "$c_next_action"
     fi
     [ -r "$1" ] && [ -x "$1" ] || fail "Could not read $1" "$c_next_action"
-    c_release=0
+    c_count=0
     for c_entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
       [ -e "$c_entry" ] || [ -L "$c_entry" ] || continue
       case "${c_entry##*/}" in
@@ -415,9 +417,31 @@ main() {
          { [ "$c_uid" != 0 ] && [ "$c_uid" != "$root_uid" ]; } || [ "$(( 0$c_mode & 022 ))" != 0 ]; then
         fail "$c_entry is not a plain release file only root can change" "$c_next_action"
       fi
-      [ "${c_entry##*/}" != VERSION ] || c_release=1
+      c_count=$((c_count + 1))
     done
-    [ "$c_release" = 1 ] || fail "$1 already exists and holds no infraternal release" "$c_next_action"
+    # Names in a folder are distinct, so six release names are the whole release.
+    c_complete=0
+    [ "$c_count" != 6 ] || c_complete=1
+    if [ "$c_complete" = 0 ] && [ "${2:-}" != part ]; then
+      fail "$1 already exists and holds no complete infraternal release ($c_count of its 6 files)" "$c_next_action"
+    fi
+  }
+
+  # The file a root step writes into its own staging folder, so a later run knows the folder
+  # is the installer's work and may remove it.
+  stage_marker=infraternal-install-stage
+  # is_stage DIR: true when DIR is a staging folder this installer made: a real folder (not
+  # a link), owned by root and closed to group and others, holding the marker as a plain
+  # file of root's. Nothing is followed and nothing is changed.
+  is_stage() {
+    c_state="$(path_state "$1")" || return 1
+    path_fields "$c_state"
+    [ "$c_type" = directory ] && { [ "$c_uid" = 0 ] || [ "$c_uid" = "$root_uid" ]; } &&
+      [ "$(( 0$c_mode & 077 ))" = 0 ] || return 1
+    c_state="$(path_state "$1/$stage_marker")" || return 1
+    path_fields "$c_state"
+    { [ "$c_type" = 'regular empty file' ] || [ "$c_type" = 'regular file' ]; } &&
+      { [ "$c_uid" = 0 ] || [ "$c_uid" = "$root_uid" ]; }
   }
 
   # Only a bare host and optional port may reach curl, the CLI or terminal output.
@@ -616,6 +640,9 @@ listens on another port"
       fi
       created_parents="$c_missing $created_parents"
     done
+    # The folder first, before anything is written beside it: the parent must be one only
+    # root can change (see check_install_dir) for the lock, the staging and the switch.
+    check_install_dir
     # One install into a folder at a time. The lock is a folder beside it: mkdir either
     # makes it or fails, never both. The trap removes it; a run that was killed leaves it,
     # and the next run refuses until someone who knows no install is running removes it.
@@ -625,31 +652,43 @@ listens on another port"
 then run the installer again"
     fi
     locked=1
-    # A run killed between the two renames of the switch left the old release as
-    # $previous and no $dir: put it back first. A run killed after the switch, before its
-    # cleanup, left both: the old one is no longer needed.
-    if [ -e "$previous" ] || [ -L "$previous" ]; then
-      check_release_folder "$previous"
-      if [ -e "$dir" ] || [ -L "$dir" ]; then
-        rm -rf -- "$previous"
-      else
-        mv -- "$previous" "$dir"
-        say_next 2 "Restored $dir, which an install stopped while it switched releases"
-      fi
-    fi
-    # A killed run also left its staging folder: under the lock, nothing else uses one.
-    c_parent="${dir%/*}"
-    for c_stale in "${c_parent:-}/.${dir##*/}.stage."*; do
-      [ -d "$c_stale" ] && [ ! -L "$c_stale" ] || continue
-      rm -rf -- "$c_stale"
-    done
-    # The folder again, under the lock: this is the check root acts on.
-    check_install_dir
     # Root's private staging: made by root, mode 0700, beside the install folder so the
     # finished release moves into place by rename, and never under TMPDIR, which the
-    # person controls. Every downloaded file lands in `release/` inside it.
-    staging="$(mktemp -d "${c_parent:-}/.${dir##*/}.stage.XXXXXX")" ||
+    # person controls. Every downloaded file lands in `release/` inside it, and an old
+    # release this run takes away goes to `old/`, so the trap removes it with the staging.
+    # The marker file says the folder is this installer's work, for the sweep below.
+    c_parent="${dir%/*}"
+    stage_prefix="${c_parent:-}/.${dir##*/}.stage."
+    staging="$(mktemp -d "${stage_prefix}XXXXXX")" ||
       fail "Could not make a private work folder beside $dir" "Run the installer again"
+    : > "$staging/$stage_marker"
+    # A killed run left its staging behind: under the lock nothing else uses one. Only a
+    # folder this installer made is removed (a real folder, root's and closed to others,
+    # holding the marker as a plain root file); anything else with a similar name is left.
+    for c_stale in "$stage_prefix"*; do
+      [ "$c_stale" != "$staging" ] || continue
+      is_stage "$c_stale" || continue
+      rm -rf -- "$c_stale"
+    done
+    # A run killed between the two renames of the switch left the old release as
+    # $previous and no $dir: put it back first. A run killed after the switch, before the
+    # old release was moved away, left both: the old one goes with this run's staging. Only
+    # a release folder this installer wrote is moved, and one with files missing (what a
+    # removal stopped half way leaves) only when the current release is in place.
+    if [ -e "$previous" ] || [ -L "$previous" ]; then
+      check_release_folder "$previous" part
+      if [ -e "$dir" ] || [ -L "$dir" ]; then
+        mv -- "$previous" "$staging/old"
+      elif [ "$c_complete" = 1 ]; then
+        mv -- "$previous" "$dir"
+        say_next 2 "Restored $dir, which an install stopped while it switched releases"
+      else
+        fail "$previous holds part of an old release and $dir is missing, so there is nothing to put back" \
+          "Remove $previous (sudo rm -r $previous), then run the installer again"
+      fi
+    fi
+    # The folder again, under the lock: this is the state root acts on.
+    check_install_dir
     release_dir="$staging/release"
     mkdir -- "$release_dir"
   else
@@ -998,7 +1037,11 @@ do not trust this release source"
   : between-switch-renames
   mv -- "$release_dir" "$dir"
   switching=0 published=1
-  rm -rf -- "$previous" || say_next 2 "Could not remove $previous; the next install removes it"
+  # The old release goes with the staging, which the trap removes; a removal stopped half
+  # way then leaves only marked staging, never a partial old release.
+  if [ -e "$previous" ] || [ -L "$previous" ]; then
+    mv -- "$previous" "$staging/old" || say_next 2 "Could not remove $previous; the next install removes it"
+  fi
   # Check what landed: the folder and everything in it must now be root's and closed.
   check_install_dir
   [ -z "$dir_missing" ] || fail "$dir was not created" "Run the installer again"
