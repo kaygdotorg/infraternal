@@ -3052,8 +3052,8 @@ async fn cleanup_confirmation_clears_server_agent_mark() {
     assert_eq!(server_agent_mark(&f).await, None);
 }
 
-/// A non-owner and a second user's hosts:write key get no server_agent code for the marked host:
-/// they see the same refusal as for any host that is not theirs (#901, Q10).
+/// A non-owner and a second user's `hosts:write` key get no `server_agent` code for the marked
+/// host: they see the same refusal as for any host that is not theirs (#901, Q10).
 #[tokio::test]
 async fn non_owner_gets_no_server_agent_reason() {
     use axum::body::Body;
