@@ -1343,10 +1343,29 @@ fn probe_client(
     builder.build()
 }
 
-/// Run the server side of the inner handshake with `accept_over` (the path
-/// `/remote/agent` takes) over one real WebSocket carrier, and the client side
-/// as a bare TLS connect over the other end. Returns (server result, whether
-/// the client finished its TLS handshake).
+/// What the server side of one probe handshake accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Accepted {
+    /// An ordinary host link.
+    Host,
+    /// The certificate-free recovery exchange.
+    Recovery,
+}
+
+/// Which server acceptor a probe runs against.
+#[derive(Clone, Copy, Debug)]
+enum Acceptor {
+    /// `accept_over`, as the TCP/TLS listener and older callers use it.
+    Plain,
+    /// `accept_over_recovery_aware`, as production `/remote/agent` uses it
+    /// when the listeners run recovery (#1053).
+    RecoveryAware,
+}
+
+/// Run the server side of the inner handshake with `acceptor` over one real
+/// WebSocket carrier, and the client side as a bare TLS connect over the
+/// other end. Returns (what the server accepted, whether the client finished
+/// its TLS handshake).
 ///
 /// The client is a bare connect, not `dial_over`, on purpose: `dial_over` also
 /// requires `infraternal/1` as the negotiated ALPN, so it would report every
@@ -1354,26 +1373,47 @@ fn probe_client(
 async fn inner_handshake(
     config: &remote_tls::ServerConfig,
     client: &SslConnector,
-) -> (io::Result<()>, bool) {
+    acceptor: Acceptor,
+) -> (io::Result<Accepted>, bool) {
     let (agent_socket, server_socket) = websocket_pair().await;
-    let server =
-        remote_tls::accept_over(WebSocketCarrier::new(server_socket).into_carrier(), config);
+    let carrier = WebSocketCarrier::new(server_socket).into_carrier();
+    let server = async move {
+        match acceptor {
+            Acceptor::Plain => remote_tls::accept_over(carrier, config)
+                .await
+                .map(|_| Accepted::Host),
+            Acceptor::RecoveryAware => {
+                match remote_tls::accept_over_recovery_aware(carrier, config).await {
+                    Ok(remote_tls::AcceptedOver::Host(..)) => Ok(Accepted::Host),
+                    Ok(remote_tls::AcceptedOver::Recovery(_)) => Ok(Accepted::Recovery),
+                    Err((error, _)) => Err(error),
+                }
+            }
+        }
+    };
     let ssl = client.configure().unwrap().into_ssl("localhost").unwrap();
     let mut stream =
         tokio_openssl::SslStream::new(ssl, WebSocketCarrier::new(agent_socket).into_carrier())
             .unwrap();
     let client_completes = std::pin::Pin::new(&mut stream).connect();
     let (server, client_completes) = tokio::join!(server, client_completes);
-    (server.map(|_| ()), client_completes.is_ok())
+    (server, client_completes.is_ok())
 }
+
+/// The ALPN list a probe offers for certificate recovery.
+const RECOVERY_ALPN: &[u8] = b"\x1dinfraternal/remote-recovery/1";
+/// The ALPN list a probe offers for an ordinary link.
+const HOST_ALPN: &[u8] = b"\x0dinfraternal/1";
 
 /// The production `/remote/agent` acceptor is `recovery_server_config`, which
 /// offers the recovery ALPN as well as `infraternal/1` (`start_with_recovery`,
-/// runtime.rs). Over the WebSocket, only a valid enrolled host may get a link:
-/// every other peer is refused by `accept_over`, including one that speaks
-/// the recovery ALPN with a valid certificate. J1232 found this case
-/// unpinned, so a later change to `accept_over` or `finish` could open it
-/// without a test failing.
+/// runtime.rs). Over the WebSocket, only a valid enrolled host may get a link,
+/// and only a certificate-free peer that speaks the recovery ALPN may reach
+/// recovery. J1232 found this matrix unpinned once, so it runs through both
+/// acceptors: `accept_over` refuses every peer but the valid host, including a
+/// recovery peer; `accept_over_recovery_aware`, which production
+/// `/remote/agent` calls (#1053), also hands the certificate-free recovery peer
+/// to recovery, and nothing else.
 ///
 /// Each row says whether the client finishes its own TLS handshake. For a
 /// TLS 1.3 client that is true even when the server refuses, because the
@@ -1381,76 +1421,172 @@ async fn inner_handshake(
 /// client must fail at the handshake, since the server speaks TLS 1.3 only.
 #[tokio::test]
 async fn recovery_aware_acceptor_admits_only_a_valid_host_over_the_websocket() {
-    const RECOVERY: &[u8] = b"\x1dinfraternal/remote-recovery/1";
-    const HOST: &[u8] = b"\x0dinfraternal/1";
+    const RECOVERY: &[u8] = RECOVERY_ALPN;
+    const HOST: &[u8] = HOST_ALPN;
     let (material, agent, _store, foreign) = setup().await;
     let leaf = crate::server_leaf::issue(&material, "localhost", None, now()).unwrap();
     let roots = std::slice::from_ref(&agent.root);
     let config = remote_tls::recovery_server_config(&leaf, roots).unwrap();
     let host = Some(&agent.identity);
     let foreign = Some(&foreign);
-    // (case, client, client completes its handshake, server admits the host)
+    // (case, client, client completes its handshake, what `accept_over` accepts,
+    // what `accept_over_recovery_aware` accepts; `None` is a refusal)
     let cases = [
         (
             "infraternal/1, valid host limited to X25519",
             probe_client(roots, host, HOST, false, "X25519"),
             false,
-            false,
+            None,
+            None,
         ),
         (
             "recovery ALPN, no certificate",
             probe_client(roots, None, RECOVERY, false, "X25519MLKEM768"),
             true,
-            false,
+            None,
+            Some(Accepted::Recovery),
         ),
         (
             "recovery ALPN, foreign-CA certificate",
             probe_client(roots, foreign, RECOVERY, false, "X25519MLKEM768"),
             true,
-            false,
+            None,
+            None,
         ),
         (
             "recovery ALPN, valid host certificate",
             probe_client(roots, host, RECOVERY, false, "X25519MLKEM768"),
             true,
-            false,
+            None,
+            None,
         ),
         (
             "infraternal/1, no certificate",
             probe_client(roots, None, HOST, false, "X25519MLKEM768"),
             true,
-            false,
+            None,
+            None,
         ),
         (
             "infraternal/1, foreign-CA certificate",
             probe_client(roots, foreign, HOST, false, "X25519MLKEM768"),
             true,
-            false,
+            None,
+            None,
         ),
         (
             "infraternal/1, TLS 1.2 only",
             probe_client(roots, host, HOST, true, "X25519MLKEM768"),
             false,
-            false,
+            None,
+            None,
         ),
         (
             "infraternal/1, valid host certificate",
             probe_client(roots, host, HOST, false, "X25519MLKEM768"),
             true,
-            true,
+            Some(Accepted::Host),
+            Some(Accepted::Host),
         ),
     ];
-    for (case, client, client_completes, admitted) in cases {
-        let (server, completed) = inner_handshake(&config, &client).await;
-        assert_eq!(completed, client_completes, "{case}: client TLS handshake");
-        if admitted {
-            server.unwrap_or_else(|error| panic!("{case}: refused: {error}"));
-        } else {
+    for (case, client, client_completes, plain, aware) in cases {
+        for (acceptor, expected) in [(Acceptor::Plain, plain), (Acceptor::RecoveryAware, aware)] {
+            let (server, completed) = inner_handshake(&config, &client, acceptor).await;
             assert_eq!(
-                server.unwrap_err().kind(),
-                io::ErrorKind::PermissionDenied,
-                "{case}: server must refuse with the transport's denial"
+                completed, client_completes,
+                "{case}, {acceptor:?}: client TLS handshake"
             );
+            match expected {
+                Some(accepted) => assert_eq!(
+                    server.unwrap_or_else(|error| panic!("{case}, {acceptor:?}: refused: {error}")),
+                    accepted,
+                    "{case}, {acceptor:?}"
+                ),
+                None => assert_eq!(
+                    server.as_ref().err().map(io::Error::kind),
+                    Some(io::ErrorKind::PermissionDenied),
+                    "{case}, {acceptor:?}: server must refuse with the transport's denial"
+                ),
+            }
         }
     }
+}
+
+/// Open `path` on the web port at `app`, run `client`'s TLS inside the
+/// WebSocket and, once its handshake completes, send one well-formed recovery
+/// challenge request whose fields are all wrong. Returns whether the server
+/// answered with a recovery frame: a route that serves recovery answers such a
+/// request with a denial, and a route that refuses closes without a word.
+async fn recovery_answered(
+    app: SocketAddr,
+    https: &X509,
+    path: &str,
+    client: &SslConnector,
+) -> bool {
+    let carrier = remote_websocket::open_carrier(
+        &format!("https://localhost:{}", app.port()),
+        path,
+        Some(https),
+        false,
+    )
+    .await
+    .expect("the web port upgrades the WebSocket");
+    let ssl = client.configure().unwrap().into_ssl("localhost").unwrap();
+    let mut stream = tokio_openssl::SslStream::new(ssl, carrier).unwrap();
+    if std::pin::Pin::new(&mut stream).connect().await.is_err() {
+        return false;
+    }
+    let request = infraternal_plugin_remote::remote_recovery::RecoveryRequest::Challenge {
+        host_id: Uuid::nil(),
+        predecessor_fingerprint: [0; 32],
+        request_id: [0; 32],
+        csr_digest: [0; 32],
+        request_signature: vec![0; 64],
+    };
+    let payload = serde_json::to_vec(&request).unwrap();
+    let mut frame = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    if stream.write_all(&frame).await.is_err() {
+        return false;
+    }
+    let mut length = [0; 4];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut length)).await,
+        Ok(Ok(_))
+    )
+}
+
+/// The web port serves certificate recovery on `/remote/agent` only, and only
+/// to a peer that offers the recovery ALPN with no certificate (#1053). The
+/// same request on `/remote/device`, whose module doc says it never serves
+/// recovery, gets no answer; neither does a peer on `/remote/agent` that
+/// offers the recovery ALPN while presenting a valid host certificate. The
+/// first case is the control: it shows the probe reaches the service at all.
+#[tokio::test]
+async fn the_web_port_serves_recovery_only_to_a_certificate_free_peer_on_remote_agent() {
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let https = &recovering.https.certificate;
+    let roots = std::slice::from_ref(&recovering.root);
+    let free_peer = probe_client(roots, None, RECOVERY_ALPN, false, "X25519MLKEM768");
+    let certified = probe_client(
+        roots,
+        Some(&recovering.expired),
+        RECOVERY_ALPN,
+        false,
+        "X25519MLKEM768",
+    );
+    assert!(
+        recovery_answered(server.app, https, "/remote/agent", &free_peer).await,
+        "a certificate-free recovery peer on /remote/agent reaches recovery"
+    );
+    assert!(
+        !recovery_answered(server.app, https, "/remote/device", &free_peer).await,
+        "/remote/device never serves recovery"
+    );
+    assert!(
+        !recovery_answered(server.app, https, "/remote/agent", &certified).await,
+        "a recovery peer that presents a certificate is refused"
+    );
 }
