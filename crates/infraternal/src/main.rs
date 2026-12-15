@@ -2962,8 +2962,6 @@ fn run_server_foreground(
 ) -> ExitCode {
     let options = std::mem::take(&mut args.remote);
     let action_id = options.action_id();
-    // Every server with the remote plugin serves devices (Q15), so its failures are remote ones.
-    let remote_requested = cfg!(feature = "remote") || options.remote_listen.is_some();
     #[cfg(feature = "release")]
     let release_web = serve_release_web(&mut args);
     let mut config = match server_config(args) {
@@ -3039,24 +3037,28 @@ fn run_server_foreground(
             ExitCode::SUCCESS
         }
         Err(error) => {
+            // Every server with the remote plugin serves devices (Q15, #1053), so its
+            // failures are reported against remote serving.
             #[cfg(feature = "remote")]
-            if remote_requested {
-                return output::refuse(
+            {
+                output::refuse(
                     json_output,
                     action_id,
                     &error.to_string(),
                     "Check configuration and retained public server trust.",
                     Exit::Failed,
-                );
+                )
             }
             #[cfg(not(feature = "remote"))]
-            let _ = (action_id, remote_requested);
-            report_failure(
-                "server",
-                "The server stopped after an error.",
-                error.to_string(),
-                json_output,
-            )
+            {
+                let _ = action_id;
+                report_failure(
+                    "server",
+                    "The server stopped after an error.",
+                    error.to_string(),
+                    json_output,
+                )
+            }
         }
     }
 }
