@@ -132,6 +132,26 @@ jobs: it binds the ports, installs verified releases and copies the HTTPS
 files. Everything on this page above, about `server restart --binary` and
 editing `ExecStart`, applies to per-user servers only.
 
+Give the server's public address with `--public-origin`:
+
+```sh
+sudo infraternal server init --system --public-origin https://infra.example.org
+```
+
+The public origin is the HTTPS address people open in their browser and that
+devices join. With it, once the server is installed, `server init` also sets
+up the server's own computer as a device (D512): it shows that computer's join
+link and QR code on the terminal and waits. Read the setup token with
+`sudo infraternal server setup-token` in a second terminal, sign up at the
+address in your browser, then open the link and approve the computer. It then
+appears in Devices like any other device.
+
+Without `--public-origin` the server still installs and `server init` still
+exits successfully, but the server's own computer is not set up as a device.
+`server init` says so at the end: "This computer was not set up as a device:
+the server has no public address." To add it later, run
+`sudo infraternal up <address>` in a terminal on that computer.
+
 `server init --system` installs the server fresh. It does not convert a server
 that ran as root: if `/var/lib/infraternal/server` holds such a server's data,
 it refuses until the folder is moved aside.
