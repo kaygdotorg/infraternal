@@ -1603,7 +1603,7 @@ fn check_this_build(args: &ServerArgs) -> Result<crate::release_install::SeedPla
     let source = seed_source(args)?;
     #[cfg(test)]
     let base = TEST_SEED_BASE
-        .with_borrow(|base| base.clone())
+        .with_borrow(Clone::clone)
         .unwrap_or_else(|| PathBuf::from(units::BASE));
     #[cfg(not(test))]
     let base = PathBuf::from(units::BASE);
