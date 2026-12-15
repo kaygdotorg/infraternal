@@ -571,8 +571,8 @@ fn rollback_handles_unreadable_service_state_and_stopped_deleted_unit() {
     fs::write(&answer, "ActiveState=active\n").unwrap();
     let err = install.rollback().unwrap_err();
     assert!(
-        err.to_string().contains('→'),
-        "unreadable state refusal missing next-step arrow: {err}"
+        err.to_string().contains("could not confirm") && err.to_string().contains('→'),
+        "unreadable state refusal missing confirmation text or next-step arrow: {err}"
     );
     assert!(
         unreadable
@@ -626,4 +626,34 @@ fn rollback_handles_unreadable_service_state_and_stopped_deleted_unit() {
     );
     assert!(!stopped.0.join("var/lib/infraternal/agent").exists());
     assert!(!super::has_install_records(&stopped.0).unwrap());
+}
+
+/// A failed `daemon-reload` during rollback returns one plain refusal with a `→` next-step
+/// line through `Drop::drop`, and a second `drop_message()` emits nothing (#1075).
+#[test]
+fn daemon_reload_refusal_is_returned_once_with_next_step() {
+    use super::Install;
+
+    let fixture = j218_review::Fixture::new();
+    let owner = nix::unistd::geteuid().as_raw();
+    let manager = fixture.0.join("reload-fail-systemctl");
+    crate::test_executable::write(
+        &manager,
+        "#!/bin/sh\n[ \"$1\" = daemon-reload ] && exit 1\nexit 0\n",
+        0o700,
+    );
+    let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
+    install.journal.register().unwrap();
+    install.registered = true;
+
+    let first = install
+        .drop_message()
+        .expect("expected daemon-reload refusal");
+    assert_eq!(first.matches("didn't reload").count(), 1, "{first}");
+    assert!(first.contains('→'), "missing next-step arrow: {first}");
+    assert!(
+        install.drop_message().is_none(),
+        "held install printed a second drop message"
+    );
+    assert!(super::has_install_records(&fixture.0).unwrap());
 }
