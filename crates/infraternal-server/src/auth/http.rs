@@ -852,6 +852,12 @@ async fn respond(
             Json(json!({"error":"cannot change the owner","code":"people_owner_protected"})),
         )
             .into_response(),
+        // 409 with its own sentence: the host is the agent on your server (#901, Q10).
+        Err(Error::ServerAgentProtected) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"This is the agent on your server, so it can't be removed.","code":"server_agent"})),
+        )
+            .into_response(),
         Err(Error::Conflict) => {
             let mut body = json!({"error":"username already exists"});
             if matches!(action, "people-invite" | "people-command-approve") {

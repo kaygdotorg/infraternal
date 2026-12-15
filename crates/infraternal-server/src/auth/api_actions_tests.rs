@@ -630,3 +630,80 @@ async fn host_facts_keys_use_scopes_and_refuse_foreign_host_ids() {
         }
     }
 }
+
+/// API-key dry runs of removal and Forget refuse the agent on your server with 409 and the
+/// plain reason, never 404 as if the host did not exist (#901, Q10).
+#[tokio::test]
+async fn server_agent_removal_and_forget_dry_runs_answer_conflict_with_reason() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let f = fixture().await;
+    let pool = f.auth.pool.clone();
+    let now = crate::runtime::unix_seconds().unwrap().max(NOW);
+    let host = Uuid::new_v4();
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,?,'rootful',0,1)")
+        .bind(host.as_bytes().as_slice())
+        .bind(&f.user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+        .bind(host.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let token = "fixture-server-agent-key-never-print";
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'fixture-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(hash(token))
+        .bind(&f.user)
+        .bind(now)
+        .bind(now + 3600)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let state = crate::websocket::WebSocketState::new(
+        f.auth.clone(),
+        pool.clone(),
+        EmbeddedAgent::from_test_socket(socket),
+    )
+    .await
+    .unwrap();
+    let app = crate::api_actions::router(
+        pool.clone(),
+        crate::remote_removal::Removal::new(
+            f.auth.clone(),
+            pool.clone(),
+            crate::enrollment::EnrollmentStore::new(pool.clone()),
+            crate::remote_runtime::RemoteHosts::default(),
+            PathBuf::new(),
+        ),
+        state,
+        crate::api_actions::ActionGuard::new(f.auth.clone(), pool),
+    );
+    for action in ["remote.host.remove", "remote.host.forget"] {
+        let request = Request::post(format!("/v1/actions/{action}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                json!({"host_id": host, "dry_run": true}).to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{action}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "error": "This is the agent on your server, so it can't be removed.",
+                "code": "server_agent",
+            }),
+            "{action}"
+        );
+    }
+}

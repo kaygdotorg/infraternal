@@ -224,7 +224,7 @@ impl Removal {
         host: Uuid,
     ) -> Result<String, crate::auth::Error> {
         if is_server_agent(&self.pool, host).await? {
-            return Err(crate::auth::Error::Denied);
+            return Err(crate::auth::Error::ServerAgentProtected);
         }
         let (address, hostname, os): (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
             "SELECT b.address,h.hostname,COALESCE(b.os,h.reported_os,h.device_os) FROM remote_hosts h
@@ -464,6 +464,9 @@ impl Removal {
                     .await?;
                 Ok(delivery.challenge(descriptor.id, challenge))
             }
+            _ if is_server_agent(&self.pool, host).await? => {
+                Err(crate::auth::Error::ServerAgentProtected)
+            }
             _ => Err(crate::auth::Error::Denied),
         }
     }
@@ -671,7 +674,7 @@ impl Removal {
         host: Uuid,
     ) -> Result<(String, String), crate::auth::Error> {
         if is_server_agent(&mut **tx, host).await? {
-            return Err(crate::auth::Error::Denied);
+            return Err(crate::auth::Error::ServerAgentProtected);
         }
         let (address, hostname, os, detail) =
             sqlx::query_as::<_, (String, Option<String>, Option<String>, String)>(
@@ -729,7 +732,7 @@ impl Removal {
             .execute(&mut *tx)
             .await?;
         if is_server_agent(&mut *tx, entry.host).await? {
-            return Err(crate::auth::Error::Denied);
+            return Err(crate::auth::Error::ServerAgentProtected);
         }
         let live = now.max(crate::runtime::unix_seconds().map_err(|_| crate::auth::Error::Denied)?);
         if entry.expires <= live {
@@ -890,7 +893,7 @@ impl Removal {
             .execute(&mut *tx)
             .await?;
         if is_server_agent(&mut *tx, entry.host).await? {
-            return Err(crate::auth::Error::Denied);
+            return Err(crate::auth::Error::ServerAgentProtected);
         }
         let live = now.max(crate::runtime::unix_seconds().map_err(|_| crate::auth::Error::Denied)?);
         let audit_id = match &authority {

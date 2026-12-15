@@ -874,6 +874,37 @@ struct RemovalInput {
     dry_run: bool,
 }
 
+/// Why an API action failed, carrying the plain protected-host reason as its own 409 answer.
+enum ActionFailure {
+    /// The ordinary status-only refusal.
+    Status(StatusCode),
+    /// The host is the agent on your server (#901, Q10).
+    ServerAgent,
+}
+impl ActionFailure {
+    /// The status this failure answers with.
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Status(status) => *status,
+            Self::ServerAgent => StatusCode::CONFLICT,
+        }
+    }
+    /// The HTTP response, including the plain reason for a protected host.
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => answer_status(status),
+            Self::ServerAgent => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": crate::auth::Error::ServerAgentProtected.to_string(),
+                    "code": "server_agent",
+                })),
+            )
+                .into_response(),
+        }
+    }
+}
+
 /// Mounts the bearer action adapter beside the browser handlers; each adapter calls the same
 /// inventory, removal, session-snapshot and health paths used by the app.
 pub(crate) fn router(
@@ -991,13 +1022,17 @@ async fn action(
             surface.label(),
         )
         .await;
-        let ok = matches!(result, Ok((_, true)));
+        let ok = matches!(&result, Ok((_, true)));
+        let failed_status = result.as_ref().err().map(ActionFailure::status);
         if let Err(status) = api.guard.record_read(&identity, action.id, ok, now).await {
             return answer_status(status);
         }
         #[cfg(feature = "mesh")]
         if let Some(machine) = log_machine
-            && !matches!(result, Err(StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN))
+            && !matches!(
+                failed_status,
+                Some(StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN)
+            )
             && let Err(status) =
                 crate::logs_access::authorize_reply(&api.pool, &api.guard.auth, &identity, machine)
                     .await
@@ -1005,7 +1040,7 @@ async fn action(
             return answer_status(status);
         }
         #[cfg(feature = "mesh")]
-        if matches!(result, Err(StatusCode::SERVICE_UNAVAILABLE))
+        if matches!(failed_status, Some(StatusCode::SERVICE_UNAVAILABLE))
             && action.id == crate::logs_access::SEARCH.id
             && let Some(message) = api
                 .sessions
@@ -1022,7 +1057,7 @@ async fn action(
         return match result {
             Ok((value, true)) => value.into_response(),
             Ok((value, false)) => (StatusCode::BAD_REQUEST, value).into_response(),
-            Err(status) => answer_status(status),
+            Err(failure) => failure.into_response(),
         };
     }
     // A submitted ID can have the same shape as a bearer secret. The key writer records
@@ -1064,14 +1099,25 @@ async fn action(
             }
             Err(_) => Err(crate::auth::Error::Invalid),
         };
-        if let Ok(challenge) = result {
-            return (StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response();
+        match result {
+            Ok(challenge) => {
+                return (StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response();
+            }
+            Err(crate::auth::Error::ServerAgentProtected) => {
+                let _ = api
+                    .guard
+                    .finish_audit(audit_id, "denied", Some("server_agent"), now)
+                    .await;
+                return ActionFailure::ServerAgent.into_response();
+            }
+            Err(_) => {
+                let _ = api
+                    .guard
+                    .finish_audit(audit_id, "denied", Some("approval_unavailable"), now)
+                    .await;
+                return answer_status(StatusCode::FORBIDDEN);
+            }
         }
-        let _ = api
-            .guard
-            .finish_audit(audit_id, "denied", Some("approval_unavailable"), now)
-            .await;
-        return answer_status(StatusCode::FORBIDDEN);
     }
     let result = run_action(
         &api,
@@ -1123,14 +1169,17 @@ async fn action(
                 .await;
             (StatusCode::BAD_REQUEST, value).into_response()
         }
-        Err(status) => {
-            let state = if status == StatusCode::TOO_MANY_REQUESTS {
+        Err(failure) => {
+            let status = failure.status();
+            let state = if status == StatusCode::TOO_MANY_REQUESTS
+                || matches!(&failure, ActionFailure::ServerAgent)
+            {
                 "denied"
             } else {
                 "failed"
             };
             let _ = api.guard.finish_audit(audit_id, state, None, now).await;
-            answer_status(status)
+            failure.into_response()
         }
     }
 }
@@ -1188,20 +1237,19 @@ async fn run_action(
     now: i64,
     audit_id: i64,
     surface: &'static str,
-) -> Result<(Json<Value>, bool), StatusCode> {
+) -> Result<(Json<Value>, bool), ActionFailure> {
     match action.id {
-        "keys.list" | "keys.revoke" => {
-            key_action(
-                &api.guard.auth,
-                action,
-                identity,
-                input,
-                now,
-                audit_id,
-                surface,
-            )
-            .await
-        }
+        "keys.list" | "keys.revoke" => key_action(
+            &api.guard.auth,
+            action,
+            identity,
+            input,
+            now,
+            audit_id,
+            surface,
+        )
+        .await
+        .map_err(ActionFailure::Status),
         #[cfg(feature = "mesh")]
         "logs.summary.search" => crate::logs_access::search(
             api.sessions.logs_role.as_deref(),
@@ -1211,13 +1259,16 @@ async fn run_action(
             now,
         )
         .await
-        .map(|(value, ok)| (Json(value), ok)),
-        "server.status" if !action.fresh_passkey => {
-            server_status(&api.pool).await.map(|value| (value, true))
-        }
+        .map(|(value, ok)| (Json(value), ok))
+        .map_err(ActionFailure::Status),
+        "server.status" if !action.fresh_passkey => server_status(&api.pool)
+            .await
+            .map(|value| (value, true))
+            .map_err(ActionFailure::Status),
         "sessions.list" if !action.fresh_passkey => session_list(api, &identity.person_id)
             .await
-            .map(|value| (value, true)),
+            .map(|value| (value, true))
+            .map_err(ActionFailure::Status),
         "people.list" => api
             .guard
             .auth
@@ -1226,9 +1277,9 @@ async fn run_action(
             .map(|value| (Json(value), true))
             .map_err(|error| {
                 if matches!(error, crate::auth::Error::Denied) {
-                    StatusCode::FORBIDDEN
+                    ActionFailure::Status(StatusCode::FORBIDDEN)
                 } else {
-                    StatusCode::SERVICE_UNAVAILABLE
+                    ActionFailure::Status(StatusCode::SERVICE_UNAVAILABLE)
                 }
             }),
         "remote.host.remove" => remove_host(api, &identity, &input).await,
@@ -1236,19 +1287,22 @@ async fn run_action(
             forget_host(api, &identity, &input, now, audit_id).await
         }
         // ssh.start uses the existing bounded bootstrap WebSocket adapter.
-        "ssh.start" => Err(StatusCode::BAD_REQUEST),
-        _ if action.fresh_passkey => Err(StatusCode::NOT_FOUND),
+        "ssh.start" => Err(ActionFailure::Status(StatusCode::BAD_REQUEST)),
+        _ if action.fresh_passkey => Err(ActionFailure::Status(StatusCode::NOT_FOUND)),
         _ => {
             let host: Arc<dyn SocketHost> = Arc::new(ApiActionHost {
                 guard: api.guard.clone(),
                 state: api.sessions.clone(),
                 identity,
-                scope: action.api_scope.ok_or(StatusCode::NOT_FOUND)?,
+                scope: action
+                    .api_scope
+                    .ok_or(ActionFailure::Status(StatusCode::NOT_FOUND))?,
             });
             let limit = std::time::Duration::from_secs(15);
             dispatch_plugin_action(api, action, host, input, limit)
                 .await
                 .map(|result| (Json(result.value), result.ok))
+                .map_err(ActionFailure::Status)
         }
     }
 }
@@ -1351,9 +1405,9 @@ async fn remove_host(
     api: &Api,
     identity: &AuthorizedKey,
     input: &Value,
-) -> Result<(Json<Value>, bool), StatusCode> {
-    let request: RemovalInput =
-        serde_json::from_value(input.clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
+) -> Result<(Json<Value>, bool), ActionFailure> {
+    let request: RemovalInput = serde_json::from_value(input.clone())
+        .map_err(|_| ActionFailure::Status(StatusCode::BAD_REQUEST))?;
     if request.dry_run {
         return api
             .removal
@@ -1363,11 +1417,12 @@ async fn remove_host(
             // The key was authorized above; a refusal here means the owner has no such live
             // host. 403 would read as a dead key to every client.
             .map_err(|error| match error {
-                crate::auth::Error::Denied => StatusCode::NOT_FOUND,
-                _ => StatusCode::SERVICE_UNAVAILABLE,
+                crate::auth::Error::ServerAgentProtected => ActionFailure::ServerAgent,
+                crate::auth::Error::Denied => ActionFailure::Status(StatusCode::NOT_FOUND),
+                _ => ActionFailure::Status(StatusCode::SERVICE_UNAVAILABLE),
             });
     }
-    Err(StatusCode::PRECONDITION_REQUIRED)
+    Err(ActionFailure::Status(StatusCode::PRECONDITION_REQUIRED))
 }
 
 /// Route Forget through its owner/state checks; the API guard has already enforced scope and review.
@@ -1377,9 +1432,9 @@ async fn forget_host(
     input: &Value,
     now: i64,
     audit_id: i64,
-) -> Result<(Json<Value>, bool), StatusCode> {
-    let request: RemovalInput =
-        serde_json::from_value(input.clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
+) -> Result<(Json<Value>, bool), ActionFailure> {
+    let request: RemovalInput = serde_json::from_value(input.clone())
+        .map_err(|_| ActionFailure::Status(StatusCode::BAD_REQUEST))?;
     if request.dry_run {
         return api
             .removal
@@ -1387,8 +1442,11 @@ async fn forget_host(
             .await
             .map(|value| (Json(value), true))
             .map_err(|error| match error {
-                crate::auth::Error::Invalid | crate::auth::Error::Denied => StatusCode::NOT_FOUND,
-                _ => StatusCode::SERVICE_UNAVAILABLE,
+                crate::auth::Error::ServerAgentProtected => ActionFailure::ServerAgent,
+                crate::auth::Error::Invalid | crate::auth::Error::Denied => {
+                    ActionFailure::Status(StatusCode::NOT_FOUND)
+                }
+                _ => ActionFailure::Status(StatusCode::SERVICE_UNAVAILABLE),
             });
     }
     api.removal
@@ -1404,9 +1462,10 @@ async fn forget_host(
         // A reviewed host can become ineligible before the writer locks it. That is a
         // target conflict, not an invalid key; authority refusals retain their own status.
         .map_err(|error| match error {
-            crate::auth::Error::Invalid => StatusCode::CONFLICT,
-            crate::auth::Error::Denied => StatusCode::FORBIDDEN,
-            _ => StatusCode::SERVICE_UNAVAILABLE,
+            crate::auth::Error::ServerAgentProtected => ActionFailure::ServerAgent,
+            crate::auth::Error::Invalid => ActionFailure::Status(StatusCode::CONFLICT),
+            crate::auth::Error::Denied => ActionFailure::Status(StatusCode::FORBIDDEN),
+            _ => ActionFailure::Status(StatusCode::SERVICE_UNAVAILABLE),
         })
 }
 

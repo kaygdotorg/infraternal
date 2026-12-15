@@ -20,6 +20,8 @@ interface RemovalStart { review: string; action: { host_id: string; host: string
  * could not uninstall itself. Device-approved `up_install` responses carry their own next steps.
  */
 interface Result { state: string; host_id: string; host_cleanup: string; message: string; manual?: string | null; up_install?: boolean }
+/** The server's plain reason when someone tries to remove the agent on your server (#901). */
+export const SERVER_AGENT_REMOVAL = "This is the agent on your server, so it can't be removed.";
 /** Retain the response status so only an expired admin window triggers a passkey request. */
 class RemovalError extends Error {
   /** A safe user-facing reason and the protocol status, never the response body. */
@@ -34,10 +36,15 @@ async function post<T>(path: string, body: unknown, failure = "Couldn't remove t
       && challenge.challenge?.kind === "passkey" && challenge.challenge.purpose === "approve_action"
       && /^[A-Za-z0-9_-]{43}$/.test(challenge.request_id)) return challenge as T;
   }
-  if (!response.ok) throw new RemovalError(response.status === 401 ? "Your session has ended. Sign in again, then try again."
-    : response.status === 403 ? "Your account doesn't have permission for this device. Refresh the device list and try again."
-    : response.status === 429 ? "Too many device removals are running at once. Wait a moment, then try again."
-    : response.status >= 500 ? "Server error while updating this device. Wait a moment and try again." : failure, response.status);
+  if (!response.ok) {
+    const serverAgent = response.status === 409
+      && await response.json().then((body: unknown) => typeof body === "object" && body !== null && (body as { code?: unknown }).code === "server_agent", () => false);
+    throw new RemovalError(serverAgent ? SERVER_AGENT_REMOVAL
+      : response.status === 401 ? "Your session has ended. Sign in again, then try again."
+      : response.status === 403 ? "Your account doesn't have permission for this device. Refresh the device list and try again."
+      : response.status === 429 ? "Too many device removals are running at once. Wait a moment, then try again."
+      : response.status >= 500 ? "Server error while updating this device. Wait a moment and try again." : failure, response.status);
+  }
   return await response.json() as T;
 }
 
