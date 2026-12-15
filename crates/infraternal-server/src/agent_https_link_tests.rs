@@ -519,6 +519,13 @@ impl Recovering {
     /// the CA still locked: the server can then neither renew the leaf live
     /// nor answer recovery until [`Recovering::unlock`].
     async fn start_locked(not_after: i64) -> Self {
+        Self::start_locked_at(|| not_after).await
+    }
+
+    /// [`Recovering::start_locked`] with the leaf's end computed only once the
+    /// fixture is ready (the server clock is healthy), so a short lifetime
+    /// is not eaten by a slow setup on a loaded test host.
+    async fn start_locked_at(not_after: impl FnOnce() -> i64) -> Self {
         let (_, _, root, material) = identities();
         let signer = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(root.clone()));
         let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
@@ -526,7 +533,7 @@ impl Recovering {
         clock.start_monitor();
         wait_for_healthy_clock(&clock).await;
         // `expired_identity` ends the leaf 60 s before the time it is given.
-        let (expired, _) = expired_identity(&pool, host, material.clone(), not_after + 60).await;
+        let (expired, _) = expired_identity(&pool, host, material.clone(), not_after() + 60).await;
         Self {
             material,
             root,
@@ -801,8 +808,8 @@ async fn until_online(hosts: &RemoteHosts, host: Uuid, online: bool, within: Dur
 #[tokio::test]
 async fn the_running_web_port_link_recovers_a_leaf_that_expired_and_links_again() {
     /// How long the device's first leaf lives: long enough to link once.
-    const LIFETIME: i64 = 10;
-    let recovering = Recovering::start_locked(now() + LIFETIME).await;
+    const LIFETIME: i64 = 20;
+    let recovering = Recovering::start_locked_at(|| now() + LIFETIME).await;
     let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
     let server = recovering.serve(&leaf).await;
     let client = recovering.client(&server);
