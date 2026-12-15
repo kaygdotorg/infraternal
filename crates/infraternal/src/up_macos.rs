@@ -673,6 +673,7 @@ impl Install {
             return;
         }
         let mut removed = true;
+        let mut left = Vec::new();
         if self.service {
             // Bootout and disable; a job that never loaded is already stopped.
             removed = self
@@ -708,7 +709,13 @@ impl Install {
                 // A created folder may hold a foreign file rollback left in place; a non-empty
                 // folder is expected and must not be emptied by deleting the foreign file.
                 match fs::remove_dir(&entry.path) {
-                    Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                        left.push(format!(
+                            "Left {} because it contains other files.",
+                            entry.path.display()
+                        ));
+                        Ok(())
+                    }
                     result => result,
                 }
             } else {
@@ -724,7 +731,13 @@ impl Install {
             {
                 eprintln!("infraternal up: the install journal stayed: {error}");
             }
-            eprintln!("Removed the unfinished system installation.");
+            if left.is_empty() {
+                eprintln!("Removed the unfinished system installation.");
+            } else {
+                for line in &left {
+                    eprintln!("{line}");
+                }
+            }
         } else {
             eprintln!(
                 "Some system installation files remain. Remove the unfinished installation before retrying."

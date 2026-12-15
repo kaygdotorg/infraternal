@@ -8,8 +8,8 @@
 //! - `up_uninstall::remove_at_with_stop_check` refusing to delete binary and data while running
 
 use super::{
-    Created, SERVICE_NAME, cut_off_before_commit, inspect, j218_review, journal, manual, set_aside,
-    systemd_unit, uninstall,
+    Created, HOST_FIREWALL_SERVICE, SERVICE_NAME, cut_off_before_commit, inspect, j218_review,
+    journal, manual, set_aside, systemd_unit, uninstall,
 };
 use std::{
     fs, io,
@@ -125,6 +125,7 @@ fn rollback_restore_replaced_firewall_leaves_foreign_unit_in_recorded_inode() {
         super::super::host_firewall_systemd_unit().as_bytes(),
         "the hand firewall unit was not taken over"
     );
+    let _ = fs::remove_file(&calls);
 
     let before = fs::symlink_metadata(&unit).unwrap();
     fs::write(&unit, b"[Service]\n").unwrap();
@@ -331,6 +332,57 @@ fn uninstall_host_names_changed_data_folder_and_next_step() {
         "data refusal sent the person to remove files by hand: {message}"
     );
     fs::remove_dir_all(&root).unwrap();
+}
+
+/// Rollback tolerates only DirectoryNotEmpty: our own unremovable file or folder still errors
+/// and keeps the journal (#1075).
+#[test]
+fn rollback_reports_errors_for_unremovable_own_files_and_folders() {
+    use super::Install;
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let owner = nix::unistd::geteuid().as_raw();
+    let fixture = j218_review::Fixture::new();
+    let manager = fixture.0.join("systemctl");
+    crate::test_executable::write(&manager, "#!/bin/sh\nexit 0\n", 0o700);
+    let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
+    let folder = fixture.0.join("var/lib/infraternal/bin");
+    let own_file = folder.join("own-recorded-file");
+    fs::write(&own_file, b"ours").unwrap();
+    let metadata = fs::symlink_metadata(&own_file).unwrap();
+    install.record(own_file.clone(), &metadata, false).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = install.rollback();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(
+        own_file.is_file(),
+        "rollback removed our own file after its delete failed"
+    );
+    assert!(
+        super::has_install_records(&fixture.0).unwrap(),
+        "rollback cleared the journal after a partial rollback"
+    );
+    drop(install);
+
+    // A recorded folder removal failing with another kind is an error too; only
+    // DirectoryNotEmpty is tolerated.
+    let fixture = j218_review::Fixture::new();
+    let manager = fixture.0.join("systemctl");
+    crate::test_executable::write(&manager, "#!/bin/sh\nexit 0\n", 0o700);
+    let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
+    fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = install.rollback();
+    fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(
+        super::has_install_records(&fixture.0).unwrap(),
+        "rollback cleared the journal after a failed folder delete"
+    );
+    drop(install);
 }
 
 /// When the agent unit fails the ownership proof during uninstall and the service is still

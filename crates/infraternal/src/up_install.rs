@@ -1220,6 +1220,9 @@ pub(super) struct Install {
     held: bool,
     /// A scoped signal listener requests rollback even during synchronous activation.
     interrupted: Option<Arc<AtomicBool>>,
+    /// Plain lines for each path the last successful rollback deliberately kept, printed instead
+    /// of the "Removed the unfinished system installation." summary.
+    left: Vec<String>,
     /// The agent's host policy is held until its protected file is published with the unit.
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
     host_firewall_policy: Option<Policy>,
@@ -1274,6 +1277,7 @@ impl Install {
             committed: false,
             held: false,
             interrupted: None,
+            left: Vec::new(),
             #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
             host_firewall_policy: None,
             #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
@@ -2047,6 +2051,8 @@ impl Install {
             ));
         }
         let mut failure = None;
+        self.left.clear();
+        let mut kept = Vec::new();
         let agent_unit = set_aside::ManagedUnit::Agent.path(&self.root);
         let firewall_unit = set_aside::ManagedUnit::Firewall.path(&self.root);
         let own_unit = self.created.iter().any(|entry| entry.path == agent_unit)
@@ -2093,6 +2099,10 @@ impl Install {
                 }
             };
             if (metadata.dev(), metadata.ino()) != created.identity {
+                kept.push(format!(
+                    "Left {} because it belongs to another installation.",
+                    created.path.display()
+                ));
                 continue;
             }
             if created.path == agent_unit
@@ -2104,6 +2114,10 @@ impl Install {
                 )
             {
                 foreign_agent_unit = true;
+                kept.push(format!(
+                    "Left {} because it belongs to another installation.",
+                    created.path.display()
+                ));
                 continue;
             }
             // The firewall unit is a oneshot with RemainAfterExit, so nothing long-running
@@ -2117,6 +2131,10 @@ impl Install {
                     set_aside::ManagedUnit::Firewall,
                 )
             {
+                kept.push(format!(
+                    "Left {} because it belongs to another installation.",
+                    created.path.display()
+                ));
                 continue;
             }
             let result = if created.enrollment {
@@ -2125,7 +2143,13 @@ impl Install {
                 // A created folder may still hold a foreign file rollback left in place. Keep
                 // the non-empty folder; never delete the foreign file to make it empty.
                 match fs::remove_dir(&created.path) {
-                    Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                        kept.push(format!(
+                            "Left {} because it contains other files.",
+                            created.path.display()
+                        ));
+                        Ok(())
+                    }
                     result => result,
                 }
             } else {
@@ -2196,6 +2220,10 @@ impl Install {
         self.created.clear();
         self.replaced.clear();
         self.registered = false;
+        self.left = kept;
+        for line in &self.left {
+            eprintln!("{line}");
+        }
         Ok(())
     }
 
@@ -2275,7 +2303,7 @@ impl Drop for Install {
             eprintln!(
                 "Could not finish rollback of this infraternal installation. Retry infraternal up to recover its private journal."
             );
-        } else if started && !self.committed {
+        } else if started && !self.committed && self.left.is_empty() {
             eprintln!("Removed the unfinished system installation.");
         }
     }
@@ -2760,12 +2788,36 @@ mod tests {
             "the replacement did not keep the recorded inode"
         );
         install.rollback().unwrap();
+        let folder = unit.parent().unwrap().to_owned();
+        assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
+        assert!(
+            folder.is_dir(),
+            "rollback removed the folder holding the foreign firewall unit"
+        );
+        assert!(
+            !super::has_install_records(&fixture.0).unwrap(),
+            "rollback kept the journal after leaving the foreign firewall unit"
+        );
+        assert!(
+            install.left.iter().any(|line| line
+                == &format!(
+                    "Left {} because it belongs to another installation.",
+                    unit.display()
+                )),
+            "rollback did not report the kept firewall unit: {:?}",
+            install.left
+        );
+        assert!(
+            install.left.iter().any(|line| line
+                == &format!("Left {} because it contains other files.", folder.display())),
+            "rollback did not report the kept folder: {:?}",
+            install.left
+        );
         let logged = fs::read_to_string(&calls).unwrap_or_default();
         assert!(
             !logged.contains(&format!("stop {HOST_FIREWALL_SERVICE}")),
             "rollback stopped a foreign firewall unit: {logged}"
         );
-        assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
     }
 
     /// Preflight must refuse a foreign agent unit that kept the unfinished journal's
