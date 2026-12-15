@@ -1590,3 +1590,62 @@ async fn the_web_port_serves_recovery_only_to_a_certificate_free_peer_on_remote_
         "a recovery peer that presents a certificate is refused"
     );
 }
+
+/// Open `/remote/agent` on the web port at `app` and finish `client`'s TLS
+/// handshake inside it, then hold the connection without sending a byte, as a
+/// slow or hostile recovery peer would. `None` when the server refused the
+/// upgrade or the handshake.
+async fn silent_peer(
+    app: SocketAddr,
+    https: &X509,
+    client: &SslConnector,
+) -> Option<tokio_openssl::SslStream<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>> {
+    let carrier = remote_websocket::open_carrier(
+        &format!("https://localhost:{}", app.port()),
+        "/remote/agent",
+        Some(https),
+        false,
+    )
+    .await
+    .ok()?;
+    let ssl = client.configure().unwrap().into_ssl("localhost").unwrap();
+    let mut stream = tokio_openssl::SslStream::new(ssl, carrier).unwrap();
+    std::pin::Pin::new(&mut stream).connect().await.ok()?;
+    Some(stream)
+}
+
+/// Recovery on the web port runs on its own small pool (#1053): a burst of
+/// silent recovery peers, more than one source has link handshake slots,
+/// cannot hold those slots for the up to 20 s an exchange may take, so a
+/// device on the same network still links while they wait.
+#[tokio::test]
+async fn a_burst_of_recovery_attempts_leaves_link_slots_free() {
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let https = &recovering.https.certificate;
+    let free_peer = probe_client(
+        std::slice::from_ref(&recovering.root),
+        None,
+        RECOVERY_ALPN,
+        false,
+        "X25519MLKEM768",
+    );
+    // One source has four link handshake slots; six peers would fill them.
+    let mut held = Vec::new();
+    for _ in 0..6 {
+        held.push(silent_peer(server.app, https, &free_peer).await);
+    }
+    assert!(
+        held.iter().any(Option::is_some),
+        "the recovery peers reached the server"
+    );
+    // sleep: let the server finish each peer's handshake and pick its pool.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    recovering
+        .agent(copy(&recovering.expired))
+        .admitted(server.app, https)
+        .await
+        .expect("a device links while recovery peers wait in their exchanges");
+    drop(held);
+}

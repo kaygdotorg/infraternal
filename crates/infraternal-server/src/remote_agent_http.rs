@@ -63,6 +63,13 @@ const HANDSHAKE: Duration = Duration::from_secs(5);
 /// possibly the first protocol frame sent with them, and the WebSocket
 /// headers around each, with room to spare (#572 finding 6).
 pub(crate) const PROOF_READ_BUDGET: usize = 16 * 1024;
+/// Recovery exchanges the web port runs at once, across all sources. Each may
+/// last up to 20 s, so they get their own pool instead of the 64 link
+/// handshake slots (#1053).
+const RECOVERY_SLOTS: usize = 8;
+/// Recovery exchanges one source network may run at once. A device recovers
+/// once per expired leaf, so one is plenty.
+const RECOVERY_SOURCE_SLOTS: usize = 1;
 
 /// Caps how many bytes an unauthenticated `/remote/agent` socket may read
 /// until its host is admitted (#572 finding 6).
@@ -177,8 +184,37 @@ struct Api {
     store: EnrollmentStore,
     admission: Arc<Semaphore>,
     sources: Arc<crate::remote_admission::SourceSlots>,
+    /// Recovery exchanges in flight, apart from the link handshake slots.
+    recovery: Arc<Semaphore>,
+    /// Recovery exchanges in flight per source network.
+    recovery_sources: Arc<crate::remote_admission::SourceSlots>,
     /// One described line a minute for each refused peer (#719).
     refusals: Arc<LinkRefusals>,
+}
+
+impl Api {
+    /// The routes' state with the given link handshake limits and refusal
+    /// log, and the fixed recovery pool ([`RECOVERY_SLOTS`] in all,
+    /// [`RECOVERY_SOURCE_SLOTS`] per source network).
+    fn new(
+        hosts: RemoteHosts,
+        store: EnrollmentStore,
+        admission: Arc<Semaphore>,
+        sources: Arc<crate::remote_admission::SourceSlots>,
+        refusals: Arc<LinkRefusals>,
+    ) -> Self {
+        Self {
+            hosts,
+            store,
+            admission,
+            sources,
+            recovery: Arc::new(Semaphore::new(RECOVERY_SLOTS)),
+            recovery_sources: Arc::new(crate::remote_admission::SourceSlots::new(
+                RECOVERY_SOURCE_SLOTS,
+            )),
+            refusals,
+        }
+    }
 }
 
 /// Write the described refusal, if this peer's window allows one (#719).
@@ -224,13 +260,13 @@ pub(crate) fn router(hosts: RemoteHosts, store: EnrollmentStore) -> Router {
     Router::new()
         .route("/remote/agent", get(upgrade))
         .route("/remote/device", get(upgrade_device))
-        .with_state(Api {
+        .with_state(Api::new(
             hosts,
             store,
-            admission: Arc::new(Semaphore::new(64)),
-            sources: Arc::new(crate::remote_admission::SourceSlots::new(4)),
-            refusals: Arc::default(),
-        })
+            Arc::new(Semaphore::new(64)),
+            Arc::new(crate::remote_admission::SourceSlots::new(4)),
+            Arc::default(),
+        ))
 }
 
 /// Accept the WebSocket upgrade by hand so the socket starts under a
@@ -422,9 +458,20 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             Ok(remote_tls::AcceptedOver::Recovery(connection)) => {
                 // The recovery service bounds what it reads itself: two frames of at most
                 // 32 KiB, five seconds each, twenty in all, as on the TCP/TLS listener.
-                // The source and handshake slots stay held until it is done.
+                // That is up to three times as long as a handshake, so the exchange
+                // trades its link handshake slots for recovery slots: recovery pressure
+                // can never starve link admission. Without a free recovery slot the
+                // peer is closed, as a refused handshake would be.
+                let (Some(recovery_source), Ok(recovery)) = (
+                    api.recovery_sources.reserve(address),
+                    api.recovery.clone().try_acquire_owned(),
+                ) else {
+                    return Ok(());
+                };
+                drop((source, permit));
                 lift.lift();
                 service.serve(connection.channel, address).await;
+                drop((recovery_source, recovery));
                 return Ok(());
             }
             Ok(remote_tls::AcceptedOver::Host(connection, certificate)) => {
@@ -613,13 +660,13 @@ pub(crate) mod tests {
             let app = Router::new()
                 .route("/remote/agent", get(upgrade))
                 .route("/remote/device", get(upgrade_device))
-                .with_state(Api {
-                    hosts: RemoteHosts::default(),
-                    store: store.clone(),
-                    admission: Arc::new(Semaphore::new(admission_slots)),
-                    sources: Arc::new(crate::remote_admission::SourceSlots::new(source_slots)),
-                    refusals: Arc::default(),
-                });
+                .with_state(Api::new(
+                    RemoteHosts::default(),
+                    store.clone(),
+                    Arc::new(Semaphore::new(admission_slots)),
+                    Arc::new(crate::remote_admission::SourceSlots::new(source_slots)),
+                    Arc::default(),
+                ));
             let (status, marker) = refused_upgrade(app, "/remote/agent").await;
             assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{label}");
             assert_eq!(marker, None, "{label}");
@@ -698,13 +745,7 @@ pub(crate) mod tests {
         leaf: &Identity,
         root: &X509,
     ) -> Route {
-        let api = Api {
-            hosts,
-            store,
-            admission,
-            sources,
-            refusals: Arc::default(),
-        };
+        let api = Api::new(hosts, store, admission, sources, Arc::default());
         serve(api, leaf, root).await
     }
 
@@ -839,13 +880,13 @@ pub(crate) mod tests {
         let (_, stranger, _, _) = crate::remote_runtime::tests::identities();
         let (store, _pool, _host) = crate::enrollment::authority::tests::enrolled().await;
         let refusals = Arc::<LinkRefusals>::default();
-        let api = Api {
-            hosts: RemoteHosts::default(),
+        let api = Api::new(
+            RemoteHosts::default(),
             store,
-            admission: Arc::new(Semaphore::new(2)),
-            sources: Arc::new(crate::remote_admission::SourceSlots::new(2)),
-            refusals: refusals.clone(),
-        };
+            Arc::new(Semaphore::new(2)),
+            Arc::new(crate::remote_admission::SourceSlots::new(2)),
+            refusals.clone(),
+        );
         let route = serve(api, &leaf, &root).await;
         for (identity, expected) in [
             (
