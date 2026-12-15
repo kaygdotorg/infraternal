@@ -39,8 +39,8 @@ fn manual_foreign_paths_names_same_inode_foreign_unit_and_accepts_own_bytes_at_n
     );
 
     let recovery = journal::inspect(&fixture.0, owner).unwrap();
-    let found = manual::foreign_paths(&fixture.0, owner, &recovery).unwrap();
-    match found {
+    let listing = manual::foreign_paths(&fixture.0, owner, &recovery).unwrap();
+    match listing {
         manual::Found::Move(entries) => {
             assert!(
                 entries
@@ -63,14 +63,17 @@ fn manual_foreign_paths_names_same_inode_foreign_unit_and_accepts_own_bytes_at_n
         (before.dev(), before.ino()),
         "rename did not install a new inode"
     );
-    let found_ours = manual::foreign_paths(&fixture.0, owner, &recovery).unwrap();
-    if let manual::Found::Move(entries) = found_ours {
-        assert!(
-            !entries
-                .iter()
-                .any(|item| item == "etc/systemd/system/infraternal-agent.service"),
-            "own unit bytes at a new inode should be treated as ours: {entries:?}"
-        );
+    let rescan = manual::foreign_paths(&fixture.0, owner, &recovery).unwrap();
+    match rescan {
+        manual::Found::Move(entries) => {
+            assert!(
+                !entries
+                    .iter()
+                    .any(|item| item == "etc/systemd/system/infraternal-agent.service"),
+                "own unit bytes at a new inode should be treated as ours: {entries:?}"
+            );
+        }
+        other => panic!("expected no named foreign item after own unit bytes, got {other:?}"),
     }
     inspect::installed_services(&fixture.0, owner, &fixture.0.join("systemctl"), &recovery)
         .unwrap();
@@ -93,7 +96,15 @@ fn rollback_restore_replaced_firewall_leaves_foreign_unit_in_recorded_inode() {
     fs::write(&unit, HAND_UNIT).unwrap();
 
     let manager = fixture.0.join("rollback-systemctl");
-    crate::test_executable::write(&manager, "#!/bin/sh\nexit 0\n", 0o700);
+    let calls = fixture.0.join("calls");
+    crate::test_executable::write(
+        &manager,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            calls.display()
+        ),
+        0o700,
+    );
     let policy = Policy {
         admin_rules: vec!["wt0,10.69.69.0/24,tcp,22".parse().unwrap()],
         ..Policy::default()
@@ -105,6 +116,11 @@ fn rollback_restore_replaced_firewall_leaves_foreign_unit_in_recorded_inode() {
     install.journal.register().unwrap();
     install.registered = true;
     install.install_host_firewall().unwrap();
+    assert_eq!(
+        fs::read(&unit).unwrap(),
+        super::super::host_firewall_systemd_unit().as_bytes(),
+        "the hand firewall unit was not taken over"
+    );
 
     let before = fs::symlink_metadata(&unit).unwrap();
     fs::write(&unit, b"[Service]\n").unwrap();
@@ -122,6 +138,11 @@ fn rollback_restore_replaced_firewall_leaves_foreign_unit_in_recorded_inode() {
     );
     assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
     assert!(fixture.0.join(journal::NAME).exists());
+    let logged = fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        logged.is_empty(),
+        "rollback acted on the foreign firewall unit: {logged}"
+    );
 }
 
 /// A crash between `hard_link` and `remove_file` in `publish` leaves `nlink == 2` with the
@@ -208,7 +229,21 @@ fn uninstall_review_and_host_use_unit_ownership_proof() {
         "review listed a foreign firewall unit in the recorded inode"
     );
 
+    // Replace the agent unit with our own bytes at a new inode: review still lists it by the
+    // proof, not by the recorded inode.
     let agent_unit = root.join("etc/systemd/system/infraternal-agent.service");
+    let earlier = root.join("earlier-agent.service");
+    fs::rename(&agent_unit, &earlier).unwrap();
+    let fresh = root.join("fresh-agent.service");
+    fs::write(&fresh, systemd_unit()).unwrap();
+    fs::set_permissions(&fresh, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::rename(&fresh, &agent_unit).unwrap();
+    let rescanned = uninstall::review_at(&root, owner, owner).unwrap();
+    assert!(
+        rescanned.paths.contains(&agent_unit),
+        "review omitted up's own agent unit at a new inode"
+    );
+
     let ag_before = fs::symlink_metadata(&agent_unit).unwrap();
     fs::write(&agent_unit, b"[Service]\n").unwrap();
     let ag_after = fs::symlink_metadata(&agent_unit).unwrap();
