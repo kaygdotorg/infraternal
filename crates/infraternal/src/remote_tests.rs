@@ -404,6 +404,7 @@ fn public_origin_invitation_preserves_d168_name_and_its_direct_endpoint() {
     assert_eq!(wire["endpoint"], "10.69.69.89:7443");
 }
 
+/// Each preflight failure names its own fix; an unfinished server names device connections.
 #[test]
 fn preflight_errors_name_https_and_proxy_upgrade_fixes() {
     let unreachable = Failure::Connect.error(io::ErrorKind::NotConnected);
