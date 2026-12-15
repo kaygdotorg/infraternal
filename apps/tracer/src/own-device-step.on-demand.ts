@@ -27,8 +27,11 @@ import { BRAND_MARK } from "./auth-marks";
 
 /** The step's title. */
 export const OWN_DEVICE_TITLE = "Add your server's computer";
-/** What the step asks for. */
-export const OWN_DEVICE_BODY = "Add the computer your server runs on as a device to open terminals on it. Open the link your terminal shows, or paste it here.";
+/**
+ * What the step asks for. `server init` waits in the terminal until the person presses Enter there (#1073), and only
+ * then asks the server for the join link, so the card says to press Enter before it asks for the link.
+ */
+export const OWN_DEVICE_BODY = "Add the computer your server runs on as a device to open terminals on it. Go back to its terminal and press Enter, then open the link it shows or paste it here.";
 /** The phishing note (contracts/join-link.md §1): the name a device sends is no proof of whose it is. */
 export const OWN_DEVICE_NOTE = "Only add a device you're setting up right now.";
 /** Under the field when what was pasted is not a join link for this server. */

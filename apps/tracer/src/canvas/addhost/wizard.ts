@@ -38,7 +38,7 @@ import type { Guide, ParsedTarget } from "./model";
 import { matchListed } from "./model";
 import { ServiceError } from "./service";
 import { ONE_OFF_SECRET_ATTRS } from "../../secret-input-attrs";
-import { CA_GRANT_WAIT, runUnlock } from "./authority-run.on-demand";
+import { CA_GRANT_WAIT, deviceConnectionsTitle, runUnlock } from "./authority-run.on-demand";
 import type { AddHostSink, DiscoveredHost, EnrolledHost, ProvisioningService, SavedKey, ServerKey } from "./service";
 import { EASE_OUT } from "../../../../../packages/ui/src/motion";
 
@@ -591,24 +591,24 @@ export class Wizard {
       if (status.locked !== false) this.go("authority");
       else { this.authorityReady = true; this.beginBatch(root); }
     } catch (error: unknown) {
-      if (this.alive && !this.closing) this.showError(error instanceof ServiceError ? error.message : "Couldn't check host connections. Check your connection and try again.");
+      if (this.alive && !this.closing) this.showError(error instanceof ServiceError ? error.message : "Couldn't check device connections. Check your connection and try again.");
     } finally { this.setBusy(false); }
   }
 
   /**
-   * The passkey step that sets up or unlocks host connections; the same words serve both states (owner, 2026-12-09, #827 C1).
+   * The passkey step that sets up or unlocks device connections; the same words serve both states (owner, 2026-12-09, #827 C1).
    * "Renews on its own" is true for a connected host: the server renews each seven-day leaf at half-life
    * (`remote_guard.rs` `renewal_deadline`, `remote_renewal.rs` `run`). A host that stays away falls back to the renewal grace setting.
    */
   private renderAuthority(page: HTMLElement): void {
-    page.innerHTML = `${this.hero(ICON.shield)}<h1 class="ah-title">${this.authorityInitialized ? "Unlock" : "Set up"} host connections</h1>
+    page.innerHTML = `${this.hero(ICON.shield)}<h1 class="ah-title">${deviceConnectionsTitle(this.authorityInitialized)}</h1>
       <p class="ah-lede">Confirm with your administrator passkey to let this server connect to your devices.</p>
       <p class="ah-text">Your account key never leaves this browser. Each device's access lasts seven days and renews on its own.</p>`;
     this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back"><span>Back</span></button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="unlock-authority">${svg(ICON.shieldCheck)}<span>Confirm with passkey</span></button>`);
   }
 
   /**
-   * Confirms the administrator passkey to unlock (or first create) host connections, then resumes the batch. A
+   * Confirms the administrator passkey to unlock (or first create) device connections, then resumes the batch. A
    * successful unlock also tells the page (`sink.unlocked`), so its shared lock view stops offering one (#807).
    */
   private async unlockAuthority(): Promise<void> {
@@ -638,7 +638,7 @@ export class Wizard {
       if (!result.ok) { this.showError(result.message); return; }
       this.authorityReady = true;
       this.deps.sink.unlocked?.();
-      this.retryOrSignInAgain(job, "Host connections are unlocked. ");
+      this.retryOrSignInAgain(job, "Device connections are unlocked. ");
     } finally { this.setBusy(false); }
   }
 

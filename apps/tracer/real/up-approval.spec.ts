@@ -396,10 +396,11 @@ async function provisionRemoteAuthority(target: Page): Promise<void> {
   target.on("request", onRequest);
   target.on("response", onResponse);
   target.on("requestfailed", onRequestFailed);
-  // A brand-new account has no hosts, so the server-restart toast and inbox card are not shown (#512). The command
-  // palette always offers "Unlock host connections", which runs the same real passkey ceremony.
-  const unlockHostConnections = async (): Promise<void> => {
-    const row = target.locator("#palette-results .result-label").filter({ hasText: "Unlock host connections" });
+  // A brand-new account has no devices, so the server-restart toast and inbox card are not shown (#512). The command
+  // palette always offers "Set up device connections" (or "Unlock" after a restart), which runs the same real passkey
+  // ceremony.
+  const unlockDeviceConnections = async (): Promise<void> => {
+    const row = target.locator("#palette-results .result-label").filter({ hasText: /^(Set up|Unlock) device connections$/ });
     // The page learns the lock state from a status call that runs after the first paint (and again when the page
     // returns to view, at most every 5 s). A palette opened before that answer lists no row, so close it, let the
     // page ask again, and reopen until the row is there.
@@ -407,9 +408,9 @@ async function provisionRemoteAuthority(target: Page): Promise<void> {
       await target.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await target.keyboard.press("Control+Shift+K");
       await expect(target.locator("#palette")).toBeVisible();
-      await target.keyboard.type("Unlock host");
+      await target.keyboard.type("device connections");
       if (await row.isVisible() || await row.waitFor({ timeout: 3_000 }).then(() => true, () => false)) break;
-      if (attempt === 6) throw new Error("the palette never offered Unlock host connections");
+      if (attempt === 6) throw new Error("the palette never offered device connections");
       await target.keyboard.press("Escape");
       // sleep: the page asks the server for the lock state at most every 5 s, so a faster retry only repeats the question
       await target.waitForTimeout(2_000);
@@ -431,7 +432,7 @@ async function provisionRemoteAuthority(target: Page): Promise<void> {
     // The status answer carries more fields over time (availability, clock, roots); only these two decide the step.
     expect(before.status).toBe(200);
     expect(before.body).toMatchObject({ initialized: false, locked: true });
-    await unlockHostConnections();
+    await unlockDeviceConnections();
     const messages = new Set<string>();
     let after = before;
     let ready = false;

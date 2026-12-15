@@ -483,7 +483,7 @@ def phase_extras(s, origin, out, tag):
 
 
 def open_sidebar(s):
-    """Opens the host sidebar when its toggle still says "Show hosts".
+    """Opens the host sidebar when its toggle still says "Show devices".
 
     The tree element exists while the sidebar is closed but then holds only the current view's rows (`mesh-staging`, its
     shell), so a host that is listed and connected looks missing. On 2026-11-13 the c392 phase read that closed tree and

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * On demand: the one passkey-ceremony call and its failure wording, shared by the add-host wizard, the palette row
- * and Settings → Hosts (see authority-unlock.ts, which keeps the lock's state and loads this on first use).
+ * and Settings → Devices (see authority-unlock.ts, which keeps the lock's state and loads this on first use).
  */
 /** Shown when the ceremony fails without a more specific reason; the same words in the wizard, the palette and Settings. */
 export const UNLOCK_FAILED = "Passkey confirmation did not finish. Try again.";
@@ -9,11 +9,18 @@ import type { CoreScreen } from "../../core-screen";
 import { ServiceError, type AuthorityStatus, type ProvisioningService } from "./service";
 
 /** Tell a new admin what must happen before their passkey can seal a copy. */
-export const CA_GRANT_WAIT = "Another admin must unlock host connections before you can set up your passkey.";
+export const CA_GRANT_WAIT = "Another admin must unlock device connections before you can set up your passkey.";
 
-export const UNLOCKED = "Host connections unlocked";
+/** The toast after a successful passkey ceremony; the same words in every surface. */
+export const UNLOCKED = "Device connections unlocked";
+/** The action id the palette row and legacy canvas use to run the unlock ceremony. */
 export const ACTION_UNLOCK = "canvas:unlockauthority";
 const STALE_MS = 30_000;
+
+/** The heading and palette label for the ceremony: setup before a CA exists, unlock after a restart. */
+export function deviceConnectionsTitle(initialized: boolean): string {
+  return initialized ? "Unlock device connections" : "Set up device connections";
+}
 
 export type UnlockResult = { ok: true } | { ok: false; message: string };
 
@@ -33,6 +40,6 @@ export async function readStatus(service: ProvisioningService): Promise<Authorit
 
 /** Tells the person how the ceremony ended, in the words every surface shares. */
 export function announce(toast: CoreScreen["toast"], result: UnlockResult): void {
-  if (result.ok) toast.show({ message: "Host connections unlocked" });
+  if (result.ok) toast.show({ message: UNLOCKED });
   else toast.show({ message: result.message, tone: "error", duration: 5000 });
 }

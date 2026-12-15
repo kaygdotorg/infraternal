@@ -122,7 +122,7 @@ export function createTree(cx: Ctx): TreeModule {
       drawn = signature;
       treeMenu = core.setHostTree(sectionList, current(), (picked) => {
         // A component leaf of Settings (#304) opens the first window of its row; a group leaf is the window's own id.
-        // The inline "Unlock host connections" row under a locked host runs the passkey unlock; it opens no window.
+        // The inline "Unlock device connections" row under a locked host runs the passkey unlock; it opens no window.
         if (picked.startsWith("u:")) { void cx.adapters.authority?.unlock(); chosen(picked); return; }
         const id = picked.startsWith("st:") ? outline?.rows().find((row) => `st:${row.id}` === picked)?.groups[0]?.windowId ?? picked : picked;
         if (id.startsWith("s:")) {

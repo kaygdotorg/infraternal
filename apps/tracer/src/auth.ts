@@ -468,8 +468,8 @@ export async function approveJoinLinkTap(code: string, signal: AbortSignal | und
 /** What a page shows for a host request that came without a join link, in place of any Approve control (§7). */
 export const JOIN_LINK_REQUIRED = "Scan the code on the device's screen to approve.";
 
-/** What the approver reads when a machine join is refused because host connections are locked (#799). */
-export const JOIN_CA_LOCKED = "Not approved: host connections are locked, so the server can't add this device yet. Unlock host connections, then approve again. This link still works.";
+/** What the approver reads when a machine join is refused because device connections are locked (#799). */
+export const JOIN_CA_LOCKED = "Not approved: device connections are locked, so the server can't add this device yet. Unlock device connections, then approve again. This link still works.";
 
 /** The sentence for a link whose code or entry is not whole, which never reaches the server. */
 function invalidDeviceApprovalLink(kind: ApprovalReview["kind"]): AuthError {
@@ -486,7 +486,7 @@ function deviceApprovalError(error: unknown, kind: ApprovalReview["kind"]): unkn
       ? "This request expired or was already used. Run infraternal up again on the device, or tap Join device again on the phone."
       : "This sign-in request expired or was already used. Ask the person who started it to run infraternal sign-in again.", 401);
   }
-  // 423: host connections are locked, so the server could not sign the machine's certificate. The join was not
+  // 423: device connections are locked, so the server could not sign the machine's certificate. The join was not
   // approved, and the link stays open: unlocking and approving again is enough (#799).
   if (join && error instanceof AuthError && error.status === 423) {
     return new AuthError(JOIN_CA_LOCKED, 423);

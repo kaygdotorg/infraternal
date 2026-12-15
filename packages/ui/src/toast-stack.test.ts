@@ -56,7 +56,7 @@ test("a first-load error stays beside the unlock prompt that arrives after it", 
   withFakeDom((parent, clock) => {
     const toast = mount(parent);
     toast.show({ message: "This server runs without root, so it can only open shells as its own user. Add a host to work elsewhere.", tone: "error", duration: 0 });
-    toast.show({ message: "Unlock host connections", duration: 0, action: { label: "Unlock", onSelect() {} } });
+    toast.show({ message: "Unlock device connections", duration: 0, action: { label: "Unlock", onSelect() {} } });
     clock.flushFrames();
     const stack = parent.children[0]!;
     expect(stack.children).toHaveLength(2);

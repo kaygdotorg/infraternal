@@ -178,9 +178,9 @@ test("a login name with no account says so, by name, and offers the two ways for
 });
 
 test("a locked authority offers the card's own Unlock, not a dead end or a plain retry (#510)", () => {
-  const guide = guideFor("minipc01", { kind: "authority_locked", message: "Set up or unlock host connections with an administrator passkey before adding a device.", log_tail: [] });
+  const guide = guideFor("minipc01", { kind: "authority_locked", message: "Set up or unlock device connections with an administrator passkey before adding a device.", log_tail: [] });
   expect(guide.fix).toBe("unlock");
-  expect(guide.title).toBe("Host connections are locked");
+  expect(guide.title).toBe("Device connections are locked");
   expect(guide.next).toContain("minipc01");
 });
 

@@ -8,9 +8,10 @@
  * so a spec can no longer wait for the shell straight after "Open infraternal". Every spec that drives the real
  * first-run path calls {@link openInfraternalAfterSetup} instead, so the flow lives in one place.
  *
- * After the genesis, setup's last step asks for the server's computer's join link (#901 G4). These specs are not about
- * that step, so the helper presses its "Not now", as a person who adds the computer later would.
- * {@link reachOwnDeviceStep} stops there instead, for the specs that are.
+ * After the genesis, a server whose device connections are not set up yet first shows "Set up device connections"
+ * (#1073), and then setup's last step asks for the server's computer's join link (#901 G4). These specs are about
+ * neither, so the helper presses "Not now" on whichever shows, as a person who does them later would.
+ * {@link reachOwnDeviceStep} confirms the passkey step and stops on the last step instead, for the specs that are.
  *
  * Use it with the `Page` that has just ticked the recovery-key checkbox (`.auth-check`):
  *
@@ -71,7 +72,8 @@ export async function openInfraternalAfterSetup(page: Page, timeoutMs: number = 
 
 /**
  * Like {@link openInfraternalAfterSetup}, but stops on setup's last step, "Add your server's computer" (#901 G4),
- * and resolves once its card shows.
+ * and resolves once its card shows. On the way it confirms "Set up device connections" with the page's passkey if
+ * that card shows (#1073), so the page needs a virtual authenticator that supports PRF on such a server.
  */
 export async function reachOwnDeviceStep(page: Page, timeoutMs: number = OWNER_SETUP_SHELL_MS): Promise<void> {
   await waitPastSetup(page, timeoutMs, true);
@@ -91,6 +93,8 @@ async function waitPastSetup(page: Page, timeoutMs: number, stopAtStep: boolean)
   await page.getByRole("button", { name: "Open infraternal" }).click();
   const shell = page.locator(".sh-root");
   const step = page.locator("#own-device-later");
+  const connectionsLater = page.locator("#device-connections-later");
+  const connectionsConfirm = page.locator("#device-connections-confirm");
   const button = page.locator("#setup-next");
   const deadline = Date.now() + timeoutMs;
   let presses = 0;
@@ -100,6 +104,13 @@ async function waitPastSetup(page: Page, timeoutMs: number, stopAtStep: boolean)
     if (await step.isVisible()) {
       if (stopAtStep) return;
       await step.click();
+      continue;
+    }
+    if (await connectionsLater.isVisible()) {
+      // A ceremony in flight turns both buttons off; the next pass looks again once it has ended.
+      if (await connectionsLater.isEnabled()) await (stopAtStep ? connectionsConfirm : connectionsLater).click();
+      // sleep: the passkey ceremony ends on the authenticator's own timing, with nothing the helper can await here.
+      await page.waitForTimeout(POLL_MS);
       continue;
     }
     // Every read here is bounded: a locator read waits for its element up to the test's whole timeout, and the card
