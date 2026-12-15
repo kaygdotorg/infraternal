@@ -38,6 +38,50 @@ fn adopt_publishes_the_cli_copy_through_the_shared_steps() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Adopting replaces trailing-slash, `./` and relative links to the copy with the exact
+/// absolute link, and a link another account owns is never treated as current (#1062).
+#[test]
+fn adopt_replaces_noncanonical_links_and_another_owners_link() {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = std::env::temp_dir().join(format!("adopt-links-{}", uuid::Uuid::new_v4().simple()));
+    let paths = cli_link::CliPaths {
+        lib_dir: root.join("lib"),
+        path_link: root.join("bin/infraternal"),
+    };
+    let image = root.join("image");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&image, b"server image").unwrap();
+    publish_cli_copy(&image, &paths).unwrap();
+
+    let targets = [
+        format!("{}/", paths.active().display()),
+        format!("{}/./infraternal", paths.lib_dir.display()),
+        "../lib/infraternal".to_owned(),
+    ];
+    for target in targets {
+        std::fs::remove_file(&paths.path_link).unwrap();
+        std::os::unix::fs::symlink(&target, &paths.path_link).unwrap();
+        let before = std::fs::symlink_metadata(&paths.path_link).unwrap();
+        publish_cli_copy(&image, &paths).unwrap();
+        assert_eq!(
+            std::fs::read_link(&paths.path_link).unwrap(),
+            paths.active(),
+            "{target}"
+        );
+        assert_ne!(
+            std::fs::symlink_metadata(&paths.path_link).unwrap().ino(),
+            before.ino(),
+            "{target}"
+        );
+    }
+    let other_owner = nix::unistd::geteuid().as_raw().wrapping_add(1);
+    assert!(matches!(
+        cli_link::check_link_owned_by(&paths, other_owner).unwrap(),
+        cli_link::LinkStatus::Ours(_)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The production unit becomes the boot pointer with every flag but `--web-root`, and a second rewrite is a no-op.
 #[test]
 fn the_rewrite_starts_the_boot_pointer_and_keeps_every_other_flag() {

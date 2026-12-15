@@ -67,6 +67,35 @@ fn steps() -> Steps<'static> {
     Steps::new(&noop_label, &labelled)
 }
 
+/// Makes [`check_link`] treat a symlink owned by the current account as owned by another
+/// account until dropped, so an unprivileged test can stand in for a foreign-owned link.
+struct OtherOwner;
+
+impl OtherOwner {
+    /// Start treating the current account's links as another account's.
+    fn new() -> Self {
+        super::TEST_LINK_OWNER.set(Some(nix::unistd::geteuid().as_raw().wrapping_add(1)));
+        Self
+    }
+}
+
+impl Drop for OtherOwner {
+    /// Restore the process's own account.
+    fn drop(&mut self) {
+        super::TEST_LINK_OWNER.set(None);
+    }
+}
+
+/// The raw targets that read like the copy but are not the exact link: trailing slash, `.`
+/// component, and a relative target.
+fn noncanonical_targets(f: &Fixture) -> [String; 3] {
+    [
+        format!("{}/", f.paths.active().display()),
+        format!("{}/./infraternal", f.paths.lib_dir.display()),
+        "../lib/infraternal/infraternal".to_owned(),
+    ]
+}
+
 /// Fresh publish creates `lib_dir` (0755), installs a world-executable copy (0755), and links `path_link`.
 #[test]
 fn publish_fresh_creates_world_executable_copy_and_link() {
@@ -458,6 +487,116 @@ fn an_identical_copy_with_the_wrong_mode_is_replaced_not_chmodded() {
         std::fs::read(f.paths.previous()).unwrap(),
         b"release-v1-binary"
     );
+}
+
+/// An update replaces a trailing-slash link, a `./` link and a relative link to the copy with
+/// the exact absolute link, never leaving them as the current link.
+#[test]
+fn publish_replaces_noncanonical_links_to_the_copy() {
+    let f = Fixture::new();
+    let img = f.image("v1", b"release-v1-binary");
+    publish(&img, &f.paths, &steps()).unwrap();
+    for target in noncanonical_targets(&f) {
+        std::fs::remove_file(&f.paths.path_link).unwrap();
+        std::os::unix::fs::symlink(&target, &f.paths.path_link).unwrap();
+        assert!(
+            matches!(check_link(&f.paths).unwrap(), LinkStatus::Ours(_)),
+            "{target}"
+        );
+        let before = std::fs::symlink_metadata(&f.paths.path_link).unwrap();
+
+        assert_eq!(
+            publish(&img, &f.paths, &steps()).unwrap(),
+            PublishOutcome::Unchanged
+        );
+
+        assert_eq!(
+            std::fs::read_link(&f.paths.path_link).unwrap(),
+            f.paths.active()
+        );
+        assert_ne!(
+            std::fs::symlink_metadata(&f.paths.path_link).unwrap().ino(),
+            before.ino(),
+            "the link was left as it was after {target}"
+        );
+    }
+}
+
+/// A rollback replaces a trailing-slash link, a `./` link and a relative link to the copy with
+/// the exact absolute link, never leaving them as the current link.
+#[test]
+fn restore_replaces_noncanonical_links_to_the_copy() {
+    let f = Fixture::new();
+    let img_a = f.image("v1", b"release-v1-binary");
+    let img_b = f.image("v2", b"release-v2-binary");
+    publish(&img_a, &f.paths, &steps()).unwrap();
+    publish(&img_b, &f.paths, &steps()).unwrap();
+    for target in noncanonical_targets(&f) {
+        std::fs::remove_file(&f.paths.path_link).unwrap();
+        std::os::unix::fs::symlink(&target, &f.paths.path_link).unwrap();
+        assert!(
+            matches!(check_link(&f.paths).unwrap(), LinkStatus::Ours(_)),
+            "{target}"
+        );
+        let before = std::fs::symlink_metadata(&f.paths.path_link).unwrap();
+        assert_eq!(
+            restore(&f.paths, None, &steps()).unwrap(),
+            RestoreOutcome::RestoredPrevious
+        );
+        assert_eq!(
+            std::fs::read_link(&f.paths.path_link).unwrap(),
+            f.paths.active()
+        );
+        assert_ne!(
+            std::fs::symlink_metadata(&f.paths.path_link).unwrap().ino(),
+            before.ino(),
+            "the link was left as it was after {target}"
+        );
+    }
+}
+
+/// A link owned by another account is never the current link: update and rollback replace it
+/// with a link this account owns, even when it names the exact copy.
+#[test]
+fn publish_and_restore_replace_a_link_owned_by_another_account() {
+    let f = Fixture::new();
+    let img_a = f.image("v1", b"release-v1-binary");
+    let img_b = f.image("v2", b"release-v2-binary");
+    publish(&img_a, &f.paths, &steps()).unwrap();
+    let before = std::fs::symlink_metadata(&f.paths.path_link).unwrap();
+    {
+        let _other = OtherOwner::new();
+        assert!(matches!(check_link(&f.paths).unwrap(), LinkStatus::Ours(_)));
+        assert_eq!(
+            publish(&img_a, &f.paths, &steps()).unwrap(),
+            PublishOutcome::Unchanged
+        );
+        assert_eq!(
+            std::fs::read_link(&f.paths.path_link).unwrap(),
+            f.paths.active()
+        );
+        assert_ne!(
+            std::fs::symlink_metadata(&f.paths.path_link).unwrap().ino(),
+            before.ino()
+        );
+    }
+    publish(&img_b, &f.paths, &steps()).unwrap();
+    let before = std::fs::symlink_metadata(&f.paths.path_link).unwrap();
+    {
+        let _other = OtherOwner::new();
+        assert_eq!(
+            restore(&f.paths, None, &steps()).unwrap(),
+            RestoreOutcome::RestoredPrevious
+        );
+        assert_eq!(
+            std::fs::read_link(&f.paths.path_link).unwrap(),
+            f.paths.active()
+        );
+        assert_ne!(
+            std::fs::symlink_metadata(&f.paths.path_link).unwrap().ino(),
+            before.ino()
+        );
+    }
 }
 
 /// A sync failing after the new link was renamed into place puts the copy, the previous copy

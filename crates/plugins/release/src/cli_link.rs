@@ -173,18 +173,52 @@ impl std::error::Error for CliLinkError {}
 /// Returns [`CliLinkError::Foreign`] when `path_link` is not ours, or [`CliLinkError::Io`] when
 /// its metadata cannot be read.
 pub fn check_link(paths: &CliPaths) -> Result<LinkStatus, CliLinkError> {
+    check_link_owned_by(paths, link_owner())
+}
+
+/// The account whose symlink [`check_link`] treats as this process's own.
+fn link_owner() -> u32 {
+    #[cfg(test)]
+    if let Some(owner) = TEST_LINK_OWNER.get() {
+        return owner;
+    }
+    nix::unistd::geteuid().as_raw()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The link owner a test on this thread assumes instead of the process effective UID, so
+    /// an unprivileged test can stand in for a link another account owns (#1062).
+    static TEST_LINK_OWNER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Inspect [`CliPaths::path_link`] as [`check_link`] does, treating a symlink owned by `owner`
+/// as this process's own. Production passes the effective UID; tests that stand in for another
+/// account pass its uid.
+///
+/// # Errors
+/// The same refusals as [`check_link`].
+pub fn check_link_owned_by(paths: &CliPaths, owner: u32) -> Result<LinkStatus, CliLinkError> {
     let active = paths.active();
     match std::fs::symlink_metadata(&paths.path_link) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            let Some(target) = resolve_link_target(&paths.path_link) else {
+            let Ok(raw) = std::fs::read_link(&paths.path_link) else {
                 return Err(CliLinkError::Foreign {
                     link: paths.path_link.clone(),
                     reason: "symlink target could not be read".to_owned(),
                 });
             };
-            if target == active {
+            // Only the exact raw target bytes, owned by this account, are the link `up` and
+            // `server init` keep. `Path` equality skips a trailing slash and `.` components.
+            if raw.as_os_str() == active.as_os_str() && meta.uid() == owner {
                 return Ok(LinkStatus::Current);
             }
+            let Some(target) = normalize_link_target(&paths.path_link, raw) else {
+                return Err(CliLinkError::Foreign {
+                    link: paths.path_link.clone(),
+                    reason: "symlink target could not be read".to_owned(),
+                });
+            };
             if points_at_ours(&target, paths) {
                 return Ok(LinkStatus::Ours(target));
             }
@@ -431,11 +465,6 @@ fn open_folder(path: &Path, no_follow: bool) -> io::Result<OwnedFd> {
 pub fn is_release_target(link: &Path, target: &Path, paths: &CliPaths) -> bool {
     normalize_link_target(link, target.to_owned())
         .is_some_and(|resolved| points_at_ours(&resolved, paths))
-}
-
-/// Resolve symlink `link` lexically to an absolute path, matching `install_paths::link_target`.
-fn resolve_link_target(link: &Path) -> Option<PathBuf> {
-    normalize_link_target(link, std::fs::read_link(link).ok()?)
 }
 
 /// The absolute path the raw `target` of a link at `link` names, with `.` and `..` resolved
