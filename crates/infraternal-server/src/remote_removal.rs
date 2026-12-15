@@ -253,19 +253,32 @@ impl Removal {
         Ok(())
     }
     /// Keep a recorded SSH address for reviews and use the inventory label for a local join.
+    /// Ownership and the server agent mark come from one statement, so they are read from one
+    /// snapshot, and a host that is not the person's is refused before its mark is ever told
+    /// (#901, Q10).
     async fn removal_address(
         &self,
         person: &str,
         host: Uuid,
     ) -> Result<String, crate::auth::Error> {
-        let (address, hostname, os): (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT b.address,h.hostname,COALESCE(b.os,h.reported_os,h.device_os) FROM remote_hosts h
+        let (address, hostname, os, protected): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+        ) = sqlx::query_as(
+            "SELECT b.address,h.hostname,COALESCE(b.os,h.reported_os,h.device_os),
+             EXISTS(SELECT 1 FROM server_settings s WHERE s.id=1 AND s.server_agent_host_id=h.id)
+             FROM remote_hosts h
              JOIN users u ON u.id=h.owner_id LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id
              WHERE h.id=? AND h.owner_id=? AND h.revoked_at IS NULL AND u.removed_at IS NULL",
         )
-        .bind(host.as_bytes().as_slice()).bind(person).fetch_optional(&self.pool).await?
+        .bind(host.as_bytes().as_slice())
+        .bind(person)
+        .fetch_optional(&self.pool)
+        .await?
         .ok_or(crate::auth::Error::Denied)?;
-        if is_server_agent(&self.pool, host).await? {
+        if protected {
             return Err(crate::auth::Error::ServerAgentProtected);
         }
         Ok(address
