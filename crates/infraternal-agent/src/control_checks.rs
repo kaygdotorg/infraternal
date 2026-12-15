@@ -12,8 +12,7 @@
 //!   refuse or return only well-formed rows, and whose accepted replies
 //!   survive a serialise and decode round trip unchanged;
 //! - the Hello's `client_info` tokens (`host_os::reported`): an OS is named
-//!   only for the exact `infraternal agent os=<token>` form, and the missing
-//!   direct endpoint only for that form followed by ` direct=none`.
+//!   only for the exact `infraternal agent os=<token>` form.
 //!
 //! Only built for tests and the `parser-checks` feature (the fuzz harness).
 
@@ -180,21 +179,16 @@ fn same_shape(left: &serde_json::Value, right: &serde_json::Value) -> bool {
     }
 }
 
-/// The Hello's `client_info` tokens: only the exact forms
-/// `infraternal agent os=<token>` and `... os=<token> direct=none` are read,
-/// and reading them is stable: rebuilding the text from what was read gives
+/// The Hello's `client_info` tokens: only the exact form
+/// `infraternal agent os=<token>` is read, and reading it is stable: rebuilding the text from what was read gives
 /// the same answer, both as raw text and inside a real Hello frame.
 fn check_hello_os(data: &[u8]) {
     use crate::host_os::{reported, reported_os};
     let text = String::from_utf8_lossy(data);
     if let Some(read) = reported(&text) {
-        let Some(rest) = text.strip_prefix("infraternal agent os=") else {
+        let Some(token) = text.strip_prefix("infraternal agent os=") else {
             panic!("an OS was named without the exact Hello prefix");
         };
-        // The direct-endpoint flag is false exactly when the one suffix is there.
-        let without = rest.strip_suffix(" direct=none");
-        assert_eq!(read.direct_endpoint, without.is_none());
-        let token = without.unwrap_or(rest);
         assert!(
             !token.is_empty()
                 && token
@@ -203,13 +197,8 @@ fn check_hello_os(data: &[u8]) {
         );
         assert!(!read.os.is_empty() && read.os.len() <= 32);
         assert_eq!(reported_os(&text), Some(read.os));
-        let suffix = if read.direct_endpoint {
-            ""
-        } else {
-            " direct=none"
-        };
         assert_eq!(
-            reported(&format!("infraternal agent os={token}{suffix}")),
+            reported(&format!("infraternal agent os={token}")),
             Some(read)
         );
     }

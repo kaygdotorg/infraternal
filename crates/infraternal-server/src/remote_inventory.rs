@@ -388,20 +388,6 @@ impl Inventory for Source {
                 if let Some(last_seen) = last_seen.filter(|&seen| seen > 0) {
                     value["last_seen"] = last_seen.into();
                 }
-                // `"direct": false` marks a live host whose enrollment has no
-                // direct server address: it links over HTTPS only, so the
-                // canvas asks for it to be added again before App Windows can
-                // open (#146, D349). Absent otherwise, including for offline
-                // hosts, whose Hello is not current.
-                if online
-                    && self
-                        .hosts
-                        .actor(id)
-                        .await
-                        .is_some_and(|actor| actor.lacks_direct_endpoint())
-                {
-                    value["direct"] = false.into();
-                }
                 if let Some(cleanup) = cleanup {
                     value["state"] = cleanup.into();
                 }

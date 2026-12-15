@@ -10,16 +10,13 @@
 //! infraternal agent os=linux
 //! ```
 //!
-//! The server still reads an optional ` direct=none` suffix (an enrollment
-//! with no direct server address, #146, D349), but no agent sends it any more:
-//! a device enrolled without a direct address links over the web port and moves
-//! onto the server's mesh address, where App Windows lanes run (#1086). The
-//! reader and the canvas copy it drives are left for their own cleanup.
+//! The text says nothing about how the device links. A device enrolled without
+//! a direct server address links over the web port and moves onto the server's
+//! mesh address, where App Windows lanes run (#1086), so no Hello marks it.
 //!
 //! The server accepts only `infraternal agent os=<token>` with a token from the
-//! closed OS table, optionally followed by ` direct=none` ([`reported`]);
-//! anything else counts as "not said", so a host cannot store arbitrary text
-//! this way.
+//! closed OS table ([`reported`]); anything else counts as "not said", so a
+//! host cannot store arbitrary text this way.
 
 /// Every OS token this module can report, with the name the server stores and the canvas shows.
 ///
@@ -44,10 +41,6 @@ const KNOWN_OS: &[(&str, &str)] = &[
     ("aix", "AIX"),
 ];
 
-/// The marker the server reads after an OS token for an enrollment with no
-/// direct server address. No agent sends it (#1086).
-const WITHOUT_DIRECT: &str = " direct=none";
-
 /// The `client_info` this build of the infraternal agent sends in its Hello:
 /// `infraternal agent os=<target>`, whatever its enrollment names (#1086).
 ///
@@ -65,32 +58,21 @@ pub fn client_info() -> &'static str {
 pub struct Reported {
     /// The OS name the server stores and the canvas shows (`"macOS"`, `"Linux"`, `"FreeBSD"`, ...).
     pub os: &'static str,
-    /// False when the host's enrollment has no direct server address, so it
-    /// can never open App Windows lanes until it is added again.
-    pub direct_endpoint: bool,
 }
 
-/// Reads the OS and the enrollment's direct-address fact from an agent
-/// Hello's `client_info`.
+/// Reads the OS from an agent Hello's `client_info`.
 ///
 /// Returns `None` for an older agent that sends plain `infraternal agent`, a server, a target this table does
 /// not list, or any text that is not `infraternal agent os=<listed token>` exactly. The server then keeps the
 /// machine's `host-<id>` fallback name (D339).
 #[must_use]
 pub fn reported(client_info: &str) -> Option<Reported> {
-    let rest = client_info.strip_prefix("infraternal agent os=")?;
-    let (token, direct_endpoint) = match rest.strip_suffix(WITHOUT_DIRECT) {
-        Some(token) => (token, false),
-        None => (rest, true),
-    };
+    let token = client_info.strip_prefix("infraternal agent os=")?;
     let os = KNOWN_OS
         .iter()
         .find(|(known, _)| *known == token)
         .map(|(_, name)| *name)?;
-    Some(Reported {
-        os,
-        direct_endpoint,
-    })
+    Some(Reported { os })
 }
 
 /// Reads only the OS name from an agent Hello's `client_info`; see [`reported`].
@@ -117,38 +99,13 @@ mod tests {
         assert_eq!(reported_os("infraternal-server/0.1"), None);
     }
 
-    /// Only the exact ` direct=none` forms say the enrollment lacks the direct address.
+    /// No suffix is read after the OS token: a Hello that adds one names no OS (#1086).
     #[test]
-    fn only_exact_forms_report_a_missing_direct_endpoint() {
-        let without = |os| {
-            Some(Reported {
-                os,
-                direct_endpoint: false,
-            })
-        };
-        assert_eq!(
-            reported("infraternal agent os=macos direct=none"),
-            without("macOS")
-        );
-        assert_eq!(
-            reported("infraternal agent os=linux direct=none"),
-            without("Linux")
-        );
-        assert_eq!(
-            reported("infraternal agent os=macos"),
-            Some(Reported {
-                os: "macOS",
-                direct_endpoint: true,
-            })
-        );
-        assert_eq!(reported("infraternal agent os=macos direct=none "), None);
-        assert_eq!(reported("infraternal agent os=macos direct=yes"), None);
-        assert_eq!(reported("infraternal agent direct=none"), None);
-        assert_eq!(
-            reported("infraternal agent os=freebsd direct=none"),
-            without("FreeBSD")
-        );
-        assert_eq!(reported("infraternal agent os=direct=none"), None);
+    fn a_suffix_after_the_os_token_names_no_os() {
+        assert_eq!(reported_os("infraternal agent os=macos direct=none"), None);
+        assert_eq!(reported_os("infraternal agent os=linux direct=none"), None);
+        assert_eq!(reported_os("infraternal agent direct=none"), None);
+        assert_eq!(reported_os("infraternal agent os=direct=none"), None);
     }
 
     /// #337: a build for any listed system names itself, not only macOS and Linux. Before this, a FreeBSD agent
@@ -169,13 +126,5 @@ mod tests {
             .map(|(_, name)| *name);
         assert_eq!(reported_os(client_info()), expected);
         assert!(client_info().starts_with("infraternal agent os="));
-        // A device enrolled without a direct address moves onto the mesh and
-        // gets App Windows there, so the Hello never refuses them (#1086).
-        assert!(!client_info().ends_with(WITHOUT_DIRECT));
-        let without = format!("{}{WITHOUT_DIRECT}", client_info());
-        assert_eq!(
-            reported(&without).map(|r| (r.os, r.direct_endpoint)),
-            expected.map(|os| (os, false))
-        );
     }
 }
