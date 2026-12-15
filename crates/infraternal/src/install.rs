@@ -789,22 +789,29 @@ fn sshd_admin_path(
 }
 
 /// Render the boot unit that applies the saved infraternal host policy before networking.
+///
+/// The text comes from the one renderer `up` also uses to recognise this unit
+/// ([`crate::host_firewall_unit::server_unit`]). With the release layout the unit runs the
+/// system command's copy (`/usr/local/lib/infraternal/infraternal`), which `up` can prove and
+/// server updates keep current; it is never the binary init was started from, which may be an
+/// unpacked release `up` knows nothing about (#1063). A build without the release layout has no
+/// such copy and runs itself.
 #[cfg(target_os = "linux")]
 fn render_firewall_unit() -> Result<String, InstallError> {
-    let binary = env::current_exe().map_err(InstallError::Io)?;
-    let executable = quote_systemd(binary.as_os_str())?;
-    Ok(format!(
-        "{}\n[Unit]\nDescription=infraternal host input firewall\nDefaultDependencies=no\nAfter=local-fs.target\nBefore=network-pre.target\nWants=network-pre.target\n\n[Service]\nType=oneshot\nExecStart={executable} __host-firewall-apply\nRemainAfterExit=yes\n\n[Install]\nWantedBy=network-pre.target\n",
-        host_firewall::HOST_FIREWALL_UNIT_MARKER
-    ))
+    #[cfg(all(feature = "release", machine_up))]
+    let program = infraternal_plugin_release::cli_link::CliPaths::system().active();
+    #[cfg(not(all(feature = "release", machine_up)))]
+    let program = env::current_exe().map_err(InstallError::Io)?;
+    let program = program.to_str().ok_or(InstallError::Invalid)?;
+    crate::host_firewall_unit::server_unit(program).ok_or(InstallError::Invalid)
 }
 
 /// The running binary: the program the server unit runs, and what a per-user install links
 /// on `PATH` (J719 P2).
 ///
-/// The server unit and the host firewall's boot unit run it where it is. A Linux system
-/// install publishes a copy of it as the command on `PATH` (`cli`, #1062); every other
-/// install links its `PATH` command straight to this path, so the link can never
+/// The server unit runs it where it is. A Linux system install publishes a copy of it as the
+/// command on `PATH` and the host firewall's boot unit runs that copy (`cli`, #1062, #1063);
+/// every other install links its `PATH` command straight to this path, so the link can never
 /// be left pointing at a binary the service no longer uses.
 /// It is canonicalised so neither the unit nor the link records a symlink:
 /// on macOS the running path may be the PATH link itself, and a link to
@@ -817,11 +824,11 @@ pub(super) fn service_program() -> std::io::Result<PathBuf> {
 /// Check that the binary a root-run service will start is one only root can change (#146).
 ///
 /// `server init --system` (and root installing a per-user service for
-/// itself) writes units that root runs: the server, the boot-time firewall
-/// loader and the data-move hooks name [`service_program`], the running binary
-/// itself, and a Linux system install copies that same file as the command on
-/// `PATH`, which root runs too (`cli`). So that file and every folder above it
-/// must be ones only root can change. Otherwise the account that
+/// itself) writes units that root runs: the server and the data-move hooks
+/// name [`service_program`], the running binary itself, and a Linux system
+/// install copies that same file as the command on `PATH`, which the boot-time
+/// firewall loader runs (`cli`). So that file and every folder above it must
+/// be ones only root can change. Otherwise the account that
 /// owns, for example, a release unpacked in its home folder could replace
 /// the file and run its own code as root at the next restart or boot (J1087).
 /// The rule is the shared [`crate::trusted_program::trusted_program`] check

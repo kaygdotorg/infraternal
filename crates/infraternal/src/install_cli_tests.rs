@@ -583,3 +583,18 @@ fn the_preflight_makes_nothing() {
     preflight(&machine.layout()).unwrap();
     assert!(!machine.root.join("usr").exists());
 }
+
+/// The loader unit `server init` writes runs the system command's copy, the file `up` proves,
+/// in the one shared rendering (#1063).
+#[test]
+fn the_loader_unit_runs_the_release_copy() {
+    let unit = super::super::render_firewall_unit().unwrap();
+    assert_eq!(
+        Some(unit.clone()),
+        crate::host_firewall_unit::server_unit(ACTIVE)
+    );
+    assert!(
+        unit.contains(&format!("\nExecStart=\"{ACTIVE}\" __host-firewall-apply\n")),
+        "{unit}"
+    );
+}

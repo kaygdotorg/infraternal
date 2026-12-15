@@ -13,8 +13,8 @@
 //!   that would move the server's own command away (#1062).
 //! - Later server updates publish into the same place, so the command on `PATH` follows them.
 //!
-//! Root runs that copy whenever it types `infraternal`, as every person on the device does.
-//! So it is published only into folders only root can change, and
+//! Root runs that copy: the host firewall's boot unit names it (#1063), and every person who
+//! types `infraternal` runs it. So it is published only into folders only root can change, and
 //! never through a name another account could swap:
 //!
 //! - [`preflight`] walks both trees, `/usr/local/lib/infraternal` and `/usr/local/bin`, from `/`

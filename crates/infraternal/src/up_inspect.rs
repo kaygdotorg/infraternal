@@ -1396,9 +1396,12 @@ pub(super) fn installed_services_except(
         if unit == SERVICE_NAME && (recovery.owns(&published) || retiring.contains(&published)) {
             return false;
         }
+        // The firewall unit is skipped when this transaction published it, or when it is the
+        // system server's own unit (#1063); one that can't be read is never skipped.
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
         if unit == HOST_FIREWALL_SERVICE
-            && recovery.owns(&root.join("etc/systemd/system").join(unit))
+            && (recovery.owns(&root.join("etc/systemd/system").join(unit))
+                || super::server_firewall_unit(root, owner).unwrap_or(false))
         {
             return false;
         }

@@ -112,6 +112,15 @@ mod up_link_helper;
 #[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
 mod up_link_wait;
 
+/// The system server's host firewall boot unit, rendered once for `server init` and `up` (#1063).
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "plugin-server",
+        all(feature = "remote", feature = "plugin-mesh")
+    )
+))]
+mod host_firewall_unit;
 #[cfg(feature = "plugin-server")]
 mod install;
 /// Moves an existing install's data folder to the D395 default [#516].

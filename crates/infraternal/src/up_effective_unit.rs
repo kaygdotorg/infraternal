@@ -48,7 +48,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::super::{HOST_FIREWALL_SERVICE, SERVICE_BINARY, SERVICE_DATA, SERVICE_NAME};
+use super::super::{
+    HOST_FIREWALL_SERVICE, RELEASE_CLI_IMAGE, SERVICE_BINARY, SERVICE_DATA, SERVICE_NAME,
+};
 
 /// The manager's bus name.
 const MANAGER: &str = "org.freedesktop.systemd1";
@@ -78,6 +80,10 @@ pub(in crate::up) enum Unit {
     },
     /// The host firewall loader's unit, which runs as root before the network is up.
     Firewall,
+    /// The system server's host firewall loader unit, which `up` keeps as it is on the server's
+    /// own device (`server_firewall_unit`, #1063): the same unit, run from the server's
+    /// proven CLI copy ([`RELEASE_CLI_IMAGE`]) instead of the agent's binary.
+    ServerFirewall,
     /// The firewall loader unit a person wrote by hand, at the same path, that `up` takes
     /// over and a rollback restores: it may only load `/etc/nftables/infraternal-host.nft`
     /// with `nft`, after an optional `nft delete table inet infraternal_host` (the shape
@@ -90,7 +96,7 @@ impl Unit {
     pub(in crate::up) fn service(self) -> &'static str {
         match self {
             Self::Agent { .. } => SERVICE_NAME,
-            Self::Firewall | Self::HandFirewall => HOST_FIREWALL_SERVICE,
+            Self::Firewall | Self::ServerFirewall | Self::HandFirewall => HOST_FIREWALL_SERVICE,
         }
     }
 
@@ -99,7 +105,7 @@ impl Unit {
     fn object(self) -> &'static str {
         match self {
             Self::Agent { .. } => "/org/freedesktop/systemd1/unit/infraternal_2dagent_2eservice",
-            Self::Firewall | Self::HandFirewall => {
+            Self::Firewall | Self::ServerFirewall | Self::HandFirewall => {
                 "/org/freedesktop/systemd1/unit/infraternal_2dfirewall_2eservice"
             }
         }
@@ -109,7 +115,7 @@ impl Unit {
     fn published(self) -> &'static str {
         match self {
             Self::Agent { .. } => "/etc/systemd/system/infraternal-agent.service",
-            Self::Firewall | Self::HandFirewall => {
+            Self::Firewall | Self::ServerFirewall | Self::HandFirewall => {
                 "/etc/systemd/system/infraternal-firewall.service"
             }
         }
@@ -146,6 +152,11 @@ impl Unit {
             (Self::Firewall, "ExecStart") => vec![(
                 SERVICE_BINARY.to_owned(),
                 owned(&[SERVICE_BINARY, "__host-firewall-apply"]),
+                false,
+            )],
+            (Self::ServerFirewall, "ExecStart") => vec![(
+                RELEASE_CLI_IMAGE.to_owned(),
+                owned(&[RELEASE_CLI_IMAGE, "__host-firewall-apply"]),
                 false,
             )],
             _ => Vec::new(),
@@ -743,6 +754,10 @@ mod tests {
                 (Unit::Firewall, "ExecStart") => format!(
                     "a(sasbttttuii) 1 \"{bin}\" 2 \"{bin}\" \"__host-firewall-apply\" false 0 0 0 0 0 0 0"
                 ),
+                (Unit::ServerFirewall, "ExecStart") => format!(
+                    "a(sasbttttuii) 1 \"{image}\" 2 \"{image}\" \"__host-firewall-apply\" false 0 0 0 0 0 0 0",
+                    image = super::RELEASE_CLI_IMAGE
+                ),
                 _ => "a(sasbttttuii) 0".to_owned(),
             })
             .collect();
@@ -819,6 +834,53 @@ mod tests {
             "{text}"
         );
         super::super::inspect::assert_no_command(&text);
+    }
+
+    /// The system server's own firewall unit, which `up` keeps and restarts (#1063), gets the
+    /// same proof against its own command: the release copy running `__host-firewall-apply`,
+    /// from the unit's own file, with no drop-in of its own and no other command.
+    #[test]
+    fn the_servers_firewall_unit_gets_the_same_proof() {
+        for version in [232, 249, 257, 262] {
+            let (exec, settings, answers) = ours(Unit::ServerFirewall, version, &[]);
+            assert_eq!(
+                disagreement(Unit::ServerFirewall, version, &exec, &settings, &answers),
+                None,
+                "{version}"
+            );
+        }
+        // Another executable: `up`'s own firewall command, or the server's run as `up`'s.
+        let (exec, settings, answers) = ours(Unit::Firewall, 257, &[]);
+        assert!(matches!(
+            disagreement(Unit::ServerFirewall, 257, &exec, &settings, &answers),
+            Some(Disagreement::Setting {
+                name: "ExecStart",
+                ..
+            })
+        ));
+        let (exec, settings, answers) = ours(Unit::ServerFirewall, 257, &[]);
+        assert!(disagreement(Unit::Firewall, 257, &exec, &settings, &answers).is_some());
+        // One more command, before or after the loader.
+        for extra in ["ExecStartPre", "ExecStartPost"] {
+            let (mut exec, settings, answers) = ours(Unit::ServerFirewall, 257, &[]);
+            let at = EXEC.iter().position(|(name, _)| *name == extra).unwrap();
+            exec[at] =
+                "a(sasbttttuii) 1 \"/bin/sh\" 2 \"/bin/sh\" \"-c\" false 0 0 0 0 0 0 0".to_owned();
+            assert!(
+                matches!(
+                    disagreement(Unit::ServerFirewall, 257, &exec, &settings, &answers),
+                    Some(Disagreement::Setting { name, .. }) if name == extra
+                ),
+                "{extra}"
+            );
+        }
+        // A drop-in of its own, even in a folder `up`'s file checks don't list.
+        let own = "/run/systemd/generator.late/infraternal-firewall.service.d/10-x.conf";
+        let (exec, settings, answers) = ours(Unit::ServerFirewall, 257, &[own]);
+        assert_eq!(
+            disagreement(Unit::ServerFirewall, 257, &exec, &settings, &answers),
+            Some(Disagreement::DropIn(own.into()))
+        );
     }
 
     /// The hand-written firewall loader unit, which a rollback restores and restarts as root,
