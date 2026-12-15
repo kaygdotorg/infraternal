@@ -1023,6 +1023,8 @@ async fn action(
         )
         .await;
         let ok = matches!(&result, Ok((_, true)));
+        // Only the log-access checks below read the failure status, and they exist with `mesh`.
+        #[cfg(feature = "mesh")]
         let failed_status = result.as_ref().err().map(ActionFailure::status);
         if let Err(status) = api.guard.record_read(&identity, action.id, ok, now).await {
             return answer_status(status);
