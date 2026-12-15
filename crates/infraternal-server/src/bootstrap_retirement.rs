@@ -120,6 +120,8 @@ impl EnrollmentStore {
                     .bind(&host).execute(&mut *transaction).await?;
             }
             if let Ok(host_uuid) = Uuid::from_slice(&host) {
+                crate::remote_authority::clear_server_agent_mark(&mut transaction, host_uuid)
+                    .await?;
                 let revoked = crate::auth::Auth::revoke_host_console_sessions_tx(
                     &mut transaction,
                     host_uuid,

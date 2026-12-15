@@ -76,6 +76,19 @@ pub(crate) enum Retirement {
 /// approval lives ten minutes, and an install that fails does so within seconds of joining.
 pub(crate) const UNFINISHED_JOIN_SECONDS: i64 = 900;
 
+/// Clear the server agent mark when its host is revoked, in the same transaction as the
+/// revocation (#901, Q10). The singleton's mark names at most one host, so only that host clears it.
+pub(crate) async fn clear_server_agent_mark(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    host: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=NULL WHERE id=1 AND server_agent_host_id=?")
+        .bind(host.as_bytes().as_slice())
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
 impl EnrollmentStore {
     /// Admit an exact certificate fingerprint against a live `device` row (#580).
     ///
@@ -505,6 +518,7 @@ impl EnrollmentStore {
             .bind(person.to_string())
             .execute(&mut *transaction)
             .await?;
+        clear_server_agent_mark(&mut transaction, host).await?;
         sqlx::query("DELETE FROM remote_bootstrap_retirement_intents WHERE host_id=? AND EXISTS(SELECT 1 FROM remote_hosts WHERE id=host_id AND revoked_at IS NOT NULL)")
             .bind(host.as_bytes().as_slice()).execute(&mut *transaction).await?;
         // Only removal owns this deletion. Other revocation paths may retain
@@ -883,6 +897,7 @@ impl EnrollmentStore {
                 .execute(&mut *transaction)
                 .await?;
         }
+        clear_server_agent_mark(&mut transaction, host).await?;
         // D427: end every Console sign-in linked to this host in the same transaction.
         let revoked_consoles =
             crate::auth::Auth::revoke_host_console_sessions_tx(&mut transaction, host, now)
@@ -929,6 +944,7 @@ impl EnrollmentStore {
         host: Uuid,
         now: i64,
     ) -> Result<(), EnrollmentError> {
+        clear_server_agent_mark(&mut transaction, host).await?;
         let revoked_consoles =
             crate::auth::Auth::revoke_host_console_sessions_tx(&mut transaction, host, now)
                 .await
