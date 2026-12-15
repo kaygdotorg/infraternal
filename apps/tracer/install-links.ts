@@ -199,7 +199,7 @@ export async function enhanceInstallPage(
 
     const modeTabs = createCapsuleTabs(
       [
-        { id: "join", label: "Join a host" },
+        { id: "join", label: "Join a device" },
         { id: "server", label: "Install server" },
       ],
       state.mode,
