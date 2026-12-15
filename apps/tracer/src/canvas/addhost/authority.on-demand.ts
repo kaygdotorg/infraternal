@@ -9,10 +9,15 @@ import { ServiceError, type AuthorityRootStatus, type AuthorityStatus } from "./
 interface CaStart extends AuthStart { ca: { member: string; generation: number; salt: string; operation?: "setup" | "unlock" } }
 interface StoredWrap { kind: string; key_id: string; wrap: Wrap; prf_input?: string }
 
+/** The refusal for a passkey the server did not accept. */
+export const UNLOCK_REFUSED = "Couldn't unlock device connections. Use an administrator passkey and try again.";
+/** The same refusal on a server whose device connections are not set up yet, where there is nothing to unlock. */
+export const SETUP_REFUSED = "Couldn't set up device connections. Use an administrator passkey and try again.";
+
 /** Sends a same-origin JSON POST to `/remote/ca/<path>` and maps HTTP failures to plain-language errors. */
 async function post<T>(path: string, body: unknown): Promise<T> {
   const response = await fetch(`/remote/ca/${path}`, { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  if (!response.ok) throw new ServiceError(response.status === 404 || response.status === 503 ? "Device connections are not configured on this server. Configure the remote component on the server, then try again." : "Couldn't unlock device connections. Use an administrator passkey and try again.");
+  if (!response.ok) throw new ServiceError(response.status === 404 || response.status === 503 ? "Device connections are not configured on this server. Configure the remote component on the server, then try again." : UNLOCK_REFUSED);
   try { return await response.json() as T; } catch { throw new ServiceError("Device connections are not configured on this server. Set up the remote component first."); }
 }
 

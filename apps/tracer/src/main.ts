@@ -719,6 +719,8 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
   const generation = sessionGeneration;
   const current = (): boolean => generation === sessionGeneration;
   const next = (): void => { if (current()) void showOwnDeviceStep(displayName, true); };
+  // Whether the server has no device connections yet, so a refusal says "set up" rather than "unlock".
+  let settingUp = false;
   let modules: [typeof import("./device-connections-step.on-demand"), typeof import("./canvas/addhost/authority.on-demand"), typeof import("./canvas/addhost/authority-run.on-demand")] | undefined;
   try {
     const loaded = await Promise.all([
@@ -727,7 +729,9 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
       onDemand(() => import("./canvas/addhost/authority-run.on-demand")),
     ] as const);
     // Only a server that can say its device connections are locked needs the card. Not set up yet reads as locked.
-    if ((await loaded[1].authorityStatus()).locked !== false) modules = loaded;
+    const status = await loaded[1].authorityStatus();
+    if (status.locked !== false) modules = loaded;
+    settingUp = !status.initialized;
   } catch {
     // No device connections on this server, or no answer: this card is an offer, not a gate. The terminal says what
     // is missing if the person presses Enter too early.
@@ -740,7 +744,10 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
   const [step, ceremony, run] = modules;
   stopDeviceConnectionsStep = step.mountDeviceConnectionsStep(app, {
     // The same ceremony and failure words as the palette row, Settings and the add-device card (authority-run).
-    confirm: () => run.runUnlock({ unlockAuthority: ceremony.unlockAuthority } as import("./canvas/addhost/service").ProvisioningService),
+    confirm: async () => {
+      const result = await run.runUnlock({ unlockAuthority: ceremony.unlockAuthority } as import("./canvas/addhost/service").ProvisioningService);
+      return !result.ok && settingUp && result.message === ceremony.UNLOCK_REFUSED ? { ok: false, message: ceremony.SETUP_REFUSED } : result;
+    },
     done: () => {
       stopDeviceConnectionsStep = undefined;
       next();

@@ -95,7 +95,7 @@ test("a passkey that fails stays on the card with its reason, and trying again g
   await page.route("**/remote/ca/bootstrap/start", (route) => route.fulfill({ status: 403, json: {} }), { times: 1 });
   const confirm = page.getByRole("button", { name: "Confirm with passkey" });
   await confirm.click();
-  await expect(page.getByRole("alert")).toHaveText("Couldn't unlock device connections. Use an administrator passkey and try again.");
+  await expect(page.getByRole("alert")).toHaveText("Couldn't set up device connections. Use an administrator passkey and try again.");
   await expect(confirm).toBeEnabled();
   await shot(page, "03-passkey-failed-iphone");
   await confirm.click();
