@@ -125,6 +125,14 @@ pub enum CliLinkError {
         /// Plain-language explanation of why it was refused.
         reason: String,
     },
+    /// [`CliPaths::active`] exists but is not a regular file owned by this account that group
+    /// or others can't change.
+    UnsafeImage {
+        /// The offending image path.
+        path: PathBuf,
+        /// Plain-language explanation of why it was refused.
+        reason: &'static str,
+    },
     /// [`CliPaths::lib_dir`] is not a safe directory owned by this account.
     UnsafeDir {
         /// The unsafe directory path.
@@ -150,6 +158,9 @@ impl fmt::Display for CliLinkError {
         match self {
             Self::Foreign { link, reason } => {
                 write!(f, "refusing to replace {}: {reason}", link.display())
+            }
+            Self::UnsafeImage { path, reason } => {
+                write!(f, "refusing to replace {}: {reason}", path.display())
             }
             Self::UnsafeDir { path, reason } => {
                 write!(f, "refusing to use {}: {reason}", path.display())
@@ -261,7 +272,7 @@ pub fn publish(
     let folders = Folders::open(paths)?;
     let _lock = folders.lock()?;
     let link = link_under_lock(paths)?;
-    let existing = folders.owned(ACTIVE_NAME)?;
+    let existing = folders.active_copy()?;
     folders.publish(&source_file, existing.as_ref(), link, steps)
 }
 
@@ -298,7 +309,7 @@ pub fn restore(
         ),
         (None, None) => return Ok(RestoreOutcome::NoPrevious),
     };
-    let existing = folders.owned(ACTIVE_NAME)?;
+    let existing = folders.active_copy()?;
     folders.publish(&source, existing.as_ref(), link, steps)?;
     Ok(outcome)
 }
@@ -385,6 +396,62 @@ impl<'a> Folders<'a> {
             fd: self.lib.as_fd(),
             path: &self.paths.lib_dir,
         }
+    }
+
+    /// The active copy in `lib_dir` when it is a regular file owned by this account that others
+    /// cannot change, opened without following a link; `Ok(None)` when it is absent. Any other
+    /// entry is refused like `server init` refuses a foreign copy, so a publish and its undo
+    /// can never overwrite or delete an entry we do not own.
+    fn active_copy(&self) -> Result<Option<File>, CliLinkError> {
+        use nix::errno::Errno;
+        use nix::fcntl::{AtFlags, OFlag};
+        use nix::sys::stat::{Mode, fstat, fstatat};
+        let shown = &self.active;
+        let stat = match fstatat(&self.lib, ACTIVE_NAME, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::ENOENT) => return Ok(None),
+            Err(error) => {
+                return Err(io_err(
+                    "could not inspect existing CLI image",
+                    &io::Error::from(error),
+                ));
+            }
+        };
+        let how = if stat.st_mode & nix::libc::S_IFMT != nix::libc::S_IFREG {
+            "is not a regular file"
+        } else if stat.st_uid != nix::unistd::geteuid().as_raw() {
+            "belongs to another account"
+        } else if stat.st_mode & 0o022 != 0 {
+            "can be changed by group or others"
+        } else {
+            let fd = nix::fcntl::openat(
+                &self.lib,
+                ACTIVE_NAME,
+                OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| {
+                io_err("could not open existing CLI image", &io::Error::from(error))
+            })?;
+            let file = File::from(fd);
+            let now = fstat(&file).map_err(|error| {
+                io_err(
+                    "could not inspect existing CLI image",
+                    &io::Error::from(error),
+                )
+            })?;
+            if (now.st_dev, now.st_ino) != (stat.st_dev, stat.st_ino) {
+                return Err(io_err(
+                    "could not open existing CLI image",
+                    &io::Error::other("the CLI image changed while it was checked"),
+                ));
+            }
+            return Ok(Some(file));
+        };
+        Err(CliLinkError::UnsafeImage {
+            path: shown.clone(),
+            reason: how,
+        })
     }
 
     /// `name` in `lib_dir` when it is a regular file owned by this account, opened without

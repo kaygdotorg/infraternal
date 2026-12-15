@@ -599,6 +599,46 @@ fn publish_and_restore_replace_a_link_owned_by_another_account() {
     }
 }
 
+/// An update refuses a symlink, directory or writable file at the active copy's name instead
+/// of overwriting it or removing it in a failed undo.
+#[test]
+fn publish_refuses_a_foreign_entry_at_the_active_name() {
+    for kind in ["symlink", "directory", "writable"] {
+        let f = Fixture::new();
+        let img = f.image("v1", b"release-v1-binary");
+        publish(&img, &f.paths, &steps()).unwrap();
+        let active = f.paths.active();
+        std::fs::remove_file(&active).unwrap();
+        match kind {
+            "symlink" => std::os::unix::fs::symlink(&img, &active).unwrap(),
+            "directory" => std::fs::create_dir(&active).unwrap(),
+            "writable" => {
+                std::fs::write(&active, b"foreign").unwrap();
+                std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o777)).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = std::fs::symlink_metadata(&active).unwrap();
+
+        let err = publish(&img, &f.paths, &steps()).unwrap_err();
+        assert!(
+            matches!(err, CliLinkError::UnsafeImage { .. }),
+            "{kind}: {err}"
+        );
+
+        let after = std::fs::symlink_metadata(&active).unwrap();
+        assert_eq!(after.file_type(), before.file_type(), "{kind}");
+        assert_eq!(after.ino(), before.ino(), "{kind}");
+        match kind {
+            "symlink" => assert_eq!(std::fs::read_link(&active).unwrap(), img),
+            "directory" => assert!(active.is_dir()),
+            "writable" => assert_eq!(std::fs::read(&active).unwrap(), b"foreign"),
+            _ => unreachable!(),
+        }
+        assert!(!f.paths.previous().exists(), "{kind}");
+    }
+}
+
 /// A sync failing after the new link was renamed into place puts the copy, the previous copy
 /// and the old link back, exactly as they were.
 #[test]
