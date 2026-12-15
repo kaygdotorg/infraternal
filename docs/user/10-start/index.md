@@ -6,9 +6,10 @@ The shortest way from a server with Infraternal on it to a terminal that keeps r
 
 ## The first steps
 
-1. **Create your account.** When a server starts with no owner, it prints a one-time setup code in its log. You use it to create the first account. See [First-owner setup code](/docs/reference/keys/#first-owner-setup-code).
-2. **Add a host.** The server connects to it over SSH and gives it a join token. See [Host join token](/docs/reference/keys/#host-join-token).
-3. **Open a terminal.** Every terminal is a session that keeps running on its host. See [What the multiplexer does for you](/docs/terminal/multiplexer/#what-it-does-for-you).
+1. **Initialize the server.** On Linux, pass the server's `https://` web address with `--public-origin` so `server init` can also set up the server's own computer as a device. Any domain name works, public or private (for example `sudo infraternal server init --system --public-origin https://ssh.home.example.org`), with an optional port. IP addresses are refused because browsers refuse passkeys on an IP address. If you run `server init` interactively without `--public-origin`, it asks for the address in a prompt.
+2. **Create your account.** When a server starts with no owner, it prints a one-time setup code in its log. You use it to create the first account. See [First-owner setup code](/docs/reference/keys/#first-owner-setup-code).
+3. **Add a host.** The server connects to it over SSH and gives it a join token. See [Host join token](/docs/reference/keys/#host-join-token).
+4. **Open a terminal.** Every terminal is a session that keeps running on its host. See [What the multiplexer does for you](/docs/terminal/multiplexer/#what-it-does-for-you).
 
 > [!WARNING] Planned
 > Step-by-step guides for setting up a server, adding your first host and opening your first session are planned. They appear here when the steps they describe are final.
