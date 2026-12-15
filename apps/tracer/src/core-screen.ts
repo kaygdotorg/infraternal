@@ -674,7 +674,15 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   let paletteIndex: IndexedPalette | undefined;
   let visibleOptions: HTMLButtonElement[] = [];
   let selected = 0;
-  const headingByGroup = new Map<string, HTMLDivElement>();
+  /**
+   * The headings of each group, one for each run of its rows in a paint, made once and reused. A group can be listed in two runs
+   * (a provider's Console rows lead the list and a device's Console rows come later), and appending one heading node twice moved
+   * it to the later run, so the first run showed under the heading above it (#1092). The first run's heading keeps the group's
+   * id; a later one adds its number.
+   */
+  const headingsByGroup = new Map<string, HTMLDivElement[]>();
+  /** The heading above each listed row, by its index in `visibleEntries`. */
+  let rowHeadings: HTMLDivElement[] = [];
   const rowCache = new WeakMap<PaletteEntry, HTMLButtonElement>();
 
   /**
@@ -692,7 +700,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     option.scrollIntoView({ block: "nearest", behavior: "instant" });
     const entry = visibleEntries[index];
     if (entry && visibleEntries[index - 1]?.group !== entry.group) {
-      headingByGroup.get(entry.group)?.scrollIntoView({ block: "nearest", behavior: "instant" });
+      rowHeadings[index]?.scrollIntoView({ block: "nearest", behavior: "instant" });
     }
   };
 
@@ -774,19 +782,27 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     // Clearing the list resets its viewport, avoiding a separate scrollTop read/write.
     paletteResults.replaceChildren();
     let previousGroup = "";
+    let heading: HTMLDivElement | undefined;
+    const runs = new Map<string, number>();
+    rowHeadings = [];
     visibleEntries.forEach((entry, index) => {
-      if (entry.group !== previousGroup) {
-        let heading = headingByGroup.get(entry.group);
+      if (entry.group !== previousGroup || !heading) {
+        const run = runs.get(entry.group) ?? 0;
+        runs.set(entry.group, run + 1);
+        const made = headingsByGroup.get(entry.group) ?? [];
+        headingsByGroup.set(entry.group, made);
+        heading = made[run];
         if (!heading) {
           heading = document.createElement("div");
-          heading.id = paletteGroupIds.get(entry.group)!;
+          heading.id = run === 0 ? paletteGroupIds.get(entry.group)! : `${paletteGroupIds.get(entry.group)!}-${run + 1}`;
           heading.className = "group-label";
           heading.textContent = entry.group;
-          headingByGroup.set(entry.group, heading);
+          made.push(heading);
         }
         paletteResults.append(heading);
         previousGroup = entry.group;
       }
+      rowHeadings.push(heading);
       // Rows are built once per entry and re-attached on every filter: the list grows with every
       // group added (fonts doubled it), and rebuilding it per keystroke cost more than the budget.
       let result = rowCache.get(entry);
