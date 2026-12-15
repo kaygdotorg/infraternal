@@ -826,3 +826,32 @@ fn publish_does_not_create_path_link_dir_before_active_copy_refuses() {
         "lib_dir permissions were changed before active_copy refused"
     );
 }
+
+/// When creating or opening the `PATH` link folder fails, `publish` leaves an existing `0700`
+/// `lib_dir`'s permissions unchanged (#1079).
+#[test]
+fn publish_does_not_widen_lib_dir_when_path_link_dir_fails_to_open() {
+    let f = Fixture::new();
+    let img = f.image("v1", b"release-v1-binary");
+    let lib_dir = f.root.join("lib");
+    let readonly_parent = f.root.join("readonly");
+    let paths = CliPaths {
+        lib_dir: lib_dir.clone(),
+        path_link: readonly_parent.join("bin/infraternal"),
+    };
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(&readonly_parent).unwrap();
+    std::fs::set_permissions(&readonly_parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let err = publish(&img, &paths, &steps()).unwrap_err();
+    let mode = std::fs::symlink_metadata(&lib_dir).unwrap().mode() & 0o777;
+    // Restore write permission so `Fixture::drop` can remove the scratch tree cleanly.
+    let _ = std::fs::set_permissions(&readonly_parent, std::fs::Permissions::from_mode(0o755));
+
+    assert!(matches!(err, CliLinkError::Io { .. }), "{err}");
+    assert_eq!(
+        mode, 0o700,
+        "lib_dir was widened before the PATH link folder succeeded"
+    );
+}

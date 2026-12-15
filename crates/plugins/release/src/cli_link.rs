@@ -475,9 +475,9 @@ impl<'a> Folders<'a> {
 
     /// Publish `source` over `existing` and point the link at it ([`cli_swap::publish`]).
     ///
-    /// Every refusal check (`check_link`, `ensure_lib_dir`, `active_copy`) has already passed,
-    /// so this is the first step that widens an existing `lib_dir` to `0755` or creates a missing
-    /// `PATH` link folder.
+    /// Every refusal check (`check_link`, `ensure_lib_dir`, `active_copy`) has already passed.
+    /// The `PATH` link folder is created or opened before widening `lib_dir` to `0755`, so a
+    /// failure opening or creating the link folder leaves `lib_dir`'s permissions unchanged.
     fn publish(
         &self,
         source: &File,
@@ -485,22 +485,8 @@ impl<'a> Folders<'a> {
         link: Link,
         steps: &Steps<'_>,
     ) -> Result<PublishOutcome, CliLinkError> {
-        let stat = nix::sys::stat::fstat(&self.lib).map_err(|error| {
-            io_err(
-                "could not inspect CLI image directory",
-                &io::Error::from(error),
-            )
-        })?;
-        if stat.st_mode & 0o777 != 0o755 {
-            nix::sys::stat::fchmod(&self.lib, nix::sys::stat::Mode::from_bits_truncate(0o755))
-                .map_err(|error| {
-                    io_err(
-                        "could not set permissions on CLI image directory",
-                        &io::Error::from(error),
-                    )
-                })?;
-        }
         let bin = ensure_bin_dir(self.bin_path)?;
+        widen_lib_dir(&self.lib)?;
         let target = Target {
             lib: self.held_lib(),
             bin: Held {
@@ -519,6 +505,27 @@ impl<'a> Folders<'a> {
             Failure::Unrestored(detail) => CliLinkError::Unrestored(detail),
         })
     }
+}
+
+/// Widen an already-open `lib_dir` descriptor to `0755` when its current mode differs.
+fn widen_lib_dir(lib: &OwnedFd) -> Result<(), CliLinkError> {
+    let stat = nix::sys::stat::fstat(lib).map_err(|error| {
+        io_err(
+            "could not inspect CLI image directory",
+            &io::Error::from(error),
+        )
+    })?;
+    if stat.st_mode & 0o777 != 0o755 {
+        nix::sys::stat::fchmod(lib, nix::sys::stat::Mode::from_bits_truncate(0o755)).map_err(
+            |error| {
+                io_err(
+                    "could not set permissions on CLI image directory",
+                    &io::Error::from(error),
+                )
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Create `bin_path` (`0755`) if it does not exist yet and open it as a directory.
@@ -620,7 +627,9 @@ fn points_at_ours(target: &Path, paths: &CliPaths) -> bool {
         })
 }
 
-/// Ensure `lib_dir` exists as a real `0755` directory owned by this account and not group/world-writable.
+/// Ensure `lib_dir` exists as a real directory owned by this account and not group/world-writable.
+/// A missing directory is created `0755`; an existing directory is only validated here and widened
+/// to `0755` later in [`Folders::publish`] after every refusal check and link-folder open pass.
 fn ensure_lib_dir(lib_dir: &Path) -> Result<(), CliLinkError> {
     match std::fs::symlink_metadata(lib_dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
