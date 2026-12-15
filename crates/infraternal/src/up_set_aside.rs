@@ -38,6 +38,7 @@
 //! ([`SetAside::kept`]), so nothing set aside earlier is lost from view.
 
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
@@ -46,7 +47,7 @@ use nix::libc;
 use nix::sys::stat::{FileStat, Mode, fchmod, fstat};
 use nix::unistd::{fchown, fsync};
 
-use super::{SERVICE_BINARY, SERVICE_NAME};
+use super::{HOST_FIREWALL_SERVICE, SERVICE_BINARY, SERVICE_NAME};
 use crate::up::pinned::{
     Folder, Kind, folder_flags, identity, is, link_points_at, make_retired, move_entry,
     open_folder, open_join, open_root, stat_at, untrusted, walk,
@@ -102,11 +103,111 @@ const KNOWN_UNITS: [(&str, &str); 3] = [
     ),
 ];
 
-/// Whether `bytes` are exactly one of the unit texts `up` writes ([`KNOWN_UNITS`]).
-pub(in crate::up) fn known_agent_unit(bytes: &[u8]) -> bool {
-    KNOWN_UNITS
+/// Every host firewall unit text `up` has written (#1075).
+const KNOWN_FIREWALL_UNITS: [(&str, &str); 1] = [(
+    "current",
+    "# Managed by infraternal: host-firewall/v1\n[Unit]\nDescription=infraternal host input firewall\nDefaultDependencies=no\nAfter=local-fs.target\nBefore=network-pre.target\nWants=network-pre.target\n\n[Service]\nType=oneshot\nExecStart=/var/lib/infraternal/bin/infraternal __host-firewall-apply\nRemainAfterExit=yes\n\n[Install]\nWantedBy=network-pre.target\n",
+)];
+
+/// The current firewall unit text for test fixtures when firewall features are off.
+#[cfg(test)]
+pub(super) fn current_firewall_unit() -> &'static str {
+    KNOWN_FIREWALL_UNITS[0].1
+}
+
+/// Which `up`-written unit file [`recorded_unit_is_ours`] checks (#1075).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ManagedUnit {
+    /// `etc/systemd/system/infraternal-agent.service`.
+    Agent,
+    /// `etc/systemd/system/infraternal-firewall.service`.
+    Firewall,
+}
+
+impl ManagedUnit {
+    /// Known texts `up` has written for this unit.
+    const fn known(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Agent => &KNOWN_UNITS,
+            Self::Firewall => &KNOWN_FIREWALL_UNITS,
+        }
+    }
+
+    /// Path of this unit under `root`.
+    pub(super) fn path(self, root: &Path) -> PathBuf {
+        match self {
+            Self::Agent => root.join(UNITS).join(SERVICE_NAME),
+            Self::Firewall => root.join(UNITS).join(HOST_FIREWALL_SERVICE),
+        }
+    }
+}
+
+/// Read an already-opened unit file after checking on the opened descriptor that it is a
+/// regular file owned by `owner`, not group- or world-writable, with link count 1, size
+/// within [`UNIT_LIMIT`], and `(dev, ino)` equal to `expected`. Returns the matching text
+/// from `known`, or `None` when any check fails.
+fn verified_unit_text(
+    fd: OwnedFd,
+    expected: (u64, u64),
+    owner: u32,
+    known: &[(&str, &'static str)],
+) -> io::Result<Option<&'static str>> {
+    use std::io::Read as _;
+    let opened = fstat(&fd)?;
+    if !is(&opened, libc::S_IFREG)
+        || identity(&opened) != expected
+        || opened.st_uid != owner
+        || opened.st_mode & 0o022 != 0
+        || opened.st_nlink != 1
+        || opened.st_size > UNIT_LIMIT
+    {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::from(fd)
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(known
         .iter()
-        .any(|(_, known)| bytes == known.as_bytes())
+        .find_map(|(_, text)| (bytes == text.as_bytes()).then_some(*text)))
+}
+
+/// Whether `path` at recorded `(dev, ino)` `expected` still holds bytes `up` wrote for
+/// `unit`: regular file owned by `owner` with no group or other write bits, link count 1,
+/// opened without following links, `fstat` identity rechecked against `expected`, and
+/// bytes equal to a known `up` unit text (#1075).
+pub(super) fn recorded_unit_is_ours(
+    path: &Path,
+    expected: (u64, u64),
+    owner: u32,
+    unit: ManagedUnit,
+) -> bool {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return false;
+    };
+    matches!(
+        verified_unit_text(file.into(), expected, owner, unit.known()),
+        Ok(Some(_))
+    )
+}
+
+/// Whether `created` records `unit` under `root` and the file at that path still has
+/// the recorded `(dev, ino)` and bytes `up` wrote ([`recorded_unit_is_ours`]).
+pub(super) fn recorded_unit_in(
+    created: &[super::Created],
+    root: &Path,
+    owner: u32,
+    unit: ManagedUnit,
+) -> bool {
+    let path = unit.path(root);
+    created.iter().any(|entry| {
+        entry.path == path && recorded_unit_is_ours(&path, entry.identity, owner, unit)
+    })
 }
 
 /// What a set aside moved, for `up` to say where it went.
@@ -258,7 +359,6 @@ fn unit_proof(
     owner: u32,
     systemctl: &Path,
 ) -> io::Result<UnitProof> {
-    use std::io::Read as _;
     let published = units.path.join(SERVICE_NAME);
     if !is(stat, libc::S_IFREG)
         || stat.st_uid != owner
@@ -274,17 +374,7 @@ fn unit_proof(
         OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
         Mode::empty(),
     )?;
-    if identity(&fstat(&fd)?) != identity(stat) {
-        return Ok(UnitProof::NotOurs(published));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::from(fd)
-        .take(64 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    let Some((_, known)) = KNOWN_UNITS
-        .iter()
-        .find(|(_, known)| bytes == known.as_bytes())
-    else {
+    let Some(known) = verified_unit_text(fd, identity(stat), owner, &KNOWN_UNITS)? else {
         return Ok(UnitProof::NotOurs(published));
     };
     if let Some(path) = drop_in(root)? {
@@ -610,5 +700,82 @@ mod tests {
                 .iter()
                 .any(|(_, known)| *known == current)
         );
+    }
+
+    /// `up`'s current host firewall unit is in [`KNOWN_FIREWALL_UNITS`].
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    #[test]
+    fn the_current_firewall_unit_is_known() {
+        let current = super::super::host_firewall_systemd_unit();
+        assert!(
+            super::KNOWN_FIREWALL_UNITS
+                .iter()
+                .any(|(_, known)| *known == current)
+        );
+    }
+
+    /// [`recorded_unit_is_ours`] requires the opened descriptor's inode, owner, mode, link
+    /// count and bytes to match (#1075).
+    #[test]
+    fn recorded_unit_is_ours_checks_inode_owner_mode_and_bytes() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("ruo-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(super::SERVICE_NAME);
+        std::fs::write(&path, super::super::systemd_unit()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        let expected = (meta.dev(), meta.ino());
+        let owner = nix::unistd::geteuid().as_raw();
+
+        assert!(super::recorded_unit_is_ours(
+            &path,
+            expected,
+            owner,
+            super::ManagedUnit::Agent
+        ));
+        assert!(!super::recorded_unit_is_ours(
+            &path,
+            (expected.0, expected.1.wrapping_add(1)),
+            owner,
+            super::ManagedUnit::Agent
+        ));
+        assert!(!super::recorded_unit_is_ours(
+            &path,
+            expected,
+            owner.wrapping_add(1),
+            super::ManagedUnit::Agent
+        ));
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(!super::recorded_unit_is_ours(
+            &path,
+            expected,
+            owner,
+            super::ManagedUnit::Agent
+        ));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let alias = dir.join("alias.service");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(!super::recorded_unit_is_ours(
+            &path,
+            expected,
+            owner,
+            super::ManagedUnit::Agent
+        ));
+        std::fs::remove_file(&alias).unwrap();
+
+        std::fs::write(&path, b"[Service]\n").unwrap();
+        let after = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!((after.dev(), after.ino()), expected);
+        assert!(!super::recorded_unit_is_ours(
+            &path,
+            expected,
+            owner,
+            super::ManagedUnit::Agent
+        ));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

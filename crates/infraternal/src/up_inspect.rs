@@ -1347,7 +1347,15 @@ pub(super) fn installed_services_except(
         };
         for entry in entries {
             let entry = entry?;
-            if recovery.owns(&entry.path()) || retiring.contains(&entry.path()) {
+            let path = entry.path();
+            let owned = if path == super::set_aside::ManagedUnit::Agent.path(root) {
+                recovery.owns_unit(root, owner, super::set_aside::ManagedUnit::Agent)
+            } else if path == super::set_aside::ManagedUnit::Firewall.path(root) {
+                recovery.owns_unit(root, owner, super::set_aside::ManagedUnit::Firewall)
+            } else {
+                recovery.owns(&path)
+            };
+            if owned || retiring.contains(&path) {
                 continue;
             }
             if entry.file_name() == SERVICE_NAME {
@@ -1393,14 +1401,17 @@ pub(super) fn installed_services_except(
     // Skip the unit files that still match this transaction's publication journal.
     units.retain(|unit| {
         let published = root.join("etc/systemd/system").join(unit);
-        if unit == SERVICE_NAME && (recovery.owns(&published) || retiring.contains(&published)) {
+        if unit == SERVICE_NAME
+            && (recovery.owns_unit(root, owner, super::set_aside::ManagedUnit::Agent)
+                || retiring.contains(&published))
+        {
             return false;
         }
         // The firewall unit is skipped when this transaction published it, or when it is the
         // system server's own unit (#1063); one that can't be read is never skipped.
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
         if unit == HOST_FIREWALL_SERVICE
-            && (recovery.owns(&root.join("etc/systemd/system").join(unit))
+            && (recovery.owns_unit(root, owner, super::set_aside::ManagedUnit::Firewall)
                 || super::server_firewall_unit(root, owner).unwrap_or(false))
         {
             return false;

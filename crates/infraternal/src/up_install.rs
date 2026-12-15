@@ -305,7 +305,7 @@ pub(super) fn hold_for_recovery(
     if state == crate::up_link_helper::InstallState::Unfinished
         && service_recorded(root, &recovery.created)
     {
-        stop_agent_service(root, systemctl, &recovery.created).map_err(|error| {
+        stop_agent_service(root, owner, systemctl, &recovery.created).map_err(|error| {
             io::Error::other(format!("An earlier install of this device: {error}"))
         })?;
     }
@@ -334,57 +334,26 @@ fn service_recorded(root: &Path, created: &[Created]) -> bool {
         .any(|entry| entry.path == unit || entry.path == enabled)
 }
 
-/// Whether the agent unit under `root` is still the file this install published: its
-/// device and inode are recorded in `created`, and its bytes are one of the texts `up`
-/// writes ([`set_aside::known_agent_unit`]). Device and inode alone are not proof:
-/// a remove and rewrite can reuse the recorded inode, so the bytes are checked too.
-fn own_agent_unit(root: &Path, created: &[Created]) -> bool {
-    use std::io::Read as _;
-    let unit = root.join("etc/systemd/system").join(SERVICE_NAME);
-    let Ok(Some(metadata)) = existing(&unit) else {
-        return false;
-    };
-    if !metadata.is_file()
-        || !created
-            .iter()
-            .any(|entry| entry.path == unit && entry.identity == (metadata.dev(), metadata.ino()))
-    {
-        return false;
-    }
-    let Ok(file) = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
-        .open(&unit)
-    else {
-        return false;
-    };
-    let Ok(opened) = file.metadata() else {
-        return false;
-    };
-    if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
-        return false;
-    }
-    let mut bytes = Vec::new();
-    if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 {
-        return false;
-    }
-    set_aside::known_agent_unit(&bytes)
-}
-
 /// Stop the infraternal agent service a registered install may have started, and prove it
 /// stopped, before any key moves (#901). Shared by a join
 /// settle's recovery ([`hold_for_recovery`]) and a failed activation ([`Install::quiesce`]).
 ///
-/// The service is stopped only when the unit file is the one `created` records, so a unit
-/// someone else wrote is never touched. Either way the service manager must then report it
-/// `inactive` or `failed` with no main process ([`service_stopped`]): a service can outlive
-/// its unit file, so the file alone proves nothing.
+/// The service is stopped only when the unit file is the one `created` records and still holds
+/// bytes `up` wrote ([`set_aside::recorded_unit_in`]), so a unit someone else wrote is never
+/// touched. Either way the service manager must then report it `inactive` or `failed` with no
+/// main process ([`service_stopped`]): a service can outlive its unit file, so the file alone
+/// proves nothing.
 ///
 /// # Errors
 /// The stop failed, or the service cannot be shown to be stopped. The text says how to stop
 /// it by hand.
-fn stop_agent_service(root: &Path, systemctl: &Path, created: &[Created]) -> io::Result<()> {
-    if own_agent_unit(root, created) {
+fn stop_agent_service(
+    root: &Path,
+    owner: u32,
+    systemctl: &Path,
+    created: &[Created],
+) -> io::Result<()> {
+    if set_aside::recorded_unit_in(created, root, owner, set_aside::ManagedUnit::Agent) {
         run_systemctl(systemctl, &["stop", SERVICE_NAME], None)?;
     }
     if service_stopped(systemctl)? {
@@ -1801,10 +1770,12 @@ impl Install {
         if self.committed || !service_recorded(&self.root, &self.created) {
             return Ok(());
         }
-        stop_agent_service(&self.root, &self.systemctl, &self.created).map_err(|error| {
-            self.held = true;
-            io::Error::other(ServiceStillRunning(error))
-        })
+        stop_agent_service(&self.root, self.owner, &self.systemctl, &self.created).map_err(
+            |error| {
+                self.held = true;
+                io::Error::other(ServiceStillRunning(error))
+            },
+        )
     }
 
     /// Keep everything this install wrote, its journal included, for the next `up`: its
@@ -2073,20 +2044,23 @@ impl Install {
             ));
         }
         let mut failure = None;
-        let own_unit = own_agent_unit(&self.root, &self.created);
+        let agent_unit = set_aside::ManagedUnit::Agent.path(&self.root);
+        let firewall_unit = set_aside::ManagedUnit::Firewall.path(&self.root);
+        let own_unit = set_aside::recorded_unit_in(
+            &self.created,
+            &self.root,
+            self.owner,
+            set_aside::ManagedUnit::Agent,
+        );
         // Rollback is not feature-gated: it undoes what the journal records, and
         // a journal written by a build with the host firewall code may be
         // recovered by a host payload built without it (#530).
-        let own_firewall_unit = self.created.iter().any(|entry| {
-            entry.path
-                == self
-                    .root
-                    .join("etc/systemd/system/infraternal-firewall.service")
-                && existing(&entry.path)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|metadata| entry.identity == (metadata.dev(), metadata.ino()))
-        });
+        let own_firewall_unit = set_aside::recorded_unit_in(
+            &self.created,
+            &self.root,
+            self.owner,
+            set_aside::ManagedUnit::Firewall,
+        );
         // Stop affects runtime state only. Disable would also delete administrator-owned
         // unit aliases; the inode journal already owns our sole enablement link. Our own unit
         // is stopped even without a `Registered` record: an older build published it first,
@@ -2113,6 +2087,7 @@ impl Install {
             }
         }
         self.restore_replaced_units()?;
+        let mut foreign_agent_unit = false;
         for created in self.created.iter().rev() {
             let metadata = match fs::symlink_metadata(&created.path) {
                 Ok(metadata) => metadata,
@@ -2123,6 +2098,27 @@ impl Install {
                 }
             };
             if (metadata.dev(), metadata.ino()) != created.identity {
+                continue;
+            }
+            if created.path == agent_unit
+                && !set_aside::recorded_unit_is_ours(
+                    &created.path,
+                    created.identity,
+                    self.owner,
+                    set_aside::ManagedUnit::Agent,
+                )
+            {
+                foreign_agent_unit = true;
+                continue;
+            }
+            if created.path == firewall_unit
+                && !set_aside::recorded_unit_is_ours(
+                    &created.path,
+                    created.identity,
+                    self.owner,
+                    set_aside::ManagedUnit::Firewall,
+                )
+            {
                 continue;
             }
             let result = if created.enrollment {
@@ -2171,6 +2167,12 @@ impl Install {
         }
         if let Some(error) = failure {
             return Err(error);
+        }
+        if foreign_agent_unit && !service_stopped(&self.systemctl).unwrap_or(false) {
+            self.held = true;
+            return Err(io::Error::other(format!(
+                "{SERVICE_NAME} is still running. Stop it with sudo systemctl stop {SERVICE_NAME}, then run infraternal up again."
+            )));
         }
         self.journal.clear()?;
         self.created.clear();

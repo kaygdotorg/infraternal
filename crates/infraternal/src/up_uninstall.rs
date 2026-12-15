@@ -278,11 +278,23 @@ pub(super) fn remove_at(
         // enter removal, and the synced choice fences it after a crash.
         super::remote_uninstall::retire_unit(root, &manager)?;
     }
-    if state.recorded_inode(&root.join(UNIT)) {
+    if super::set_aside::recorded_unit_in(
+        &state.created,
+        root,
+        owner,
+        super::set_aside::ManagedUnit::Agent,
+    ) {
         manager(&["stop", SERVICE_NAME])?;
     }
     let (mut left, shared_loader) = retire(root, &state)?;
-    if !shared_loader && state.recorded_inode(&root.join(FIREWALL_UNIT)) {
+    if !shared_loader
+        && super::set_aside::recorded_unit_in(
+            &state.created,
+            root,
+            owner,
+            super::set_aside::ManagedUnit::Firewall,
+        )
+    {
         manager(&["stop", HOST_FIREWALL_SERVICE])?;
     }
     if keep {
@@ -342,7 +354,25 @@ fn remove_entry(
     let Some(metadata) = existing(&entry.path)? else {
         return Ok(());
     };
-    if entry.identity != (metadata.dev(), metadata.ino()) || metadata.uid() != owner {
+    let foreign_unit = if entry.path == root.join(UNIT) {
+        !super::set_aside::recorded_unit_is_ours(
+            &entry.path,
+            entry.identity,
+            owner,
+            super::set_aside::ManagedUnit::Agent,
+        )
+    } else if entry.path == root.join(FIREWALL_UNIT) {
+        !super::set_aside::recorded_unit_is_ours(
+            &entry.path,
+            entry.identity,
+            owner,
+            super::set_aside::ManagedUnit::Firewall,
+        )
+    } else {
+        false
+    };
+    if entry.identity != (metadata.dev(), metadata.ino()) || metadata.uid() != owner || foreign_unit
+    {
         left.push(format!(
             "Left {} because it belongs to another installation.",
             entry.path.display()
@@ -441,6 +471,12 @@ pub(in crate::up) mod tests {
                 fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             } else if name == "usr/local/bin/infraternal" {
                 std::os::unix::fs::symlink(SERVICE_BINARY, &path).unwrap();
+            } else if name == UNIT {
+                fs::write(&path, super::super::super::systemd_unit()).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            } else if name == FIREWALL_UNIT {
+                fs::write(&path, super::super::set_aside::current_firewall_unit()).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
             } else {
                 fs::write(&path, b"fixture").unwrap();
             }

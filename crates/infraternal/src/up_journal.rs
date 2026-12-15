@@ -113,6 +113,17 @@ impl Snapshot {
         !self.committed && self.recorded_inode(path)
     }
 
+    /// Whether this unfinished install still owns `unit` under `root`: recorded in `created`
+    /// at the same `(dev, ino)` with bytes `up` wrote ([`super::set_aside::recorded_unit_in`]).
+    pub(super) fn owns_unit(
+        &self,
+        root: &Path,
+        owner: u32,
+        unit: super::set_aside::ManagedUnit,
+    ) -> bool {
+        !self.committed && super::set_aside::recorded_unit_in(&self.created, root, owner, unit)
+    }
+
     /// Match a current entry against the authenticated publication record.
     pub(super) fn recorded_inode(&self, path: &Path) -> bool {
         existing(path).ok().flatten().is_some_and(|metadata| {

@@ -326,7 +326,7 @@ fn manager_steps(answer: &str, exists: impl Fn(&Path) -> bool) -> (bool, bool, b
 /// its recovery deals with that one. Nothing when there is no trusted manager or it can't
 /// answer.
 fn manager_state(root: &Path, recovery: &journal::Snapshot) -> (bool, bool, bool) {
-    if root != Path::new("/") || recovery.owns(&root.join(SERVICE_FILES[0])) {
+    if root != Path::new("/") || recovery.owns_unit(root, 0, super::set_aside::ManagedUnit::Agent) {
         return (false, false, false);
     }
     let Ok(systemctl) = super::super::trusted_tool(
