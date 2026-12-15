@@ -201,14 +201,34 @@ test("core screen themes, tree, RTT, mobile tray, and screenshots", async ({ bro
 
   await page.locator("#sidebar-toggle").click();
   await expect(page.locator("#sidebar")).toBeVisible();
-  await page.locator("#tree .bm-leaf:not(:disabled)").click();
+  // The tree draws a section again only when what it is drawn from changed (D427): clicking the session that is already
+  // current draws nothing, so no branch plays its draw-on.
+  await page.locator("#tree .bm-leaf[data-id='current-shell']").click();
+  expect(await page.evaluate(() => [...document.querySelectorAll<SVGPathElement>("#tree .bm-lit")].flatMap((path) => path.getAnimations()).length)).toBe(0);
+  // The draw-on plays when a pointer moves the selection. The test double has one host, so a copy of its section stands in for
+  // a second one; it is selected from the keyboard (which never animates) and the pointer then picks the real session again.
+  await page.evaluate(() => {
+    const tree = document.querySelector<HTMLElement>("#tree")!;
+    const other = tree.querySelector<HTMLElement>(".bm-sec")!.cloneNode(true) as HTMLElement;
+    other.dataset.id = "core-screen-other";
+    other.classList.remove("is-current");
+    const leaf = other.querySelector<HTMLButtonElement>(".bm-leaf")!;
+    leaf.dataset.id = "core-screen-other-shell";
+    leaf.removeAttribute("aria-current");
+    tree.append(other);
+  });
+  await page.locator("#tree .bm-leaf[data-id='core-screen-other-shell']").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#tree .bm-sec[data-id='core-screen-other']")).toHaveClass(/is-current/);
+  await page.locator("#tree .bm-leaf[data-id='current-shell']").click();
   const branchMotion = await page.evaluate(() => ({
     marker: Number.parseFloat(document.querySelector<HTMLElement>("#tree .bm-marker")!.style.transitionDuration),
-    draw: document.querySelector<SVGPathElement>("#tree .bm-lit")!.getAnimations()
+    draw: document.querySelector<SVGPathElement>("#tree .bm-sec[data-id='current-host'] .bm-lit")!.getAnimations()
       .map((animation) => Number(animation.effect?.getTiming().duration)),
   }));
   expect(branchMotion.marker, "the marker glide must stay under the 300 ms motion cap").toBeLessThan(300);
   expect(branchMotion.draw).toContain(300);
+  await page.locator("#tree .bm-sec[data-id='core-screen-other']").evaluate((section) => section.remove());
   await expect(page.locator("#tree")).not.toContainText(/static example|STATIC|name unavailable|not available yet|not connected/i);
   await page.keyboard.press("Escape");
   await expect(page.locator("#sidebar")).toBeHidden();
