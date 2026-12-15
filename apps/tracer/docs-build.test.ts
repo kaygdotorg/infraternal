@@ -224,19 +224,23 @@ test("the install guide gives the shipped install commands, and the README links
   // installer's printed line once J1055 is in the tree.
   expect(initBlock).toBe(SERVER_INIT_COMMAND);
   const site = await readFile(resolve(root, "apps/tracer/site-build.ts"), "utf8");
-  const siteConstant = /export const SERVER_INIT_COMMAND = \[([\s\S]*?)\]\.join\("\\n"\);/.exec(site);
-  if (siteConstant) {
-    const lines = [...siteConstant[1]!.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((match) => JSON.parse(`"${match[1]}"`) as string);
+  // These three guards keep the test green while the installer and site changes are on origin/j1055-install.
+  // Land-time: once J1055 is in the tree, make them unconditional so a broken regex fails instead of skipping.
+  if (site.includes("export const SERVER_INIT_COMMAND")) {
+    const siteConstant = /export const SERVER_INIT_COMMAND = \[([\s\S]*?)\]\.join\("\\n"\);/.exec(site);
+    expect(siteConstant, "site-build SERVER_INIT_COMMAND array").not.toBeNull();
+    const lines = [...siteConstant![1]!.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((match) => JSON.parse(`"${match[1]}"`) as string);
     expect(initBlock, "the guide and site-build SERVER_INIT_COMMAND").toBe(lines.join("\n"));
   }
   const installer = await readFile(resolve(root, "scripts/release/install.sh"), "utf8");
-  const printed = /init_line="\$\{as_root\}\$dir\/infraternal server init([\s\S]*?)"\n/.exec(installer);
-  if (printed) {
+  if (installer.includes("init_line=")) {
+    const printed = /init_line="\$\{as_root\}\$dir\/infraternal server init([\s\S]*?)"\n/.exec(installer);
+    expect(printed, "the installer's printed init_line").not.toBeNull();
     const asRoot = /as_root='([^']+)'/.exec(installer)?.[1];
     const dir = /dir="\$\{dir:-([^}]+)\}"/.exec(installer)?.[1];
     const sshPort = /print \(p \? p : ([0-9]+)\)/.exec(installer)?.[1];
     expect([asRoot, dir, sshPort].every((part) => part !== undefined), "the installer defines its init line values").toBe(true);
-    const printedLine = `${asRoot}${dir}/infraternal server init${printed[1]!.replace(/\\\\\n/g, "\\\n").replaceAll("$ssh_port", sshPort!)}`;
+    const printedLine = `${asRoot}${dir}/infraternal server init${printed![1]!.replace(/\\\\\n/g, "\\\n").replaceAll("$ssh_port", sshPort!)}`;
     expect(initBlock, "the guide and the installer's printed init line").toBe(printedLine);
   }
 
@@ -273,8 +277,12 @@ test("the install guide gives the shipped install commands, and the README links
   expect(upBody).toMatch(/JsonSchema::object\(inputs, \["server"\.to_owned\(\)\]\)/);
   const upUrl = /--public-origin (\S+)/.exec(SERVER_INIT_COMMAND)?.[1]!;
   const binary = /^sudo (\S+) server init/.exec(SERVER_INIT_COMMAND)?.[1]!;
-  const installDir = /dir="\$\{dir:-([^}]+)\}"/.exec(installer)?.[1];
-  if (installDir) expect(binary, "the server binary is in the installer's folder").toBe(`${installDir}/infraternal`);
+  // Land-time: drop this guard with the others once J1055 is in the tree.
+  if (installer.includes('dir="${dir:-')) {
+    const installDir = /dir="\$\{dir:-([^}]+)\}"/.exec(installer);
+    expect(installDir, "the installer's default folder").not.toBeNull();
+    expect(binary, "the server binary is in the installer's folder").toBe(`${installDir![1]}/infraternal`);
+  }
   expect(shellBlocks, "the second device runs the installed program with up").toContain(`${binary} ${upName} ${upUrl}`);
   expect(guide!.text).toContain(`\`infraternal ${upName} ${upUrl}\``);
 

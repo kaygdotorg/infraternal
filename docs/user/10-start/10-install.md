@@ -4,6 +4,16 @@
 
 Set up an Infraternal server on a Linux x86-64 computer, claim it, and add your first two devices.
 
+## Before you start
+
+You need a Linux x86-64 computer with systemd and an account that can use `sudo`. On Debian or Ubuntu, install the tools the installer and device enrollment need:
+
+```sh
+sudo apt-get install curl openssh-client nftables
+```
+
+`openssh-client` provides `ssh-keygen`, which checks the release signature. `nftables` provides `nft`, which device enrollment needs for the mesh firewall. If `sudo` is not installed yet, install it as root too.
+
 ## 1. Download the release
 
 On the computer that will be your server, run:
