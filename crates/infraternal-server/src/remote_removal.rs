@@ -708,6 +708,12 @@ impl Removal {
         person: &str,
         host: Uuid,
     ) -> Result<(String, String), crate::auth::Error> {
+        // Before the eligibility SELECT: the server's own agent normally has no pending cleanup,
+        // so checking after it would answer its owner "no such host" instead of the protected-host
+        // refusal. Owner-scoped, so anyone else still gets Invalid (#901, Q10).
+        if owns_server_agent(&mut **tx, host, person).await? {
+            return Err(crate::auth::Error::ServerAgentProtected);
+        }
         let (address, hostname, os, detail) =
             sqlx::query_as::<_, (String, Option<String>, Option<String>, String)>(
             "SELECT COALESCE(b.address,''),h.hostname,COALESCE(b.os,h.reported_os),
@@ -727,9 +733,6 @@ impl Removal {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(crate::auth::Error::Invalid)?;
-        if is_server_agent(&mut **tx, host).await? {
-            return Err(crate::auth::Error::ServerAgentProtected);
-        }
         Ok((
             host_display_name(host, &address, hostname.as_deref(), os.as_deref()),
             detail,
