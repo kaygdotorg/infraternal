@@ -1635,6 +1635,23 @@ fn check_this_build(args: &ServerArgs) -> Result<crate::release_install::SeedPla
     })
 }
 
+/// A test-only [`crate::release_install::Layout`] built from `TEST_SEED_BASE` with `root_uid`
+/// set to an account other than the current effective UID, so unit tests exercising
+/// [`seed_from_this_build`] never touch `/var/lib/infraternal` or the real `infraternal-server`
+/// account (#1077).
+#[cfg(all(test, target_os = "linux", feature = "release"))]
+fn test_seed_layout() -> Option<Result<crate::release_install::Layout, String>> {
+    TEST_SEED_BASE.with_borrow(Clone::clone).map(|base| {
+        let uid = nix::unistd::geteuid().as_raw();
+        Ok(crate::release_install::Layout {
+            base,
+            root_uid: uid.wrapping_add(1),
+            server_uid: uid,
+            cli: None,
+        })
+    })
+}
+
 /// Carry out what [`check_this_build`] decided (plan r3 F3, #1066): seed root's release folder
 /// from this build, or say in one line that an unsigned build leaves updates off. Returns the
 /// sentence for the operator.
@@ -1652,7 +1669,11 @@ fn seed_from_this_build(
         return Ok(UNSIGNED_NOTE.to_owned());
     }
     let source = seed_source(args)?;
-    match Layout::system().and_then(|layout| seed(&layout, &source, &Hooks::production())) {
+    #[cfg(test)]
+    let layout = test_seed_layout().unwrap_or_else(Layout::system);
+    #[cfg(not(test))]
+    let layout = Layout::system();
+    match layout.and_then(|layout| seed(&layout, &source, &Hooks::production())) {
         Ok(Seeded::Installed(version) | Seeded::Already(version)) => Ok(format!(
             "Root's release folder holds release {version}; updates are on."
         )),
@@ -2315,12 +2336,13 @@ mod tests {
             Err(InstallError::Hardened(text)) => text,
             other => panic!("expected signed branch to attempt seeding, got {other:?}"),
         };
-        assert!(
-            text.contains(&format!(
-                "root's release folder could not be set up from {}",
+        assert_eq!(
+            text,
+            format!(
+                "root's release folder could not be set up from {}: seeding the release folder \
+                 needs root; server init stopped before writing any unit.",
                 release.display()
-            )),
-            "{text}"
+            )
         );
     }
 
