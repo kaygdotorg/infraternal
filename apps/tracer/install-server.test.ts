@@ -11,6 +11,7 @@
  * - a bad signature, a bad sum, an unsigned or edited channel pointer, another channel, or a release below the floor
  *   is refused with nothing installed;
  * - an install folder another account could change is refused before anything is downloaded;
+ * - a device that is not Linux x86-64 is refused with the one supported platform named;
  * - pipes, `NO_COLOR`, `TERM=dumb` and a non-UTF-8 locale get plain ASCII, and a capable terminal gets the marks;
  * - every option in the printed init line is one `server init` accepts in the code.
  */
@@ -438,6 +439,27 @@ test("a capable terminal gets the marks; NO_COLOR, TERM=dumb and a plain locale 
       }
       const piped = await run(script, ["--dir", target], release.origin);
       await save("pipe.txt", `stdout:\n${piped.stdout}\nstderr:\n${piped.stderr}`);
+    } finally {
+      release.stop();
+    }
+  });
+});
+
+test("any device but Linux x86-64 is refused, naming the one supported platform, before any download", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      release.files = await release.make("1.4.0", "stable");
+      const linux = await standIn(join(dir, "linux.sh"), release.key.allowedSignersLine);
+      for (const [os, arch] of [["Linux", "aarch64"], ["FreeBSD", "x86_64"]]) {
+        const script = join(dir, `${os}-${arch}.sh`);
+        await writeFile(script, (await readFile(linux, "utf8")).replace("os=Linux", `os=${os}`).replace("arch=x86_64", `arch=${arch}`));
+        release.requested.length = 0;
+        const result = await run(script, [], release.origin);
+        expect(result.code).toBe(1);
+        expect(result.stderr).toContain(`This device is ${os} ${arch}; the server runs only on Linux x86-64 (x86_64)\n\n-> Run the installer on a Linux x86-64 device\n`);
+        expect(release.requested).toEqual([]);
+      }
     } finally {
       release.stop();
     }

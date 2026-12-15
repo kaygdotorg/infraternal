@@ -397,8 +397,10 @@ main() {
     hash_tool=shasum
   else
     if [ "$os" != Linux ] || [ "$arch" != x86_64 ]; then
-      fail "The server runs on Linux x86-64 only; this is $os $arch" \
-        "Run the installer on a Linux x86-64 host"
+      # Only an x86-64 Linux server image is published; the other musl builds are payloads
+      # for devices that join, not servers.
+      fail "This device is $os $arch; the server runs only on Linux x86-64 (x86_64)" \
+        "Run the installer on a Linux x86-64 device"
     fi
     require_tools find head id sha256sum stat
     dir="${dir:-/opt/infraternal}"
@@ -792,7 +794,7 @@ do not trust this release source"
   case "$root_status" in
     0) ;;
     3) fail "A downloaded file changed after it was checked, so it was not installed" \
-         "Run the installer again; if it keeps failing, check this host for other programs
+         "Run the installer again; if it keeps failing, check this device for other programs
 changing files in ${TMPDIR:-/tmp}" ;;
     4) fail "Could not create $dir" "Run the installer again, or pass --dir with another folder" ;;
     *) fail "Could not install into $dir as root" \
