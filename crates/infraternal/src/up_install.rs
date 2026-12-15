@@ -594,7 +594,9 @@ fn check_preflight(
     let base = root.join("var/lib/infraternal");
     if let Some(metadata) = remaining(&base, recovery)? {
         check_directory(&metadata, owner)?;
-        if metadata.mode() & 0o7777 != 0o711 || !shared_base(root, &base, owner, recovery)? {
+        if metadata.mode() & 0o7777 != crate::up_link_helper::DATA_FOLDER_MODE
+            || !shared_base(root, &base, owner, recovery)?
+        {
             return Err(refused(
                 "The system infraternal data directory is already in use. Manage the existing service or move legacy server data into a dedicated directory before retrying infraternal up.",
             ));
@@ -1175,7 +1177,11 @@ impl Install {
             )?;
         }
         install.journal.begin()?;
-        install.directory("var/lib/infraternal", 0o711, false)?;
+        install.directory(
+            "var/lib/infraternal",
+            crate::up_link_helper::DATA_FOLDER_MODE,
+            false,
+        )?;
         install.directory("var/lib/infraternal/agent", 0o700, true)?;
         install.directory("var/lib/infraternal/bin", 0o755, true)?;
         Ok(install)

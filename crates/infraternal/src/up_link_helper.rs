@@ -66,6 +66,14 @@ use zeroize::Zeroizing;
 /// The pending join of a fresh host, before the installer makes the agent's folder.
 #[cfg(target_os = "linux")]
 pub(super) const JOIN_DATA: &str = "/var/lib/infraternal/join";
+/// The mode of the shared data folder `/var/lib/infraternal` on Linux, the folder
+/// [`JOIN_DATA`] is in: root's, and others may pass through to the folders inside but never
+/// list it. The installer makes the folder with it (`Install::begin_accepted`), the preflight
+/// accepts the folder only with it, and a first join that runs before any install makes the
+/// folder with it too ([`open_join_folder`]), so the folder looks the same whichever made it
+/// (#1061).
+#[cfg(target_os = "linux")]
+pub(super) const DATA_FOLDER_MODE: u32 = 0o711;
 /// The pending join of a fresh Mac, before the installer makes the agent's folder (#876).
 ///
 /// It sits beside the install's base folder, not inside it: on a Mac that base folder existing
@@ -1476,6 +1484,10 @@ const MESH_FOLDER: &str = "mesh";
 /// group or other permission bits, never a link. One that breaks a rule is refused, never
 /// fixed.
 ///
+/// On Linux the folder it is in, the shared data folder, is made first when it is missing
+/// ([`make_data_folder`]): on a device that never had infraternal the join runs before any
+/// install, and without it every first `up` failed with "No such file or directory" (#1061).
+///
 /// # Errors
 /// The folder breaks a rule, or a filesystem error.
 pub(super) fn open_join_folder(join: &Path) -> io::Result<()> {
@@ -1494,6 +1506,10 @@ pub(super) fn open_join_folder(join: &Path) -> io::Result<()> {
             Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            #[cfg(target_os = "linux")]
+            if let Some(base) = join.parent() {
+                make_data_folder(base)?;
+            }
             std::fs::DirBuilder::new().mode(0o700).create(join)?;
             if let Some(parent) = join.parent() {
                 std::fs::File::open(parent)?.sync_all()?;
@@ -1502,6 +1518,29 @@ pub(super) fn open_join_folder(join: &Path) -> io::Result<()> {
         }
         Err(error) => Err(error),
     }
+}
+
+/// Make the shared data folder `base` when it is missing, as the installer makes it
+/// (`Install::directory`): created private, then given [`DATA_FOLDER_MODE`], owned by this
+/// account (root in production), with its parent synced. Only the one folder: its parent
+/// (`/var/lib`) is the system's and is never made here. A folder already there is left as it
+/// is; the join folder's own checks, the preflight and the installer judge it.
+///
+/// # Errors
+/// A filesystem error, such as a missing parent.
+#[cfg(target_os = "linux")]
+fn make_data_folder(base: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    match std::fs::DirBuilder::new().mode(0o700).create(base) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    std::fs::set_permissions(base, std::fs::Permissions::from_mode(DATA_FOLDER_MODE))?;
+    if let Some(parent) = base.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// The pending join's identity home in `join`: its stored installation ID, or a fresh one.

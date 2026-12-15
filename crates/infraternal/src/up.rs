@@ -3926,6 +3926,54 @@ mod tests {
         }
     }
 
+    /// A first join on a device that never had infraternal (#1061): there is no
+    /// `/var/lib/infraternal` yet, and the join folder is opened before any install. It makes
+    /// the data folder as the installer would (this account's, mode 0711) and the join folder
+    /// inside it, then `up`'s preflight does not read that folder as another install and a
+    /// full install over it succeeds, leaving the folder as the installer itself leaves it.
+    /// Before the fix the first step failed with "No such file or directory".
+    #[test]
+    fn a_first_join_on_a_fresh_device_makes_the_data_folder_install_accepts() {
+        use std::os::unix::fs::MetadataExt as _;
+        let temporary = TemporaryDirectory::new();
+        // A fresh device: /var/lib is the system's, nothing of infraternal's is there.
+        fs::create_dir_all(temporary.0.join("var/lib")).unwrap();
+        let base = temporary.0.join("var/lib/infraternal");
+        let join = base.join("join");
+        assert!(!base.exists());
+
+        crate::up_link_helper::open_join_folder(&join).unwrap();
+
+        let owner = nix::unistd::geteuid().as_raw();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&base), crate::up_link_helper::DATA_FOLDER_MODE);
+        assert_eq!(mode(&base), 0o711, "others pass through, never list");
+        assert_eq!(fs::metadata(&base).unwrap().uid(), owner);
+        assert_eq!(mode(&join), 0o700, "the pending join stays private");
+        // Opening it again changes nothing and is not refused.
+        crate::up_link_helper::open_join_folder(&join).unwrap();
+        assert_eq!(mode(&base), 0o711);
+
+        // `up`'s preflight finds no install it didn't make, and a full install goes over it.
+        super::install::preflight(&temporary.0, owner).unwrap();
+        let source = temporary.0.join("running-infraternal");
+        let systemctl = temporary.0.join("systemctl");
+        fs::write(&source, b"binary").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write(
+            &systemctl,
+            "#!/bin/sh\n[ \"$1\" != is-active ] || echo active\n",
+            0o755,
+        );
+        install_system_service(&temporary.0, &source, &systemctl, owner).unwrap();
+        assert_eq!(
+            mode(&base),
+            0o711,
+            "the installer keeps the folder as it found it"
+        );
+        assert_eq!(mode(&base.join("agent")), 0o700);
+    }
+
     /// A fresh install exposes its CLI while keeping enrollment state private.
     #[test]
     fn the_path_command_is_reachable_by_other_users_while_state_stays_private() {
