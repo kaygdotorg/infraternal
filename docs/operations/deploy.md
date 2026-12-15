@@ -206,18 +206,20 @@ changes. Without capabilities it can only read links and addresses.
 ### Required flags and listen address
 
 A working system install passes the server's public origin, TLS or reverse-proxy
-flags, remote device listener, and an explicit SSH firewall rule:
+flags, remote device listener, and explicit SSH and port 443 firewall rules:
 
 ```sh
 sudo infraternal server init --system \
   --public-origin https://<name> \
   --tls-cert <cert> --tls-key <key> \
   --remote-listen <address>:<port> \
-  --host-firewall-allow '*,*,tcp,22'
+  --host-firewall-allow '*,*,tcp,22' \
+  --host-firewall-allow '*,*,tcp,443'
 ```
 
 - **Listen address (`--listen`):** defaults to `127.0.0.1:7443` (loopback only).
-  The public port-443 setup is pending.
+  Set up a TCP port 443 pass-through in front of it before you run `server init`;
+  see [Install the server](../user/10-start/10-install.md#2-set-up-the-server).
 - **HTTPS (`--tls-cert` and `--tls-key`, or `--behind-proxy` and `--trusted-proxy`):**
   without either standalone TLS files or a trusted reverse proxy, `server init`
   exits 0 and the service restarts in a loop with `invalid server configuration`.

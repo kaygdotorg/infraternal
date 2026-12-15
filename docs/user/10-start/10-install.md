@@ -30,21 +30,65 @@ You need a domain name for the server, a TLS certificate for that name, and a pl
 
 - **Domain name:** use a name such as `infra.example.org`. Any domain name works, public or private: for example, a name that resolves only at home is fine. An IP address does not work, because passkeys refuse IP addresses and the web views devices serve need names under the server's.
 - **Certificate:** the server ends TLS itself. Get a certificate for that name from your own ACME client (a program that gets and renews HTTPS certificates), and pass its certificate chain and private key. Keep both files and their folders where only root can change them. A helper running as root watches them: when a renewal replaces the pair with a matching certificate and key, it copies both into `/var/lib/infraternal/tls/` and reloads the running server. You do not need to restart it.
-- **Port 443:** the server listens on `127.0.0.1:7443` by default. Until the built-in edge exists, a reverse proxy (a program in front that routes connections to services) must pass TCP port 443 through to `127.0.0.1:7443` by name, without decrypting. The name it routes by is the server name the browser sends first (SNI). This is one example with nginx's `stream` module, not a requirement to use it:
+- **Port 443:** by default, the server listens on `127.0.0.1:7443` (if you pass `--listen`, forward to that address instead). Set up a plain TCP pass-through on port 443 **before** you run `server init`, because `server init` waits for you to open the server's public address in a browser. Do not end TLS at the proxy: the server ends TLS itself, and its certificate and passkeys depend on that. With a local TCP pass-through, the server sees every connection as coming from `127.0.0.1`.
+
+### Forward port 443 with systemd
+
+When port 443 is dedicated to Infraternal, this `systemd` socket and service pair (used in our release VM test) forwards TCP port 443 straight to `127.0.0.1:7443` without decrypting it. The unit name `infraternal-edge-standin` marks it as your own stand-in unit. `ListenStream=443` listens on both IPv4 and IPv6 (use `ListenStream=0.0.0.0:443` if IPv6 is disabled on the server):
+
+```sh
+sudo tee /etc/systemd/system/infraternal-edge-standin.socket >/dev/null <<'EOF'
+[Unit]
+Description=Stand-in TCP port 443 pass-through for Infraternal
+[Socket]
+ListenStream=443
+[Install]
+WantedBy=sockets.target
+EOF
+```
+
+```sh
+sudo tee /etc/systemd/system/infraternal-edge-standin.service >/dev/null <<'EOF'
+[Unit]
+Description=Stand-in TCP port 443 pass-through for Infraternal
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:7443
+DynamicUser=yes
+PrivateTmp=yes
+EOF
+```
+
+Reload `systemd` and start the socket:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now infraternal-edge-standin.socket
+```
+
+When the built-in edge ships, remove this stand-in with `sudo systemctl disable --now infraternal-edge-standin.socket` and delete both unit files.
+
+### Share port 443 with nginx (not tested by us)
+
+If port 443 is already shared with other HTTPS sites, route raw TCP by server name (SNI) without decrypting. This nginx `stream` example is not tested by us. Move your existing HTTPS sites in `http {}` to a local port such as `listen 127.0.0.1:8443 ssl;` so nginx does not bind port 443 twice, install the stream module on Debian or Ubuntu with `sudo apt install libnginx-mod-stream`, and put `stream {}` at the top level of `/etc/nginx/nginx.conf` (not inside `http {}`, `conf.d/`, or `sites-enabled/`):
 
 ```nginx
 stream {
-    map $ssl_preread_server_name $infraternal {
+    map $ssl_preread_server_name $backend {
         infra.example.org 127.0.0.1:7443;
+        default 127.0.0.1:8443;
     }
     server {
         listen 443;
         listen [::]:443;
         ssl_preread on;
-        proxy_pass $infraternal;
+        proxy_pass $backend;
     }
 }
 ```
+
+Replace `infra.example.org` with your server's domain name.
+
+### Run `server init`
 
 Run the `server init` command the installer printed, replacing each placeholder. Add `--dry-run` first if you want to see the plan:
 
@@ -61,9 +105,17 @@ sudo /opt/infraternal/infraternal server init --system \
 - `<certificate.pem>` and `<key.pem>` are the full paths to the certificate chain and private key.
 - `<address>:<port>` is an address and port other devices can reach the server on, such as `192.0.2.10:7444`. `server init` opens that port in the firewall, and devices use it to join and connect.
 - The first firewall rule keeps sshd's port `22` open; change it if sshd listens on another port. Always pass it, even over SSH: `sudo` drops the SSH connection details, so `server init` cannot find sshd's port itself.
-- The second firewall rule opens TCP port 443 for the reverse proxy, because the server's host firewall drops everything it was not told to open.
+- The second firewall rule opens TCP port 443 in the server's default-drop host firewall (the only public web port to open; re-running `server init` updates the firewall policy without wiping data).
 
 Confirm when asked, then `server init` installs and starts the server service. Before it finishes, it sets up the server as a device too and asks you to finish your account first.
+
+From another computer (not the server itself, where local traffic uses loopback and bypasses the firewall), check that port 443 answers with your server's own certificate:
+
+```sh
+curl -sSv -o /dev/null https://infra.example.org/ 2>&1 | grep -E 'subject:|issuer:'
+```
+
+The `subject:` and `issuer:` lines should match your server's own certificate rather than a proxy's (if your certificate comes from a private authority, pass `--cacert <ca.pem>`).
 
 ## 3. Get the setup code
 
@@ -107,4 +159,4 @@ On macOS, follow the Mac steps in [Joining a device](/docs/hosts/joining/).
 
 ---
 
-Behind this page: D537, #1055 and #1057.
+Behind this page: D291, D477, D532, D537, #1053, #1055 and #1057.

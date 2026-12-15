@@ -250,7 +250,9 @@ Running the command again on an installed server keeps its data and rewrites
 only the units that changed.
 
 **Required flags and listen default.** `--listen` defaults to `127.0.0.1:7443`
-(loopback only); the public port-443 setup is pending. Without either
+(loopback only). Set up a TCP port 443 pass-through in front of it before you
+run `server init` and open TCP port 443 in the host firewall; see
+[Install the server](user/10-start/10-install.md#2-set-up-the-server). Without either
 standalone TLS (`--tls-cert <cert> --tls-key <key>`) or a trusted reverse proxy
 (`--behind-proxy --trusted-proxy <ip-or-cidr>`, both required together),
 `server init` exits 0 and the service restarts in a loop with
@@ -261,14 +263,17 @@ so devices can join and connect; without it, enrollment returns
 `503 Service Unavailable` and the relay stays off; `server init` opens the
 `--remote-listen` port in its own firewall automatically). Always pass
 `--host-firewall-allow '*,*,tcp,22'` (or your `sshd` port), even over SSH,
-because `sudo` with `env_reset` drops `SSH_CONNECTION` (#1057):
+because `sudo` with `env_reset` drops `SSH_CONNECTION` (#1057), and pass
+`--host-firewall-allow '*,*,tcp,443'` so the default-drop host firewall admits
+port 443:
 
 ```sh
 sudo infraternal server init --system \
   --public-origin https://<name> \
   --tls-cert <cert> --tls-key <key> \
   --remote-listen <address>:<port> \
-  --host-firewall-allow '*,*,tcp,22'
+  --host-firewall-allow '*,*,tcp,22' \
+  --host-firewall-allow '*,*,tcp,443'
 ```
 
 **Rolling back an update.** On this server only root rolls back an update
