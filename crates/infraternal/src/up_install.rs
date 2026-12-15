@@ -2641,6 +2641,129 @@ mod tests {
         );
     }
 
+    /// Rollback must neither stop nor delete a foreign agent unit that kept the recorded
+    /// inode, and must keep the journal while the service is not shown stopped (#1075).
+    #[test]
+    fn rollback_keeps_a_foreign_agent_unit_and_journal_in_the_recorded_inode() {
+        let fixture = super::j218_review::Fixture::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        let calls = fixture.0.join("calls");
+        let answer = fixture.0.join("show-answer");
+        let manager = fixture.0.join("rollback-systemctl");
+        crate::test_executable::write(
+            &manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" != show ] || cat '{}'\n",
+                calls.display(),
+                answer.display()
+            ),
+            0o700,
+        );
+        let source = fixture.0.join("test-binary");
+        fs::write(&source, b"fixture executable").unwrap();
+        let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
+        let image = install.stage_image(&source).unwrap().copy().unwrap();
+        install.activate_copied_in(image, None).unwrap_err();
+        let _ = fs::remove_file(&calls);
+
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        let before = fs::symlink_metadata(&unit).unwrap();
+        fs::write(&unit, b"[Service]\n").unwrap();
+        let after = fs::symlink_metadata(&unit).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino()),
+            (after.dev(), after.ino()),
+            "the replacement did not keep the recorded inode"
+        );
+        fs::write(&answer, "ActiveState=active\nMainPID=4242\n").unwrap();
+        assert!(install.rollback().is_err());
+        let logged = fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !logged.contains(&format!("stop {SERVICE_NAME}")),
+            "rollback stopped a foreign unit: {logged}"
+        );
+        assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
+        assert!(fixture.0.join(journal::NAME).exists());
+        drop(install);
+        assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
+        assert!(fixture.0.join(journal::NAME).exists());
+    }
+
+    /// Rollback must neither stop nor delete a foreign firewall unit that kept the recorded
+    /// inode (#1075).
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn rollback_does_not_stop_or_delete_a_foreign_firewall_unit_in_the_recorded_inode() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        let calls = fixture.0.join("calls");
+        let manager = fixture.0.join("rollback-systemctl");
+        crate::test_executable::write(
+            &manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                calls.display()
+            ),
+            0o700,
+        );
+        let mut install = Install::begin(&fixture.0, owner, &manager)
+            .unwrap()
+            .with_host_firewall_policy(Policy::default())
+            .unwrap();
+        install.journal.register().unwrap();
+        install.registered = true;
+        install.install_host_firewall().unwrap();
+        let _ = fs::remove_file(&calls);
+
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-firewall.service");
+        let before = fs::symlink_metadata(&unit).unwrap();
+        fs::write(&unit, b"[Service]\n").unwrap();
+        let after = fs::symlink_metadata(&unit).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino()),
+            (after.dev(), after.ino()),
+            "the replacement did not keep the recorded inode"
+        );
+        install.rollback().unwrap();
+        let logged = fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !logged.contains(&format!("stop {HOST_FIREWALL_SERVICE}")),
+            "rollback stopped a foreign firewall unit: {logged}"
+        );
+        assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
+    }
+
+    /// Preflight must refuse a foreign agent unit that kept the unfinished journal's
+    /// recorded inode instead of treating it as owned by recovery (#1075).
+    #[test]
+    fn preflight_refuses_a_foreign_agent_unit_in_the_recorded_inode() {
+        let fixture = super::j218_review::Fixture::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        super::cut_off_before_commit(&fixture.0);
+        let unit = fixture
+            .0
+            .join("etc/systemd/system/infraternal-agent.service");
+        let before = fs::symlink_metadata(&unit).unwrap();
+        fs::write(&unit, b"[Service]\n").unwrap();
+        let after = fs::symlink_metadata(&unit).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino()),
+            (after.dev(), after.ino()),
+            "the replacement did not keep the recorded inode"
+        );
+        let recovery = journal::inspect(&fixture.0, owner).unwrap();
+        assert!(!recovery.owns_unit(&fixture.0, owner, set_aside::ManagedUnit::Agent));
+        let error =
+            inspect::installed_services(&fixture.0, owner, &fixture.0.join("systemctl"), &recovery)
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains(UNKNOWN_AGENT_UNIT), "{error}");
+    }
+
     /// The `Registered` record is durable before the service's unit or
     /// its enablement link is recorded, so no crash leaves an enabled unit in a journal that
     /// does not say the service may run.

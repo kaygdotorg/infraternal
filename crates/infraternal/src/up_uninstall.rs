@@ -639,4 +639,72 @@ pub(in crate::up) mod tests {
         assert!(journaled_policy(&root, &state, owner).is_err());
         fs::remove_dir_all(root).unwrap();
     }
+
+    /// Uninstall must neither stop nor delete foreign agent or firewall units that kept
+    /// the recorded inodes (#1075).
+    #[test]
+    fn linux_up_uninstall_leaves_foreign_units_in_recorded_inodes() {
+        let root = std::env::temp_dir().join(format!("lu-{}", Uuid::new_v4().simple()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let owner = nix::unistd::geteuid().as_raw();
+        let host = Uuid::new_v4();
+        installed(&root, owner, host);
+
+        let agent_unit = root.join(UNIT);
+        let firewall_unit = root.join(FIREWALL_UNIT);
+        for unit in [&agent_unit, &firewall_unit] {
+            let before = fs::symlink_metadata(unit).unwrap();
+            fs::write(unit, b"[Service]\n").unwrap();
+            let after = fs::symlink_metadata(unit).unwrap();
+            assert_eq!(
+                (before.dev(), before.ino()),
+                (after.dev(), after.ino()),
+                "the replacement did not keep the recorded inode"
+            );
+        }
+
+        let metadata = fs::symlink_metadata(root.join(journal::NAME)).unwrap();
+        let anchor = format!("{}:{}", metadata.dev(), metadata.ino());
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let left = remove_at(
+            &root,
+            owner,
+            host,
+            false,
+            &anchor,
+            |args| {
+                calls.borrow_mut().push(args.join(" "));
+                Ok(())
+            },
+            |_, _| Ok((Vec::new(), false)),
+        )
+        .unwrap();
+
+        let calls = calls.into_inner();
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call == &format!("stop {SERVICE_NAME}")),
+            "uninstall stopped a foreign agent unit: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call == &format!("stop {HOST_FIREWALL_SERVICE}")),
+            "uninstall stopped a foreign firewall unit: {calls:?}"
+        );
+        assert_eq!(fs::read(&agent_unit).unwrap(), b"[Service]\n");
+        assert_eq!(fs::read(&firewall_unit).unwrap(), b"[Service]\n");
+        assert!(
+            left.iter()
+                .any(|line| line.contains(&agent_unit.display().to_string())),
+            "missing left note for foreign agent unit: {left:?}"
+        );
+        assert!(
+            left.iter()
+                .any(|line| line.contains(&firewall_unit.display().to_string())),
+            "missing left note for foreign firewall unit: {left:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }
