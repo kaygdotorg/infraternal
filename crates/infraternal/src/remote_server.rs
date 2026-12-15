@@ -49,23 +49,6 @@ impl Options {
         }
         Some(self.relay_port.unwrap_or(DEFAULT_RELAY_PORT))
     }
-
-    /// The action a failed server start is reported against: remote serving whenever the
-    /// build serves devices (every server with the remote plugin, Q15), plain serving otherwise.
-    pub(crate) fn action_id(&self) -> &'static str {
-        #[cfg(feature = "remote")]
-        {
-            infraternal_plugin_remote::SERVE.id
-        }
-        #[cfg(not(feature = "remote"))]
-        {
-            if self.remote_listen.is_none() {
-                "server.serve"
-            } else {
-                "remote.server.serve"
-            }
-        }
-    }
 }
 
 /// How the remote server loop exited: cleanly stopped or replacing itself in place.

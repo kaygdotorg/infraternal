@@ -2961,7 +2961,6 @@ fn run_server_foreground(
     json_output: bool,
 ) -> ExitCode {
     let options = std::mem::take(&mut args.remote);
-    let action_id = options.action_id();
     #[cfg(feature = "release")]
     let release_web = serve_release_web(&mut args);
     let mut config = match server_config(args) {
@@ -3043,7 +3042,7 @@ fn run_server_foreground(
             {
                 output::refuse(
                     json_output,
-                    action_id,
+                    infraternal_plugin_remote::SERVE.id,
                     &error.to_string(),
                     "Check configuration and retained public server trust.",
                     Exit::Failed,
@@ -3051,7 +3050,6 @@ fn run_server_foreground(
             }
             #[cfg(not(feature = "remote"))]
             {
-                let _ = action_id;
                 report_failure(
                     "server",
                     "The server stopped after an error.",
