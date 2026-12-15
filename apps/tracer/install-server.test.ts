@@ -8,8 +8,8 @@
  * (so any build host runs the Linux path), the trusted keys, and the account that counts as root (the test's own, so
  * the root step runs without sudo). They check that:
  * - a good release lands complete, root's (here: the test account's) and closed to writes, and the init line follows;
- * - a bad signature, a bad sum, an unsigned or edited channel pointer, another channel, or a release below the floor
- *   is refused with nothing installed;
+ * - a bad signature, a bad sum, a composite signature of the wrong length, an unsigned or edited channel pointer,
+ *   another channel, or a release below the floor is refused with nothing installed;
  * - root repeats every check on its own downloads and never reads what the person's run downloaded;
  * - an install folder another account could change is refused before anything is downloaded;
  * - an install switches the whole folder under a lock, and a run stopped between the switch's steps is undone
@@ -17,7 +17,8 @@
  * - only a missing folder or a release folder this installer wrote is installed into, so `--dir` cannot replace
  *   a system folder; anything else is refused before any write;
  * - a device that is not Linux x86-64 is refused with the one supported platform named;
- * - pipes, `NO_COLOR`, `TERM=dumb` and a non-UTF-8 locale get plain ASCII, and a capable terminal gets the marks;
+ * - pipes, `NO_COLOR`, `TERM=dumb` and a non-UTF-8 locale get plain ASCII, and a capable terminal gets the marks,
+ *   in the normal ANSI colors on a light background (`COLORFGBG`) and the bright ones otherwise;
  * - every option in the printed init line is one `server init` accepts in the code.
  */
 import { expect, test } from "bun:test";
