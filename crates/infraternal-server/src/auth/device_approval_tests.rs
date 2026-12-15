@@ -530,8 +530,10 @@ async fn a_join_is_refused_while_host_connections_are_locked_and_approves_after(
                 target,
                 str_field(&start, "ceremony"),
                 proof,
-                JoinSigning::Locked,
-                false,
+                crate::auth::devices::ApproveTap {
+                    signing: JoinSigning::Locked,
+                    own_device: false,
+                },
                 NOW,
             )
             .await,
@@ -558,8 +560,10 @@ async fn a_join_is_refused_while_host_connections_are_locked_and_approves_after(
             target,
             str_field(&start, "ceremony"),
             proof,
-            JoinSigning::Available,
-            false,
+            crate::auth::devices::ApproveTap {
+                signing: JoinSigning::Available,
+                own_device: false,
+            },
             NOW,
         )
         .await
@@ -597,8 +601,10 @@ async fn own_device_is_refused_on_phone_and_sign_in_approvals() {
                 waiting.code.as_str(),
                 str_field(&start, "ceremony"),
                 proof,
-                JoinSigning::Available,
-                true,
+                crate::auth::devices::ApproveTap {
+                    signing: JoinSigning::Available,
+                    own_device: true,
+                },
                 NOW,
             )
             .await,
@@ -635,8 +641,10 @@ async fn own_device_is_refused_on_phone_and_sign_in_approvals() {
                 code.as_str(),
                 str_field(&start, "ceremony"),
                 proof,
-                JoinSigning::Available,
-                true,
+                crate::auth::devices::ApproveTap {
+                    signing: JoinSigning::Available,
+                    own_device: true,
+                },
                 NOW,
             )
             .await,

@@ -1692,8 +1692,10 @@ async fn execute(
                 target,
                 &b.ceremony,
                 b.proof,
-                join_signing(state),
-                b.own_device,
+                super::devices::ApproveTap {
+                    signing: join_signing(state),
+                    own_device: b.own_device,
+                },
                 now,
             )
             .await?;

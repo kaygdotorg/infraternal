@@ -166,6 +166,27 @@ pub(crate) enum JoinSigning {
     Locked,
 }
 
+/// What an approver's tap carries besides its passkey proof (#901): whether the server can
+/// sign a host's join right now, and whether the owner asked to record the host as the
+/// infraternal agent on this server. Bundled so the finish call stays short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ApproveTap {
+    /// Whether the certificate authority can sign the joining host's certificate now.
+    pub(crate) signing: JoinSigning,
+    /// Whether the owner asked to mark the committed host as the infraternal agent on this
+    /// server. Refused for anyone but the owner and for anything but a host join.
+    pub(crate) own_device: bool,
+}
+
+impl ApproveTap {
+    /// A plain tap on a server whose certificate authority can sign, asking for no mark.
+    #[cfg(test)]
+    pub(crate) const PLAIN: Self = Self {
+        signing: JoinSigning::Available,
+        own_device: false,
+    };
+}
+
 /// One approval about to be granted: who, which row, and on what proof.
 struct ApprovalGrant<'a> {
     /// The approving person.
@@ -842,8 +863,7 @@ impl Auth {
             target,
             ceremony,
             proof,
-            JoinSigning::Available,
-            false,
+            ApproveTap::PLAIN,
             now,
         )
         .await
@@ -853,20 +873,22 @@ impl Auth {
     /// proof of that same ceremony. The ceremony is single use. A machine join
     /// is refused while the certificate authority is locked, for a lock that
     /// came between the start and the tap (#799). The ceremony is spent either way; the approval is
-    /// not, so the same link can be approved again after an unlock. When `own_device` is set on a
-    /// host join, only the server owner may approve it and the committed host becomes the
-    /// infraternal agent on this server (#901).
-    #[allow(clippy::too_many_arguments)]
+    /// not, so the same link can be approved again after an unlock. When the tap's `own_device`
+    /// is set on a host join, only the server owner may approve it and the committed host
+    /// becomes the infraternal agent on this server (#901).
     pub(crate) async fn device_approve_finish_with<'a>(
         &self,
         session_token: &str,
         target: impl Into<ApprovalTarget<'a>>,
         ceremony: &str,
         proof: Value,
-        signing: JoinSigning,
-        own_device: bool,
+        tap: ApproveTap,
         now: i64,
     ) -> Result<()> {
+        let ApproveTap {
+            signing,
+            own_device,
+        } = tap;
         let target = target.into();
         let (entry, verified) = self
             .finish_bound_approval(
@@ -897,9 +919,11 @@ impl Auth {
                         session_token,
                         &entry.user_id,
                         &entry.code_hash,
-                        verified.credential(),
-                        entry.via,
-                        own_device,
+                        super::join_link::LinkTap {
+                            credential: verified.credential(),
+                            via: entry.via,
+                            own_device,
+                        },
                         now,
                     )
                     .await;

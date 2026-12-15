@@ -1995,8 +1995,10 @@ async fn tap_with_own_device(f: &mut Fixture, code: &str, own_device: bool) -> R
             code,
             str_field(&start, "ceremony"),
             proof,
-            crate::auth::devices::JoinSigning::Available,
-            own_device,
+            crate::auth::devices::ApproveTap {
+                signing: crate::auth::devices::JoinSigning::Available,
+                own_device,
+            },
             NOW,
         )
         .await

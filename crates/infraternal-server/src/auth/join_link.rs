@@ -662,19 +662,21 @@ impl Auth {
 
     /// Bind a tapped person to a host join request instead of approving it (§7 "Downgrade is
     /// closed"). The passkey ceremony was verified for this session and this request; the
-    /// person may now send answers for it. Refuses a request without join-link fields. When
-    /// `own_device` is set, refuses any approver who is not the server owner (#901).
-    #[allow(clippy::too_many_arguments)]
+    /// person may now send answers for it. Refuses a request without join-link fields. When the
+    /// tap's `own_device` is set, refuses any approver who is not the server owner (#901).
     pub(super) async fn link_bind(
         &self,
         session_token: &str,
         user: &str,
         code_hash: &str,
-        credential: &str,
-        via: &'static str,
-        own_device: bool,
+        tap: LinkTap<'_>,
         now: i64,
     ) -> Result<()> {
+        let LinkTap {
+            credential,
+            via,
+            own_device,
+        } = tap;
         let mut tx = self.pool.begin().await?;
         super::require_live_session_tx(&mut tx, &hash(session_token), user, now).await?;
         let row = sqlx::query(
@@ -1487,6 +1489,18 @@ impl Auth {
             .await?;
         Ok(marked)
     }
+}
+
+/// The verified tap that binds a person to a host join request ([`Auth::link_bind`]): the
+/// passkey that tapped and how the approver reached the request, for the audit record, and
+/// whether the owner asked to record the host as the infraternal agent on this server (#901).
+pub(super) struct LinkTap<'a> {
+    /// The passkey credential that tapped.
+    pub(super) credential: &'a str,
+    /// How the approver reached the request.
+    pub(super) via: &'static str,
+    /// Whether the owner asked for the server agent mark on commit.
+    pub(super) own_device: bool,
 }
 
 /// What [`Auth::link_approve`] needs from a relay, copied out so the relay lock is not held
