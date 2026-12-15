@@ -177,9 +177,12 @@ flags you noted. The examples are for a system install with
    only the units, `host-firewall-server.json` and the `/usr/local/bin` link;
    it leaves the copied state as it is. Then run it again without `--dry-run`
    and with `--yes` (it asks for confirmation otherwise, and refuses without a
-   terminal). Typically the flags are `--listen <NEW's address>:<port>`,
-   `--trusted-proxy <the proxy in front of NEW>`, and the host firewall rules
-   rewritten for NEW's interfaces. Keep an explicit rule for SSH, for example
+   terminal). Typically the flags are `--tls-cert`/`--tls-key` on the default
+   `127.0.0.1:7443`, behind NEW's TCP 443 pass-through, and the host firewall
+   rules rewritten for NEW's interfaces. If OLD had `--behind-proxy`,
+   `--trusted-proxy` or a `--listen` outside loopback, do not repeat them: a
+   proxy that ends TLS in front and a public `--listen` are not for this
+   release (D537). Keep an explicit rule for SSH, for example
    `--host-firewall-allow eth0,*,tcp,22`: `server init` refuses to install a
    firewall that could cut off your own SSH session. For now `server init
    --system` also needs an sshd installed on NEW (it may stay disabled), and an
@@ -198,8 +201,8 @@ flags you noted. The examples are for a system install with
    ssh NEW 'sudo infraternal server channel edge --yes'   # or stable
    ```
    Add `--data` when NEW's data folder is not the default.
-7. **Point the name at NEW**: change the reverse proxy route (or DNS) for the
-   public address to NEW's `--listen` address.
+7. **Point the name at NEW**: point the TCP 443 pass-through (or DNS) for the
+   public address at NEW.
 8. **Check from outside** (section 5). Only then call the move done.
 
 ## 5. Checks
