@@ -180,7 +180,8 @@ export async function enhanceInstallPage(
     joinCard.dataset.installJoinFields = "";
 
     const platformWrap = document.createElement("div");
-    // Filled in below. A Mac joined as root opens no shells (D354), so a Mac has no "Install as root" row (#799).
+    // Filled in below. Joining has no root choice: up asks for sudo itself (D532), and a Mac joined as root opens
+    // no shells (D354).
     let rootRowEl: HTMLElement | undefined;
     const syncVisibility = (): void => {
       const joining = state.mode === "join";
@@ -191,7 +192,9 @@ export async function enhanceInstallPage(
       // Detach the row rather than hide it: a hidden last child would still be the card's `:last-child`, so the
       // visible Server row would keep its divider and lose its rounded hover corners.
       if (rootRowEl) {
-        if (state.platform === "macos") rootRowEl.remove();
+        // Joining runs `up` as the person, which asks for sudo itself (D532), and a Mac joined as root opens no
+        // shells (D354), so a join has no root choice. The row belongs to the server install only.
+        if (joining) rootRowEl.remove();
         else if (!rootRowEl.isConnected) joinCard.append(rootRowEl);
       }
     };

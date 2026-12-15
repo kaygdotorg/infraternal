@@ -58,7 +58,8 @@ export const SERVER_IMAGE_NAME = "infraternal";
 export const JOIN_HINTS: Readonly<Record<InstallPlatform, string>> = {
   macos:
     "Run in Terminal on the Mac and open the link it prints to approve the Mac with your passkey. When macOS then asks, allow infraternal on the Local Network.",
-  linux: "Run on the Linux device, then open the link it prints to approve the device with your passkey.",
+  linux:
+    "Download infraternal to the Linux device from the release files, then run this line as your account. It asks for sudo itself and opens the link to approve the device with your passkey.",
 };
 
 /** The web app archive the server serves, published beside the server image in every release. */
@@ -198,25 +199,33 @@ export function installCommandFor(origin: string, channel: ReleaseChannel): stri
 }
 
 /**
- * Builds the customised, zsh-safe `curl | sh` command for the `/install/` web install wizard (#580, #720).
+ * Builds the customised, zsh-safe command for the `/install/` web install wizard (#580, #720).
  *
- * Quotes `'=https'` because zsh (the default macOS shell) expands an unquoted leading `=` word
- * as command-path substitution (`EQUALS`), which fails with `zsh: https not found`.
- * The user-supplied `--join` argument is single-quoted via {@link shellQuoteArg}.
+ * Joining a Linux device runs the downloaded program as the person (`./infraternal up <server>`);
+ * `up` asks for sudo itself (D532). The installer's `--join` path adds an Apple silicon Mac only,
+ * so no Linux join command passes `--join` to it. On macOS and for server installs this builds the
+ * `curl | sh` command; `'=https'` is quoted because zsh (the default macOS shell) expands an
+ * unquoted leading `=` word as command-path substitution (`EQUALS`), which fails with
+ * `zsh: https not found`. The user-supplied link is single-quoted via {@link shellQuoteArg}.
  */
 export function buildInstallCommand(siteOrigin: string, state: InstallWizardState): string {
   const cleanOrigin = siteOrigin.replace(/\/+$/, "");
+  if (state.mode === "join" && state.platform === "linux") {
+    const server = state.server.trim() || "https://your-server.example";
+    // No --name: every device joins under the device name it reports (D339, #716). The command runs as
+    // the person; up asks for sudo itself (D532), so the wizard's root choice does not apply.
+    return `./infraternal up ${shellQuoteArg(server)}`;
+  }
   const args: string[] = [];
   if (state.channel === "edge") args.push("--channel", "edge");
   if (state.mode === "join") {
     const server = state.server.trim() || "https://your-server.example";
     args.push("--join", shellQuoteArg(server));
-    // No --name: every host joins under the hostname it reports (D339, #716), and the installer
+    // No --name: every Mac joins under the device name it reports (D339, #716), and the installer
     // refuses options it does not know (#799).
     // A Mac joined as root runs no person logins (D354: no systemd to prove a revoked login is gone), so the wizard,
-    // whose job is a host you can open shells on, never asks for root on a Mac (#799). `up --system` stays for a
+    // whose job is a Mac you can open shells on, never asks for root on a Mac (#799). `up --system` stays for a
     // headless, mesh-only Mac (docs: Joining a device).
-    if (state.root && state.platform !== "macos") args.push("--root");
   }
   const base = `curl -qfsSL --proto-redir '=https' ${cleanOrigin}/install`;
   return args.length ? `${base} | sh -s -- ${args.join(" ")}` : `${base} | sh`;

@@ -489,13 +489,6 @@ const WIZARD_COMMANDS: readonly WizardCommandCase[] = [
     expectedShArgs: ["--channel", "edge", "--join", "https://ssh.example.test"],
   },
   {
-    label: "Wizard join Linux (edge, server with an apostrophe, root)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "linux", channel: "edge", server: "https://kay's.example.test", root: true }),
-    expectProtoRedir: true,
-    expectedUrl: "https://infraternal.com/install",
-    expectedShArgs: ["--channel", "edge", "--join", "https://kay's.example.test", "--root"],
-  },
-  {
     label: "Landing / static fallback (stable)",
     command: installCommandFor(DEFAULT_SITE_ORIGIN, "stable"),
     expectProtoRedir: false,
@@ -533,6 +526,49 @@ test("every web install wizard command parses and runs cleanly under zsh, bash, 
   }
 });
 
+test("the Linux join command runs up as the person with the server link, not the Mac installer (D532)", () => {
+  const command = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
+    mode: "join",
+    platform: "linux",
+    channel: "edge",
+    server: "https://kay's.example.test",
+    root: true,
+  });
+  expect(command).toBe("./infraternal up 'https://kay'\\''s.example.test'");
+  expect(command).not.toMatch(/\bsudo\b|--join|--root|--channel/);
+  const dir = mkdtempSync(join(tmpdir(), "infraternal-linux-join-"));
+  try {
+    const argvFile = join(dir, "argv");
+    writeFileSync(
+      join(dir, "infraternal"),
+      ["#!/usr/bin/env sh", "printf '%s\\n' \"$@\" > \"$ARGV_FILE\"", ""].join("\n"),
+      "utf8",
+    );
+    chmodSync(join(dir, "infraternal"), 0o755);
+    for (const shell of ["zsh", "bash", "sh"] as const) {
+      assertShellSyntax(shell, command);
+      const proc = Bun.spawnSync([shell, "-c", command], {
+        cwd: dir,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, ARGV_FILE: argvFile },
+      });
+      expect({ shell, exitCode: proc.exitCode, stderr: proc.stderr.toString("utf8") }).toEqual({
+        shell,
+        exitCode: 0,
+        stderr: "",
+      });
+      expect(readFileSync(argvFile, "utf8")).toBe("up\nhttps://kay's.example.test\n");
+    }
+    // The joining guide documents the same `infraternal up <server>` line, run as the person; up asks for sudo once.
+    const guide = readFileSync(join(import.meta.dirname, "../../docs/user/30-hosts/10-joining.md"), "utf8");
+    expect(guide).toContain("infraternal up https://");
+    expect(guide).toContain("asks for `sudo` once");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("unquoted --proto-redir =https fails under zsh EQUALS expansion (J1499 regression guard)", () => {
   const valid = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
     mode: "join",
@@ -549,5 +585,5 @@ test("unquoted --proto-redir =https fails under zsh EQUALS expansion (J1499 regr
 
 test("the join hints call the computer a device, never a host (D469)", () => {
   for (const hint of Object.values(JOIN_HINTS)) expect(hint).not.toMatch(/\bhosts?\b/i);
-  expect(JOIN_HINTS.linux).toBe("Run on the Linux device, then open the link it prints to approve the device with your passkey.");
+  expect(JOIN_HINTS.linux).toBe("Download infraternal to the Linux device from the release files, then run this line as your account. It asks for sudo itself and opens the link to approve the device with your passkey.");
 });
