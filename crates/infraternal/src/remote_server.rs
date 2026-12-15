@@ -12,7 +12,8 @@ use std::{net::SocketAddr, path::PathBuf};
 #[derive(Debug, Default, Args)]
 pub(crate) struct Options {
     /// Optional direct listener for devices, QUIC and TCP/TLS, as an extra fast path. Without
-    /// it devices link through the web port's `/remote/agent` (Q15, #1053).
+    /// it devices link through the web port's `/remote/agent` (Q15, #1053). `0.0.0.0:<port>`
+    /// binds every address and is advertised as the public origin's host (Q16).
     #[arg(long, global = true)]
     #[cfg_attr(feature = "remote", arg(long_help = infraternal_plugin_remote::SERVE.help()))]
     pub remote_listen: Option<SocketAddr>,

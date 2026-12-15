@@ -642,7 +642,7 @@ fn server_input_fields() -> Vec<(String, JsonSchema)> {
         (
             "remote_listen".to_owned(),
             JsonSchema::string(
-                "Optional extra address and port where devices connect directly. Without it, devices connect through the public origin.",
+                "Optional extra address and port where devices connect directly. Without it, devices connect through the public origin. 0.0.0.0:<port> listens on every address and tells devices the public origin's host.",
             ),
         ),
         (

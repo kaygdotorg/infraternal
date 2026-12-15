@@ -223,7 +223,7 @@ pub const SERVE: ActionDef = ActionDef {
     instructions: &[
         "Initialize and confirm the server separately.",
         "Configure private host certificate storage; first setup requires a fresh administrator passkey.",
-        "Configure the remote listener and public server trust.",
+        "Configure public server trust. Devices connect through the public origin; --remote-listen adds an optional direct listener, and 0.0.0.0:<port> advertises the origin's host with that port.",
         "Start the server; call remote.ca.bootstrap from an administrator session before enrolling a host.",
     ],
     input: SchemaRef("remote.server.serve"),

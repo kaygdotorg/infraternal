@@ -27,7 +27,10 @@ use std::{
 pub struct RemoteStartup {
     /// The optional direct listener (`--remote-listen`), shared by QUIC and TCP/TLS: an extra
     /// fast path that invitations name first, with the web port as the fallback. `None` means
-    /// devices use only the web port.
+    /// devices use only the web port. An unspecified IP (`0.0.0.0:P` or `[::]:P`) binds every
+    /// address and is advertised as is, which the join format reads as "the public origin's
+    /// host, port P" (`infraternal_link::enrollment`). That is the address to use behind
+    /// one-to-one NAT, where the public IP is not a local address (Q16, #1053).
     pub listen: Option<SocketAddr>,
     /// Retained public issuer directory. `None` uses `<data>/ca` for the unprivileged system
     /// server (D436, #892) and the standard XDG data path otherwise.
@@ -40,11 +43,10 @@ impl RemoteStartup {
     /// # Errors
     /// Refuses missing/unsafe trust files, mismatched leaf/key, invalid chain/name
     /// or unsupported reverse-proxy trust configuration without regenerating CA.
+    /// A direct listener on port 0 is refused: its number would only be known after the
+    /// first-run CA setup, and devices need a port they can be told.
     pub fn cold_start(&self, config: &ServerConfig) -> Result<RemoteService, ServerError> {
-        if self
-            .listen
-            .is_some_and(|listen| listen.ip().is_unspecified() || listen.port() == 0)
-        {
+        if self.listen.is_some_and(|listen| listen.port() == 0) {
             return Err(ServerError::InvalidConfiguration);
         }
         crate::runtime::validate_config(config)?;
@@ -259,6 +261,21 @@ pub(crate) const INTERNAL_LISTENER: SocketAddr =
 /// [`INTERNAL_LISTENER`] when there is none.
 pub(crate) fn listener_address(listen: Option<SocketAddr>) -> SocketAddr {
     listen.unwrap_or(INTERNAL_LISTENER)
+}
+
+/// The direct address invitations carry, given the configured `--remote-listen` and the
+/// address the listener actually `bound`.
+///
+/// - No `--remote-listen`: `None`. The listener is loopback only ([`INTERNAL_LISTENER`]), so
+///   devices are told nothing and link through the public origin's web port (Q15, #1053).
+/// - Otherwise the bound address, so a configured port 0 names its real port. A wildcard bind
+///   stays unspecified, which devices read as "the public origin's host, this port": behind
+///   one-to-one NAT that is the only address they can reach (Q16, #1053).
+pub(crate) fn advertised_endpoint(
+    configured: Option<SocketAddr>,
+    bound: SocketAddr,
+) -> Option<SocketAddr> {
+    configured.map(|_| bound)
 }
 
 /// Load and cross-check the operator's `--tls-cert` and `--tls-key`, when configured.

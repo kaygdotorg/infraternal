@@ -98,6 +98,39 @@ fn normal_cold_start_uses_public_trust_without_loading_or_generating_ca_key() {
     assert!(!directory.0.join("issuer.pem").exists());
 }
 
+/// `--remote-listen 0.0.0.0:P` starts (Q16, #1053): the server binds every address and its
+/// invitations carry the unspecified IP, which devices read as the public origin's host.
+#[test]
+fn a_wildcard_remote_listener_starts_and_is_advertised_unspecified() {
+    let (_directory, mut startup, config) = fixture();
+    startup.listen = Some("0.0.0.0:7444".parse().unwrap());
+    let service = startup.cold_start(&config).unwrap();
+    assert_eq!(
+        service.enrollment.endpoint.endpoint,
+        Some("0.0.0.0:7444".parse().unwrap())
+    );
+}
+
+/// What invitations carry for each kind of `--remote-listen` (Q15, Q16, #1053): nothing
+/// without one, the wildcard kept as is (never a local address behind NAT), and the real
+/// port for a configured port 0.
+#[test]
+fn the_advertised_endpoint_follows_the_configured_listener() {
+    let loopback: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+    assert_eq!(advertised_endpoint(None, loopback), None);
+    let wildcard: SocketAddr = "0.0.0.0:7444".parse().unwrap();
+    assert_eq!(
+        advertised_endpoint(Some(wildcard), wildcard),
+        Some(wildcard)
+    );
+    let v6: SocketAddr = "[::]:7444".parse().unwrap();
+    assert_eq!(advertised_endpoint(Some(v6), v6), Some(v6));
+    assert_eq!(
+        advertised_endpoint(Some("127.0.0.1:0".parse().unwrap()), loopback),
+        Some(loopback)
+    );
+}
+
 #[test]
 fn wrong_issuer_key_name_or_unpinned_https_refuses_startup() {
     let (directory, mut startup, mut config) = fixture();
@@ -107,7 +140,7 @@ fn wrong_issuer_key_name_or_unpinned_https_refuses_startup() {
     config.behind_proxy = true;
     assert!(startup.cold_start(&config).is_err());
     config.behind_proxy = false;
-    startup.listen = Some("0.0.0.0:7443".parse().unwrap());
+    startup.listen = Some("0.0.0.0:0".parse().unwrap());
     assert!(startup.cold_start(&config).is_err());
     startup.listen = Some("127.0.0.1:7443".parse().unwrap());
     let (other, material) = crate::remote_runtime::tests::server_material();

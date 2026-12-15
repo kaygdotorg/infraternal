@@ -674,13 +674,12 @@ async fn remote_router(
     } else {
         None
     };
-    // Invitations name the address actually bound (a configured port 0 resolves here).
-    // A server without `--remote-listen` advertises no direct address at all: its
-    // listener is loopback only, and devices link through the public origin (Q15).
-    if let (Some(service), Some(listeners)) = (&mut enrollment, &listeners)
-        && service.endpoint.endpoint.is_some()
-    {
-        service.endpoint.endpoint = Some(listeners.local_addr().map_err(ServerError::Listener)?);
+    // Invitations name what `advertised_endpoint` gives for the bound address (Q15, Q16).
+    if let (Some(service), Some(listeners)) = (&mut enrollment, &listeners) {
+        service.endpoint.endpoint = crate::remote_startup::advertised_endpoint(
+            service.endpoint.endpoint,
+            listeners.local_addr().map_err(ServerError::Listener)?,
+        );
     }
     let issuer = enrollment.clone().map(|service| {
         crate::remote_http::InvitationIssuer::new(
