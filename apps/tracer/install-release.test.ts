@@ -556,7 +556,9 @@ test("the Linux join line matches the guide and pipes to install.sh --join (D532
     "curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install | sh -s -- --channel edge --join 'https://infra.example.org'",
   );
   expect(edge).not.toMatch(/\bsudo\b|--root/);
-  expect(guide).toContain("sudo apt install curl");
+  expect(guide).toContain("sudo apt install curl openssh-client");
+  expect(guide).toContain("drop `--channel edge`");
+  expect(guide).not.toContain("--channel stable");
   // The same kind of one-liner as the Mac join, using the wizard's channel value.
   const mac = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
     mode: "join",

@@ -10,7 +10,7 @@ Run `infraternal up` on a Linux device or Mac to add it to your server with a si
 
 ## Running `infraternal up`
 
-On a Linux device, run this as your account with your server's HTTPS origin (with no path, query or fragment). It verifies the signed release and asks for `sudo` once. If `curl` is missing on a minimal Debian, install it first: `sudo apt install curl`. This command uses the edge channel the site serves today; use `--channel stable` once a stable release is published.
+On a Linux device, run this as your account with your server's HTTPS origin (with no path, query or fragment). It verifies the signed release and asks for `sudo` once. On a minimal Debian without `curl` or `ssh-keygen`, install them first: `sudo apt install curl openssh-client`. This command uses the edge channel the site serves today; drop `--channel edge` once a stable release is published.
 
 ```sh
 curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install | sh -s -- --channel edge --join 'https://infra.example.org'
