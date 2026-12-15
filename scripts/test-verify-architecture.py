@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import ast
+import fnmatch
 import json
 import os
 import re
@@ -295,7 +296,7 @@ def cold_wipe_clears_read_only_folders():
     and against a target that is a link, which must be unlinked without making the folder it
     points at writable.
     """
-    lines = (ROOT / ".forgejo/workflows/gate.yml").read_text().splitlines()
+    lines = (ROOT / ".forgejo/workflows/gate-lane.yml").read_text().splitlines()
     wipe_at = [i for i, line in enumerate(lines) if line.strip() == 'rm -rf -- "$target"']
     assert len(wipe_at) == 1, wipe_at
     wipe = "\n".join(line.strip() for line in lines[wipe_at[0] - 1:wipe_at[0] + 1])
@@ -419,36 +420,69 @@ def reaper_loads_on_old_python_and_spares_pid1():
 def ci_lanes_cover_gate():
     """CI's one-lane jobs together run exactly the rows of `scripts/verify fast` (#798).
 
-    CI runs `scripts/verify lane <name>` once per entry of the gate workflow's matrix. A
-    lane missing from the matrix, a matrix entry that is not a lane, or a row that no lane
-    (or two lanes) runs would quietly change what a green push means, so each one fails here.
-    Gate refs run every lane; other branch pushes run only scripts (#1046), so the matrix is
-    checked for both lists.
+    CI runs `scripts/verify lane <name>` once per lane job. A lane missing from a workflow,
+    a job that is not a lane, or a row that no lane (or two lanes) runs would quietly change
+    what a green push means, so each one fails here. Gate refs run every lane; other branch
+    pushes run only scripts (#1046). The split is in case-sensitive push filters because
+    Forgejo folds case for expression equality and startsWith, so the branch selection is
+    tested with mixed-case refs too.
     """
     lanes = subprocess.run(
         ["bash", "-c", 'source "$1"; printf "%s\\n" "${RUST_LANES[@]}"', "verify-lanes",
          str(ROOT / "scripts/verify.d/rust.sh")],
         cwd=ROOT, capture_output=True, text=True, check=True,
     ).stdout.split()
-    workflow = (ROOT / ".forgejo/workflows/gate.yml").read_text()
-    matrix = [line.strip() for line in workflow.splitlines()
-              if line.strip().startswith("lane: ${{")]
-    assert len(matrix) == 1, matrix
-    gate_refs = ("forgejo.ref == 'refs/heads/dev' || forgejo.ref == 'refs/heads/main' || "
-                 "startsWith(forgejo.ref, 'refs/heads/train/')")
-    match = re.search(
-        r"lane: \$\{\{(?P<condition>.+?) && fromJSON\('(?P<gate>\[[^']*\])'\) \|\| "
-        r"fromJSON\('(?P<branch>\[[^']*\])'\) \}\}", matrix[0])
-    assert match, matrix[0]
-    assert gate_refs in match["condition"], match["condition"]
-    assert sorted(lanes) == sorted(json.loads(match["gate"])), (lanes, match["gate"])
-    assert json.loads(match["branch"]) == ["scripts"], match["branch"]
-    assert "branches: ['**', '!wip/**']" in workflow, "worktree save branches must stay excluded"
-    assert "scripts/verify lane \"$LANE\"" in workflow, "the gate workflow no longer runs one lane per job"
+    gate = (ROOT / ".forgejo/workflows/gate.yml").read_text()
+    branch = (ROOT / ".forgejo/workflows/gate-branch.yml").read_text()
+    lane_workflow = (ROOT / ".forgejo/workflows/gate-lane.yml").read_text()
+
+    def branch_patterns(workflow):
+        """Read the one `branches: [...]` push filter, preserving pattern case."""
+        lines = [line.strip() for line in workflow.splitlines()
+                 if line.strip().startswith("branches:")]
+        assert len(lines) == 1, lines
+        value = lines[0].split(":", 1)[1].strip()
+        assert value.startswith("[") and value.endswith("]"), value
+        return [item.strip().strip("'\"") for item in value[1:-1].split(",")]
+
+    def selected(patterns, ref):
+        """Match a branch ref with case-sensitive Forgejo filter semantics."""
+        chosen = False
+        for pattern in patterns:
+            if pattern.startswith("!"):
+                if fnmatch.fnmatchcase(ref, pattern[1:]):
+                    return False
+            elif fnmatch.fnmatchcase(ref, pattern):
+                chosen = True
+        return chosen
+
+    gate_patterns = branch_patterns(gate)
+    branch_patterns_list = branch_patterns(branch)
+    for ref in ("dev", "main", "train/t1", "train/a/b"):
+        assert selected(gate_patterns, ref), (ref, gate_patterns)
+        assert not selected(branch_patterns_list, ref), (ref, branch_patterns_list)
+    for ref in ("jci1046", "feature/x", "Dev", "MAIN", "Train/a/b", "WIP/x", "train", "mainline"):
+        assert not selected(gate_patterns, ref), (ref, gate_patterns)
+        assert selected(branch_patterns_list, ref), (ref, branch_patterns_list)
+    for ref in ("wip/x", "wip/a/b"):
+        assert not selected(gate_patterns, ref), (ref, gate_patterns)
+        assert not selected(branch_patterns_list, ref), (ref, branch_patterns_list)
+
+    def lane_inputs(workflow):
+        """The lane inputs of the reusable workflow calls in this workflow."""
+        return re.findall(
+            r"uses:\s*\./\.forgejo/workflows/gate-lane\.yml\s*\n\s*with:\s*\n\s*lane:\s*([a-z]+)",
+            workflow)
+
+    assert sorted(lane_inputs(gate)) == sorted(lanes), (lanes, lane_inputs(gate))
+    assert lane_inputs(branch) == ["scripts"], lane_inputs(branch)
+    assert "name: verify ${{ inputs.lane }}" in lane_workflow, "the lane job display name changed"
+    assert "scripts/verify lane \"$LANE\"" in lane_workflow, "the lane job no longer runs one lane"
     # The lanes that build or test shipped x86_64 binaries take the x86 gate label; scripts
     # takes any runner. A different host label would skip the x86-only probes.
-    runs_on = [line.strip() for line in workflow.splitlines() if line.strip().startswith("runs-on:")]
-    assert runs_on == ["runs-on: ${{ matrix.lane == 'scripts' && 'gate-any' || 'x86-gate' }}"], runs_on
+    runs_on = [line.strip() for line in lane_workflow.splitlines()
+               if line.strip().startswith("runs-on:")]
+    assert runs_on == ["runs-on: ${{ inputs.lane == 'scripts' && 'gate-any' || 'x86-gate' }}"], runs_on
     ran = []
     for lane in lanes:
         result = subprocess.run(

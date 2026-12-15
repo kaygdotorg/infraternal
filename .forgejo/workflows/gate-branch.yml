@@ -1,0 +1,31 @@
+# The fast gate for ordinary branch pushes (#793; warm builds #798; branch
+# pushes run only the scripts lane, #1046).
+#
+# What it does: runs only the scripts lane of `scripts/verify fast` for a push
+# to any branch other than the gate refs (`dev`, `main` and the merge train's
+# `train/*` branches), which gate.yml runs with all four lanes. The branch
+# filters are case-sensitive, so mixed-case branches such as Dev, MAIN or
+# Train/a stay on this scripts-only path; Forgejo folds case for expression
+# equality and startsWith, which is why the split lives here instead. `wip/**`
+# stays excluded: those are worktree save points (a snapshot of unfinished work
+# so it survives a lost machine), not candidates to land, so gating them only
+# queues jobs ahead of real branches (on 2026-12-12 one batch of 54 save pushes
+# put 162 jobs in front of the night's land branches).
+name: Gate
+
+on:
+  push:
+    # Case-sensitive: every branch except wip/** save points and the gate refs.
+    branches: ['**', '!wip/**', '!dev', '!main', '!train/**']
+
+# Same per-branch cancellation group as gate.yml; a branch is handled by only
+# one of the two workflows.
+concurrency:
+  group: gate-${{ forgejo.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scripts:
+    uses: ./.forgejo/workflows/gate-lane.yml
+    with:
+      lane: scripts
