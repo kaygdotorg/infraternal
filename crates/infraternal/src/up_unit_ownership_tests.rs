@@ -1,0 +1,299 @@
+//! Unit-ownership and safe-to-delete regression tests for Linux `up` (#1075).
+//!
+//! Covers:
+//! - `up_manual::foreign_paths` using `owns_unit` so `up` never loops on `UNKNOWN_AGENT_UNIT`
+//! - `Install::restore_replaced_units` using `safe_to_delete` for firewall unit takeover
+//! - the `publish` crash window (`nlink == 2` with a recorded `.infraternal-up-*.pending` alias)
+//! - `up_uninstall::review_at` / `host` using `owns_unit`
+//! - `up_uninstall::remove_at_with_stop_check` refusing to delete binary and data while running
+
+use super::{
+    Created, SERVICE_NAME, cut_off_before_commit, inspect, j218_review, journal, manual, set_aside,
+    systemd_unit, uninstall,
+};
+use std::{
+    fs, io,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+};
+use uuid::Uuid;
+
+/// `up_manual::foreign_paths` names a same-inode foreign unit so `up` prints the move step,
+/// and treats our own unit bytes at a new inode as ours so `up` never loops on
+/// `UNKNOWN_AGENT_UNIT` (#1075).
+#[test]
+fn manual_foreign_paths_names_same_inode_foreign_unit_and_accepts_own_bytes_at_new_inode() {
+    let fixture = j218_review::Fixture::new();
+    let owner = nix::unistd::geteuid().as_raw();
+    cut_off_before_commit(&fixture.0);
+    let unit = fixture
+        .0
+        .join("etc/systemd/system/infraternal-agent.service");
+
+    let before = fs::symlink_metadata(&unit).unwrap();
+    fs::write(&unit, b"[Service]\n").unwrap();
+    let after = fs::symlink_metadata(&unit).unwrap();
+    assert_eq!(
+        (before.dev(), before.ino()),
+        (after.dev(), after.ino()),
+        "the replacement did not keep the recorded inode"
+    );
+
+    let recovery = journal::inspect(&fixture.0, owner).unwrap();
+    let found = manual::foreign_paths(&fixture.0, owner, &recovery).unwrap();
+    match found {
+        manual::Found::Move(entries) => {
+            assert!(
+                entries
+                    .iter()
+                    .any(|item| item == "etc/systemd/system/infraternal-agent.service"),
+                "same-inode foreign unit was omitted from manual move paths: {entries:?}"
+            );
+        }
+        other => panic!("expected manual move paths for foreign unit, got {other:?}"),
+    }
+
+    // Rewrite with our own bytes at a fresh inode: treated as ours, no UNKNOWN_AGENT_UNIT loop.
+    let fresh = fixture.0.join("etc/systemd/system/fresh-agent.service");
+    fs::write(&fresh, systemd_unit()).unwrap();
+    fs::set_permissions(&fresh, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::rename(&fresh, &unit).unwrap();
+    let replaced = fs::symlink_metadata(&unit).unwrap();
+    assert_ne!(
+        (replaced.dev(), replaced.ino()),
+        (before.dev(), before.ino()),
+        "rename did not install a new inode"
+    );
+    let found_ours = manual::foreign_paths(&fixture.0, owner, &recovery).unwrap();
+    if let manual::Found::Move(entries) = found_ours {
+        assert!(
+            !entries
+                .iter()
+                .any(|item| item == "etc/systemd/system/infraternal-agent.service"),
+            "own unit bytes at a new inode should be treated as ours: {entries:?}"
+        );
+    }
+    inspect::installed_services(&fixture.0, owner, &fixture.0.join("systemctl"), &recovery)
+        .unwrap();
+}
+
+/// `Install::restore_replaced_units` must not delete a foreign firewall unit that kept the
+/// recorded inode after taking over a hand-written firewall unit (#1075).
+#[cfg(feature = "plugin-mesh")]
+#[test]
+fn rollback_restore_replaced_firewall_leaves_foreign_unit_in_recorded_inode() {
+    use super::{Install, Policy};
+    const HAND_UNIT: &[u8] = b"[Service]\nExecStart=/nix/store/test-nftables/bin/nft -f /etc/nftables/infraternal-host.nft\n";
+
+    let fixture = crate::restart_binary::fixture::Directory::new();
+    let owner = nix::unistd::geteuid().as_raw();
+    let unit = fixture
+        .0
+        .join("etc/systemd/system/infraternal-firewall.service");
+    fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    fs::write(&unit, HAND_UNIT).unwrap();
+
+    let manager = fixture.0.join("rollback-systemctl");
+    crate::test_executable::write(&manager, "#!/bin/sh\nexit 0\n", 0o700);
+    let policy = Policy {
+        admin_rules: vec!["wt0,10.69.69.0/24,tcp,22".parse().unwrap()],
+        ..Policy::default()
+    };
+    let mut install = Install::begin(&fixture.0, owner, &manager)
+        .unwrap()
+        .with_host_firewall_policy(policy)
+        .unwrap();
+    install.journal.register().unwrap();
+    install.registered = true;
+    install.install_host_firewall().unwrap();
+
+    let before = fs::symlink_metadata(&unit).unwrap();
+    fs::write(&unit, b"[Service]\n").unwrap();
+    let after = fs::symlink_metadata(&unit).unwrap();
+    assert_eq!(
+        (before.dev(), before.ino()),
+        (after.dev(), after.ino()),
+        "the replacement did not keep the recorded inode"
+    );
+
+    let err = install.rollback().unwrap_err();
+    assert!(
+        err.to_string().contains('→'),
+        "rollback refusal missing next-step arrow: {err}"
+    );
+    assert_eq!(fs::read(&unit).unwrap(), b"[Service]\n");
+    assert!(fixture.0.join(journal::NAME).exists());
+}
+
+/// A crash between `hard_link` and `remove_file` in `publish` leaves `nlink == 2` with the
+/// other link being our recorded `.infraternal-up-*.pending` staging name in the same folder:
+/// judged both ours and safe to delete, while any unrelated hard link is not safe (#1075).
+#[test]
+fn publish_crash_nlink_two_with_recorded_staging_is_ours_and_safe_to_delete() {
+    let dir = std::env::temp_dir().join(format!("pc-{}", Uuid::new_v4().simple()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let owner = nix::unistd::geteuid().as_raw();
+    let staging = dir.join(".infraternal-up-crash.pending");
+    let destination = dir.join(SERVICE_NAME);
+    fs::write(&staging, systemd_unit()).unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::hard_link(&staging, &destination).unwrap();
+    let meta = fs::symlink_metadata(&destination).unwrap();
+    assert_eq!(meta.nlink(), 2);
+    let identity = (meta.dev(), meta.ino());
+    let created = [
+        Created {
+            path: staging.clone(),
+            identity,
+            enrollment: false,
+        },
+        Created {
+            path: destination.clone(),
+            identity,
+            enrollment: false,
+        },
+    ];
+
+    assert!(set_aside::owns_unit(
+        &destination,
+        owner,
+        set_aside::ManagedUnit::Agent
+    ));
+    assert!(set_aside::safe_to_delete(
+        &destination,
+        &created,
+        owner,
+        set_aside::ManagedUnit::Agent
+    ));
+
+    // Replacing the staging link with an unrelated hard link makes it unsafe to delete.
+    fs::remove_file(&staging).unwrap();
+    let backup_link = dir.join("backup.service");
+    fs::hard_link(&destination, &backup_link).unwrap();
+    assert!(set_aside::owns_unit(
+        &destination,
+        owner,
+        set_aside::ManagedUnit::Agent
+    ));
+    assert!(!set_aside::safe_to_delete(
+        &destination,
+        &created,
+        owner,
+        set_aside::ManagedUnit::Agent
+    ));
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `up_uninstall::review_at` omits a same-inode foreign firewall unit and `up_uninstall::host`
+/// refuses a same-inode foreign agent unit with a plain next-step line (#1075).
+#[test]
+fn uninstall_review_and_host_use_unit_ownership_proof() {
+    let root = std::env::temp_dir().join(format!("urh-{}", Uuid::new_v4().simple()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let owner = nix::unistd::geteuid().as_raw();
+    let host_id = Uuid::new_v4();
+    uninstall::tests::installed(&root, owner, host_id);
+
+    let firewall_unit = root.join("etc/systemd/system/infraternal-firewall.service");
+    let fw_before = fs::symlink_metadata(&firewall_unit).unwrap();
+    fs::write(&firewall_unit, b"[Service]\n").unwrap();
+    let fw_after = fs::symlink_metadata(&firewall_unit).unwrap();
+    assert_eq!(
+        (fw_before.dev(), fw_before.ino()),
+        (fw_after.dev(), fw_after.ino())
+    );
+    let review = uninstall::review_at(&root, owner, owner).unwrap();
+    assert!(
+        !review.paths.contains(&firewall_unit),
+        "review listed a foreign firewall unit in the recorded inode"
+    );
+
+    let agent_unit = root.join("etc/systemd/system/infraternal-agent.service");
+    let ag_before = fs::symlink_metadata(&agent_unit).unwrap();
+    fs::write(&agent_unit, b"[Service]\n").unwrap();
+    let ag_after = fs::symlink_metadata(&agent_unit).unwrap();
+    assert_eq!(
+        (ag_before.dev(), ag_before.ino()),
+        (ag_after.dev(), ag_after.ino())
+    );
+    let state = journal::inspect(&root, owner).unwrap();
+    let err = uninstall::host(&root, owner, &state).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(
+        err.to_string().contains('→'),
+        "host refusal missing next-step arrow: {err}"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// When the agent unit fails the ownership proof during uninstall and the service is still
+/// running, uninstall must refuse to delete the binary and data (keys) (#1075).
+#[test]
+fn uninstall_refuses_to_delete_binary_and_data_when_unit_fails_proof_and_service_runs() {
+    let root = std::env::temp_dir().join(format!("urs-{}", Uuid::new_v4().simple()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let owner = nix::unistd::geteuid().as_raw();
+    let host_id = Uuid::new_v4();
+    uninstall::tests::installed(&root, owner, host_id);
+
+    let journal_meta = fs::symlink_metadata(root.join(journal::NAME)).unwrap();
+    let anchor = format!("{}:{}", journal_meta.dev(), journal_meta.ino());
+    // Interrupt at agent-stop so the journal records Uninstalling(host_id).
+    let interrupted = uninstall::remove_at(
+        &root,
+        owner,
+        host_id,
+        false,
+        &anchor,
+        |args| match args {
+            ["stop", SERVICE_NAME] => Err(io::ErrorKind::Interrupted.into()),
+            _ => Ok(()),
+        },
+        |_, _| Ok((Vec::new(), false)),
+    )
+    .unwrap_err();
+    assert_eq!(interrupted.kind(), io::ErrorKind::Interrupted);
+
+    // Remove the agent unit so owns_unit fails on resume while the service is still running.
+    let agent_unit = root.join("etc/systemd/system/infraternal-agent.service");
+    fs::remove_file(&agent_unit).unwrap();
+
+    let calls = std::cell::RefCell::new(Vec::<String>::new());
+    let err = uninstall::remove_at_with_stop_check(
+        &root,
+        owner,
+        host_id,
+        false,
+        &anchor,
+        |args| {
+            calls.borrow_mut().push(args.join(" "));
+            Ok(())
+        },
+        || Ok(false),
+        |_, _| Ok((Vec::new(), false)),
+    )
+    .unwrap_err();
+
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(
+        err.to_string().contains('→'),
+        "uninstall stop refusal missing next-step arrow: {err}"
+    );
+    let logged = calls.into_inner();
+    assert!(
+        !logged
+            .iter()
+            .any(|call| call == &format!("stop {SERVICE_NAME}")),
+        "uninstall stopped the service when the unit failed the proof: {logged:?}"
+    );
+    assert!(
+        root.join("var/lib/infraternal/bin/infraternal").is_file(),
+        "binary was deleted while the service was still running"
+    );
+    assert!(
+        root.join("var/lib/infraternal/agent/identity.json")
+            .is_file(),
+        "data/keys were deleted while the service was still running"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}

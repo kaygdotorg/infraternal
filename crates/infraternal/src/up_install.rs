@@ -3374,3 +3374,8 @@ done
 #[cfg(test)]
 #[path = "j218_review_tests.rs"]
 mod j218_review;
+
+/// Same-inode foreign-unit ownership and safe-to-delete proofs (#1075).
+#[cfg(test)]
+#[path = "up_unit_ownership_tests.rs"]
+mod unit_ownership_tests;
