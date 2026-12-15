@@ -1455,11 +1455,14 @@ impl Auth {
             now,
         )
         .await?;
+        // The mark never lands on a host row that is revoked, someone else's, or waiting for its
+        // removal cleanup to be confirmed: each would trap the mark on a host on its way out.
         let marked = if grant.own_device && adds {
-            let changed = sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1 AND NOT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND (revoked_at IS NOT NULL OR owner_id!=?))")
+            let changed = sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1 AND NOT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND (revoked_at IS NOT NULL OR owner_id!=?)) AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup WHERE host_id=? AND confirmed=0)")
                 .bind(host.as_slice())
                 .bind(host.as_slice())
                 .bind(&grant.approver)
+                .bind(host.as_slice())
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();

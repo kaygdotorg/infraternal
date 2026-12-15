@@ -2390,3 +2390,50 @@ async fn committed_status_waits_for_the_server_agent_mark() {
         Some(host.id.as_bytes().to_vec())
     );
 }
+
+/// A live host of the owner whose removal cleanup is still unconfirmed never receives the
+/// server agent mark: the old mark stays and the approver is told it was not written (#901).
+#[tokio::test]
+async fn own_device_mark_skips_a_host_pending_removal_cleanup() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let first = Host::new("srv-01");
+    join_host_with_own_device(&mut f, &mut approver, &first, true).await;
+    let old_mark = first.id.as_bytes().to_vec();
+    let host = Host::with_id(Uuid::new_v4(), "target");
+    sqlx::query(
+        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) \
+         VALUES(?,?,'rootless',1000,1)",
+    )
+    .bind(host.id.as_bytes().as_slice())
+    .bind(&f.user)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO remote_login_cleanup(host_id,person_id,confirmed) VALUES(?,?,0)")
+        .bind(host.id.as_bytes().as_slice())
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let (poll, code) = start(&f, &host, true).await;
+    tap_with_own_device(&mut f, &code, true).await.unwrap();
+    f.auth
+        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    assert_eq!(server_agent_host_id(&f.auth).await, Some(old_mark));
+    let status = f
+        .auth
+        .link_status(&f.session, &code, NOW, None)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "committed");
+    assert_eq!(status["server_agent_marked"], false);
+}
