@@ -47,7 +47,7 @@ export function hostPaletteEntries({ sessions, removal, openShell, openAccess }:
       });
     }
     if (host.state) {
-      const canForget = Boolean(label && removal?.forget);
+      const canForget = Boolean(!host.serverAgent && label && removal?.forget);
       const base = host.state === "pending" ? "removal pending, access revoked" : canForget ? "unreachable" : "removed, unreachable, cleanup stopped";
       if (canForget) {
         out.push({
@@ -56,7 +56,7 @@ export function hostPaletteEntries({ sessions, removal, openShell, openAccess }:
           open: () => removal!.forget!(host.id, host.name, null),
         });
       }
-    } else if (host.id !== "embedded" && label) {
+    } else if (host.id !== "embedded" && !host.serverAgent && label) {
       const hint = info?.detail || "revoke access, uninstall";
       out.push({
         group: "Devices", glyph: "×", label: `${label}: ${host.name}`, hint, search: `revoke access uninstall ${hint}`,
