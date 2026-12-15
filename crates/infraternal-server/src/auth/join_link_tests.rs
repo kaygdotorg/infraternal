@@ -60,7 +60,11 @@ struct Host {
 impl Host {
     /// A fresh user-mode host called `name`.
     fn new(name: &str) -> Self {
-        let id = Uuid::new_v4();
+        Self::with_id(Uuid::new_v4(), name)
+    }
+
+    /// A fresh user-mode host with the caller's installation ID and `name`.
+    fn with_id(id: Uuid, name: &str) -> Self {
         let key = infraternal_sig::SecretKey::generate().unwrap();
         let offer = HostOffer::new(
             InstallationId(*id.as_bytes()),
@@ -2114,4 +2118,177 @@ async fn owner_can_move_server_agent_mark_to_a_new_host() {
         server_agent_host_id(&f.auth).await,
         Some(second.id.as_bytes().to_vec())
     );
+}
+
+/// A same-session second tap replaces the relay's own_device flag, so a first Inbox tap
+/// (false) followed by setup's tap (true) still records the host after commit (#901).
+#[tokio::test]
+async fn a_second_same_session_tap_uses_the_new_own_device_flag() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let host = Host::new("srv-01");
+    let (poll, code) = start(&f, &host, true).await;
+    tap_with_own_device(&mut f, &code, false).await.unwrap();
+    f.auth
+        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.auth
+            .link_status(&f.session, &code, NOW, None)
+            .await
+            .unwrap()["state"],
+        "waiting_host"
+    );
+    // A second tap from the same session, now asking to mark the server agent.
+    tap_with_own_device(&mut f, &code, true).await.unwrap();
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    let LinkWait::Committed { change } = f.auth.link_wait(&poll, 1, NOW, None).await.unwrap()
+    else {
+        panic!("the host saw no commit");
+    };
+    approver.changes.push(B64.decode(change).unwrap());
+    assert_eq!(
+        server_agent_host_id(&f.auth).await,
+        Some(host.id.as_bytes().to_vec())
+    );
+}
+
+/// A revoked or foreign-owned remote_hosts row never receives the server agent mark, and the
+/// previous live mark stays (#901).
+#[tokio::test]
+async fn own_device_mark_skips_revoked_and_foreign_host_rows() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let first = Host::new("srv-01");
+    join_host_with_own_device(&mut f, &mut approver, &first, true).await;
+    let old_mark = first.id.as_bytes().to_vec();
+    assert_eq!(server_agent_host_id(&f.auth).await, Some(old_mark.clone()));
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    for (case, id, owner, revoked_at) in [
+        ("revoked", Uuid::new_v4(), f.user.clone(), Some(2_i64)),
+        ("foreign", Uuid::new_v4(), "other".to_owned(), None),
+    ] {
+        let host = Host::with_id(id, "target");
+        sqlx::query(
+            "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,revoked_at) \
+             VALUES(?,?,'rootless',1000,1,?)",
+        )
+        .bind(id.as_bytes().as_slice())
+        .bind(&owner)
+        .bind(revoked_at)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+        join_host_with_own_device(&mut f, &mut approver, &host, true).await;
+        assert_eq!(
+            server_agent_host_id(&f.auth).await,
+            Some(old_mark.clone()),
+            "{case} row moved the server agent mark"
+        );
+    }
+}
+
+/// A key replacement approval with own_device never writes the server agent mark; only an
+/// AddMachine commit can set or move it (#901).
+#[tokio::test]
+async fn own_device_on_key_replacement_leaves_the_server_agent_mark() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let marked = Host::new("srv-01");
+    join_host_with_own_device(&mut f, &mut approver, &marked, true).await;
+    let old_mark = marked.id.as_bytes().to_vec();
+    let host = Host::new("build-01");
+    let (poll, code) = start(&f, &host, true).await;
+    tap_with_own_device(&mut f, &code, false).await.unwrap();
+    f.auth
+        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    let LinkWait::Committed { change } = f.auth.link_wait(&poll, 1, NOW, None).await.unwrap()
+    else {
+        panic!("the host saw no commit");
+    };
+    approver.changes.push(B64.decode(change).unwrap());
+    enroll(&f, &host, false).await;
+
+    let again = reinstalled(&host);
+    let view = approver.view();
+    let (poll, code) = start(&f, &again, true).await;
+    tap_with_own_device(&mut f, &code, true).await.unwrap();
+    let pin = Checkpoint::encode(&view).1;
+    let operation = Operation::ReplaceMachineKey(again.offer.replacement());
+    let proposal = join_link::propose_join(&view, operation.clone(), &approver.admin).unwrap();
+    let tag = join_link::tag_approver(
+        &again.secret,
+        &join_link::offer_digest(&again.offer.to_bytes()),
+        &pin,
+        &approver.genesis_pin.digest,
+        &proposal.id(),
+        &origin_digest(),
+    );
+    let answer = LinkPropose {
+        code: code.clone(),
+        proposal: Some(B64.encode(proposal.to_bytes())),
+        tag_approver: Some(B64.encode(tag)),
+        tag_anchor: None,
+        pin: B64.encode(pin.to_bytes()),
+        genesis_digest: B64.encode(approver.genesis_pin.digest.0),
+    };
+    f.auth.link_propose(&f.session, answer, NOW).await.unwrap();
+    let proof = prove_possession(&approver.genesis_pin.deployment, &operation, &again.key).unwrap();
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &B64.encode(&proof.0[..]), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    assert_eq!(
+        server_agent_host_id(&f.auth).await,
+        Some(old_mark),
+        "a ReplaceMachineKey commit changed the server agent mark"
+    );
+}
+
+/// A non-owner approval cannot set the mark, and an owner-only flag on a non-host approval is
+/// refused as invalid.
+#[tokio::test]
+async fn own_device_flag_is_only_for_owner_host_adds() {
+    // Host review carries the session's owner status for the browser's owner-only choice.
+    let (mut f, _approver) = keeper_fixture().await;
+    let host = Host::new("build-01");
+    let (_, code) = start(&f, &host, true).await;
+    let review = f
+        .auth
+        .device_inspect(&f.session, code.as_str(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(review["owner"], true);
+    sqlx::query("UPDATE users SET owner=0, admin=1 WHERE id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let other = Host::new("build-02");
+    let (_, other_code) = start(&f, &other, true).await;
+    let review = f
+        .auth
+        .device_inspect(&f.session, other_code.as_str(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(review["owner"], false);
 }

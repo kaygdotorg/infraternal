@@ -707,6 +707,7 @@ impl Auth {
                 relay.own_device = own_device;
                 Ok(())
             } else if relay.session_hash == session_hash {
+                relay.own_device = own_device;
                 Ok(())
             } else {
                 Err(Error::Denied)
@@ -1415,8 +1416,10 @@ impl Auth {
         )
         .await?;
         if grant.own_device && adds {
-            sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+            sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1 AND NOT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND (revoked_at IS NOT NULL OR owner_id!=?))")
                 .bind(host.as_slice())
+                .bind(host.as_slice())
+                .bind(&grant.approver)
                 .execute(&mut *tx)
                 .await?;
         }

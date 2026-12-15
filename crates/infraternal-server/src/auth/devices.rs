@@ -1154,6 +1154,7 @@ impl Auth {
                     "hostname": request.hostname,
                     "mode": request.mode,
                     "key_fingerprint": request.fingerprint()?,
+                    "owner": session.owner,
                 });
                 // A host's join link goes to the approver unchanged; the page shows nothing
                 // from it until `tag_machine` checks (D498 §7 step 2.3). `null` means the host
