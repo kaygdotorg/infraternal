@@ -2206,7 +2206,7 @@ impl Install {
                     let backup = fs::symlink_metadata(&replaced.backup)?;
                     if (backup.dev(), backup.ino()) != replaced.identity {
                         return Err(refused(
-                            "The saved host firewall unit changed during rollback. Keep the install journal and inspect it as root.",
+                            "The saved host firewall unit changed during rollback, so up left it and the install journal in place.\n→ Inspect the saved firewall unit and the install journal as root before running infraternal up again.",
                         ));
                     }
                     fs::remove_file(&replaced.backup)?;
@@ -2240,12 +2240,12 @@ impl Install {
             }
             let backup = fs::symlink_metadata(&replaced.backup).map_err(|_| {
                 refused(
-                    "The saved host firewall unit is missing during rollback. Keep the install journal and inspect it as root.",
+                    "The saved host firewall unit is missing during rollback, so up left the install journal in place.\n→ Inspect the install journal and the saved firewall unit as root before running infraternal up again.",
                 )
             })?;
             if (backup.dev(), backup.ino()) != replaced.identity {
                 return Err(refused(
-                    "The saved host firewall unit changed during rollback. Keep the install journal and inspect it as root.",
+                    "The saved host firewall unit changed during rollback, so up left it and the install journal in place.\n→ Inspect the saved firewall unit and the install journal as root before running infraternal up again.",
                 ));
             }
             fs::hard_link(&replaced.backup, &replaced.path)?;

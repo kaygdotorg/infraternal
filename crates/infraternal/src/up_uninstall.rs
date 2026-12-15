@@ -153,7 +153,9 @@ pub(super) fn host(root: &Path, owner: u32, state: &Snapshot) -> io::Result<Uuid
         None if unit_ours && state.recorded_inode(&data) => {
             crate::remote::local_enrolled_host(&data, owner)
         }
-        None => Err(refused("The Linux installation receipt is incomplete.")),
+        None => Err(refused(
+            "The Linux installation receipt is incomplete, so up did not remove anything.\n→ Run infraternal up again to review the installation, then run infraternal up --uninstall again.",
+        )),
     }
 }
 
@@ -309,7 +311,7 @@ pub(super) fn remove_at_with_stop_check(
         || host(root, owner, &state)? != expected
     {
         return Err(refused(
-            "The Linux installation changed after the uninstall review.",
+            "The Linux installation changed after the uninstall review, so up removed nothing.\n→ Run infraternal up again to review the installation, then run infraternal up --uninstall again.",
         ));
     }
     let base = root.join(BASE);
