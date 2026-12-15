@@ -1048,12 +1048,15 @@ fn check_seed_passes_a_signed_release_and_changes_nothing() {
     assert!(!unpacked.releases().exists());
 }
 
+/// One failing signed-release case: the text the refusal names and how to spoil the source.
+type SeedCase = (&'static str, fn(&SeedFixture));
+
 /// A folder with `SHA256SUMS` that fails any check stops init before its first change: an
 /// unknown key, a missing signed file, a file or folder someone else can change, a listed web
 /// build that isn't there. Nothing is made (#1066).
 #[test]
 fn check_seed_stops_a_signed_release_that_fails_a_check() {
-    let cases: [(&str, fn(&SeedFixture)); 5] = [
+    let cases: [SeedCase; 5] = [
         ("failed verification", |fixture| {
             fixture.fill(NEW, SourceWeb::None, &Throwaway::new(), None);
         }),
