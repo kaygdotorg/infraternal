@@ -868,6 +868,37 @@ async fn the_link_loop_recovers_once_before_its_first_link() {
     assert!(recovered.not_after() > recovering.expired.certificate.not_after());
 }
 
+/// A device with no direct endpoint leaves recovery to its web-port link loop
+/// (#1053): the infraternal agent's startup check does not recover first, so
+/// an expired leaf costs one recovery exchange before the first dial, not two
+/// back to back. The CA stays locked, so every recovery is denied and the
+/// expired leaf is then refused at the handshake; when that first refusal is
+/// logged, exactly one recovery request has reached the server. The loop's
+/// next one waits for its 200 ms backoff.
+#[tokio::test]
+async fn the_startup_check_leaves_recovery_to_the_link_loop() {
+    let recovering = Recovering::start_locked(now() - 60).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let refusals = Arc::<crate::remote_link_refusals::LinkRefusals>::default();
+    let server = recovering
+        .serve_limited(&leaf, &production_limits(), refusals.clone())
+        .await;
+    let _client = recovering.client(&server);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while refusals.1.lock().unwrap().is_empty() {
+            // sleep: poll the route's refusal log while the infraternal agent dials.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the expired leaf's first link is refused");
+    assert_eq!(
+        signed_attempts(&server, recovering.host),
+        1,
+        "one recovery request before the first dial"
+    );
+}
+
 /// The web port's own limits, as `router` sets them, for a case that only
 /// needs to read the refusal log.
 fn production_limits() -> crate::remote_agent_http::TestLimits {
