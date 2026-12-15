@@ -41,6 +41,12 @@ const SERVER_CLI = resolve(REPO_ROOT, "crates/infraternal-server/src/cli.rs");
 /** The files a complete installed release holds, the set `server init` seeds root's release folder from. */
 const RELEASE_FILES = ["SHA256SUMS", "SHA256SUMS.csig", "SHA256SUMS.sig", "VERSION", "infraternal", "infraternal-web.tar"];
 
+/** The installer's fixed root-owned ownership marker inside a release folder it wrote. */
+const INSTALL_MARKER = "infraternal-install-owner";
+
+/** Everything an install folder this installer wrote holds: the six release files and the ownership marker. */
+const INSTALLED_FILES = [...RELEASE_FILES, INSTALL_MARKER];
+
 /** Lowercase SHA-256 hex digest of `data`. */
 const sha256 = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 
@@ -222,8 +228,9 @@ test("a good release lands whole in a closed folder, and the server init line fo
       const result = await run(script, ["--dir", target], release.origin, { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 2222" });
       expect(result.stderr).not.toMatch(STYLED);
       expect(result.code).toBe(0);
-      // Exactly the release files, root's (here the test account's) and closed to writes; only the program runs.
-      expect((await readdir(target)).sort()).toEqual([...RELEASE_FILES].sort());
+      // Exactly the release files and the installer's marker, root's (here the test account's) and closed to writes;
+      // only the program runs.
+      expect((await readdir(target)).sort()).toEqual([...INSTALLED_FILES].sort());
       for (const folder of [join(dir, "opt"), target]) expect((await stat(folder)).mode & 0o7777).toBe(0o755);
       for (const name of RELEASE_FILES) {
         const info = await lstat(join(target, name));
@@ -232,6 +239,11 @@ test("a good release lands whole in a closed folder, and the server init line fo
         expect(info.mode & 0o777).toBe(name === "infraternal" ? 0o755 : 0o644);
         expect(await readFile(join(target, name))).toEqual(Buffer.from(release.files.get(`/releases/1.4.0/${name}`)!));
       }
+      const marker = await lstat(join(target, INSTALL_MARKER));
+      expect(marker.isFile()).toBe(true);
+      expect(marker.nlink).toBe(1);
+      expect(marker.uid).toBe(process.getuid!());
+      expect(marker.mode & 0o777).toBe(0o644);
       // Pipes get plain words: no marks, no color, `->` for a next action.
       expect(result.stdout).not.toMatch(STYLED);
       expect(result.stdout).toContain(`Verified infraternal 1.4.0 (stable) for Linux x86-64\n`);
@@ -259,7 +271,7 @@ test("a good release lands whole in a closed folder, and the server init line fo
       const again = await run(script, ["--dir", target], release.origin);
       expect(again.code).toBe(0);
       expect(again.stdout).toContain("--host-firewall-allow '*,*,tcp,22'");
-      expect((await readdir(target)).sort()).toEqual([...RELEASE_FILES].sort());
+      expect((await readdir(target)).sort()).toEqual([...INSTALLED_FILES].sort());
       expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.1\n");
     } finally {
       release.stop();
@@ -403,10 +415,12 @@ test("only a missing folder or a release folder is installed into; anything else
         return path;
       };
 
-      // A clean system-style folder: empty, or holding its own programs. Installing would replace it.
-      await refusedAt(await folder("empty"), "already exists and holds no complete infraternal release (0 of its 6 files)");
-      // A folder with some release names is not a release: all six files must be there.
-      await refusedAt(await folder("version-only", { VERSION: "1.3.0\n" }), "holds no complete infraternal release (1 of its 6 files)");
+      // A clean system-style folder, a partial release, or six files this installer did not write: the ownership
+      // marker is required, so none of them is replaced.
+      const unmarked = "was not installed by this installer (it has no infraternal-install-owner marker)";
+      await refusedAt(await folder("empty"), unmarked);
+      await refusedAt(await folder("version-only", { VERSION: "1.3.0\n" }), unmarked);
+      await refusedAt(await folder("unmarked", Object.fromEntries(RELEASE_FILES.map((name) => [name, "theirs\n"]))), unmarked);
       await refusedAt(await folder("bin", { ls: "ls\n", infraternal: "old\n" }), "is not an infraternal release folder: it holds ls");
       // A release folder with one more file, or a hidden one.
       await refusedAt(await folder("extra", { VERSION: "1.3.0\n", "notes.txt": "x" }), "it holds notes.txt");
@@ -458,7 +472,11 @@ test("an install switches the whole folder under a lock, and survives being stop
       const target = join(opt, "infraternal");
       const lock = `${target}.lock`;
       const installed = async (version: string): Promise<void> => {
-        expect((await readdir(target)).sort()).toEqual([...RELEASE_FILES].sort());
+        expect((await readdir(target)).sort()).toEqual([...INSTALLED_FILES].sort());
+        const marker = await lstat(join(target, INSTALL_MARKER));
+        expect(marker.isFile()).toBe(true);
+        expect(marker.nlink).toBe(1);
+        expect(marker.uid).toBe(process.getuid!());
         for (const name of RELEASE_FILES) {
           expect(await readFile(join(target, name))).toEqual(Buffer.from(release.files.get(`/releases/${version}/${name}`)!));
         }
@@ -568,11 +586,15 @@ test("an install switches the whole folder under a lock, and survives being stop
       expect(restoredOwn.stderr).toContain(`-> Restored ${target}`);
       await installed("1.4.4");
       for (const name of RELEASE_FILES) expect(await readFile(join(previous, name), "utf8")).toBe("theirs\n");
-      // The name is a legal --dir: an install into it updates that folder as its own release and leaves the target alone.
+      // The name is a legal --dir, but the six "theirs" files were not written by this installer: it refuses without
+      // an adoption flag, keeps every file, and leaves the target alone.
       await serve("1.4.5");
       const ownPrevious = await run(script, ["--dir", previous], release.origin);
-      expect(ownPrevious.code).toBe(0);
-      expect(await readFile(join(previous, "VERSION"), "utf8")).toBe("1.4.5\n");
+      expect(ownPrevious.code).toBe(1);
+      expect(ownPrevious.stderr).toContain(`${previous} was not installed by this installer (it has no infraternal-install-owner marker)\n`);
+      expect(ownPrevious.stderr).toContain("-> Choose a folder that does not exist yet");
+      expect((await readdir(previous)).sort()).toEqual([...RELEASE_FILES].sort());
+      for (const name of RELEASE_FILES) expect(await readFile(join(previous, name), "utf8")).toBe("theirs\n");
       expect(await readFile(join(target, "VERSION"), "utf8")).toBe("1.4.4\n");
       await rm(previous, { recursive: true });
 
@@ -587,7 +609,7 @@ test("an install switches the whole folder under a lock, and survives being stop
       expect(nothingBack.code).toBe(1);
       expect(nothingBack.stderr).toContain(`${target} is missing and the release an install was switching from, in ${torn}/old, is not whole\n`);
       expect(nothingBack.stderr).toContain(`-> Look at ${torn}, then remove it (sudo rm -r ${torn}) and run the installer again\n`);
-      expect((await readdir(join(torn, "old"))).length).toBe(5);
+      expect((await readdir(join(torn, "old"))).sort()).toEqual(INSTALLED_FILES.filter((name) => name !== "SHA256SUMS.csig").sort());
       await rm(torn, { recursive: true });
       expect((await run(script, ["--dir", target], release.origin)).code).toBe(0);
       await installed("1.4.6");

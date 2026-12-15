@@ -11,8 +11,11 @@
 # /opt/infraternal unless --dir says otherwise, and prints the `server init`
 # line to run next (#1055, owner ruling Q14.1 a). `server init` seeds root's
 # release folder from that folder, so updates work and the web app is served.
-# It never puts anything on PATH: `server init` publishes the system command
-# itself.
+# The installer writes its fixed `infraternal-install-owner` marker inside the
+# folder as root's ownership record; it is not a signed release name, is not
+# listed in SHA256SUMS and `server init` ignores it while copying the six
+# allowlisted release files. It never puts anything on PATH: `server init`
+# publishes the system command itself.
 #
 # Root does the server install itself, from this same program text: the run as
 # the person checks the folder and the channel pointer (to fail fast, before
@@ -394,18 +397,21 @@ main() {
     [ -n "$dir_missing" ] || check_release_folder "$dir"
   }
 
+  # The fixed ownership record this installer writes inside every release folder it publishes.
+  # It is not a signed release name and never enters SHA256SUMS or the six-file check.
+  release_marker=infraternal-install-owner
   # check_release_folder DIR [part]: refuse DIR unless it is a release folder this installer wrote:
-  # DIR itself a real folder (not a link) owned by root and closed to writes by others, and
-  # in it only the release names (the files `server init` seeds root's release folder
-  # from), each a plain file (no folder, link or anything else) with one name only (a hard
-  # link to a root file elsewhere would let that file be replaced or removed with the
-  # folder), owned by root and closed to writes by others, and all six of them. With
-  # `part`, some may be missing (what an interrupted removal leaves); c_complete says
-  # whether all six are there. Installing replaces the whole
-  # folder, so anything else in it would be lost; an empty folder is refused too, because
-  # a clean system folder such as /usr/local/bin is empty and would become a release
-  # folder on PATH. Every inspection that fails refuses: a folder this run cannot read
-  # holds nothing it can vouch for.
+  # DIR itself a real folder (not a link) owned by root and closed to writes by others, carrying
+  # the ownership marker `$release_marker` as a plain root file, and in it only the release names
+  # (the files `server init` seeds root's release folder from) plus that marker, each a plain file
+  # (no folder, link or anything else) with one name only (a hard link to a root file elsewhere
+  # would let that file be replaced or removed with the folder), owned by root and closed to
+  # writes by others, and all six release names. With `part`, some release names may be missing
+  # (what an interrupted removal leaves); c_complete says whether all six are there. Installing
+  # replaces the whole folder, so anything else in it would be lost; an empty folder or a folder
+  # without the marker is refused too, because a clean system folder such as /usr/local/bin is
+  # empty and would become a release folder on PATH. Every inspection that fails refuses: a
+  # folder this run cannot read holds nothing it can vouch for.
   check_release_folder() {
     c_next_action="Choose a folder that does not exist yet, such as /opt/infraternal; the installer creates it"
     c_state="$(path_state "$1")" || fail "Could not inspect $1" "$c_next_action"
@@ -415,11 +421,13 @@ main() {
       fail "$1 can be changed by an account other than root" "$c_next_action"
     fi
     [ -r "$1" ] && [ -x "$1" ] || fail "Could not read $1" "$c_next_action"
-    c_count=0
+    c_count=0 c_marker=0
     for c_entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
       [ -e "$c_entry" ] || [ -L "$c_entry" ] || continue
+      c_release_file=1
       case "${c_entry##*/}" in
         SHA256SUMS|SHA256SUMS.sig|SHA256SUMS.csig|VERSION|infraternal-web.tar|infraternal) ;;
+        "$release_marker") c_release_file=0 c_marker=1 ;;
         *) fail "$1 is not an infraternal release folder: it holds ${c_entry##*/}" "$c_next_action" ;;
       esac
       c_state="$(path_state "$c_entry")" || fail "Could not inspect $c_entry" "$c_next_action"
@@ -428,8 +436,11 @@ main() {
          { [ "$c_uid" != 0 ] && [ "$c_uid" != "$root_uid" ]; } || [ "$(( 0$c_mode & 022 ))" != 0 ]; then
         fail "$c_entry is not a plain release file only root can change" "$c_next_action"
       fi
-      c_count=$((c_count + 1))
+      if [ "$c_release_file" = 1 ]; then c_count=$((c_count + 1)); fi
     done
+    if [ "$c_marker" != 1 ]; then
+      fail "$1 was not installed by this installer (it has no $release_marker marker)" "$c_next_action"
+    fi
     # Names in a folder are distinct, so six release names are the whole release.
     c_complete=0
     [ "$c_count" != 6 ] || c_complete=1
@@ -1083,7 +1094,10 @@ do not trust this release source"
   say_done "Verified infraternal $version ($channel) for Linux x86-64"
 
   # 7. Publish. Every file is root's and closed to writes by others; only the program runs.
-  for name in SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig VERSION infraternal-web.tar infraternal; do
+  # The fixed marker is this installer's ownership record, written after the signed files
+  # are verified; SHA256SUMS never lists it and server init copies only the six allowlisted names.
+  : > "$release_dir/$release_marker"
+  for name in SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig VERSION infraternal-web.tar infraternal "$release_marker"; do
     chown -- "$root_uid:$root_gid" "$release_dir/$name"
     chmod 0644 -- "$release_dir/$name"
   done
@@ -1106,7 +1120,7 @@ do not trust this release source"
   # Check what landed: the folder and everything in it must now be root's and closed.
   check_install_dir
   [ -z "$dir_missing" ] || fail "$dir was not created" "Run the installer again"
-  for name in SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig VERSION infraternal-web.tar infraternal; do
+  for name in SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig VERSION infraternal-web.tar infraternal "$release_marker"; do
     [ -f "$dir/$name" ] && [ ! -L "$dir/$name" ] ||
       fail "$dir/$name is missing after the install" "Run the installer again"
   done
