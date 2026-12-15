@@ -12,6 +12,7 @@ import { createSettingRow } from "../../packages/ui/src/setting-row";
 import {
   buildInstallCommand,
   DEFAULT_SITE_ORIGIN,
+  JOIN_HINTS,
   parseInstallWizardQuery,
   resolveChannelRelease,
   SERVER_IMAGE_NAME,
@@ -162,9 +163,7 @@ export async function enhanceInstallPage(
     if (hintEl) {
       if (state.mode === "join") {
         hintEl.hidden = false;
-        hintEl.textContent = state.platform === "macos"
-          ? "Run in Terminal on the Mac and open the link it prints to approve the Mac with your passkey. When macOS then asks, allow infraternal on the Local Network."
-          : "Run on the Linux host, then open the link it prints to approve the host with your passkey.";
+        hintEl.textContent = JOIN_HINTS[state.platform];
       } else {
         hintEl.hidden = true;
         hintEl.textContent = "";

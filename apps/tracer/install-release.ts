@@ -52,6 +52,15 @@ export const RELEASE_SIGNER_PRINCIPAL = "release@infraternal.com";
 /** The server image filename offered on `/install/` (x86-64 Linux only, J1134/J1135). */
 export const SERVER_IMAGE_NAME = "infraternal";
 
+/**
+ * The hint under the join command, per platform. User-facing text calls the computer a device (D469).
+ */
+export const JOIN_HINTS: Readonly<Record<InstallPlatform, string>> = {
+  macos:
+    "Run in Terminal on the Mac and open the link it prints to approve the Mac with your passkey. When macOS then asks, allow infraternal on the Local Network.",
+  linux: "Run on the Linux device, then open the link it prints to approve the device with your passkey.",
+};
+
 /** The web app archive the server serves, published beside the server image in every release. */
 export const WEB_ARCHIVE_NAME = "infraternal-web.tar";
 

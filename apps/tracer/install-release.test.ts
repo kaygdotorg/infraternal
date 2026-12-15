@@ -15,6 +15,7 @@ import {
   buildInstallCommand,
   DEFAULT_SITE_ORIGIN,
   installCommandFor,
+  JOIN_HINTS,
   normalizeServerOrigin,
   parseAllowedSigners,
   parseChannelPointer,
@@ -544,4 +545,9 @@ test("unquoted --proto-redir =https fails under zsh EQUALS expansion (J1499 regr
   const result = runUnderShellWithCurlStub("zsh", broken);
   expect(result.stderr).toContain("https not found");
   expect(result.curlArgv).toEqual([]);
+});
+
+test("the join hints call the computer a device, never a host (D469)", () => {
+  for (const hint of Object.values(JOIN_HINTS)) expect(hint).not.toMatch(/\bhosts?\b/i);
+  expect(JOIN_HINTS.linux).toBe("Run on the Linux device, then open the link it prints to approve the device with your passkey.");
 });
