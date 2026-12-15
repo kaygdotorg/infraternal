@@ -10,6 +10,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildDocs, checkOutline, figureOptionsFor, formerSlugsOf, INDEX_SLUG, readUserDocs, renderDoc, splitPage, tocFor, USER_DOCS_DIR, type DocsIndexPage } from "./docs-build";
+import { DEFAULT_SITE_ORIGIN, installCommandFor } from "./install-release";
 
 const page = (title: string, summary: string, body: string, footer = ""): string => `# ${title}\n\n${summary}\n\n${body}${footer ? `\n---\n\n${footer}\n` : ""}`;
 
@@ -206,6 +207,32 @@ test("a setting has one heading named like its Settings title, and its default a
     expect(found.length, `${title}: exactly one heading`).toBe(1);
     expect(found[0]!.facts, `${title}: quick facts with the default`).toMatch(/\bdefault\b/i);
   }
+});
+
+test("the install guide gives the shipped install commands, and the README links to it", async () => {
+  const { pages } = await readUserDocs(USER_DOCS_DIR);
+  const guide = pages.find((entry) => entry.slug === "start/install");
+  expect(guide, "the install guide is in the Get started section").toBeDefined();
+  // The download command is the one the site advertises, and the init line is the one the installer prints
+  // and the install page shows. Every option in that line is accepted by `server init`.
+  expect(guide!.text).toContain(installCommandFor(DEFAULT_SITE_ORIGIN, "stable"));
+  expect(guide!.text).toContain([
+    "sudo /opt/infraternal/infraternal server init --system \\",
+    "  --public-origin https://<domain> \\",
+    "  --tls-cert <certificate.pem> --tls-key <key.pem> \\",
+    "  --remote-listen <address>:<port> \\",
+    "  --host-firewall-allow '*,*,tcp,22'",
+  ].join("\n"));
+  expect(guide!.text).toContain("sudo infraternal server setup-token");
+  expect(guide!.text).toContain("infraternal up https://<domain>");
+  const root = resolve(USER_DOCS_DIR, "../..");
+  const cli = await readFile(resolve(root, "crates/infraternal-server/src/cli.rs"), "utf8");
+  for (const option of ["public_origin", "tls_cert", "tls_key", "remote_listen", "host_firewall_allow"]) {
+    expect(cli, `server init accepts ${option}`).toContain(`"${option}".to_owned()`);
+  }
+  const readme = await readFile(resolve(root, "README.md"), "utf8");
+  expect(readme).toContain("(docs/user/10-start/10-install.md)");
+  expect(await readFile(resolve(USER_DOCS_DIR, "10-start/10-install.md"), "utf8")).toBe(guide!.text);
 });
 
 test("nested folders make section/page addresses; the section lists its pages and the front page lists the sections", async () => {
