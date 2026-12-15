@@ -372,6 +372,10 @@ async fn a_refusing_mesh_is_not_dialled_in_a_loop() {
 /// Only the server's control stream may name the mesh link port: the same
 /// call on a terminal stream ends the web-port link, sets no destination, and
 /// the device never dials the mesh; it links over the web port again.
+///
+/// The stream is even on purpose. The device ends a link on any odd stream
+/// before it reads the frame, so an odd stream would never reach the
+/// control-stream rule this test is about.
 #[tokio::test]
 async fn a_link_port_on_a_terminal_stream_is_refused() {
     let ca = root();
@@ -379,7 +383,7 @@ async fn a_link_port_on_a_terminal_stream_is_refused() {
     let leg_b = leaf(&ca, true);
     let server = Server::new(&leg_b, roots, "127.0.0.1:0".parse().unwrap());
     let mesh = server.endpoint.local_addr().unwrap();
-    let mut web = WebPort::start(&leg_b, roots, mesh.port(), 0, 3).await;
+    let mut web = WebPort::start(&leg_b, roots, mesh.port(), 0, 2).await;
     let registry = registry();
     preference(&registry, Some(mesh.ip())).await;
     let (supervisor, _directory) = supervise(web.device(&ca), &registry);
