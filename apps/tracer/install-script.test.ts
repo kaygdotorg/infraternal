@@ -374,6 +374,8 @@ test("a Linux --join removes its private folder when up fails (#1055)", async ()
     const record = join(root, "record");
     const result = await runLinuxJoin(script, { home, record, exitCode: 7 });
     expect(result.code).toBe(7);
+    expect(result.stderr).toContain("Run the same install command again");
+    expect(result.stderr).not.toContain(home);
     expect(await readFile(record, "utf8")).toContain("arg:up\n");
     expect(await readdir(home)).toEqual([]);
   } finally {

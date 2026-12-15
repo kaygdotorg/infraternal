@@ -1216,11 +1216,17 @@ do not trust this release source"
     chmod 0755 -- "$release_dir/infraternal"
     style_done "Verified infraternal $version ($channel) for Linux $arch"
     # Keep the controlling terminal when there is one, so approval prompts and sudo can read it
-    # even when the installer itself came through a pipe.
+    # even when the installer itself came through a pipe. On failure, point back to the install
+    # command because cleanup removes the temporary program folder before exit.
+    up_rc=0
     if ( : < /dev/tty ) 2>/dev/null; then
-      "$release_dir/infraternal" up "$server" < /dev/tty
+      "$release_dir/infraternal" up "$server" < /dev/tty || up_rc=$?
     else
-      "$release_dir/infraternal" up "$server"
+      "$release_dir/infraternal" up "$server" || up_rc=$?
+    fi
+    if [ "$up_rc" -ne 0 ]; then
+      say_next 2 "Run the same install command again"
+      return "$up_rc"
     fi
   }
 
