@@ -509,10 +509,15 @@ async fn an_invitation_without_a_remote_listener_names_only_the_public_origin() 
 /// issued through the production assembly (`remote_router`, with the endpoint the runtime
 /// advertises once its listener binds), not a hand-built router (Q15, Q16, #1053). With no
 /// `--remote-listen` none names a direct endpoint; with a specific one, each names the
-/// address the listener actually bound, never port 0.
+/// address the listener actually bound, never port 0; with a wildcard one, each names the
+/// unspecified host with the real port, which devices dial on the origin's host (Q16).
 #[tokio::test]
 async fn production_invitations_name_an_endpoint_only_with_a_remote_listener() {
-    for listen in [None, Some("127.0.0.1:0".parse().unwrap())] {
+    for listen in [
+        None,
+        Some("127.0.0.1:0".parse().unwrap()),
+        Some("0.0.0.0:0".parse().unwrap()),
+    ] {
         let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
         let auth = Auth::new(
             pool.clone(),
@@ -536,6 +541,11 @@ async fn production_invitations_name_an_endpoint_only_with_a_remote_listener() {
             .await;
         let expected = listen.map(|_| listeners.as_ref().unwrap().local_addr().unwrap());
         assert!(expected.is_none_or(|bound| bound.port() != 0));
+        assert_eq!(
+            expected.map(|bound| bound.ip().is_unspecified()),
+            listen.map(|listen: std::net::SocketAddr| listen.ip().is_unspecified()),
+            "a wildcard listen stays unspecified, listen {listen:?}"
+        );
         let app = crate::auth::router_with_invitation_issuer(auth.clone(), Some(issuer.clone()))
             .merge(remote_api);
 
