@@ -275,6 +275,10 @@
    approval's way back, with the touch target's height; the expired notice keeps the field's label off its box. */
 #own-device-later, #device-connections-later { display: block; margin: 0.5rem auto 0; min-width: 2.75rem; min-height: 2.75rem; }
 #own-device-notice { margin: 0 0 1.25rem; }
+/* The passkey step's error sits between the lede, which already ends in its own gap, and "Confirm with passkey": it
+   keeps one step of the 4 px scale under it, so the box never touches the button (TASTE "Nothing touches anything").
+   The auth screen loads before the shell's tokens, so the token carries its value as the fallback. */
+#device-connections-error { margin: 0 0 var(--sh-space-16, 1rem); }
 /* The facts list is the shared key/value list; the card gives it the same gap the other blocks have. */
 .device-approval-kv { margin: 0 0 0.5rem; }
 /* On the join screen the note follows the tick directly, so it needs the gap the other blocks give it. */

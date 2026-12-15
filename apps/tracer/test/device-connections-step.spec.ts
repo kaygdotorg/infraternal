@@ -97,6 +97,10 @@ test("a passkey that fails stays on the card with its reason, and trying again g
   await confirm.click();
   await expect(page.getByRole("alert")).toHaveText("Couldn't set up device connections. Use an administrator passkey and try again.");
   await expect(confirm).toBeEnabled();
+  // The error box keeps one 16 px step of the scale above the button, as the auth cards space their blocks.
+  const errorBox = await page.locator("#device-connections-error").boundingBox();
+  const confirmBox = await confirm.boundingBox();
+  expect(Math.abs(confirmBox!.y - (errorBox!.y + errorBox!.height) - 16)).toBeLessThanOrEqual(0.5);
   await shot(page, "03-passkey-failed-iphone");
   await confirm.click();
   await expect(page.getByRole("heading", { name: OWN_DEVICE })).toBeVisible({ timeout: 30_000 });
