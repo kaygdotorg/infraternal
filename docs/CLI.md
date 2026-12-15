@@ -110,17 +110,17 @@ to another UDP port and `--no-relay` turns it off. When `--remote-listen` is
 set, a relay port equal to its port is refused at start.
 
 When the relay port is taken or not allowed, the server keeps running without
-a relay and logs an error with the cause that names both flags. A Linux system server installed with `server init --system` runs
-without root and gets the port from systemd's
-`infraternal-server-relay-udp.socket`; without that socket it runs no relay
-and says to reinstall with `sudo infraternal server init --system`, or pass
-`--no-relay`. A foreground server
-without root can still run the relay on a port above 1023. On Linux, nodes
-that cannot reach the relay's UDP socket can connect through
+a relay and logs an error with the cause that names both flags. A Linux
+system server installed with `server init --system` runs without root and
+gets the port from systemd's `infraternal-server-relay-udp.socket`; without
+that socket it runs no relay and says to reinstall with
+`sudo infraternal server init --system`, or pass `--no-relay`. A foreground
+server without root can still run the relay on a port above 1023. On Linux,
+nodes that cannot reach the relay's UDP socket can connect through
 `/remote/mesh-relay` on the server's existing public HTTPS origin.
 `infraternal server init --system` writes the persistent host-firewall rule
-for the relay port. A direct `infraternal server` binds the socket but
-does not change firewall state.
+for the relay port. A direct `infraternal server` binds the socket but does
+not change firewall state.
 
 While first-owner setup is open, run `infraternal server setup-token` on the
 server host. Use `sudo infraternal server setup-token` for a system service.
