@@ -152,6 +152,11 @@ test("the by-hand check on the install page passes a whole signed release and st
     await fails("head -c 3372 SHA256SUMS.csig > short && mv short SHA256SUMS.csig");
     // A list signed without the web app: the other two still match, but the archive would go unchecked.
     await fails("grep -v 'infraternal-web.tar$' SHA256SUMS > list && mv list SHA256SUMS && rm SHA256SUMS.sig && ssh-keygen -q -Y sign -f ../key -n infraternal-release SHA256SUMS");
+    // A malformed signed row that still ends in the web app's name: the old count took it as the third name and
+    // sha256sum checked only the other two.
+    await fails("sed 's/^[0-9a-f]*  infraternal-web\\.tar$/bad  infraternal-web.tar/' SHA256SUMS > list && mv list SHA256SUMS && rm SHA256SUMS.sig && ssh-keygen -q -Y sign -f ../key -n infraternal-release SHA256SUMS");
+    // The same valid row twice: one name with two rows must be refused, not collapsed or checked twice.
+    await fails("grep '  infraternal-web\\.tar$' SHA256SUMS > row && cat row >> SHA256SUMS && rm row SHA256SUMS.sig && ssh-keygen -q -Y sign -f ../key -n infraternal-release SHA256SUMS");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
