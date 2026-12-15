@@ -139,6 +139,29 @@ ts_verify_settings_browser() {
     return "$status"
 }
 
+# Runs the core screen spec (apps/tracer/test/core-screen.spec.ts) against a production build: the single-terminal screen's
+# tree, palette and fonts, and the app shell's materials, sidebar, palette and phone dock at 1440 x 900 and 390 x 844, with
+# twelve screenshots. No gate ran it before #1089, so three reds sat on dev for weeks behind the nightly's roll-up issue.
+#
+# One Playwright process with its own free port pair, web build (TRACER_DIST) and evidence folder, so it shares nothing with the
+# Settings shards that run before it. Its evidence is kept and named after a failure, deleted after a pass.
+ts_verify_core_screen_browser() {
+    local repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+    local port scratch status=0
+    scratch="$(mktemp -d)" || return 1
+    port="$(ts_free_port_pair)" || { rm -rf -- "$scratch"; return 1; }
+    mkdir -p "$scratch/evidence"
+    (
+        cd -- "$repo_dir/apps/tracer" &&
+            bun install --frozen-lockfile &&
+            bun x playwright install --only-shell chromium &&
+            TRACER_TEST_PORT="$port" INFRATERNAL_EVIDENCE_DIR="$scratch/evidence" TRACER_DIST="$scratch/dist" \
+                bun x playwright test test/core-screen.spec.ts
+    ) || status=1
+    if [[ "$status" -eq 0 ]]; then rm -rf -- "$scratch"; else printf 'Core screen browser evidence kept in %s\n' "$scratch" >&2; fi
+    return "$status"
+}
+
 # Run the shared UI unit suite as its own row in both the iterate and fast gates.
 ui_verify_units() {
     local repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -207,6 +230,9 @@ ts_verify_fast() {
 
     printf '\n==> Settings browser specs (production build, Chromium)\n'
     ts_verify_settings_browser || return $?
+
+    printf '\n==> Core screen browser spec (production build, Chromium)\n'
+    ts_verify_core_screen_browser || return $?
 
     # The Rust/TS differential test runs the Rust stream oracle. Build it first, so
     # the test measures decoding and never times out on a cold compile.
