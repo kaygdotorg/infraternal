@@ -3344,8 +3344,10 @@ fn preflight_cli(
                 .collect::<Vec<_>>()
                 .join("\n"),
         )
+        // A PTY makes stderr a terminal, so the explainer prints, but the child must not
+        // style its lines with ANSI escapes: tests assert plain text and JSON on stdout.
         .env("TERM", "xterm")
-        .env_remove("NO_COLOR")
+        .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(slave);
@@ -3443,11 +3445,16 @@ fn server_not_ready_stops_before_sudo_and_explainer() {
             "forbidden text {forbidden:?} reached stderr:\n{json_run}"
         );
     }
-    let json_line = json_run
+    // With `--nocapture` libtest writes the test name on the same line before the child's
+    // JSON, so find the envelope by its own start anywhere in stdout.
+    let start = json_run
         .stdout
-        .lines()
-        .find(|line| line.starts_with('{'))
+        .find(r#"{"schema_version""#)
         .unwrap_or_else(|| panic!("no JSON envelope in stdout:\n{json_run}"));
+    let json_line = json_run.stdout[start..]
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("empty JSON envelope in stdout:\n{json_run}"));
     let envelope: serde_json::Value = serde_json::from_str(json_line).unwrap();
     assert_eq!(envelope["ok"], false, "{json_line}");
     assert_eq!(
