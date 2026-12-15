@@ -51,7 +51,7 @@ flags and wording. This is the map:
 | `hosts list`, `hosts add`, `hosts remove`, `hosts forget` | manage the hosts a server admits |
 | `remove-host <HOST>` | remove a host (needs `--server`) |
 | `sessions` | saved-session automation on this host (below) |
-| `up <server>` | join this Linux host or Mac to a server |
+| `up <server>` | join this Linux host to a server (Macs from the next release, D544) |
 | `uninstall` | review and remove the local install, with `--system` for system installs in scripts |
 | `permissions` | on a Mac: check Local Network, Screen Recording and Accessibility, and on a terminal guide each one that is off |
 | `agent join`, `agent run` | enrol this host and keep the infraternal agent connected |
@@ -107,9 +107,10 @@ Every server also runs a relay on its host, on IPv4 UDP port 443, with or
 without `--remote-listen` (Q15, #1053). The relay runs in the host's
 infraternal agent, not in the server process. `--relay-port <port>` moves it
 to another UDP port and `--no-relay` turns it off. When `--remote-listen` is
-set, a relay port equal to its port is refused at start. When the port is taken or not allowed, the server keeps
-running without a relay and logs an error with the cause that names both
-flags. A Linux system server installed with `server init --system` runs
+set, a relay port equal to its port is refused at start.
+
+When the relay port is taken or not allowed, the server keeps running without
+a relay and logs an error with the cause that names both flags. A Linux system server installed with `server init --system` runs
 without root and gets the port from systemd's
 `infraternal-server-relay-udp.socket`; without that socket it runs no relay
 and says to reinstall with `sudo infraternal server init --system`, or pass
@@ -315,6 +316,8 @@ database (root-owned database files would lock the server out); start the
 server first.
 
 ## Adding a Mac: user mode and root mode (#146, D203 C2 as amended 2026-11-20)
+
+Macs can join from the next release (D544). This section describes how joining a Mac will work.
 
 `infraternal up https://infra.example.org` on a Mac joins in **user mode** by
 default. Run it as the person who uses the Mac, without `sudo`:
