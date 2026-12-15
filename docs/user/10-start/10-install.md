@@ -29,6 +29,7 @@ stream {
     }
     server {
         listen 443;
+        listen [::]:443;
         ssl_preread on;
         proxy_pass $infraternal;
     }
@@ -42,15 +43,17 @@ sudo /opt/infraternal/infraternal server init --system \
   --public-origin https://<domain> \
   --tls-cert <certificate.pem> --tls-key <key.pem> \
   --remote-listen <address>:<port> \
-  --host-firewall-allow '*,*,tcp,22'
+  --host-firewall-allow '*,*,tcp,22' \
+  --host-firewall-allow '*,*,tcp,443'
 ```
 
 - `<domain>` is the domain name above, without `https://`.
 - `<certificate.pem>` and `<key.pem>` are the full paths to the certificate chain and private key.
 - `<address>:<port>` is an address and port other devices can reach the server on, such as `192.0.2.10:7444`. `server init` opens that port in the firewall, and devices use it to join and connect.
-- `22` is sshd's port; change it if sshd listens on another port. Always pass this rule, even over SSH: `sudo` drops the SSH connection details, so `server init` cannot find sshd's port itself.
+- The first firewall rule keeps sshd's port `22` open; change it if sshd listens on another port. Always pass it, even over SSH: `sudo` drops the SSH connection details, so `server init` cannot find sshd's port itself.
+- The second firewall rule opens TCP port 443 for the reverse proxy, because the server's host firewall drops everything it was not told to open.
 
-`server init` installs and starts the server service. Before it finishes, it sets up the server as a device too and asks you to finish your account first.
+Confirm when asked, then `server init` installs and starts the server service. Before it finishes, it sets up the server as a device too and asks you to finish your account first.
 
 ## 3. Get the setup code
 
@@ -76,15 +79,21 @@ Press Enter. It shows a one-time join link and QR code. Open the link in the bro
 
 ## 6. Add a second device
 
-On another device that has `infraternal`, run as your normal user, without `sudo`:
+On the second Linux device, run the download command from step 1:
 
 ```sh
-infraternal up https://<domain>
+curl -fsSL https://infraternal.com/install.sh | sh
 ```
 
-The command asks for `sudo` itself when it needs it. It prints its own one-time join link and QR code. Open that link in your signed-in browser and approve it with your passkey. `infraternal up` then installs and starts the infraternal agent on that device and reports its status.
+Then run the program it installed, as your normal user, without `sudo`:
 
-For details and how to uninstall, see [Joining a device](/docs/hosts/joining/).
+```sh
+/opt/infraternal/infraternal up https://<domain>
+```
+
+If `infraternal` is already on your `PATH`, `infraternal up https://<domain>` works too. The command asks for `sudo` itself when it needs it. It prints its own one-time join link and QR code. Open that link in your signed-in browser and approve it with your passkey. `infraternal up` then installs and starts the infraternal agent on that device and reports its status.
+
+On macOS, follow the Mac steps in [Joining a device](/docs/hosts/joining/).
 
 ---
 

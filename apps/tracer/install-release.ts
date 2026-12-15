@@ -196,6 +196,20 @@ export function installCommandFor(origin: string, channel: ReleaseChannel): stri
 }
 
 /**
+ * The `server init` command printed by `scripts/release/install.sh` for the default `/opt/infraternal` folder, with sshd's
+ * usual port and the passthrough port opened in the host firewall (#1055, D537). `server init` seeds root's release folder
+ * from the program's own folder. Tests compare the user install guide, the installer and the site's copy to this line.
+ */
+export const SERVER_INIT_COMMAND = [
+  "sudo /opt/infraternal/infraternal server init --system \\",
+  "  --public-origin https://<domain> \\",
+  "  --tls-cert <certificate.pem> --tls-key <key.pem> \\",
+  "  --remote-listen <address>:<port> \\",
+  "  --host-firewall-allow '*,*,tcp,22' \\",
+  "  --host-firewall-allow '*,*,tcp,443'",
+].join("\n");
+
+/**
  * Builds the customised, zsh-safe command for the `/install/` web install wizard (#580, #720).
  *
  * Both Linux and Mac joins pipe the signed installer to `sh -s -- --join <server>`: the installer
