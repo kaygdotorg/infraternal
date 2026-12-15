@@ -1606,12 +1606,50 @@ mod tests {
     /// is executed the table must be closed (a setuid program caught in the
     /// middle of its exec gets a moment to close it, see [`settles_closed`]). It also checks it saw each
     /// program it ran, so a scanner that sees nothing can't pass. It covers
-    /// direct children only; the setuid program's own children run as root. (Run it alone: another test's private
-    /// terminal could also be seen.)
+    /// direct children only; the setuid program's own children run as root.
+    ///
+    /// The check runs alone, in its own copy of this test binary (#1068, #885).
+    /// Every descriptor of the password terminal is close-on-exec from the
+    /// moment it exists, but a fork copies close-on-exec descriptors too, and
+    /// the kernel closes them only partway through `execve`: after it points
+    /// `/proc/<pid>/exe` at the new program and before it renames the process.
+    /// So when another test in this process runs `/bin/sh` while a try holds
+    /// the terminal, the scanner can read that child for an instant as
+    /// "<test thread> (/usr/bin/dash)" with the terminal still open, and
+    /// fail. That moment is not reachable in the infraternal agent: the child
+    /// keeps the agent's non-dumpable flag until after those descriptors are
+    /// closed, and `pidfd_getfd` waits for the exec to finish. Here the test
+    /// binary is dumpable, which is why the scanner can read its children at
+    /// all. Alone, the only children are this check's own, so the rule stays
+    /// as strict as before.
     #[tokio::test]
     async fn only_the_agent_and_the_setuid_command_hold_the_password_terminal() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        /// Set in the copy of the test binary that runs the check alone.
+        const ALONE: &str = "INFRATERNAL_PASSWORD_TERMINAL_CHECK_ALONE";
+        /// This test's full name, for `--exact`.
+        const NAME: &str = "privilege_elevate::tests::only_the_agent_and_the_setuid_command_hold_the_password_terminal";
         let _watch = PASSWORD_TERMINAL_WATCH.lock().await;
+        if std::env::var_os(ALONE).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .await
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "the check failed in its own process:\n{stdout}{stderr}"
+            );
+            // An exit 0 that ran nothing (a wrong name) must not pass.
+            assert!(
+                stdout.contains(&format!("test {NAME} ... ok")) && stdout.contains(" 1 passed;"),
+                "the check did not run in its own process:\n{stdout}{stderr}"
+            );
+            return;
+        }
         // J716 C: every way in that prompts here, not only su. They share
         // the spawn code, but each setuid program is checked for itself.
         let ways: Vec<Way> = [Way::Su, Way::Sudo, Way::Doas]
