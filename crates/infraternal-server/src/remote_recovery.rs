@@ -29,9 +29,12 @@ const CHALLENGE_LIFETIME: i64 = 5 * 60;
 /// Only the predecessor key can open an operation, so this cap bounds one host's own
 /// retries with different CSRs. It is not what keeps other parties out.
 const MAX_PENDING_OPERATIONS_PER_HOST: i64 = 4;
-/// Recovery requests one source address may make per window, before any work.
-/// On the web port each recovery handshake is charged once more when it takes
-/// a recovery slot ([`Service::admit_source`]), so a full exchange costs three.
+/// Recovery requests one source network may make per window, before any work.
+/// A source network is an IPv4 address or an IPv6 /48
+/// (`runtime::recovery_network`), on both the TCP/TLS listener and the web
+/// port. On the web port each recovery handshake is charged once more when it
+/// takes a recovery slot ([`Service::admit_source`]), so a full exchange costs
+/// three.
 pub(crate) const MAX_SOURCE_ATTEMPTS: u16 = 24;
 /// Signed recovery requests one host may make per window.
 const MAX_HOST_ATTEMPTS: u16 = 12;
@@ -69,13 +72,15 @@ struct Bucket {
 
 impl Limiter {
     /// Charge the source network before any parsing or storage work. An IPv6
-    /// caller is charged to its /64, the same network unit as auth (#263), so
-    /// one routed /64 can neither reset its budget by rotating addresses nor
-    /// fill the 4,096-entry table and deny recovery to every new source (#572).
+    /// caller is charged to its /48, the same unit the web port's recovery
+    /// slots use (#1053). Any VPS gets a /64 or more, so with a /64 key one
+    /// cheap /48 could take a fresh budget for each of its 65,536 /64s, or
+    /// fill the 4,096-entry table and deny recovery to every new source
+    /// (#572). An IPv4 caller is charged to its address.
     fn admit_source(&self, source: IpAddr) -> bool {
         bucket_admits(
             &self.sources,
-            crate::runtime::device_source(source),
+            crate::runtime::recovery_network(source),
             Instant::now(),
             MAX_SOURCE_BUCKETS,
             MAX_SOURCE_ATTEMPTS,
@@ -243,8 +248,9 @@ impl Service {
     /// Charge `source`'s recovery budget for taking a recovery slot, before the
     /// peer has sent anything (#1053). Without it a peer that finishes the
     /// certificate-free handshake and then stays silent would hold a slot for
-    /// free; with it, each hold spends one of the source's
-    /// [`MAX_SOURCE_ATTEMPTS`] a minute. False when the budget is spent.
+    /// free; with it, each hold spends one of the source network's (IPv4
+    /// address or IPv6 /48) [`MAX_SOURCE_ATTEMPTS`] a minute. False when the
+    /// budget is spent.
     pub(crate) fn admit_source(&self, source: IpAddr) -> bool {
         self.limiter.admit_source(source)
     }
@@ -1634,10 +1640,11 @@ mod tests {
         assert!(bucket_admits(&buckets, source, now + RATE_WINDOW, 4, 2));
     }
 
-    /// #572 finding 5: addresses rotating inside one IPv6 /64 share one source
-    /// budget, while another /64 keeps its own.
+    /// #572 finding 5, under the #1053 rule: addresses rotating inside one
+    /// IPv6 /48 share one source budget, even across its /64s, while another
+    /// /48 keeps its own.
     #[test]
-    fn source_budget_is_shared_by_one_ipv6_slash_64() {
+    fn source_budget_is_shared_by_one_ipv6_slash_48() {
         let limiter = Limiter::default();
         for host in 0..MAX_SOURCE_ATTEMPTS {
             let source = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, host));
@@ -1649,7 +1656,34 @@ mod tests {
             "a new address in the same /64 got a fresh budget"
         );
         let neighbour = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 1));
-        assert!(limiter.admit_source(neighbour));
+        assert!(
+            !limiter.admit_source(neighbour),
+            "another /64 in the same /48 got a fresh budget"
+        );
+        let other = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, 1, 0, 0, 0, 1));
+        assert!(
+            limiter.admit_source(other),
+            "another /48 shares the spent budget"
+        );
+    }
+
+    /// One /48 that rotates through its /64s takes a single source bucket, so
+    /// it cannot fill the 4,096-entry table and lock out every new source
+    /// (#1053). Each attempt is from a different /64 of the same /48.
+    #[test]
+    fn rotating_slash_64s_inside_one_slash_48_take_one_bucket() {
+        let limiter = Limiter::default();
+        for subnet in 0..64_u16 {
+            let source = IpAddr::V6(std::net::Ipv6Addr::new(
+                0x2001, 0xdb8, 7, subnet, 0, 0, 0, 1,
+            ));
+            let _ = limiter.admit_source(source);
+        }
+        assert_eq!(
+            limiter.sources.lock().unwrap().len(),
+            1,
+            "a /48 rotating its /64s took more than one source bucket"
+        );
     }
 
     /// An untrusted server clock denies recovery before the CA material is consulted.

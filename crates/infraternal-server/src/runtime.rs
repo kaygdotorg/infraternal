@@ -1923,12 +1923,13 @@ pub(crate) fn device_source(source: IpAddr) -> IpAddr {
     }
 }
 
-/// The network a certificate-free recovery peer is accounted to on the web
-/// port: the IPv4 address (an office behind one NAT address is one source, and
-/// a /24 would lump neighbours together), or the IPv6 /48. Any VPS gets a /64
-/// or more, so keying on the /64 would let one cheap allocation take every
-/// recovery slot (#1053). Only the web port's remote routes use it, so it
-/// exists only with the `remote` feature.
+/// The network a certificate-free recovery peer is accounted to: the IPv4
+/// address (an office behind one NAT address is one source, and a /24 would
+/// lump neighbours together), or the IPv6 /48. Any VPS gets a /64 or more, so
+/// keying on the /64 would let one cheap allocation take every recovery slot
+/// or a fresh recovery budget per /64 (#1053). The web port's recovery slots
+/// and the recovery source budget on both listeners use it. Only remote code
+/// does, so it exists only with the `remote` feature.
 #[cfg(feature = "remote")]
 pub(crate) fn recovery_network(source: IpAddr) -> IpAddr {
     match device_source(source) {
