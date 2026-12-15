@@ -771,8 +771,8 @@ enum EntryKind {
 /// ([`manual::foreign_paths`]). Two separate lists drifted once: the scan's had no `releases`
 /// or `tls`, so every system server read its own folders as a foreign install, and
 /// `server init` never added the server's computer as a device (#1060). The tests check that
-/// this list names exactly what [`base_entry_allowed`] accepts, and that it covers every
-/// folder `server init` writes there.
+/// this list names exactly what [`base_entry_allowed`] accepts, and that it covers each
+/// installer path the test names by hand (the ones `server init` writes there today).
 pub(super) const SERVER_BASE_ENTRIES: [&str; 5] = [
     "server",
     "releases",

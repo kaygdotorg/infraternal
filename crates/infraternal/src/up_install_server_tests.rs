@@ -144,9 +144,10 @@ fn the_skipped_names_are_exactly_the_allowed_server_entries() {
     assert_eq!(listed, allowed);
 }
 
-/// Every folder and file `server init --system` writes in `/var/lib/infraternal` is one the
-/// list names, read from the installer's own paths, so a new one can't be added to the
-/// install without the list (#1060).
+/// Each installer path this test names (by hand: the constants `server init --system` writes
+/// in `/var/lib/infraternal` today, from `install_units`, `tls_sync` and the mesh firewall
+/// policy) starts with a name the list holds (#1060). The values come from the installer's
+/// constants, so a moved path is checked; a new install path is not, until it is added here.
 #[cfg(feature = "plugin-server")]
 #[test]
 fn every_entry_server_init_writes_in_the_base_is_listed() {

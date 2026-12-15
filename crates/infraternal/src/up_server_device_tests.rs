@@ -352,10 +352,11 @@ fn facts_on_a_fresh_root_say_nothing_is_installed() {
 }
 
 /// The data folder as `server init --system` leaves it, before the server's own device is
-/// added, built from the installer's own paths (`install_units`, `tls_sync`, the mesh
-/// firewall policy) so a folder install starts writing is in this fixture too: the server's
-/// data with its update request folder, the release image, web build and record, the
-/// certificate copy and the firewall policy, then the modes install gives the top entries.
+/// added: the installer paths listed here by hand, each taken from its constant
+/// (`install_units`, `tls_sync`, the mesh firewall policy) so a moved path moves here too.
+/// A new install path is not in this fixture until it is added. They are the server's data
+/// with its update request folder, the release image, web build and record, the certificate
+/// copy and the firewall policy, then the modes install gives the top entries.
 /// Nothing here is an agent install, so the facts say nothing is installed and `up` has to
 /// run (#1060). The other fixtures in this file never made `releases/` or `tls/`, which is
 /// why a scan list without them passed every test while every real server skipped its own
