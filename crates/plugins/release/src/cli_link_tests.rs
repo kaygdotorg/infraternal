@@ -527,6 +527,7 @@ fn an_update_waits_for_the_publish_lock() {
 
     std::thread::scope(|scope| {
         let update = scope.spawn(|| publish(&img_b, &f.paths, &steps()));
+        // sleep: wait past the point where an unlocked update would already finish.
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert!(
             !update.is_finished(),

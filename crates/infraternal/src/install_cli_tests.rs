@@ -425,6 +425,7 @@ fn a_publish_waits_for_the_one_holding_the_folder_lock() {
 
     std::thread::scope(|scope| {
         let publisher = scope.spawn(|| machine.publish());
+        // sleep: wait past the point where an unlocked publisher would already finish.
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert!(
             !publisher.is_finished(),
