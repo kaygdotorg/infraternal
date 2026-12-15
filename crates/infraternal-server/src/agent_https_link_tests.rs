@@ -480,6 +480,53 @@ async fn without_a_remote_listener_the_web_port_link_admits_the_device() {
         .expect("the device links through the web port without a remote listener");
 }
 
+/// A device that takes server path proposals is told, on its web-port link's control
+/// stream, the port the server's link listener answers on (and so on the server's mesh
+/// address), so it can move its link onto the mesh (#1086).
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn the_web_port_link_tells_the_device_the_mesh_link_port() {
+    let (material, agent, store, https) = setup().await;
+    let leaf = crate::server_leaf::issue(&material, "localhost", None, now()).unwrap();
+    let server = start_server_at(
+        crate::remote_startup::listener_address(None),
+        &leaf,
+        &agent.root,
+        store,
+        Some(&https),
+    )
+    .await;
+    let channel = agent.connect(server.app, &https.certificate).await.unwrap();
+    let hello = Frame::Hello {
+        version: 1,
+        caps: infraternal_plugin_api::channel::SERVER_PATH_PROPOSALS,
+        client_info: MARKER,
+    };
+    Transmit::default().send(&channel, 0, &hello).await.unwrap();
+    let mut receive = Receive::default();
+    let (stream, port) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let decoded = receive.next(&channel).await.unwrap();
+            if let Frame::Call {
+                action_id: "transport.server.link_port",
+                input_json,
+                ..
+            } = decoded.frame
+            {
+                let input: serde_json::Value = serde_json::from_slice(input_json).unwrap();
+                return (decoded.stream_id, input["port"].as_u64().unwrap());
+            }
+        }
+    })
+    .await
+    .expect("the server tells a web-port device its mesh link port");
+    assert_eq!(stream, 0, "only the server control stream says it");
+    assert_eq!(
+        port,
+        u64::from(server.listeners.local_addr().unwrap().port())
+    );
+}
+
 /// A server as production starts it with no `--remote-listen` (Q15): its
 /// loopback listeners run the expired-certificate recovery service
 /// (`start_with_recovery`), with a CA that can sign, and a healthy clock.

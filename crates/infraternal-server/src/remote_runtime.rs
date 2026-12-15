@@ -365,6 +365,36 @@ impl RemoteHosts {
         factory.as_ref().map(|factory| factory.address.port())
     }
 
+    /// Tell host `id`, which just linked over the web port, the port the server's link
+    /// listener answers on at the server's mesh address
+    /// (`transport.server.link_port {"port": P}`, #1086).
+    ///
+    /// The host already learns the server's mesh address from its mesh configuration;
+    /// with this port it can open a QUIC link over the mesh and move onto it, for App
+    /// Windows lanes and the direct path. Without `--remote-listen` the listener's port is
+    /// picked at start, so it is told again on every web-port link. Nothing is said before
+    /// the listener runs. The call runs on its own task with a bounded wait and holds only
+    /// a weak handle, so a host that never answers keeps neither the admission nor its
+    /// actor; a refusal changes nothing here.
+    #[cfg(feature = "mesh")]
+    pub(crate) async fn announce_mesh_port(&self, id: Uuid) {
+        let Some(port) = self.listener_port() else {
+            return;
+        };
+        let Some(actor) = self.actor(id).await else {
+            return;
+        };
+        let actor = actor.downgrade();
+        tokio::spawn(async move {
+            let input = format!(r#"{{"port":{port}}}"#).into_bytes();
+            let _ = tokio::time::timeout(
+                MESH_PORT_CALL,
+                actor.call("transport.server.link_port", input),
+            )
+            .await;
+        });
+    }
+
     /// The TCP/TLS acceptor the listeners use for a handshake starting now.
     /// `/remote/agent` runs its inner leg-B TLS with it, so the HTTPS link
     /// serves exactly the leaf QUIC and TCP/TLS serve, rotation included
@@ -2212,6 +2242,11 @@ pub(crate) fn install_move_push(auth: &crate::auth::Auth, hosts: &RemoteHosts) {
 
 /// How often the push retries machines that have not confirmed while a move is open.
 const MOVE_PUSH_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a host may take to answer `transport.server.link_port` (#1086). Its web-port
+/// link is already up; the wait only bounds the task that tells it.
+#[cfg(feature = "mesh")]
+const MESH_PORT_CALL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long one machine may take to answer `transport.server.origin` before the push moves on.
 /// The worker is shared, so one stuck machine must not hold back the others.
