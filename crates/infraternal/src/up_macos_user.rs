@@ -1889,12 +1889,56 @@ impl Install {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
+    /// Whether the LaunchAgent plist at `self.paths.launch_agent` still matches `expected`
+    /// `(dev, ino)` and holds the exact bytes, owner, mode and link count this run wrote (#1075).
+    fn own_launch_agent_plist(&self, expected: (u64, u64)) -> bool {
+        use std::io::Read as _;
+        let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
+            .open(&self.paths.launch_agent)
+        else {
+            return false;
+        };
+        let Ok(opened) = file.metadata() else {
+            return false;
+        };
+        if !opened.is_file()
+            || (opened.dev(), opened.ino()) != expected
+            || opened.uid() != self.uid
+            || opened.mode() & 0o022 != 0
+            || opened.nlink() != 1
+            || opened.len() > 64 * 1024
+        {
+            return false;
+        }
+        let log = self.paths.logs.join("agent.log");
+        let expected_plist = macos_user_mode::agent_plist(
+            &self.paths.binary.to_string_lossy(),
+            &self.paths.data.to_string_lossy(),
+            &self.paths.state.to_string_lossy(),
+            &log.to_string_lossy(),
+        );
+        let mut bytes = Vec::new();
+        if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() {
+            return false;
+        }
+        bytes == expected_plist.as_bytes()
+    }
+
     /// Remove this run's paths newest first, leaving replacements in place.
     fn rollback_paths(&mut self) -> bool {
-        self.created.drain(..).rev().fold(true, |removed, created| {
+        let created = std::mem::take(&mut self.created);
+        created.into_iter().rev().fold(true, |removed, created| {
             let path = created.path;
             let result = match fs::symlink_metadata(&path) {
                 Ok(metadata) if (metadata.dev(), metadata.ino()) != created.identity => {
+                    return false;
+                }
+                Ok(_)
+                    if path == self.paths.launch_agent
+                        && !self.own_launch_agent_plist(created.identity) =>
+                {
                     return false;
                 }
                 Ok(metadata) if metadata.is_dir() => {

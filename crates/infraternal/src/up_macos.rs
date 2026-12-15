@@ -695,6 +695,13 @@ impl Install {
             else {
                 continue;
             };
+            // Linux systemd unit ownership lives in `up_install.rs` / `up_set_aside.rs`
+            // (Linux-only); macOS LaunchDaemon rollback enforces the same bytes, owner,
+            // mode and link-count proof before deleting the plist (#1075).
+            if entry.path == Path::new(PLIST) && !own_plist().unwrap_or(false) {
+                removed = false;
+                continue;
+            }
             let result = if metadata.is_dir() && entry.recursive {
                 fs::remove_dir_all(&entry.path)
             } else if metadata.is_dir() {
@@ -1110,7 +1117,11 @@ fn own_plist() -> io::Result<bool> {
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.uid() != 0 || metadata.nlink() != 1 {
+    if !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+    {
         return Ok(false);
     }
     let mut contents = Vec::new();
