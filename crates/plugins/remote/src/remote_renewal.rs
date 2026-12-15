@@ -187,18 +187,19 @@ impl RenewalIdentity {
         })
     }
     /// Recover an expired certificate without presenting it to the normal mTLS listener.
+    /// `route` is the server's direct address or an open carrier on the web port (#1053).
     /// The response is checked against pinned roots and published before reconnect can use it.
     /// # Errors
     /// Refuses unavailable or denied recovery, invalid certificate metadata, changed identity,
     /// transport failure, or failed durable publication.
     pub async fn recover(
         &self,
-        address: std::net::SocketAddr,
+        route: impl Into<crate::remote_recovery::RecoveryRoute>,
         server_name: &str,
     ) -> io::Result<()> {
         let current = self.current()?;
         let certificate = crate::remote_recovery::exchange(
-            address,
+            route,
             server_name,
             &current,
             &self.roots,

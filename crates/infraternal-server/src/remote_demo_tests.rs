@@ -568,7 +568,7 @@ async fn fixture_at_with_options(
             source: signer.clone(),
             endpoint: crate::remote_http::EnrollmentEndpoint {
                 ca_der: root.to_der().unwrap(),
-                endpoint,
+                endpoint: Some(endpoint),
                 server_name: "localhost".into(),
             },
         },
@@ -1479,8 +1479,9 @@ mod uninstall_delivery;
 #[path = "remote_renewal_cli_tests.rs"]
 mod renewal_cli;
 
+/// The production router's remote routes, and the production remote assembly other tests reuse.
 #[path = "remote_shipping_route_tests.rs"]
-mod shipping_route;
+pub(crate) mod shipping_route;
 
 /// Many-host fixture for the #562 scale measurements (`scripts/measure-many-hosts.py`).
 #[path = "remote_many_host_tests.rs"]

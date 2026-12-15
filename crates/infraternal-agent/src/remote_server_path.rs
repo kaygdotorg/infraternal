@@ -1291,6 +1291,8 @@ async fn run_https(
     let mut net_rx = network_changes.subscribe();
     let mut backoff = Duration::from_millis(200);
     let notes = https_link_notes();
+    // The leaf whose refusal-driven recovery last reached the server, and when.
+    let mut refused_leaf = None;
     loop {
         let started = tokio::time::Instant::now();
         match https_once(
@@ -1316,6 +1318,7 @@ async fn run_https(
             }
             HttpsOutcome::Unreachable => {}
         }
+        recover_refused_leaf(identity, renewal, &mut refused_leaf).await?;
         tokio::select! {
             // sleep: bounded retry backoff between HTTPS reconnects, woken on network change.
             () = tokio::time::sleep(retry_delay(backoff, started.elapsed())) => {
@@ -1326,6 +1329,116 @@ async fn run_https(
             }
         }
     }
+}
+
+/// Whether this device's clock says its current leaf has expired. The clock is
+/// only a hint: the server's answer to recovery decides.
+fn host_clock_expired(renewal: &crate::remote_renewal::RenewalIdentity) -> bool {
+    renewal.current().is_ok_and(|current| {
+        crate::remote_renewal::require_current(&current)
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+    })
+}
+
+/// How long the web-port link loop waits before it tries a refused-leaf
+/// recovery again for the same leaf. The server says "not yet" until its own
+/// clock passes the leaf's end, so one attempt per leaf is not enough for a
+/// device whose clock runs behind; one every twelve minutes costs at most two
+/// signed requests per interval against the host's budget of twelve a minute,
+/// and recovers within one interval of the server's expiry (#1053).
+const REFUSED_LEAF_RETRY: Duration = Duration::from_mins(12);
+
+/// The leaf whose refused-leaf recovery last reached the server's recovery
+/// service, and when.
+struct RefusedLeaf {
+    /// SHA-256 of the leaf's certificate.
+    fingerprint: Vec<u8>,
+    /// When that recovery ran.
+    at: tokio::time::Instant,
+}
+
+/// Try recovery for a leaf the server may already call expired, after a
+/// web-port link attempt failed or ended.
+///
+/// The check before each dial ([`host_clock_expired`]) trusts this device's
+/// clock. A device whose clock runs behind the server's (a VM restored from a
+/// snapshot before its clock syncs, say) still calls its leaf current while
+/// the server refuses it, and on the web port that refusal is only a failed or
+/// ended link: it never reaches the recovery that follows a refused direct
+/// dial (#1053). So when this device gives its leaf less than a day, recover
+/// for that leaf, at most once per [`REFUSED_LEAF_RETRY`]. `tried` holds the
+/// last leaf whose recovery reached the server's recovery service (see
+/// [`counts_as_tried`]), so a link that fails for any other reason costs at
+/// most one recovery exchange per leaf and interval; one that never reached
+/// the service (no network, a captive portal's certificate) may run again at
+/// the loop's pace. Only a retirement answer is an error.
+async fn recover_refused_leaf(
+    identity: &RemoteIdentity,
+    renewal: Option<&crate::remote_renewal::RenewalIdentity>,
+    tried: &mut Option<RefusedLeaf>,
+) -> io::Result<()> {
+    let Some(renewal) = renewal else {
+        return Ok(());
+    };
+    let Ok(current) = renewal.current() else {
+        return Ok(());
+    };
+    if !in_last_day(&current) {
+        return Ok(());
+    }
+    let Ok(fingerprint) = current
+        .certificate
+        .digest(openssl::hash::MessageDigest::sha256())
+    else {
+        return Ok(());
+    };
+    let now = tokio::time::Instant::now();
+    if !refused_leaf_due(tried.as_ref(), &fingerprint, now) {
+        return Ok(());
+    }
+    let result = super::recover_tracked(identity, renewal).await;
+    if counts_as_tried(&result) {
+        *tried = Some(RefusedLeaf {
+            fingerprint: fingerprint.to_vec(),
+            at: now,
+        });
+    }
+    match result {
+        Err(failure) if is_retired(&failure.error) => Err(failure.error),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a refused-leaf recovery may run for the leaf `fingerprint` at
+/// `now`: no earlier attempt for this leaf reached the server, or the last one
+/// did at least [`REFUSED_LEAF_RETRY`] ago.
+fn refused_leaf_due(
+    tried: Option<&RefusedLeaf>,
+    fingerprint: &[u8],
+    now: tokio::time::Instant,
+) -> bool {
+    tried.is_none_or(|tried| {
+        tried.fingerprint != fingerprint
+            || now.saturating_duration_since(tried.at) >= REFUSED_LEAF_RETRY
+    })
+}
+
+/// Whether a refused-leaf recovery's result spends this leaf's attempt for
+/// the interval: a recovered leaf, or a denial from inside the web port's
+/// recovery exchange. A failure before the exchange (the public HTTPS
+/// certificate, the dial, the upgrade) or a network error inside it does not.
+fn counts_as_tried(result: &Result<(), super::RecoveryFailure>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(failure) => failure.reached && failure.error.kind() == io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// Whether this device's clock calls `current` valid, with less than a day left.
+fn in_last_day(current: &remote_tls::Identity) -> bool {
+    crate::remote_renewal::require_current(current).is_ok()
+        && openssl::asn1::Asn1Time::days_from_now(1)
+            .is_ok_and(|day| current.certificate.not_after() <= day.as_ref())
 }
 
 /// HTTPS keeps a separate log window so a direct dial refusal cannot hide its advice.
@@ -1377,6 +1490,17 @@ async fn https_once(
         https_notice: None,
         reason: ServerLinkReason::MeshUnavailable,
     };
+    // A leaf that expired while this loop kept retrying (a device asleep or offline for
+    // days) recovers here, through the same web port, before it is offered again
+    // (D237 Q17e, #1053). Only a retirement answer ends the loop.
+    if let Some(renewal) = renewal
+        && host_clock_expired(renewal)
+        && let Err(error) = super::recover_certificate(identity, renewal).await
+        && is_retired(&error)
+    {
+        registry.set_server_link(disconnected.clone());
+        return Err(error);
+    }
     let credentials = match current_credentials(identity, renewal) {
         Ok(refreshed) => refreshed,
         Err(error) => {

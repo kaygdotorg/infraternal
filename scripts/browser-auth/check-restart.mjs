@@ -27,9 +27,11 @@ const check = (condition, message) => { if (!condition) throw new Error(message)
 const delay = () => new Promise((accept) => setTimeout(accept, 25));
 let server;
 
+/** Start the real server on the fixture's data and its own CA folder, in its own process group. */
 async function start() {
   server = spawn(binary, ['server', '--data', relativeData, '--listen', `127.0.0.1:${port}`,
-    '--public-origin', 'https://auth.example.test', '--behind-proxy', '--trusted-proxy', '127.0.0.1/32'],
+    '--public-origin', 'https://auth.example.test', '--behind-proxy', '--trusted-proxy', '127.0.0.1/32',
+    '--remote-ca-dir', resolve(data, 'ca')],
   { cwd: root, detached: true, stdio: 'ignore' });
   server.on('error', () => {});
   for (let attempt = 0; attempt < 200; attempt++) {

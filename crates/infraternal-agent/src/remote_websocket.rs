@@ -570,6 +570,25 @@ pub async fn open_carrier(
         .map_err(preflight_io)
 }
 
+/// Open the web port's `/remote/agent` WebSocket for certificate recovery.
+///
+/// The server tells the certificate-free recovery handshake apart from an
+/// ordinary link inside the same route, so a device with no direct listener
+/// recovers through the port it links on (D237 Q17e, #1053). The outer HTTPS
+/// trust is the link's; the recovery handshake inside checks the server itself.
+/// # Errors
+/// Reports an invalid origin, failed dial, untrusted HTTPS certificate or refused upgrade.
+pub async fn recovery_carrier(
+    public_origin: &str,
+    https_root: Option<&X509>,
+    https_system_roots: bool,
+) -> io::Result<Carrier> {
+    upgraded(public_origin, WS_PATH, https_root, https_system_roots)
+        .await
+        .map(|(socket, _)| WebSocketCarrier::new(socket).into_carrier())
+        .map_err(preflight_io)
+}
+
 /// Where each origin last resolved to, shared by every link over the public origin.
 static LAST_ADDRESSES: std::sync::LazyLock<addresses::Addresses> =
     std::sync::LazyLock::new(addresses::Addresses::default);

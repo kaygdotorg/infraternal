@@ -8,9 +8,13 @@
 //! leg-B ciphertext. The host's verified certificate then passes the same
 //! durable ledger admission as a TCP/TLS link, and the link runs as one.
 //!
-//! The recovery ALPN is not accepted here: certificate recovery uses the
-//! server's own port only. An enrolled device uses `/remote/device` and its
-//! separate authority ledger and link registry (#580).
+//! When the listeners run the expired-certificate recovery service, a peer
+//! that offers the certificate-free recovery ALPN on `/remote/agent` reaches
+//! that same service, with its proof, rate limits and frame caps, exactly as on
+//! the TCP/TLS listener, so a device without a direct listener can recover
+//! (D237 Q17e, #1053). Recovery never reaches host admission. An enrolled
+//! device uses `/remote/device` and its separate authority ledger and link
+//! registry (#580); that route never serves recovery.
 
 use crate::{
     enrollment::EnrollmentStore,
@@ -37,7 +41,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -59,6 +63,28 @@ const HANDSHAKE: Duration = Duration::from_secs(5);
 /// possibly the first protocol frame sent with them, and the WebSocket
 /// headers around each, with room to spare (#572 finding 6).
 pub(crate) const PROOF_READ_BUDGET: usize = 16 * 1024;
+/// Recovery exchanges the web port runs at once, across all sources. Each may
+/// last up to 20 s, so they get their own pool instead of the 64 link
+/// handshake slots (#1053). Each slot holds one TLS session and at most one
+/// WebSocket message, a few MiB for the whole pool; 32 means a party must
+/// hold 32 separate source networks to fill it.
+pub(crate) const RECOVERY_SLOTS: usize = 32;
+/// Recovery exchanges one source network may run at once: an IPv4 address or
+/// an IPv6 /48 (`runtime::recovery_network`). A real exchange takes well under
+/// a second, so devices behind one address take turns.
+const RECOVERY_SOURCE_SLOTS: usize = 1;
+/// How long a recovery peer on the web port may stay silent after its
+/// handshake. A real infraternal agent sends its first request at once, so a
+/// peer that holds a slot without a word loses it after this, and holding it
+/// again costs a fresh handshake and one more of its source's recovery budget.
+pub(crate) const RECOVERY_FIRST_FRAME: Duration = Duration::from_secs(2);
+/// Bytes a recovery peer may make the server read on top of what is left of
+/// [`PROOF_READ_BUDGET`]: two recovery frames of at most 32 KiB each, with the
+/// TLS records and WebSocket headers around them, and room to spare. The peer
+/// never proved a host key, so its pings and empty messages stay counted.
+pub(crate) const RECOVERY_READ_BUDGET: usize = 72 * 1024;
+/// Seconds between two lines about closed recovery peers.
+const RECOVERY_REFUSAL_WINDOW: u64 = 60;
 
 /// Caps how many bytes an unauthenticated `/remote/agent` socket may read
 /// until its host is admitted (#572 finding 6).
@@ -68,8 +94,9 @@ pub(crate) const PROOF_READ_BUDGET: usize = 16 * 1024;
 /// could be made to buffer a full WebSocket message for the 5 s handshake
 /// deadline before TLS rejected anything. A read past the budget fails with
 /// `InvalidData`, which ends the handshake. [`BudgetLift::lift`] removes the
-/// cap once the host is admitted; the handle is shared because by then the
-/// socket is owned by the TLS channel.
+/// cap once the host is admitted, and [`BudgetLift::raise`] adds a bounded
+/// amount for a peer that may send more but never proved a key; the handle is
+/// shared because by then the socket is owned by the TLS channel.
 pub(crate) struct ProofBudget<S> {
     /// The upgraded connection.
     inner: S,
@@ -77,15 +104,30 @@ pub(crate) struct ProofBudget<S> {
     remaining: usize,
     /// Set by the [`BudgetLift`] handle once the host is admitted.
     lifted: Arc<AtomicBool>,
+    /// Bytes the [`BudgetLift`] handle added that `remaining` has not taken yet.
+    raised: Arc<AtomicUsize>,
 }
 
-/// Lifts a [`ProofBudget`]: the peer has proved it holds an enrolled host key.
-pub(crate) struct BudgetLift(Arc<AtomicBool>);
+/// Lifts or raises a [`ProofBudget`] from outside the socket.
+pub(crate) struct BudgetLift {
+    /// Shared with the budget's `lifted`.
+    lifted: Arc<AtomicBool>,
+    /// Shared with the budget's `raised`.
+    raised: Arc<AtomicUsize>,
+}
 
 impl BudgetLift {
-    /// Let the socket read without limit from now on.
+    /// Let the socket read without limit from now on: the peer has proved it
+    /// holds an enrolled key.
     pub(crate) fn lift(&self) {
-        self.0.store(true, Ordering::Release);
+        self.lifted.store(true, Ordering::Release);
+    }
+
+    /// Let the socket read `bytes` more before the cap applies again, for a
+    /// peer with bounded work left that never proved a key (a certificate
+    /// recovery, #1053).
+    pub(crate) fn raise(&self, bytes: usize) {
+        self.raised.fetch_add(bytes, Ordering::AcqRel);
     }
 }
 
@@ -94,13 +136,15 @@ impl<S> ProofBudget<S> {
     /// handle lifts the cap.
     pub(crate) fn new(inner: S, budget: usize) -> (Self, BudgetLift) {
         let lifted = Arc::new(AtomicBool::new(false));
+        let raised = Arc::new(AtomicUsize::new(0));
         (
             Self {
                 inner,
                 remaining: budget,
                 lifted: lifted.clone(),
+                raised: raised.clone(),
             },
-            BudgetLift(lifted),
+            BudgetLift { lifted, raised },
         )
     }
 }
@@ -118,6 +162,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProofBudget<S> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        // One swap per read, and only while the peer is unproved.
+        this.remaining = this
+            .remaining
+            .saturating_add(this.raised.swap(0, Ordering::AcqRel));
         if this.remaining == 0 {
             return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
         }
@@ -173,8 +221,81 @@ struct Api {
     store: EnrollmentStore,
     admission: Arc<Semaphore>,
     sources: Arc<crate::remote_admission::SourceSlots>,
+    /// Recovery exchanges in flight, apart from the link handshake slots.
+    recovery: Arc<Semaphore>,
+    /// Recovery exchanges in flight per source network.
+    recovery_sources: Arc<crate::remote_admission::SourceSlots>,
+    /// How long a recovery peer may stay silent after its handshake.
+    recovery_first_frame: Duration,
+    /// Unix second of the last line about a closed recovery peer.
+    recovery_refused: Arc<AtomicU64>,
     /// One described line a minute for each refused peer (#719).
     refusals: Arc<LinkRefusals>,
+}
+
+impl Api {
+    /// The routes' state with the given link handshake limits and refusal
+    /// log, and the fixed recovery pool ([`RECOVERY_SLOTS`] in all,
+    /// [`RECOVERY_SOURCE_SLOTS`] per source network, [`RECOVERY_FIRST_FRAME`]
+    /// to the first request).
+    fn new(
+        hosts: RemoteHosts,
+        store: EnrollmentStore,
+        admission: Arc<Semaphore>,
+        sources: Arc<crate::remote_admission::SourceSlots>,
+        refusals: Arc<LinkRefusals>,
+    ) -> Self {
+        Self {
+            hosts,
+            store,
+            admission,
+            sources,
+            recovery: Arc::new(Semaphore::new(RECOVERY_SLOTS)),
+            recovery_sources: Arc::new(crate::remote_admission::SourceSlots::keyed(
+                RECOVERY_SOURCE_SLOTS,
+                crate::runtime::recovery_network,
+            )),
+            recovery_first_frame: RECOVERY_FIRST_FRAME,
+            recovery_refused: Arc::default(),
+            refusals,
+        }
+    }
+
+    /// The same state with a recovery pool of `slots` in all and `per_source`
+    /// per source network, whose peers get `first_frame` to their first
+    /// request, so a test can fill the pool without many source networks.
+    #[cfg(test)]
+    #[must_use]
+    fn with_recovery(mut self, slots: usize, per_source: usize, first_frame: Duration) -> Self {
+        self.recovery = Arc::new(Semaphore::new(slots));
+        self.recovery_sources = Arc::new(crate::remote_admission::SourceSlots::keyed(
+            per_source,
+            crate::runtime::recovery_network,
+        ));
+        self.recovery_first_frame = first_frame;
+        self
+    }
+}
+
+/// Say that a recovery peer was closed unserved, at most once every
+/// [`RECOVERY_REFUSAL_WINDOW`], so an operator can see when the web port's
+/// recovery pool or a source's recovery budget runs out (#1053). Fixed text
+/// only: the peer proved nothing.
+fn log_recovery_refusal(api: &Api, reason: &'static str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let last = api.recovery_refused.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= RECOVERY_REFUSAL_WINDOW
+        && api
+            .recovery_refused
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        eprintln!(
+            "Infraternal agent HTTPS link closed a device's certificate recovery: {reason}. Further closes are not logged for a minute."
+        );
+    }
 }
 
 /// Write the described refusal, if this peer's window allows one (#719).
@@ -220,13 +341,59 @@ pub(crate) fn router(hosts: RemoteHosts, store: EnrollmentStore) -> Router {
     Router::new()
         .route("/remote/agent", get(upgrade))
         .route("/remote/device", get(upgrade_device))
-        .with_state(Api {
+        .with_state(Api::new(
             hosts,
             store,
-            admission: Arc::new(Semaphore::new(64)),
-            sources: Arc::new(crate::remote_admission::SourceSlots::new(4)),
-            refusals: Arc::default(),
-        })
+            Arc::new(Semaphore::new(64)),
+            Arc::new(crate::remote_admission::SourceSlots::new(4)),
+            Arc::default(),
+        ))
+}
+
+/// The limits a test runs a `/remote/agent` route under, each small enough to
+/// fill from one loopback address.
+#[cfg(test)]
+pub(crate) struct TestLimits {
+    /// Link handshake slots in all.
+    pub(crate) link: usize,
+    /// Link handshake slots per source.
+    pub(crate) link_per_source: usize,
+    /// Recovery slots in all.
+    pub(crate) recovery: usize,
+    /// Recovery slots per source network.
+    pub(crate) recovery_per_source: usize,
+    /// How long a recovery peer may stay silent after its handshake.
+    pub(crate) first_frame: Duration,
+}
+
+/// [`router`] under `limits`, writing refusals to `refusals`, so a test can
+/// fill each pool and read what the route logged.
+#[cfg(test)]
+pub(crate) fn router_with_limits(
+    hosts: RemoteHosts,
+    store: EnrollmentStore,
+    limits: &TestLimits,
+    refusals: Arc<LinkRefusals>,
+) -> Router {
+    Router::new()
+        .route("/remote/agent", get(upgrade))
+        .route("/remote/device", get(upgrade_device))
+        .with_state(
+            Api::new(
+                hosts,
+                store,
+                Arc::new(Semaphore::new(limits.link)),
+                Arc::new(crate::remote_admission::SourceSlots::new(
+                    limits.link_per_source,
+                )),
+                refusals,
+            )
+            .with_recovery(
+                limits.recovery,
+                limits.recovery_per_source,
+                limits.first_frame,
+            ),
+        )
 }
 
 /// Accept the WebSocket upgrade by hand so the socket starts under a
@@ -408,9 +575,52 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     // The acceptor current now, as on the TCP listener: a rotated leaf
     // applies from the next handshake (#559). Before the listeners start
     // there is no leaf to serve, so nothing can be admitted.
-    let tls = require_acceptor(api.hosts.current_acceptor())?;
+    let (tls, recovery) = match kind {
+        AdmissionKind::Host => require_acceptor(api.hosts.current_acceptor_with_recovery())?,
+        AdmissionKind::Device => (require_acceptor(api.hosts.current_acceptor())?, None),
+    };
     let carrier = WebSocketCarrier::new(socket).into_carrier();
-    let (connection, certificate) = match remote_tls::accept_over_explained(carrier, &tls).await {
+    let accepted = if let Some(service) = recovery {
+        match remote_tls::accept_over_recovery_aware(carrier, &tls).await {
+            Ok(remote_tls::AcceptedOver::Recovery(connection)) => {
+                // The recovery service bounds what it reads itself: two frames of at most
+                // 32 KiB, five seconds each, twenty in all, as on the TCP/TLS listener.
+                // That is up to three times as long as a handshake, so the exchange
+                // trades its link handshake slots for recovery slots: recovery pressure
+                // can never starve link admission. Taking a slot spends one of the
+                // source's recovery budget, so silent holds are not free; the first
+                // request must come within `RECOVERY_FIRST_FRAME`; and the peer never
+                // proved a key, so its read budget is raised for the exchange, not
+                // lifted. Without budget or a free slot the peer is closed, as a
+                // refused handshake would be.
+                if !service.admit_source(address) {
+                    log_recovery_refusal(&api, "its network's recovery budget is spent");
+                    return Ok(());
+                }
+                let (Some(recovery_source), Ok(recovery)) = (
+                    api.recovery_sources.reserve(address),
+                    api.recovery.clone().try_acquire_owned(),
+                ) else {
+                    log_recovery_refusal(&api, "no recovery slot is free for it");
+                    return Ok(());
+                };
+                drop((source, permit));
+                lift.raise(RECOVERY_READ_BUDGET);
+                service
+                    .serve(connection.channel, address, api.recovery_first_frame)
+                    .await;
+                drop((recovery_source, recovery));
+                return Ok(());
+            }
+            Ok(remote_tls::AcceptedOver::Host(connection, certificate)) => {
+                Ok((connection, certificate))
+            }
+            Err(refused) => Err(refused),
+        }
+    } else {
+        remote_tls::accept_over_explained(carrier, &tls).await
+    };
+    let (connection, certificate) = match accepted {
         Ok(accepted) => accepted,
         Err((error, refusal)) => {
             let refused = Refused::Handshake(refusal.reason);
@@ -588,13 +798,13 @@ pub(crate) mod tests {
             let app = Router::new()
                 .route("/remote/agent", get(upgrade))
                 .route("/remote/device", get(upgrade_device))
-                .with_state(Api {
-                    hosts: RemoteHosts::default(),
-                    store: store.clone(),
-                    admission: Arc::new(Semaphore::new(admission_slots)),
-                    sources: Arc::new(crate::remote_admission::SourceSlots::new(source_slots)),
-                    refusals: Arc::default(),
-                });
+                .with_state(Api::new(
+                    RemoteHosts::default(),
+                    store.clone(),
+                    Arc::new(Semaphore::new(admission_slots)),
+                    Arc::new(crate::remote_admission::SourceSlots::new(source_slots)),
+                    Arc::default(),
+                ));
             let (status, marker) = refused_upgrade(app, "/remote/agent").await;
             assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{label}");
             assert_eq!(marker, None, "{label}");
@@ -673,13 +883,7 @@ pub(crate) mod tests {
         leaf: &Identity,
         root: &X509,
     ) -> Route {
-        let api = Api {
-            hosts,
-            store,
-            admission,
-            sources,
-            refusals: Arc::default(),
-        };
+        let api = Api::new(hosts, store, admission, sources, Arc::default());
         serve(api, leaf, root).await
     }
 
@@ -814,13 +1018,13 @@ pub(crate) mod tests {
         let (_, stranger, _, _) = crate::remote_runtime::tests::identities();
         let (store, _pool, _host) = crate::enrollment::authority::tests::enrolled().await;
         let refusals = Arc::<LinkRefusals>::default();
-        let api = Api {
-            hosts: RemoteHosts::default(),
+        let api = Api::new(
+            RemoteHosts::default(),
             store,
-            admission: Arc::new(Semaphore::new(2)),
-            sources: Arc::new(crate::remote_admission::SourceSlots::new(2)),
-            refusals: refusals.clone(),
-        };
+            Arc::new(Semaphore::new(2)),
+            Arc::new(crate::remote_admission::SourceSlots::new(2)),
+            refusals.clone(),
+        );
         let route = serve(api, &leaf, &root).await;
         for (identity, expected) in [
             (
@@ -871,6 +1075,25 @@ pub(crate) mod tests {
         lift.lift();
         assert_eq!(budget.read(&mut read).await.unwrap(), 4);
         assert_eq!(&read[..4], b"efgh");
+    }
+
+    /// A raise lets an unproved peer read exactly that many more bytes, then
+    /// the cap applies again; only a lift removes it (#1053).
+    #[tokio::test]
+    async fn proof_budget_raise_adds_a_bounded_amount() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut peer, local) = tokio::io::duplex(64);
+        let (mut budget, lift) = ProofBudget::new(local, 2);
+        peer.write_all(b"abcdefgh").await.unwrap();
+        let mut read = [0; 8];
+        assert_eq!(budget.read(&mut read).await.unwrap(), 2);
+        lift.raise(3);
+        assert_eq!(budget.read(&mut read).await.unwrap(), 3);
+        assert_eq!(&read[..3], b"cde");
+        assert_eq!(
+            budget.read(&mut read).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     /// #572 finding 6: a peer that has not been admitted may not make the

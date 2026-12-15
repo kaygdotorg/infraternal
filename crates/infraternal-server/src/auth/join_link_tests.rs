@@ -903,7 +903,7 @@ async fn redeem(f: &Fixture, poll: &str) -> bool {
     ));
     let endpoint = crate::remote_http::EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let issuer = crate::remote_http::InvitationIssuer::new(

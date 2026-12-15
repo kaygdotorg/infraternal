@@ -50,7 +50,7 @@ fn fixture() -> (Directory, RemoteStartup, ServerConfig) {
         &identity.key.private_key_to_pem_pkcs8().unwrap(),
     );
     let startup = RemoteStartup {
-        listen: "127.0.0.1:7443".parse().unwrap(),
+        listen: Some("127.0.0.1:7443".parse().unwrap()),
         ca_dir: Some(directory.0.clone()),
     };
     let config = ServerConfig {
@@ -98,6 +98,62 @@ fn normal_cold_start_uses_public_trust_without_loading_or_generating_ca_key() {
     assert!(!directory.0.join("issuer.pem").exists());
 }
 
+/// A server without `--remote-listen` still starts its device side (Q15, #1053): its
+/// invitations name no direct endpoint, and its first-run listener waits to bind loopback only.
+#[test]
+fn without_a_remote_listener_devices_are_served_and_nothing_public_is_bound() {
+    let (directory, mut startup, config) = fixture();
+    startup.listen = None;
+    startup.ca_dir = Some(directory.0.join("fresh-ca"));
+    let service = startup.cold_start(&config).unwrap();
+    assert_eq!(service.enrollment.endpoint.endpoint, None);
+    assert_eq!(service.enrollment.endpoint.server_name, "localhost");
+    let bootstrap = service
+        .ca_administration
+        .and_then(|administration| administration.bootstrap)
+        .expect("a first-run CA waits for its passkey setup");
+    assert!(bootstrap.address.ip().is_loopback());
+    assert!(listener_address(None).ip().is_loopback());
+    let configured: SocketAddr = "0.0.0.0:7444".parse().unwrap();
+    assert_eq!(listener_address(Some(configured)), configured);
+}
+
+/// `--remote-listen 0.0.0.0:P` starts (Q16, #1053): the server binds every address and its
+/// invitations carry the unspecified IP, which devices read as the public origin's host.
+#[test]
+fn a_wildcard_remote_listener_starts_and_is_advertised_unspecified() {
+    let (_directory, mut startup, config) = fixture();
+    startup.listen = Some("0.0.0.0:7444".parse().unwrap());
+    let service = startup.cold_start(&config).unwrap();
+    assert_eq!(
+        service.enrollment.endpoint.endpoint,
+        Some("0.0.0.0:7444".parse().unwrap())
+    );
+}
+
+/// What invitations carry for each kind of `--remote-listen` (Q15, Q16, #1053): nothing
+/// without one, the wildcard kept as is (never a local address behind NAT), and the real
+/// port for a configured port 0.
+#[test]
+fn the_advertised_endpoint_follows_the_configured_listener() {
+    let loopback: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+    assert_eq!(advertised_endpoint(None, loopback), None);
+    let wildcard: SocketAddr = "0.0.0.0:7444".parse().unwrap();
+    assert_eq!(
+        advertised_endpoint(Some(wildcard), wildcard),
+        Some(wildcard)
+    );
+    let v6: SocketAddr = "[::]:7444".parse().unwrap();
+    assert_eq!(advertised_endpoint(Some(v6), v6), Some(v6));
+    // Port 0 reaches the runtime only from tests (cold_start refuses it); the real port wins.
+    assert_eq!(
+        advertised_endpoint(Some("127.0.0.1:0".parse().unwrap()), loopback),
+        Some(loopback)
+    );
+}
+
+/// Startup refuses a foreign origin name, an unpinned proxy, a direct listener on port 0, and
+/// a mismatched key, certificate or issuer.
 #[test]
 fn wrong_issuer_key_name_or_unpinned_https_refuses_startup() {
     let (directory, mut startup, mut config) = fixture();
@@ -107,9 +163,9 @@ fn wrong_issuer_key_name_or_unpinned_https_refuses_startup() {
     config.behind_proxy = true;
     assert!(startup.cold_start(&config).is_err());
     config.behind_proxy = false;
-    startup.listen = "0.0.0.0:7443".parse().unwrap();
+    startup.listen = Some("0.0.0.0:0".parse().unwrap());
     assert!(startup.cold_start(&config).is_err());
-    startup.listen = "127.0.0.1:7443".parse().unwrap();
+    startup.listen = Some("127.0.0.1:7443".parse().unwrap());
     let (other, material) = crate::remote_runtime::tests::server_material();
     write(
         &directory.0.join("server.key"),

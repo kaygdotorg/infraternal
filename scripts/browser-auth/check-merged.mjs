@@ -99,6 +99,7 @@ var tls = createHttpsServer({
 pem = "";
 await new Promise((r) => tls.listen(0, "127.0.0.1", r));
 var origin = `https://localhost:${tls.address().port}`;
+/** The real server, behind this check's TLS front, with its data, web build and CA folder in the run's state. */
 var child = spawn(binary, [
   "server",
   "--listen",
@@ -111,7 +112,9 @@ var child = spawn(binary, [
   "--trusted-proxy",
   "127.0.0.1",
   "--web-root",
-  `${state}/web`
+  `${state}/web`,
+  "--remote-ca-dir",
+  resolve(root, state, "ca")
 ], {
   cwd: root,
   detached: true,

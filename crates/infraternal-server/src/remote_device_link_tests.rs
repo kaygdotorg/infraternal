@@ -129,7 +129,7 @@ async fn device_server() -> DeviceServer {
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: listeners.local_addr().unwrap(),
+        endpoint: Some(listeners.local_addr().unwrap()),
         server_name: "localhost".into(),
     };
     let issuer = InvitationIssuer::new(

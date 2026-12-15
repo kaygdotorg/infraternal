@@ -153,8 +153,10 @@ fn log_join_refusal(host: Option<Uuid>, reason: JoinRefusalReason, check: &'stat
 pub struct EnrollmentEndpoint {
     /// DER issuer pin, never private key material.
     pub ca_der: Vec<u8>,
-    /// Reachable dial-out UDP/TCP address.
-    pub endpoint: std::net::SocketAddr,
+    /// The direct listener invitations name (`--remote-listen`), dialed first over QUIC and
+    /// TCP/TLS. `None` when the server has none: devices then link only through the web port
+    /// (`/remote/agent`), which every invitation's public origin already names (Q15, #1053).
+    pub endpoint: Option<std::net::SocketAddr>,
     /// Certificate SAN used for both legs.
     pub server_name: String,
 }
@@ -338,7 +340,7 @@ impl InvitationIssuer {
                 .map(|leaf| leaf.to_der().map(|der| B64.encode(der)))
                 .transpose()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-            endpoint: Some(self.0.endpoint.endpoint),
+            endpoint: self.0.endpoint.endpoint,
             server_name: self.0.endpoint.server_name.clone(),
         })
     }
@@ -778,7 +780,7 @@ async fn issue_invitation(
             .map(|leaf| leaf.to_der().map(|der| B64.encode(der)))
             .transpose()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-        endpoint: Some(api.endpoint.endpoint),
+        endpoint: api.endpoint.endpoint,
         server_name: api.endpoint.server_name,
     };
     transaction
@@ -974,12 +976,12 @@ async fn issue_approved_machine_join(
                     "ca_https_certificate_der",
                 )
             })?,
-        // The same direct QUIC listener an Add-host invitation names. It
+        // The same optional direct listener an Add-host invitation names. It
         // travels only to the poll-token holder over this pinned HTTPS reply,
         // inside the invitation already bound to the approved host and key,
-        // so it needs no separate proof. App Windows lanes exist only on QUIC
-        // (#146, D349); the public origin stays the fallback (D196, D291).
-        endpoint: Some(api.endpoint.endpoint),
+        // so it needs no separate proof. `None` without `--remote-listen`: the
+        // public origin's web port is the device link then (D196, D291, Q15).
+        endpoint: api.endpoint.endpoint,
         server_name: api.endpoint.server_name,
     };
     transaction.commit().await.map_err(|_| {

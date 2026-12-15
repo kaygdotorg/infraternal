@@ -58,7 +58,7 @@ async fn join_refusal_logs_a_safe_reason() {
         Arc::new(Signer(material.clone())),
         EnrollmentEndpoint {
             ca_der: material.issuer().to_der().unwrap(),
-            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            endpoint: Some("127.0.0.1:4443".parse().unwrap()),
             server_name: "localhost".into(),
         },
     );
@@ -117,7 +117,7 @@ async fn pre_auth_join_refusal_warn_logs_are_rate_limited() {
         Arc::new(Signer(material.clone())),
         EnrollmentEndpoint {
             ca_der: material.issuer().to_der().unwrap(),
-            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            endpoint: Some("127.0.0.1:4443".parse().unwrap()),
             server_name: "localhost".into(),
         },
     );
@@ -184,7 +184,7 @@ async fn locked_ca_join_refusal_logs_warn_and_returns_reason_header() {
         locked,
         EnrollmentEndpoint {
             ca_der: material.issuer().to_der().unwrap(),
-            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            endpoint: Some("127.0.0.1:4443".parse().unwrap()),
             server_name: "localhost".into(),
         },
     );
@@ -251,7 +251,7 @@ async fn join_certificate_backdates_not_before_for_clock_skew() {
         Arc::new(Signer(material.clone())),
         EnrollmentEndpoint {
             ca_der: material.issuer().to_der().unwrap(),
-            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            endpoint: Some("127.0.0.1:4443".parse().unwrap()),
             server_name: "localhost".into(),
         },
     );
@@ -458,6 +458,161 @@ async fn assert_bound_join_response(
     );
 }
 
+/// A server without `--remote-listen` (Q15, #1053) invites devices with its public origin only:
+/// the invitation carries no direct endpoint, so the device's infraternal agent links through
+/// the web port's `/remote/agent` and never dials a second port.
+#[tokio::test]
+async fn an_invitation_without_a_remote_listener_names_only_the_public_origin() {
+    let (_store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+    let auth = Auth::new(
+        pool.clone(),
+        "auth.example.test",
+        "https://auth.example.test",
+    )
+    .await
+    .unwrap();
+    let token = session(&pool).await;
+    let material = crate::ca::tests::test_material();
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+        material.issuer().clone(),
+    ));
+    let endpoint = EnrollmentEndpoint {
+        ca_der: material.issuer().to_der().unwrap(),
+        endpoint: None,
+        server_name: "localhost".into(),
+    };
+    let app = router(auth, pool.clone(), source, endpoint);
+    let key = PKey::generate_ed25519().unwrap();
+    let key_digest = openssl::sha::sha256(&key.raw_public_key().unwrap());
+    let response = request(
+        &app,
+        "/remote/invitations",
+        json!({"host_id":host,"mode":"rootless","execution_uid":1002,"expected_key_digest":key_digest}),
+        Some(&token),
+        "https://auth.example.test",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let published: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(published["public_origin"], "https://auth.example.test");
+    assert!(
+        published.get("endpoint").is_none(),
+        "no direct endpoint without --remote-listen: {published}"
+    );
+    let joined: JoinInvitation = serde_json::from_value(published).unwrap();
+    assert_eq!(joined.endpoint, None);
+    assert_eq!(joined.server_name, "localhost");
+}
+
+/// The invitation, the approved device-code join and the root successor's invitation, each
+/// issued through the production assembly (`remote_router`, with the endpoint the runtime
+/// advertises once its listener binds), not a hand-built router (Q15, Q16, #1053). With no
+/// `--remote-listen` none names a direct endpoint; with a specific one, each names the
+/// address the listener actually bound, never port 0; with a wildcard one, each names the
+/// unspecified host with the real port, which devices dial on the origin's host (Q16).
+#[tokio::test]
+async fn production_invitations_name_an_endpoint_only_with_a_remote_listener() {
+    for listen in [
+        None,
+        Some("127.0.0.1:0".parse().unwrap()),
+        Some("0.0.0.0:0".parse().unwrap()),
+    ] {
+        let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+        let auth = Auth::new(
+            pool.clone(),
+            "auth.example.test",
+            "https://auth.example.test",
+        )
+        .await
+        .unwrap();
+        let token = session(&pool).await;
+        let data = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".cache/codex-scratch/remote-agents/production-invitations")
+            .join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&data).unwrap();
+        let (remote_api, listeners, issuer) =
+            crate::runtime::remote_demo_tests::shipping_route::production_remote(
+                auth.clone(),
+                pool.clone(),
+                &data,
+                listen,
+            )
+            .await;
+        let expected = listen.map(|_| listeners.as_ref().unwrap().local_addr().unwrap());
+        assert!(expected.is_none_or(|bound| bound.port() != 0));
+        assert_eq!(
+            expected.map(|bound| bound.ip().is_unspecified()),
+            listen.map(|listen: std::net::SocketAddr| listen.ip().is_unspecified()),
+            "a wildcard listen stays unspecified, listen {listen:?}"
+        );
+        let app = crate::auth::router_with_invitation_issuer(auth.clone(), Some(issuer.clone()))
+            .merge(remote_api);
+
+        let key = PKey::generate_ed25519().unwrap();
+        let key_digest = openssl::sha::sha256(&key.raw_public_key().unwrap());
+        let invited = request(
+            &app,
+            "/remote/invitations",
+            json!({"host_id":host,"mode":"rootless","execution_uid":1002,"expected_key_digest":key_digest}),
+            Some(&token),
+            "https://auth.example.test",
+        )
+        .await;
+        assert_eq!(invited.status(), StatusCode::OK);
+        let invited: JoinInvitation =
+            serde_json::from_slice(&invited.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(invited.endpoint, expected, "invitation, listen {listen:?}");
+
+        let now = super::now().unwrap();
+        let approved = approve_and_redeem_machine_join(
+            &app,
+            &auth,
+            &token,
+            Uuid::new_v4(),
+            ("user", 1002),
+            &PKey::generate_ed25519().unwrap(),
+            now,
+        )
+        .await;
+        assert_eq!(approved.status(), StatusCode::OK);
+        let approved: JoinInvitation =
+            serde_json::from_slice(&approved.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            approved.endpoint, expected,
+            "approved join, listen {listen:?}"
+        );
+
+        // A root upgrade in its installing step, as `remote_promotion` leaves it.
+        let attempt = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO remote_host_promotions(attempt,host_id,person,method,account,from_uid,\
+             from_fingerprint,link_generation,state,rooted,started_at,expires_at) \
+             VALUES(?,?,'owner','sudo','person',1002,?,?,'installing',1,?,?)",
+        )
+        .bind(attempt.as_bytes().as_slice())
+        .bind(host.as_bytes().as_slice())
+        .bind([1_u8; 32].as_slice())
+        .bind([2_u8; 16].as_slice())
+        .bind(now - 30)
+        .bind(now + 600)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let successor = issuer
+            .issue_successor(attempt, host, &[5; 32], now)
+            .await
+            .unwrap();
+        assert_eq!(successor.endpoint, expected, "successor, listen {listen:?}");
+
+        drop((app, listeners, store));
+        auth.close_database().await;
+        let _ = std::fs::remove_dir_all(data);
+    }
+}
+
 /// An invitation is bound to its key digest, used once, keeps its token while the CA is locked, and publishes the
 /// public origin plus the direct QUIC endpoint (#146).
 #[tokio::test]
@@ -477,7 +632,7 @@ async fn enrollment_http_is_bound_single_use_and_preserves_token_while_locked() 
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:7443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let app = router(auth, pool.clone(), source.clone(), endpoint);
@@ -588,7 +743,7 @@ async fn machine_invitation_spends_capability_after_key_mismatch() {
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let app = router(auth, pool.clone(), source.clone(), endpoint);
@@ -651,7 +806,7 @@ async fn machine_invitation_redeems_with_the_approved_public_key() {
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let app = router(auth, pool.clone(), source.clone(), endpoint);
@@ -723,7 +878,7 @@ async fn device_code_machine_join_returns_the_same_key_bound_receipt_on_retry() 
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let issuer = InvitationIssuer::new(
@@ -940,6 +1095,7 @@ async fn device_code_machine_join_returns_the_same_key_bound_receipt_on_retry() 
     );
 }
 
+/// A session revoked between the HTTP session check and the invitation write publishes nothing.
 #[tokio::test]
 async fn invitation_publication_rechecks_session_after_host_creation() {
     let (_, pool, _) = crate::enrollment::authority::tests::enrolled().await;
@@ -961,7 +1117,7 @@ async fn invitation_publication_rechecks_session_after_host_creation() {
     let source = Arc::new(crate::ca::tests::source(true));
     let endpoint = EnrollmentEndpoint {
         ca_der: Vec::new(),
-        endpoint: "127.0.0.1:7443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let app = router(auth, pool.clone(), source, endpoint);
@@ -1003,6 +1159,7 @@ fn process_cost() -> (u64, u64) {
     )
 }
 
+/// Measures the enrollment API's HTTP adapter and SQLite signing at 1000 hosts (run by hand).
 #[tokio::test]
 #[ignore = "explicit real HTTP-adapter/SQLite signing measurement at 1000 hosts; not transport or whole-daemon evidence"]
 async fn enrollment_api_at_1000_hosts() {
@@ -1018,7 +1175,7 @@ async fn enrollment_api_at_1000_hosts() {
     let material = crate::ca::tests::test_material();
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:7443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let app = router(auth, pool, Arc::new(Signer(material)), endpoint);
@@ -1103,7 +1260,7 @@ async fn concurrent_invitations_beside_other_writers_all_succeed() {
         Arc::new(Signer(material.clone())),
         EnrollmentEndpoint {
             ca_der: material.issuer().to_der().unwrap(),
-            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            endpoint: Some("127.0.0.1:4443".parse().unwrap()),
             server_name: "localhost".into(),
         },
     );
@@ -1214,7 +1371,7 @@ async fn a_key_that_expires_while_waiting_for_the_writer_is_not_renewed() {
             source: Arc::new(crate::ca::tests::source(true)),
             endpoint: EnrollmentEndpoint {
                 ca_der: Vec::new(),
-                endpoint: "127.0.0.1:7443".parse().unwrap(),
+                endpoint: Some("127.0.0.1:7443".parse().unwrap()),
                 server_name: "localhost".into(),
             },
         },
@@ -1279,7 +1436,7 @@ async fn device_code_machine_join_cannot_name_an_existing_host() {
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let issuer = InvitationIssuer::new(
@@ -1520,7 +1677,7 @@ async fn a_promoted_device_approved_host_refuses_a_later_approval_but_rejoins_by
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let issuer = InvitationIssuer::new(
@@ -1674,7 +1831,7 @@ async fn device_app_with_ca(
     ));
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: "127.0.0.1:4443".parse().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
         server_name: "localhost".into(),
     };
     let issuer = InvitationIssuer::new(

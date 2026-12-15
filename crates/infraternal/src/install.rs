@@ -1330,7 +1330,7 @@ fn render_unit(
 ///    explicitly, [`units::restarts`]), then enable and start the rest.
 ///
 /// A re-run converges: units that are byte-identical are not written, a relay that was
-/// turned off (`--no-relay`, or no `--remote-listen`) loses its socket unit so systemd stops
+/// turned off (`--no-relay`) loses its socket unit so systemd stops
 /// holding the port, and a moved relay port rewrites and restarts that socket and the server,
 /// which would otherwise keep the old port's descriptor (plan r9 R9-3).
 #[cfg(target_os = "linux")]

@@ -7,6 +7,7 @@
 //! Every socket here is on 127.0.0.1; nothing leaves the host.
 use super::*;
 use infraternal_agent::{
+    remote_client::RemoteIdentity,
     remote_tls::TcpTls,
     remote_websocket::{self, WebSocketCarrier, carrier_config},
     server_leaf_floor::ServerLeafFloor,
@@ -34,6 +35,8 @@ struct Server {
     listeners: RemoteListeners,
     /// The app listener's address.
     app: SocketAddr,
+    /// The devices this server has linked, as `/remote/agent` admits them.
+    hosts: RemoteHosts,
     /// The app listener's task.
     task: tokio::task::JoinHandle<()>,
 }
@@ -53,9 +56,20 @@ async fn start_server(
     store: EnrollmentStore,
     https: Option<&Identity>,
 ) -> Server {
+    start_server_at("127.0.0.1:0".parse().unwrap(), leaf, root, store, https).await
+}
+
+/// [`start_server`] with the leg-B listeners bound to `address`.
+async fn start_server_at(
+    address: SocketAddr,
+    leaf: &Identity,
+    root: &X509,
+    store: EnrollmentStore,
+    https: Option<&Identity>,
+) -> Server {
     let hosts = RemoteHosts::default();
     let listeners = RemoteListeners::start(
-        "127.0.0.1:0".parse().unwrap(),
+        address,
         leaf,
         std::slice::from_ref(root),
         store.clone(),
@@ -63,8 +77,30 @@ async fn start_server(
     )
     .await
     .unwrap();
-    let app = crate::remote_agent_http::router(hosts, store)
-        .into_make_service_with_connect_info::<SocketAddr>();
+    serve_app(listeners, hosts, store, https)
+}
+
+/// Serve `/remote/agent` for `hosts` on a fresh loopback app listener,
+/// terminating TLS with `https` or speaking plain HTTP when it is `None`.
+fn serve_app(
+    listeners: RemoteListeners,
+    hosts: RemoteHosts,
+    store: EnrollmentStore,
+    https: Option<&Identity>,
+) -> Server {
+    let app = crate::remote_agent_http::router(hosts.clone(), store);
+    serve_router(listeners, hosts, app, https)
+}
+
+/// [`serve_app`] with the agent routes `app` already built, so a case can
+/// choose the route's limits.
+fn serve_router(
+    listeners: RemoteListeners,
+    hosts: RemoteHosts,
+    app: axum::Router,
+    https: Option<&Identity>,
+) -> Server {
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
@@ -90,6 +126,7 @@ async fn start_server(
     Server {
         listeners,
         app: address,
+        hosts,
         task,
     }
 }
@@ -415,6 +452,577 @@ async fn direct_https_link_runs_leg_b_and_records_the_leaf() {
             .unwrap()
         )
     );
+}
+
+/// A server without `--remote-listen` (Q15, #1053): its leg-B listener binds
+/// where the server binds it then, loopback only, so nothing but the web port
+/// is public, and a device still links and is admitted through the web port's
+/// `/remote/agent`.
+#[tokio::test]
+async fn without_a_remote_listener_the_web_port_link_admits_the_device() {
+    let (material, agent, store, https) = setup().await;
+    let leaf = crate::server_leaf::issue(&material, "localhost", None, now()).unwrap();
+    let server = start_server_at(
+        crate::remote_startup::listener_address(None),
+        &leaf,
+        &agent.root,
+        store,
+        Some(&https),
+    )
+    .await;
+    assert!(
+        server.listeners.local_addr().unwrap().ip().is_loopback(),
+        "without --remote-listen the leg-B listener opens no public port"
+    );
+    agent
+        .admitted(server.app, &https.certificate)
+        .await
+        .expect("the device links through the web port without a remote listener");
+}
+
+/// A server as production starts it with no `--remote-listen` (Q15): its
+/// loopback listeners run the expired-certificate recovery service
+/// (`start_with_recovery`), with a CA that can sign, and a healthy clock.
+struct Recovering {
+    /// The CA every leaf here comes from.
+    material: crate::ca::CaMaterial,
+    /// The deployment root devices trust.
+    root: X509,
+    /// The enrollment ledger, kept across server restarts.
+    store: EnrollmentStore,
+    /// The ledger's database, for cases that edit a row directly.
+    pool: sqlx::SqlitePool,
+    /// The enrolled device's id.
+    host: Uuid,
+    /// The device's leaf with its key: expired a minute ago, unless a case
+    /// chose a later end with [`Recovering::start_locked`].
+    expired: Identity,
+    /// The certificate the app listener serves.
+    https: Identity,
+    /// The recovery signer, as the server's code sees it.
+    source: Arc<dyn crate::ca::CaKeySource>,
+    /// The same signer, which a case may unlock late.
+    signer: Arc<crate::ca_memory::MemoryCaSource>,
+    /// The server's clock health, already healthy.
+    clock: Arc<crate::clock_health::ClockHealth>,
+}
+
+impl Recovering {
+    /// Enroll one device whose leaf has just expired, with the CA unlocked.
+    async fn start() -> Self {
+        let recovering = Self::start_locked(now() - 60).await;
+        recovering.unlock();
+        recovering
+    }
+
+    /// Enroll one device whose leaf expires at Unix second `not_after`, with
+    /// the CA still locked: the server can then neither renew the leaf live
+    /// nor answer recovery until [`Recovering::unlock`].
+    async fn start_locked(not_after: i64) -> Self {
+        Self::start_locked_at(|| not_after).await
+    }
+
+    /// [`Recovering::start_locked`] with the leaf's end computed only once the
+    /// fixture is ready (the server clock is healthy), so a short lifetime
+    /// is not eaten by a slow setup on a loaded test host.
+    async fn start_locked_at(not_after: impl FnOnce() -> i64) -> Self {
+        let (_, _, root, material) = identities();
+        let signer = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(root.clone()));
+        let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+        let clock = Arc::new(crate::clock_health::ClockHealth::default());
+        clock.start_monitor();
+        wait_for_healthy_clock(&clock).await;
+        // `expired_identity` ends the leaf 60 s before the time it is given.
+        let (expired, _) = expired_identity(&pool, host, material.clone(), not_after() + 60).await;
+        Self {
+            material,
+            root,
+            store,
+            pool,
+            host,
+            expired,
+            https: https_certificate(),
+            source: signer.clone(),
+            signer,
+            clock,
+        }
+    }
+
+    /// Unlock the CA, so the server can sign recovered leaves.
+    fn unlock(&self) {
+        self.signer
+            .unlock_from(&RecoveryUnlock(self.material.clone()))
+            .unwrap();
+    }
+
+    /// Start the server serving leg-B `leaf`, listeners on loopback as with no
+    /// `--remote-listen`, and the web port's `/remote/agent` over HTTPS.
+    async fn serve(&self, leaf: &Identity) -> Server {
+        let (listeners, hosts) = self.listeners(leaf).await;
+        serve_app(listeners, hosts, self.store.clone(), Some(&self.https))
+    }
+
+    /// [`Recovering::serve`] with the web port's route under `limits`,
+    /// writing its refusal lines to `refusals`.
+    async fn serve_limited(
+        &self,
+        leaf: &Identity,
+        limits: &crate::remote_agent_http::TestLimits,
+        refusals: Arc<crate::remote_link_refusals::LinkRefusals>,
+    ) -> Server {
+        let (listeners, hosts) = self.listeners(leaf).await;
+        let app = crate::remote_agent_http::router_with_limits(
+            hosts.clone(),
+            self.store.clone(),
+            limits,
+            refusals,
+        );
+        serve_router(listeners, hosts, app, Some(&self.https))
+    }
+
+    /// Start the loopback listeners serving leg-B `leaf` with recovery, and
+    /// the registry `/remote/agent` admits into.
+    async fn listeners(&self, leaf: &Identity) -> (RemoteListeners, RemoteHosts) {
+        let hosts = RemoteHosts::from_source(Some(self.source.clone()));
+        let listeners = RemoteListeners::start_with_recovery(
+            crate::remote_startup::listener_address(None),
+            leaf,
+            std::slice::from_ref(&self.root),
+            self.store.clone(),
+            hosts.clone(),
+            self.source.clone(),
+            self.clock.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(listeners.local_addr().unwrap().ip().is_loopback());
+        (listeners, hosts)
+    }
+
+    /// The device's enrollment as the infraternal agent holds it: no direct
+    /// endpoint (the server has no `--remote-listen`), only the public origin.
+    fn device(&self, app: SocketAddr, floor: Arc<ServerLeafFloor>) -> RemoteIdentity {
+        RemoteIdentity {
+            host_id: self.host,
+            identity: copy(&self.expired),
+            roots: vec![self.root.clone()],
+            endpoint: None,
+            server_name: "localhost".into(),
+            public_origin: Some(format!("https://localhost:{}", app.port())),
+            https_root: Some(self.https.certificate.clone()),
+            https_system_roots: false,
+            execution_uid: 1002,
+            server_leaf: floor,
+        }
+    }
+
+    /// Recover the device's certificate the way its infraternal agent does,
+    /// and return the identity it then links with.
+    async fn recover(&self, device: &RemoteIdentity) -> Identity {
+        let renewal = infraternal_agent::remote_renewal::RenewalIdentity::new(
+            &self.expired,
+            std::slice::from_ref(&self.root),
+            Arc::new(RecoveryPublisher::default()),
+        )
+        .with_server_leaf(device.server_leaf.clone());
+        infraternal_agent::remote_client::recover_certificate(device, &renewal)
+            .await
+            .expect("an expired device with no direct endpoint recovers through the web port");
+        let recovered = renewal.current().unwrap();
+        assert!(recovered.key.public_eq(&self.expired.key));
+        assert!(recovered.certificate.not_after() > self.expired.certificate.not_after());
+        recovered
+    }
+
+    /// Run the real infraternal agent client for the device against `server`:
+    /// its whole link loop, with no direct endpoint, as the device's own
+    /// operating-system user.
+    fn client(&self, server: &Server) -> Client {
+        let mut device = self.device(server.app, Arc::default());
+        device.execution_uid = nix::unistd::Uid::effective().as_raw();
+        let state = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+            .join(format!("{:08x}", rand::random::<u32>()));
+        let state = infraternal_agent::sessions::state(Some(state)).unwrap();
+        let folder = state.clone();
+        let published = Arc::new(RecoveryPublisher::default());
+        let client_publisher: Arc<dyn infraternal_agent::remote_renewal::CertificatePublisher> =
+            published.clone();
+        let task = tokio::spawn(async move {
+            infraternal_agent::remote_client::run_with_publisher(
+                &device,
+                Some(state),
+                client_publisher,
+            )
+            .await
+        });
+        Client {
+            task,
+            published,
+            folder,
+        }
+    }
+
+    /// The agent that links with `identity`. Its floor starts empty: the
+    /// cases check the enrollment's floor themselves.
+    fn agent(&self, identity: Identity) -> Agent {
+        Agent {
+            identity,
+            root: self.root.clone(),
+            floor: ServerLeafFloor::default(),
+        }
+    }
+}
+
+/// The real infraternal agent client of one [`Recovering`] device, stopped and
+/// its state folder removed when dropped.
+struct Client {
+    /// The running link loop.
+    task: tokio::task::JoinHandle<io::Result<()>>,
+    /// What the client published as its new leaf.
+    published: Arc<RecoveryPublisher>,
+    /// The client's state folder.
+    folder: std::path::PathBuf,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+impl Client {
+    /// The leaf the client last published, if it published one.
+    fn published(&self) -> Option<X509> {
+        self.published.0.lock().unwrap().clone()
+    }
+}
+
+/// Signed recovery requests (challenges and proofs) `server`'s recovery
+/// service has counted for `host` in its current one-minute window.
+fn signed_attempts(server: &Server, host: Uuid) -> u16 {
+    server
+        .hosts
+        .current_acceptor_with_recovery()
+        .unwrap()
+        .and_then(|(_, recovery)| recovery)
+        .expect("the listeners run recovery")
+        .signed_attempts(host)
+}
+
+/// The same leaf and key, as a second value.
+fn copy(identity: &Identity) -> Identity {
+    Identity {
+        certificate: identity.certificate.clone(),
+        key: identity.key.clone(),
+    }
+}
+
+/// A device whose leaf expired while it was offline, enrolled with a server
+/// that has no `--remote-listen`, so its enrollment names no direct endpoint
+/// (D237 Q17e, Q15, #1053). Its expired leaf gets no link; it recovers through
+/// the web port's `/remote/agent`, and the recovered leaf links there.
+#[tokio::test]
+async fn an_expired_device_without_a_direct_listener_recovers_through_the_web_port() {
+    let recovering = Recovering::start().await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let device = recovering.device(server.app, Arc::default());
+    assert!(device.endpoint.is_none());
+    let https = &recovering.https.certificate;
+    assert!(
+        recovering
+            .agent(copy(&recovering.expired))
+            .admitted(server.app, https)
+            .await
+            .is_err(),
+        "an expired leaf gets no link"
+    );
+    let recovered = recovering.recover(&device).await;
+    recovering
+        .agent(recovered)
+        .admitted(server.app, https)
+        .await
+        .expect("the recovered device links through the web port");
+}
+
+/// The server's own device after a long outage: the server was down for
+/// weeks, its leg-B leaf rotated, and the device's leaf expired meanwhile.
+/// The device last accepted the old server leaf, recovers through the web
+/// port of the restarted server (its floor moves to the new leaf), and links.
+#[tokio::test]
+async fn the_servers_own_device_recovers_through_the_web_port_after_a_long_outage() {
+    let recovering = Recovering::start().await;
+    let before =
+        crate::server_leaf::issue(&recovering.material, "localhost", None, now() - 20 * 86_400)
+            .unwrap();
+    let floor = Arc::new(ServerLeafFloor::default());
+    floor.admit(&before.certificate.to_der().unwrap()).unwrap();
+    let after = crate::server_leaf::issue(
+        &recovering.material,
+        "localhost",
+        Some(&before.certificate),
+        now(),
+    )
+    .unwrap();
+    let server = recovering.serve(&after).await;
+    let device = recovering.device(server.app, floor.clone());
+    let recovered = recovering.recover(&device).await;
+    let after_der = after.certificate.to_der().unwrap();
+    assert_eq!(
+        floor.newest(),
+        Some(infraternal_plugin_remote::server_leaf_floor::not_before_seconds(&after_der).unwrap()),
+        "recovery checked and recorded the restarted server's leaf"
+    );
+    recovering
+        .agent(recovered)
+        .admitted(server.app, &recovering.https.certificate)
+        .await
+        .expect("the server's own device links again after the outage");
+}
+
+/// Wait up to `within` until `/remote/agent` reports device `host` linked
+/// (`online`) or not.
+async fn until_online(hosts: &RemoteHosts, host: Uuid, online: bool, within: Duration, what: &str) {
+    tokio::time::timeout(within, async {
+        while hosts.online(host).await != online {
+            // sleep: poll the server's real link state while the infraternal agent works.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// A laptop asleep past its leaf's expiry, with only the web port to reach
+/// (Q15, #1053): the real infraternal agent link loop links over
+/// `/remote/agent`, the leaf expires by the device's clock and the server
+/// ends the link, and the loop's next HTTPS attempt recovers the certificate
+/// through the same web port and links again, with no direct endpoint.
+///
+/// The CA stays locked while the device is linked, so the server cannot renew
+/// the leaf live; that stands in for a device that was asleep when renewal was
+/// due. It is unlocked once the link has ended, so only recovery can help.
+#[tokio::test]
+async fn the_running_web_port_link_recovers_a_leaf_that_expired_and_links_again() {
+    /// How long the device's first leaf lives: long enough to link once.
+    const LIFETIME: i64 = 20;
+    let recovering = Recovering::start_locked_at(|| now() + LIFETIME).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let client = recovering.client(&server);
+    let host = recovering.host;
+    until_online(
+        &server.hosts,
+        host,
+        true,
+        Duration::from_secs(20),
+        "the device links over /remote/agent",
+    )
+    .await;
+    until_online(
+        &server.hosts,
+        host,
+        false,
+        Duration::from_secs(u64::try_from(LIFETIME).unwrap() + 20),
+        "the server ends the link once the leaf expires",
+    )
+    .await;
+    assert!(
+        client.published().is_none(),
+        "nothing renewed the leaf while the CA was locked"
+    );
+    recovering.unlock();
+    until_online(
+        &server.hosts,
+        host,
+        true,
+        Duration::from_secs(30),
+        "the running link loop recovers through the web port and links again",
+    )
+    .await;
+    assert!(!client.task.is_finished(), "the link loop keeps running");
+    let recovered = client.published().expect("recovery published the new leaf");
+    assert!(recovered.not_after() > recovering.expired.certificate.not_after());
+}
+
+/// A device whose leaf expired while it was off (by its own clock) recovers
+/// once before its first web-port link (#1053): exactly one recovery exchange,
+/// a challenge and its proof, reaches the server, and the device then links
+/// with the recovered leaf (the expired one is refused at the handshake).
+#[tokio::test]
+async fn the_link_loop_recovers_once_before_its_first_link() {
+    let recovering = Recovering::start().await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let client = recovering.client(&server);
+    until_online(
+        &server.hosts,
+        recovering.host,
+        true,
+        Duration::from_secs(30),
+        "the device recovers and links over /remote/agent",
+    )
+    .await;
+    assert_eq!(
+        signed_attempts(&server, recovering.host),
+        2,
+        "one recovery exchange: a challenge and its proof"
+    );
+    let recovered = client.published().expect("recovery published the new leaf");
+    assert!(recovered.not_after() > recovering.expired.certificate.not_after());
+}
+
+/// A device with no direct endpoint leaves recovery to its web-port link loop
+/// (#1053): the infraternal agent's startup check does not recover first, so
+/// an expired leaf costs one recovery exchange before the first dial, not two
+/// back to back. The CA stays locked, so every recovery is denied and the
+/// expired leaf is then refused at the handshake; when that first refusal is
+/// logged, exactly one recovery request has reached the server. The loop's
+/// next one waits for its 200 ms backoff.
+#[tokio::test]
+async fn the_startup_check_leaves_recovery_to_the_link_loop() {
+    let recovering = Recovering::start_locked(now() - 60).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let refusals = Arc::<crate::remote_link_refusals::LinkRefusals>::default();
+    let server = recovering
+        .serve_limited(&leaf, &production_limits(), refusals.clone())
+        .await;
+    let _client = recovering.client(&server);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while refusals.1.lock().unwrap().is_empty() {
+            // sleep: poll the route's refusal log while the infraternal agent dials.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the expired leaf's first link is refused");
+    assert_eq!(
+        signed_attempts(&server, recovering.host),
+        1,
+        "one recovery request before the first dial"
+    );
+}
+
+/// The web port's own limits, as `router` sets them, for a case that only
+/// needs to read the refusal log.
+fn production_limits() -> crate::remote_agent_http::TestLimits {
+    crate::remote_agent_http::TestLimits {
+        link: 64,
+        link_per_source: 4,
+        recovery: crate::remote_agent_http::RECOVERY_SLOTS,
+        recovery_per_source: 1,
+        first_frame: crate::remote_agent_http::RECOVERY_FIRST_FRAME,
+    }
+}
+
+/// A leaf this device's clock calls current, with more than a day left,
+/// never makes the link loop recover: no recovery request reaches the server
+/// while the device links. The CA stays locked so live renewal cannot run.
+#[tokio::test]
+async fn a_leaf_current_by_the_device_clock_causes_no_recovery() {
+    let recovering = Recovering::start_locked(now() + 3 * 86_400).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let client = recovering.client(&server);
+    until_online(
+        &server.hosts,
+        recovering.host,
+        true,
+        Duration::from_secs(20),
+        "the device links over /remote/agent",
+    )
+    .await;
+    // sleep: give a wrongly triggered recovery time to reach the server.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(signed_attempts(&server, recovering.host), 0);
+    assert!(client.published().is_none());
+}
+
+/// A retired device whose leaf expired asks to recover, the server answers
+/// that it was removed, and the link loop ends with the retirement error
+/// instead of dialling on (#1053).
+#[tokio::test]
+async fn a_retirement_answer_ends_the_link_loop() {
+    let recovering = Recovering::start().await;
+    recovering
+        .store
+        .revoke("owner", recovering.host, now())
+        .await
+        .unwrap();
+    crate::enrollment::authority::tests::finish_fixture_cleanup(&recovering.pool, recovering.host)
+        .await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let mut client = recovering.client(&server);
+    let ended = tokio::time::timeout(Duration::from_secs(20), &mut client.task)
+        .await
+        .expect("the link loop ends after a retirement answer")
+        .unwrap();
+    let error = ended.expect_err("retirement ends the loop with an error");
+    assert!(
+        infraternal_link::supervisor::is_retired(&error),
+        "the loop ends with the retirement error, not {error:?}"
+    );
+}
+
+/// A device whose expired leaf cannot recover yet (the CA is locked, so every
+/// recovery is denied) keeps its link loop running and keeps asking, paced
+/// by the loop's backoff (200 ms, doubling): a handful of requests in a few
+/// seconds, never a spin.
+#[tokio::test]
+async fn a_denied_recovery_keeps_the_loop_running_at_backoff_pace() {
+    let recovering = Recovering::start_locked(now() - 60).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let client = recovering.client(&server);
+    // sleep: let the loop retry for a fixed window.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let attempts = signed_attempts(&server, recovering.host);
+    assert!(
+        (2..=8).contains(&attempts),
+        "{attempts} denied recovery requests in 6 s"
+    );
+    assert!(!client.task.is_finished(), "the link loop keeps running");
+    assert!(!server.hosts.online(recovering.host).await);
+}
+
+/// A device whose clock runs behind the server's: the server refuses a leaf
+/// the device still calls current, with less than a day left (#1053). On the
+/// web port that refusal is only a failed link, so the loop recovers once for
+/// that leaf, and only once however often the link fails again.
+///
+/// The server cannot be given its own clock here, so the refusal comes from
+/// the ledger instead: the row says the leaf is not valid yet. The server then
+/// denies the recovery too (the leaf has not expired), which is what makes the
+/// "only once" visible.
+#[tokio::test]
+async fn a_refused_leaf_in_its_last_day_recovers_once() {
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    // The schema requires exactly seven days between the bounds, so both move
+    // together, from one snapshot of the clock.
+    let not_before = now() + 86_400;
+    sqlx::query("UPDATE remote_certificates SET not_before=?, not_after=? WHERE host_id=?")
+        .bind(not_before)
+        .bind(not_before + 604_800)
+        .bind(recovering.host.as_bytes().as_slice())
+        .execute(&recovering.pool)
+        .await
+        .unwrap();
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let client = recovering.client(&server);
+    // sleep: let the refused link fail and retry several times.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        signed_attempts(&server, recovering.host),
+        1,
+        "one recovery request for the refused leaf"
+    );
+    assert!(!client.task.is_finished(), "the link loop keeps running");
+    assert!(!server.hosts.online(recovering.host).await);
 }
 
 /// The case J1163 could not close: the server sits behind a TLS-terminating
@@ -1003,10 +1611,29 @@ fn probe_client(
     builder.build()
 }
 
-/// Run the server side of the inner handshake with `accept_over` (the path
-/// `/remote/agent` takes) over one real WebSocket carrier, and the client side
-/// as a bare TLS connect over the other end. Returns (server result, whether
-/// the client finished its TLS handshake).
+/// What the server side of one probe handshake accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Accepted {
+    /// An ordinary host link.
+    Host,
+    /// The certificate-free recovery exchange.
+    Recovery,
+}
+
+/// Which server acceptor a probe runs against.
+#[derive(Clone, Copy, Debug)]
+enum Acceptor {
+    /// `accept_over`, as the TCP/TLS listener and older callers use it.
+    Plain,
+    /// `accept_over_recovery_aware`, as production `/remote/agent` uses it
+    /// when the listeners run recovery (#1053).
+    RecoveryAware,
+}
+
+/// Run the server side of the inner handshake with `acceptor` over one real
+/// WebSocket carrier, and the client side as a bare TLS connect over the
+/// other end. Returns (what the server accepted, whether the client finished
+/// its TLS handshake).
 ///
 /// The client is a bare connect, not `dial_over`, on purpose: `dial_over` also
 /// requires `infraternal/1` as the negotiated ALPN, so it would report every
@@ -1014,26 +1641,47 @@ fn probe_client(
 async fn inner_handshake(
     config: &remote_tls::ServerConfig,
     client: &SslConnector,
-) -> (io::Result<()>, bool) {
+    acceptor: Acceptor,
+) -> (io::Result<Accepted>, bool) {
     let (agent_socket, server_socket) = websocket_pair().await;
-    let server =
-        remote_tls::accept_over(WebSocketCarrier::new(server_socket).into_carrier(), config);
+    let carrier = WebSocketCarrier::new(server_socket).into_carrier();
+    let server = async move {
+        match acceptor {
+            Acceptor::Plain => remote_tls::accept_over(carrier, config)
+                .await
+                .map(|_| Accepted::Host),
+            Acceptor::RecoveryAware => {
+                match remote_tls::accept_over_recovery_aware(carrier, config).await {
+                    Ok(remote_tls::AcceptedOver::Host(..)) => Ok(Accepted::Host),
+                    Ok(remote_tls::AcceptedOver::Recovery(_)) => Ok(Accepted::Recovery),
+                    Err((error, _)) => Err(error),
+                }
+            }
+        }
+    };
     let ssl = client.configure().unwrap().into_ssl("localhost").unwrap();
     let mut stream =
         tokio_openssl::SslStream::new(ssl, WebSocketCarrier::new(agent_socket).into_carrier())
             .unwrap();
     let client_completes = std::pin::Pin::new(&mut stream).connect();
     let (server, client_completes) = tokio::join!(server, client_completes);
-    (server.map(|_| ()), client_completes.is_ok())
+    (server, client_completes.is_ok())
 }
+
+/// The ALPN list a probe offers for certificate recovery.
+const RECOVERY_ALPN: &[u8] = b"\x1dinfraternal/remote-recovery/1";
+/// The ALPN list a probe offers for an ordinary link.
+const HOST_ALPN: &[u8] = b"\x0dinfraternal/1";
 
 /// The production `/remote/agent` acceptor is `recovery_server_config`, which
 /// offers the recovery ALPN as well as `infraternal/1` (`start_with_recovery`,
-/// runtime.rs). Over the WebSocket, only a valid enrolled host may get a link:
-/// every other peer is refused by `accept_over`, including one that speaks
-/// the recovery ALPN with a valid certificate. J1232 found this case
-/// unpinned, so a later change to `accept_over` or `finish` could open it
-/// without a test failing.
+/// runtime.rs). Over the WebSocket, only a valid enrolled host may get a link,
+/// and only a certificate-free peer that speaks the recovery ALPN may reach
+/// recovery. J1232 found this matrix unpinned once, so it runs through both
+/// acceptors: `accept_over` refuses every peer but the valid host, including a
+/// recovery peer; `accept_over_recovery_aware`, which production
+/// `/remote/agent` calls (#1053), also hands the certificate-free recovery peer
+/// to recovery, and nothing else.
 ///
 /// Each row says whether the client finishes its own TLS handshake. For a
 /// TLS 1.3 client that is true even when the server refuses, because the
@@ -1041,76 +1689,452 @@ async fn inner_handshake(
 /// client must fail at the handshake, since the server speaks TLS 1.3 only.
 #[tokio::test]
 async fn recovery_aware_acceptor_admits_only_a_valid_host_over_the_websocket() {
-    const RECOVERY: &[u8] = b"\x1dinfraternal/remote-recovery/1";
-    const HOST: &[u8] = b"\x0dinfraternal/1";
+    const RECOVERY: &[u8] = RECOVERY_ALPN;
+    const HOST: &[u8] = HOST_ALPN;
     let (material, agent, _store, foreign) = setup().await;
     let leaf = crate::server_leaf::issue(&material, "localhost", None, now()).unwrap();
     let roots = std::slice::from_ref(&agent.root);
     let config = remote_tls::recovery_server_config(&leaf, roots).unwrap();
     let host = Some(&agent.identity);
     let foreign = Some(&foreign);
-    // (case, client, client completes its handshake, server admits the host)
+    // (case, client, client completes its handshake, what `accept_over` accepts,
+    // what `accept_over_recovery_aware` accepts; `None` is a refusal)
     let cases = [
         (
             "infraternal/1, valid host limited to X25519",
             probe_client(roots, host, HOST, false, "X25519"),
             false,
-            false,
+            None,
+            None,
         ),
         (
             "recovery ALPN, no certificate",
             probe_client(roots, None, RECOVERY, false, "X25519MLKEM768"),
             true,
-            false,
+            None,
+            Some(Accepted::Recovery),
         ),
         (
             "recovery ALPN, foreign-CA certificate",
             probe_client(roots, foreign, RECOVERY, false, "X25519MLKEM768"),
             true,
-            false,
+            None,
+            None,
         ),
         (
             "recovery ALPN, valid host certificate",
             probe_client(roots, host, RECOVERY, false, "X25519MLKEM768"),
             true,
-            false,
+            None,
+            None,
         ),
         (
             "infraternal/1, no certificate",
             probe_client(roots, None, HOST, false, "X25519MLKEM768"),
             true,
-            false,
+            None,
+            None,
         ),
         (
             "infraternal/1, foreign-CA certificate",
             probe_client(roots, foreign, HOST, false, "X25519MLKEM768"),
             true,
-            false,
+            None,
+            None,
         ),
         (
             "infraternal/1, TLS 1.2 only",
             probe_client(roots, host, HOST, true, "X25519MLKEM768"),
             false,
-            false,
+            None,
+            None,
         ),
         (
             "infraternal/1, valid host certificate",
             probe_client(roots, host, HOST, false, "X25519MLKEM768"),
             true,
-            true,
+            Some(Accepted::Host),
+            Some(Accepted::Host),
         ),
     ];
-    for (case, client, client_completes, admitted) in cases {
-        let (server, completed) = inner_handshake(&config, &client).await;
-        assert_eq!(completed, client_completes, "{case}: client TLS handshake");
-        if admitted {
-            server.unwrap_or_else(|error| panic!("{case}: refused: {error}"));
-        } else {
+    for (case, client, client_completes, plain, aware) in cases {
+        for (acceptor, expected) in [(Acceptor::Plain, plain), (Acceptor::RecoveryAware, aware)] {
+            let (server, completed) = inner_handshake(&config, &client, acceptor).await;
             assert_eq!(
-                server.unwrap_err().kind(),
-                io::ErrorKind::PermissionDenied,
-                "{case}: server must refuse with the transport's denial"
+                completed, client_completes,
+                "{case}, {acceptor:?}: client TLS handshake"
             );
+            match expected {
+                Some(accepted) => assert_eq!(
+                    server.unwrap_or_else(|error| panic!("{case}, {acceptor:?}: refused: {error}")),
+                    accepted,
+                    "{case}, {acceptor:?}"
+                ),
+                None => assert_eq!(
+                    server.as_ref().err().map(io::Error::kind),
+                    Some(io::ErrorKind::PermissionDenied),
+                    "{case}, {acceptor:?}: server must refuse with the transport's denial"
+                ),
+            }
         }
     }
+}
+
+/// Open `path` on the web port at `app`, run `client`'s TLS inside the
+/// WebSocket and, once its handshake completes, send one well-formed recovery
+/// challenge request whose fields are all wrong. Returns whether the server
+/// answered with a recovery frame: a route that serves recovery answers such a
+/// request with a denial, and a route that refuses closes without a word.
+async fn recovery_answered(
+    app: SocketAddr,
+    https: &X509,
+    path: &str,
+    client: &SslConnector,
+) -> bool {
+    let carrier = remote_websocket::open_carrier(
+        &format!("https://localhost:{}", app.port()),
+        path,
+        Some(https),
+        false,
+    )
+    .await
+    .expect("the web port upgrades the WebSocket");
+    let ssl = client.configure().unwrap().into_ssl("localhost").unwrap();
+    let mut stream = tokio_openssl::SslStream::new(ssl, carrier).unwrap();
+    if std::pin::Pin::new(&mut stream).connect().await.is_err() {
+        return false;
+    }
+    let request = infraternal_plugin_remote::remote_recovery::RecoveryRequest::Challenge {
+        host_id: Uuid::nil(),
+        predecessor_fingerprint: [0; 32],
+        request_id: [0; 32],
+        csr_digest: [0; 32],
+        request_signature: vec![0; 64],
+    };
+    let payload = serde_json::to_vec(&request).unwrap();
+    let mut frame = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    // The carrier buffers writes until a flush, as the TLS channel's own
+    // writer flushes after every frame; without it the request never leaves.
+    if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err() {
+        return false;
+    }
+    let mut length = [0; 4];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut length)).await,
+        Ok(Ok(_))
+    )
+}
+
+/// The web port serves certificate recovery on `/remote/agent` only, and only
+/// to a peer that offers the recovery ALPN with no certificate (#1053). The
+/// same request on `/remote/device`, whose module doc says it never serves
+/// recovery, gets no answer; neither does a peer on `/remote/agent` that
+/// offers the recovery ALPN while presenting a valid host certificate. The
+/// first case is the control: it shows the probe reaches the service at all.
+#[tokio::test]
+async fn the_web_port_serves_recovery_only_to_a_certificate_free_peer_on_remote_agent() {
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let https = &recovering.https.certificate;
+    let roots = std::slice::from_ref(&recovering.root);
+    let free_peer = probe_client(roots, None, RECOVERY_ALPN, false, "X25519MLKEM768");
+    let certified = probe_client(
+        roots,
+        Some(&recovering.expired),
+        RECOVERY_ALPN,
+        false,
+        "X25519MLKEM768",
+    );
+    assert!(
+        recovery_answered(server.app, https, "/remote/agent", &free_peer).await,
+        "a certificate-free recovery peer on /remote/agent reaches recovery"
+    );
+    assert!(
+        !recovery_answered(server.app, https, "/remote/device", &free_peer).await,
+        "/remote/device never serves recovery"
+    );
+    assert!(
+        !recovery_answered(server.app, https, "/remote/agent", &certified).await,
+        "a recovery peer that presents a certificate is refused"
+    );
+}
+
+/// A certificate-free peer's inner TLS session inside the web port's
+/// WebSocket, with that WebSocket within reach for raw frames.
+type RecoveryPeer = tokio_openssl::SslStream<WebSocketCarrier<tokio_openssl::SslStream<TcpStream>>>;
+
+/// Open `/remote/agent` on the web port at `app` and finish `client`'s TLS
+/// handshake inside it, then hold the connection without sending a byte, as a
+/// slow or hostile recovery peer would. `None` when the server refused the
+/// upgrade or the handshake. The outer HTTPS session is not under test, so
+/// this peer does not check the web port's certificate.
+async fn silent_peer(app: SocketAddr, client: &SslConnector) -> Option<RecoveryPeer> {
+    let tcp = TcpStream::connect(app).await.ok()?;
+    let mut outer = SslConnector::builder(SslMethod::tls_client()).unwrap();
+    outer.set_verify(SslVerifyMode::NONE);
+    outer.set_alpn_protos(b"\x08http/1.1").unwrap();
+    let ssl = outer
+        .build()
+        .configure()
+        .unwrap()
+        .into_ssl("localhost")
+        .unwrap();
+    let mut outer = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
+    std::pin::Pin::new(&mut outer).connect().await.ok()?;
+    let (socket, _) = tokio_tungstenite::client_async_with_config(
+        format!("wss://localhost:{}/remote/agent", app.port()),
+        outer,
+        Some(carrier_config()),
+    )
+    .await
+    .ok()?;
+    let ssl = client.configure().unwrap().into_ssl("localhost").unwrap();
+    let mut stream = tokio_openssl::SslStream::new(ssl, WebSocketCarrier::new(socket)).unwrap();
+    std::pin::Pin::new(&mut stream).connect().await.ok()?;
+    Some(stream)
+}
+
+/// The certificate-free recovery client every case here uses.
+fn free_peer(recovering: &Recovering) -> SslConnector {
+    probe_client(
+        std::slice::from_ref(&recovering.root),
+        None,
+        RECOVERY_ALPN,
+        false,
+        "X25519MLKEM768",
+    )
+}
+
+/// Route limits with one recovery pool of `recovery` slots in all and
+/// `per_source` per network, and a first-request wait long enough that no
+/// case here runs into it.
+fn recovery_limits(recovery: usize, per_source: usize) -> crate::remote_agent_http::TestLimits {
+    crate::remote_agent_http::TestLimits {
+        recovery,
+        recovery_per_source: per_source,
+        first_frame: Duration::from_secs(30),
+        ..production_limits()
+    }
+}
+
+/// A recovery exchange gives back its link handshake slots as soon as it
+/// takes a recovery slot (#1053): with one link handshake slot in all and one
+/// per source, a silent recovery peer that waits in its exchange leaves that
+/// slot free, so a device from the same address links while it waits.
+#[tokio::test]
+async fn a_waiting_recovery_peer_leaves_the_only_link_slot_free() {
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let limits = crate::remote_agent_http::TestLimits {
+        link: 1,
+        link_per_source: 1,
+        ..recovery_limits(crate::remote_agent_http::RECOVERY_SLOTS, 1)
+    };
+    let server = recovering
+        .serve_limited(&leaf, &limits, Arc::default())
+        .await;
+    let https = &recovering.https.certificate;
+    let held = silent_peer(server.app, &free_peer(&recovering))
+        .await
+        .expect("the recovery peer reaches the server");
+    // sleep: let the server finish the peer's handshake and move it to a recovery slot.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    recovering
+        .agent(copy(&recovering.expired))
+        .admitted(server.app, https)
+        .await
+        .expect("a device links while a recovery peer waits in its exchange");
+    drop(held);
+}
+
+/// The recovery pool holds both of its limits (#1053): one exchange per source
+/// network at a time, and no more than the pool's size in all. While one
+/// silent peer holds a slot, a second recovery from the same address gets no
+/// answer when only the per-network limit stops it, and also when only the
+/// pool's size does. Once the holder leaves, the same request is answered,
+/// which shows the request itself would have reached the service.
+#[tokio::test]
+async fn the_recovery_pool_holds_its_per_network_and_total_limits() {
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let https = &recovering.https.certificate;
+    let client = free_peer(&recovering);
+    // (limits, which limit the holder fills)
+    for (limits, full) in [
+        (recovery_limits(2, 1), "its network's one slot"),
+        (recovery_limits(1, 2), "the pool's one slot"),
+    ] {
+        let server = recovering
+            .serve_limited(&leaf, &limits, Arc::default())
+            .await;
+        let held = silent_peer(server.app, &client)
+            .await
+            .expect("the holder reaches the server");
+        // sleep: let the server move the holder to its recovery slot.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !recovery_answered(server.app, https, "/remote/agent", &client).await,
+            "a recovery is turned away while the holder fills {full}"
+        );
+        drop(held);
+        // sleep: let the server see the holder leave and give its slot back.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            recovery_answered(server.app, https, "/remote/agent", &client).await,
+            "the same recovery is answered once {full} is free"
+        );
+    }
+}
+
+/// A recovery peer that stays silent after its handshake loses its slot after
+/// `RECOVERY_FIRST_FRAME` (2 s), not the 5 s every later frame gets (#1053),
+/// and a device whose leaf expired, waiting behind it for the only recovery
+/// slot, still recovers and links.
+#[tokio::test]
+async fn a_silent_recovery_peer_is_cut_off_and_a_device_still_recovers() {
+    let recovering = Recovering::start().await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let limits = crate::remote_agent_http::TestLimits {
+        first_frame: crate::remote_agent_http::RECOVERY_FIRST_FRAME,
+        ..recovery_limits(1, 1)
+    };
+    let server = recovering
+        .serve_limited(&leaf, &limits, Arc::default())
+        .await;
+    let mut held = silent_peer(server.app, &free_peer(&recovering))
+        .await
+        .expect("the silent peer reaches the server");
+    let client = recovering.client(&server);
+    let mut byte = [0; 1];
+    // A fixed bound, not one derived from the constant: 2 s plus a margin,
+    // and still under the 5 s every later frame gets.
+    let cut = tokio::time::timeout(Duration::from_secs(4), held.read(&mut byte)).await;
+    assert!(
+        matches!(cut, Ok(Ok(0) | Err(_))),
+        "the server kept a silent recovery peer past its first-request wait: {cut:?}"
+    );
+    until_online(
+        &server.hosts,
+        recovering.host,
+        true,
+        Duration::from_secs(30),
+        "the device recovers once the silent peer is cut off, and links",
+    )
+    .await;
+    assert!(
+        client.published().is_some(),
+        "recovery published the new leaf"
+    );
+}
+
+/// Taking a recovery slot spends the source's recovery budget even when the
+/// peer never sends a request (#1053): after `MAX_SOURCE_ATTEMPTS` silent
+/// handshakes from one address within the minute, a recovery request from it
+/// gets no answer, though no request was ever read and every slot is free
+/// again.
+#[tokio::test]
+async fn silent_recovery_handshakes_spend_the_source_budget() {
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering
+        .serve_limited(
+            &leaf,
+            &recovery_limits(crate::remote_agent_http::RECOVERY_SLOTS, 1),
+            Arc::default(),
+        )
+        .await;
+    let https = &recovering.https.certificate;
+    let client = free_peer(&recovering);
+    // The first peer takes the only slot for its address and holds it, since
+    // the first-request wait here is 30 s. Every later one is charged and then
+    // refused for want of a slot, so the server closes it at once. Waiting for
+    // that close proves the server reached the charge. Returning from the
+    // client's handshake does not prove it: the client's last flight may still
+    // be unread, and a peer dropped at that point never takes a slot.
+    let holder = silent_peer(server.app, &client)
+        .await
+        .expect("the first silent peer finishes its handshake");
+    for attempt in 1..crate::remote_recovery::MAX_SOURCE_ATTEMPTS {
+        let mut peer = silent_peer(server.app, &client)
+            .await
+            .expect("each silent peer finishes its handshake");
+        let mut byte = [0; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(4), peer.read(&mut byte)).await;
+        assert!(
+            matches!(closed, Ok(Ok(0) | Err(_))),
+            "silent peer {attempt} was not refused while the first held the slot: {closed:?}"
+        );
+    }
+    drop(holder);
+    // sleep: let the server see the holder leave and give its slot back.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !recovery_answered(server.app, https, "/remote/agent", &client).await,
+        "silent handshakes spent the source's recovery budget"
+    );
+}
+
+/// A recovery peer never proved a key, so after its handshake the read budget
+/// is raised by `RECOVERY_READ_BUDGET`, not lifted (#1053): WebSocket pings
+/// count against it, and a ping flood ends the socket once it is spent. Every
+/// ping answered would mean the budget was lifted; fewer than 32 KiB of pings
+/// answered would mean it was never raised past the handshake's 16 KiB. The
+/// bounds are fixed numbers, not read from the constants under test.
+#[tokio::test]
+async fn a_recovery_peer_ping_flood_ends_at_its_read_budget() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    /// More pings than the budget can hold: 1500 frames of 131 bytes are
+    /// about 192 KiB, more than twice the at most 88 KiB allowed.
+    const PINGS: usize = 1500;
+    /// More than the handshake's own read budget allows, so the budget must
+    /// have been raised for the exchange.
+    const RAISED_AT_LEAST: usize = 32 * 1024;
+    /// A margin over the 88 KiB the handshake and recovery budgets allow.
+    const RAISED_AT_MOST: usize = 96 * 1024;
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering
+        .serve_limited(
+            &leaf,
+            &recovery_limits(crate::remote_agent_http::RECOVERY_SLOTS, 1),
+            Arc::default(),
+        )
+        .await;
+    let mut peer = silent_peer(server.app, &free_peer(&recovering))
+        .await
+        .expect("the recovery peer reaches the server");
+    let socket = peer.get_mut().get_mut();
+    let payload = bytes::Bytes::from_static(&[0x42; 125]);
+    let mut pongs = 0;
+    'flood: for _ in 0..PINGS {
+        if socket.send(Message::Ping(payload.clone())).await.is_err() {
+            break;
+        }
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), socket.next()).await {
+                Ok(Some(Ok(Message::Pong(_)))) => {
+                    pongs += 1;
+                    break;
+                }
+                // The server's TLS session tickets and keepalives are not answers.
+                Ok(Some(Ok(Message::Binary(_) | Message::Ping(_)))) => {}
+                _ => break 'flood,
+            }
+        }
+    }
+    assert!(
+        pongs < PINGS,
+        "every ping was answered: the budget was lifted"
+    );
+    assert!(
+        pongs * 131 > RAISED_AT_LEAST,
+        "answered only {pongs} pings: the read budget was not raised for recovery"
+    );
+    assert!(
+        pongs * 131 <= RAISED_AT_MOST,
+        "answered {pongs} pings, past the recovery read budget"
+    );
 }

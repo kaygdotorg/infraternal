@@ -407,19 +407,22 @@ async fn run_inner(
             };
             // Host time is only a hint: try recovery early when it calls a leaf
             // expired, but still let ordinary mTLS and the server's clock decide.
+            // Without a direct endpoint the web-port link loop runs this same
+            // check before each dial, so it is not run twice in a row (#1053).
             if let Some(renewal) = renewal {
                 let current = trace_attempt("renewal-current", renewal.current())?;
-                if let Err(error) = trace_attempt(
-                    "certificate-valid",
-                    crate::remote_renewal::require_current(&current),
-                ) {
+                if identity.endpoint.is_some()
+                    && let Err(error) = trace_attempt(
+                        "certificate-valid",
+                        crate::remote_renewal::require_current(&current),
+                    )
+                {
                     if error.kind() != io::ErrorKind::PermissionDenied {
                         return Err(error);
                     }
                     // A denial may mean the server clock still considers this
                     // leaf current, so a refused recovery never blocks mTLS.
-                    if let Some(endpoint) = identity.endpoint
-                        && let Err(error) = renewal.recover(endpoint, &identity.server_name).await
+                    if let Err(error) = recover_certificate(identity, renewal).await
                         && is_retired(&error)
                     {
                         return Err(error);
@@ -492,8 +495,7 @@ async fn run_inner(
                 .as_ref()
                 .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
                 && let Some(renewal) = renewal
-                && let Some(endpoint) = identity.endpoint
-                && let Err(error) = renewal.recover(endpoint, &identity.server_name).await
+                && let Err(error) = recover_certificate(identity, renewal).await
                 && is_retired(&error)
             {
                 return Err(error);
@@ -837,6 +839,80 @@ use infraternal_link::supervisor;
 
 /// Recognize the authenticated final outcome so the CLI can stop the service.
 pub use infraternal_link::supervisor::is_retired;
+
+/// Recover an expired leaf by every route the enrollment knows (D237 Q17e): the
+/// server's direct listener first when the device has one, then the web port's
+/// `/remote/agent` route, which every device with a public origin has (#1053).
+///
+/// A retirement answer ends the attempt at once; any other failure on the
+/// direct route moves on to the web port. The server runs the same recovery
+/// service, proof and limits on both routes.
+/// # Errors
+/// Returns the retirement, the web route's failure, or the direct route's
+/// failure when the enrollment has no public origin (`NotConnected` when it
+/// has neither route).
+pub async fn recover_certificate(
+    identity: &RemoteIdentity,
+    renewal: &crate::remote_renewal::RenewalIdentity,
+) -> io::Result<()> {
+    recover_tracked(identity, renewal)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+/// A failed [`recover_certificate`], and whether it got as far as the web
+/// port's recovery handshake.
+pub(crate) struct RecoveryFailure {
+    /// What [`recover_certificate`] returns.
+    pub(crate) error: io::Error,
+    /// True once the web port's `/remote/agent` WebSocket opened, so the error
+    /// came from the recovery exchange inside it (the server's denial, or the
+    /// inner handshake). False when the outer HTTPS dial, its certificate
+    /// check or the upgrade failed first: then a `PermissionDenied` is the
+    /// public HTTPS certificate (a captive portal, say), not the server's
+    /// answer. A direct-route failure is never counted as reached.
+    pub(crate) reached: bool,
+}
+
+/// [`recover_certificate`], also saying how far a failure got, for the
+/// web-port link loop's refused-leaf recovery (#1053).
+pub(crate) async fn recover_tracked(
+    identity: &RemoteIdentity,
+    renewal: &crate::remote_renewal::RenewalIdentity,
+) -> Result<(), RecoveryFailure> {
+    let unreached = |error| RecoveryFailure {
+        error,
+        reached: false,
+    };
+    let mut failure = io::Error::from(io::ErrorKind::NotConnected);
+    if let Some(endpoint) = identity.endpoint {
+        match renewal.recover(endpoint, &identity.server_name).await {
+            Ok(()) => return Ok(()),
+            Err(error) if is_retired(&error) => return Err(unreached(error)),
+            Err(error) => failure = error,
+        }
+    }
+    let Some(origin) = identity.public_origin.as_deref() else {
+        return Err(unreached(failure));
+    };
+    let carrier = crate::remote_websocket::recovery_carrier(
+        origin,
+        identity.https_root.as_ref(),
+        identity.https_system_roots,
+    )
+    .await
+    .map_err(unreached)?;
+    renewal
+        .recover(
+            infraternal_plugin_remote::remote_recovery::RecoveryRoute::Over(carrier),
+            &identity.server_name,
+        )
+        .await
+        .map_err(|error| RecoveryFailure {
+            error,
+            reached: true,
+        })
+}
 
 /// The supervisor's regressions that need the real enrolled infraternal agent
 /// (its plugin host and state store), so they stay in this crate.

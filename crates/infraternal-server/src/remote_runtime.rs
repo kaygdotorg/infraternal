@@ -272,6 +272,13 @@ impl ServerTls {
     }
 }
 
+/// The TCP/TLS acceptor for a handshake starting now and the expired-certificate
+/// recovery service the listeners run with it, if any (#1053).
+pub(crate) type AcceptorWithRecovery = (
+    remote_tls::ServerConfig,
+    Option<Arc<crate::remote_recovery::Service>>,
+);
+
 /// Identity and admission limits are shared; this factory never retains its host map.
 struct ListenerFactory {
     /// The TLS configuration shared with the primary listener. Leased
@@ -369,6 +376,22 @@ impl RemoteHosts {
             .lock()
             .map_err(|_| io::Error::other("remote listener lock poisoned"))?;
         Ok(factory.as_ref().map(|factory| factory.tls.current()))
+    }
+
+    /// [`Self::current_acceptor`] together with the expired-certificate recovery
+    /// service the listeners run, read under one lock, so `/remote/agent` serves
+    /// recovery exactly when the TCP/TLS listener does (#1053). `Ok(None)` before
+    /// the listeners start; `Err` if the listener lock was poisoned.
+    pub(crate) fn current_acceptor_with_recovery(
+        &self,
+    ) -> io::Result<Option<AcceptorWithRecovery>> {
+        let factory = self
+            .3
+            .lock()
+            .map_err(|_| io::Error::other("remote listener lock poisoned"))?;
+        Ok(factory
+            .as_ref()
+            .map(|factory| (factory.tls.current(), factory.recovery.clone())))
     }
 
     /// Use the same device lease registry for WebSocket and QUIC admission.

@@ -41,13 +41,6 @@ pub fn plugin() -> PluginDefinition {
     plugin
         .actions
         .extend(placeholders(|| [server_features_action()]));
-    for action in &mut plugin.actions {
-        if action.input_schema.properties.contains_key("remote_ca_dir") {
-            action
-                .cli_requires
-                .insert("remote_ca_dir".to_owned(), "remote_listen".to_owned());
-        }
-    }
     #[cfg(feature = "remote")]
     {
         plugin = plugin.with_group("server mesh", "Check the running server's Mesh identity.");
@@ -648,19 +641,17 @@ fn server_input_fields() -> Vec<(String, JsonSchema)> {
     vec![
         (
             "remote_listen".to_owned(),
-            JsonSchema::string("Address and port where enrolled hosts connect."),
+            JsonSchema::string(
+                "Optional extra address and port where devices connect directly. Without it, devices connect through the public origin. 0.0.0.0:<port> listens on every address and tells devices the public origin's host.",
+            ),
         ),
         (
             "remote_ca_dir".to_owned(),
-            JsonSchema::string(
-                "Folder of trusted certificate authority files for hosts. Needs --remote-listen.",
-            ),
+            JsonSchema::string("Folder of trusted certificate authority files for devices."),
         ),
         (
             "relay_port".to_owned(),
-            JsonSchema::string(
-                "UDP port for the relay on this server's host, instead of 443. Needs --remote-listen.",
-            ),
+            JsonSchema::string("UDP port for the relay on this server's host, instead of 443."),
         ),
         (
             "no_relay".to_owned(),
@@ -693,13 +684,13 @@ fn server_input_fields() -> Vec<(String, JsonSchema)> {
         (
             "tls_cert".to_owned(),
             JsonSchema::string(
-                "File with the TLS certificate chain (PEM). With --remote-listen, only this account may read it (mode 0600, no symbolic link).",
+                "File with the TLS certificate chain (PEM). Only this account may read it (mode 0600, no symbolic link).",
             ),
         ),
         (
             "tls_key".to_owned(),
             JsonSchema::string(
-                "File with the TLS private key (PEM). With --remote-listen, only this account may read it (mode 0600, no symbolic link).",
+                "File with the TLS private key (PEM). Only this account may read it (mode 0600, no symbolic link).",
             ),
         ),
         (

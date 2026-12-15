@@ -1291,7 +1291,7 @@ async fn breakit2_live_ssh_install_join_and_terminal() {
     let local_endpoint = listeners.local_addr().unwrap();
     let endpoint = EnrollmentEndpoint {
         ca_der: material.issuer().to_der().unwrap(),
-        endpoint: local_endpoint,
+        endpoint: Some(local_endpoint),
         server_name: server_name.clone(),
     };
     let auth = Auth::new(

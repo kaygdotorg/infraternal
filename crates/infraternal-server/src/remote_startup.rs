@@ -19,10 +19,19 @@ use std::{
     sync::Arc,
 };
 
-/// Explicit remote listener activation; no CA generation or secret unlock flags.
+/// Starts the server's device connections: the CA trust, enrollment and the device link.
+///
+/// Every server runs them. Devices link through the web port by default
+/// (`wss://<public origin>/remote/agent`, owner ruling Q15 option C, #1053), so no second
+/// public port is needed. No CA generation or secret unlock flags.
 pub struct RemoteStartup {
-    /// Advertised dial-out destination, shared by QUIC and TCP/TLS.
-    pub listen: SocketAddr,
+    /// The optional direct listener (`--remote-listen`), shared by QUIC and TCP/TLS: an extra
+    /// fast path that invitations name first, with the web port as the fallback. `None` means
+    /// devices use only the web port. An unspecified IP (`0.0.0.0:P` or `[::]:P`) binds every
+    /// address and is advertised as is, which the join format reads as "the public origin's
+    /// host, port P" (`infraternal_link::enrollment`). That is the address to use behind
+    /// one-to-one NAT, where the public IP is not a local address (Q16, #1053).
+    pub listen: Option<SocketAddr>,
     /// Retained public issuer directory. `None` uses `<data>/ca` for the unprivileged system
     /// server (D436, #892) and the standard XDG data path otherwise.
     pub ca_dir: Option<PathBuf>,
@@ -34,8 +43,10 @@ impl RemoteStartup {
     /// # Errors
     /// Refuses missing/unsafe trust files, mismatched leaf/key, invalid chain/name
     /// or unsupported reverse-proxy trust configuration without regenerating CA.
+    /// A direct listener on port 0 is refused: its number would only be known after the
+    /// first-run CA setup, and devices need a port they can be told.
     pub fn cold_start(&self, config: &ServerConfig) -> Result<RemoteService, ServerError> {
-        if self.listen.ip().is_unspecified() || self.listen.port() == 0 {
+        if self.listen.is_some_and(|listen| listen.port() == 0) {
             return Err(ServerError::InvalidConfiguration);
         }
         crate::runtime::validate_config(config)?;
@@ -105,7 +116,7 @@ impl RemoteStartup {
         administration.bootstrap = Some(crate::ca_bootstrap::BootstrapConfig {
             directory: ca_dir,
             name: name.to_owned(),
-            address: self.listen,
+            address: listener_address(self.listen),
             deferred: false,
         });
         Ok(RemoteService {
@@ -158,7 +169,7 @@ impl RemoteStartup {
         administration.bootstrap = Some(crate::ca_bootstrap::BootstrapConfig {
             directory: ca_dir,
             name: name.to_owned(),
-            address: self.listen,
+            address: listener_address(self.listen),
             deferred: true,
         });
         Ok(RemoteService {
@@ -235,6 +246,37 @@ impl RemoteStartup {
             clock_health: Arc::new(crate::clock_health::ClockHealth::default()),
         })
     }
+}
+
+/// Where the device-link listener binds when the operator named none: loopback, any free port.
+///
+/// The HTTPS device link (`/remote/agent`) runs its inner device TLS with this listener's
+/// acceptor, so the leaf rotation, the device leases and the server host's relay all live with
+/// it. Binding it on loopback keeps that one code path for every server while opening no public
+/// port: devices never learn this address, because invitations advertise only `--remote-listen`.
+pub(crate) const INTERNAL_LISTENER: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+
+/// The address the device-link listener binds: the operator's `--remote-listen`, or
+/// [`INTERNAL_LISTENER`] when there is none.
+pub(crate) fn listener_address(listen: Option<SocketAddr>) -> SocketAddr {
+    listen.unwrap_or(INTERNAL_LISTENER)
+}
+
+/// The direct address invitations carry, given the configured `--remote-listen` and the
+/// address the listener actually `bound`.
+///
+/// - No `--remote-listen`: `None`. The listener is loopback only ([`INTERNAL_LISTENER`]), so
+///   devices are told nothing and link through the public origin's web port (Q15, #1053).
+/// - Otherwise the bound address. [`RemoteStartup::cold_start`] refuses port 0 from the command
+///   line; only tests configure it, and then invitations name the real port. A wildcard bind
+///   stays unspecified, which devices read as "the public origin's host, this port": behind
+///   one-to-one NAT that is the only address they can reach (Q16, #1053).
+pub(crate) fn advertised_endpoint(
+    configured: Option<SocketAddr>,
+    bound: SocketAddr,
+) -> Option<SocketAddr> {
+    configured.map(|_| bound)
 }
 
 /// Load and cross-check the operator's `--tls-cert` and `--tls-key`, when configured.

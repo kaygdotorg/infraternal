@@ -751,6 +751,7 @@ try {
   const serverArgs = [
     "server", "--listen", `127.0.0.1:${backendPort}`, "--data", dataDir,
     "--public-origin", origin, "--behind-proxy", "--trusted-proxy", "127.0.0.1", "--web-root", webRoot,
+    "--remote-ca-dir", `${dataDir}/ca`,
   ];
   server = spawn(binary, serverArgs, {
     cwd: root,
