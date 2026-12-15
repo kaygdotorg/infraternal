@@ -38,6 +38,7 @@ impl WebPort {
         roots: &[openssl::x509::X509],
         mesh_port: u16,
         hello_caps: u64,
+        announce_stream: u32,
     ) -> Self {
         let public_ca = root();
         let public = leaf(&public_ca, true);
@@ -78,9 +79,15 @@ impl WebPort {
                     let Ok(connection) = remote_tls::accept_over(carrier, &inner).await else {
                         return;
                     };
-                    announce(&connection.channel, mesh_port, hello_caps, || {
-                        let _ = events.send(WebPortEvent::Admitted(index));
-                    })
+                    announce(
+                        &connection.channel,
+                        mesh_port,
+                        hello_caps,
+                        announce_stream,
+                        || {
+                            let _ = events.send(WebPortEvent::Admitted(index));
+                        },
+                    )
                     .await;
                     let _ = events.send(WebPortEvent::Closed(index));
                 });
@@ -125,6 +132,7 @@ async fn announce<C: crate::channel::Channel>(
     channel: &C,
     mesh_port: u16,
     hello_caps: u64,
+    stream: u32,
     admitted: impl FnOnce(),
 ) {
     let mut receive = Receive::default();
@@ -144,7 +152,10 @@ async fn announce<C: crate::channel::Channel>(
         action_id: "transport.server.link_port",
         input_json: port.as_bytes(),
     };
-    Transmit::default().send(channel, 0, &call).await.unwrap();
+    Transmit::default()
+        .send(channel, stream, &call)
+        .await
+        .unwrap();
     admitted();
     while receive.next(channel).await.is_ok() {}
 }
@@ -186,7 +197,7 @@ async fn a_web_port_device_moves_onto_the_mesh() {
     let leg_b = leaf(&ca, true);
     let mut server = Server::new(&leg_b, roots, "127.0.0.1:0".parse().unwrap());
     let mesh = server.endpoint.local_addr().unwrap();
-    let mut web = WebPort::start(&leg_b, roots, mesh.port(), 0).await;
+    let mut web = WebPort::start(&leg_b, roots, mesh.port(), 0, 0).await;
     let registry = registry();
     let (supervisor, _directory) = supervise(web.device(&ca), &registry);
     assert_eq!(
@@ -222,7 +233,7 @@ async fn a_silent_mesh_falls_back_to_the_web_port_and_returns() {
     let leg_b = leaf(&ca, true);
     let mut server = Server::new(&leg_b, roots, "127.0.0.1:0".parse().unwrap());
     let mesh = server.endpoint.local_addr().unwrap();
-    let mut web = WebPort::start(&leg_b, roots, mesh.port(), 0).await;
+    let mut web = WebPort::start(&leg_b, roots, mesh.port(), 0, 0).await;
     let registry = registry();
     // The address is known before the port this time.
     preference(&registry, Some(mesh.ip())).await;
@@ -275,7 +286,7 @@ async fn a_changed_mesh_address_moves_the_link_at_once() {
     let mut server = Server::new(&leg_b, roots, "127.0.0.1:0".parse().unwrap());
     let first = server.endpoint.local_addr().unwrap();
     let second = server.lease("127.0.0.2");
-    let mut web = WebPort::start(&leg_b, roots, first.port(), 0).await;
+    let mut web = WebPort::start(&leg_b, roots, first.port(), 0, 0).await;
     let registry = registry();
     preference(&registry, Some(first.ip())).await;
     let (supervisor, _directory) = supervise(web.device(&ca), &registry);
@@ -322,7 +333,7 @@ async fn a_refusing_mesh_is_not_dialled_in_a_loop() {
             });
         }
     });
-    let mut web = WebPort::start(&leg_b, roots, mesh.port(), 0).await;
+    let mut web = WebPort::start(&leg_b, roots, mesh.port(), 0, 0).await;
     let registry = registry();
     preference(&registry, Some(mesh.ip())).await;
     let (supervisor, _directory) = supervise(web.device(&ca), &registry);
@@ -356,6 +367,39 @@ async fn a_refusing_mesh_is_not_dialled_in_a_loop() {
     let _ = supervisor.await;
     accepting.abort();
     refusing.close(0u32.into(), b"");
+}
+
+/// Only the server's control stream may name the mesh link port: the same
+/// call on a terminal stream ends the web-port link, sets no destination, and
+/// the device never dials the mesh; it links over the web port again.
+#[tokio::test]
+async fn a_link_port_on_a_terminal_stream_is_refused() {
+    let ca = root();
+    let roots = std::slice::from_ref(&ca.certificate);
+    let leg_b = leaf(&ca, true);
+    let server = Server::new(&leg_b, roots, "127.0.0.1:0".parse().unwrap());
+    let mesh = server.endpoint.local_addr().unwrap();
+    let mut web = WebPort::start(&leg_b, roots, mesh.port(), 0, 3).await;
+    let registry = registry();
+    preference(&registry, Some(mesh.ip())).await;
+    let (supervisor, _directory) = supervise(web.device(&ca), &registry);
+    assert_eq!(
+        web.next("first web-port link").await,
+        WebPortEvent::Admitted(0)
+    );
+    assert_eq!(
+        web.next("a link port on a terminal stream ends the link")
+            .await,
+        WebPortEvent::Closed(0)
+    );
+    assert_eq!(
+        web.next("the device links over the web port again").await,
+        WebPortEvent::Admitted(1)
+    );
+    assert_eq!(*registry.server_destination().borrow(), None);
+    assert_eq!(server.connections(), 0, "the mesh was never dialled");
+    supervisor.abort();
+    let _ = supervisor.await;
 }
 
 /// The web port gets the direct dial's head start only when the mesh can be
@@ -470,7 +514,7 @@ async fn app_window_lanes_arrive_with_the_move_onto_the_mesh() {
     )
     .unwrap();
     let mesh = endpoint.local_addr().unwrap();
-    let mut web = WebPort::start(&leg_b, roots, mesh.port(), native).await;
+    let mut web = WebPort::start(&leg_b, roots, mesh.port(), native, 0).await;
     let caps = Arc::new(AtomicU64::new(0));
     let mut plugins = PluginRegistry::default();
     plugins.register(Box::<Fixture>::default()).unwrap();
