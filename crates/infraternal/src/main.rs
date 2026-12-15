@@ -2136,7 +2136,10 @@ fn host_firewall_policy(args: &ServerArgs) -> Result<Policy, String> {
     if args.host_firewall_remote_interface.is_some() && args.remote.remote_listen.is_none()
         || !args.host_firewall_remote_sources.is_empty() && args.remote.remote_listen.is_none()
     {
-        return Err("remote host firewall settings need --remote-listen".to_owned());
+        return Err(
+            "--host-firewall-remote-interface and --host-firewall-remote-source narrow only the direct listener, so they need --remote-listen"
+                .to_owned(),
+        );
     }
     let proxy_sources = if args.behind_proxy {
         args.trusted_proxies
