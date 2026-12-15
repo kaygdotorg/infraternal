@@ -479,6 +479,8 @@ struct Recovering {
     root: X509,
     /// The enrollment ledger, kept across server restarts.
     store: EnrollmentStore,
+    /// The ledger's database, for cases that edit a row directly.
+    pool: sqlx::SqlitePool,
     /// The enrolled device's id.
     host: Uuid,
     /// The device's leaf with its key: expired a minute ago, unless a case
@@ -518,6 +520,7 @@ impl Recovering {
             material,
             root,
             store,
+            pool,
             host,
             expired,
             https: https_certificate(),
@@ -589,6 +592,35 @@ impl Recovering {
         recovered
     }
 
+    /// Run the real infraternal agent client for the device against `server`:
+    /// its whole link loop, with no direct endpoint, as the device's own
+    /// operating-system user.
+    fn client(&self, server: &Server) -> Client {
+        let mut device = self.device(server.app, Arc::default());
+        device.execution_uid = nix::unistd::Uid::effective().as_raw();
+        let state = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+            .join(format!("{:08x}", rand::random::<u32>()));
+        let state = infraternal_agent::sessions::state(Some(state)).unwrap();
+        let folder = state.clone();
+        let published = Arc::new(RecoveryPublisher::default());
+        let client_publisher: Arc<dyn infraternal_agent::remote_renewal::CertificatePublisher> =
+            published.clone();
+        let task = tokio::spawn(async move {
+            infraternal_agent::remote_client::run_with_publisher(
+                &device,
+                Some(state),
+                client_publisher,
+            )
+            .await
+        });
+        Client {
+            task,
+            published,
+            folder,
+        }
+    }
+
     /// The agent that links with `identity`. Its floor starts empty: the
     /// cases check the enrollment's floor themselves.
     fn agent(&self, identity: Identity) -> Agent {
@@ -598,6 +630,43 @@ impl Recovering {
             floor: ServerLeafFloor::default(),
         }
     }
+}
+
+/// The real infraternal agent client of one [`Recovering`] device, stopped and
+/// its state folder removed when dropped.
+struct Client {
+    /// The running link loop.
+    task: tokio::task::JoinHandle<io::Result<()>>,
+    /// What the client published as its new leaf.
+    published: Arc<RecoveryPublisher>,
+    /// The client's state folder.
+    folder: std::path::PathBuf,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+impl Client {
+    /// The leaf the client last published, if it published one.
+    fn published(&self) -> Option<X509> {
+        self.published.0.lock().unwrap().clone()
+    }
+}
+
+/// Signed recovery requests (challenges and proofs) `server`'s recovery
+/// service has counted for `host` in its current one-minute window.
+fn signed_attempts(server: &Server, host: Uuid) -> u16 {
+    server
+        .hosts
+        .current_acceptor_with_recovery()
+        .unwrap()
+        .and_then(|(_, recovery)| recovery)
+        .expect("the listeners run recovery")
+        .signed_attempts(host)
 }
 
 /// The same leaf and key, as a second value.
@@ -700,21 +769,7 @@ async fn the_running_web_port_link_recovers_a_leaf_that_expired_and_links_again(
     let recovering = Recovering::start_locked(now() + LIFETIME).await;
     let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
     let server = recovering.serve(&leaf).await;
-    let mut device = recovering.device(server.app, Arc::default());
-    assert!(device.endpoint.is_none());
-    device.execution_uid = nix::unistd::Uid::effective().as_raw();
-    let state = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
-        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
-        .join(format!("{:08x}", rand::random::<u32>()));
-    let state = infraternal_agent::sessions::state(Some(state)).unwrap();
-    let folder = state.clone();
-    let published = Arc::new(RecoveryPublisher::default());
-    let client_publisher: Arc<dyn infraternal_agent::remote_renewal::CertificatePublisher> =
-        published.clone();
-    let client = tokio::spawn(async move {
-        infraternal_agent::remote_client::run_with_publisher(&device, Some(state), client_publisher)
-            .await
-    });
+    let client = recovering.client(&server);
     let host = recovering.host;
     until_online(
         &server.hosts,
@@ -733,7 +788,7 @@ async fn the_running_web_port_link_recovers_a_leaf_that_expired_and_links_again(
     )
     .await;
     assert!(
-        published.0.lock().unwrap().is_none(),
+        client.published().is_none(),
         "nothing renewed the leaf while the CA was locked"
     );
     recovering.unlock();
@@ -745,16 +800,141 @@ async fn the_running_web_port_link_recovers_a_leaf_that_expired_and_links_again(
         "the running link loop recovers through the web port and links again",
     )
     .await;
-    assert!(!client.is_finished(), "the link loop keeps running");
-    let recovered = published
-        .0
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("recovery published the new leaf");
+    assert!(!client.task.is_finished(), "the link loop keeps running");
+    let recovered = client.published().expect("recovery published the new leaf");
     assert!(recovered.not_after() > recovering.expired.certificate.not_after());
-    client.abort();
-    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// A device whose leaf expired while it was off (by its own clock) recovers
+/// once before its first web-port link (#1053): exactly one recovery exchange,
+/// a challenge and its proof, reaches the server, and the device then links
+/// with the recovered leaf (the expired one is refused at the handshake).
+/// The infraternal agent's startup check does not recover a second time in
+/// front of the loop's own check.
+#[tokio::test]
+async fn the_link_loop_recovers_once_before_its_first_link() {
+    let recovering = Recovering::start().await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let client = recovering.client(&server);
+    until_online(
+        &server.hosts,
+        recovering.host,
+        true,
+        Duration::from_secs(30),
+        "the device recovers and links over /remote/agent",
+    )
+    .await;
+    assert_eq!(
+        signed_attempts(&server, recovering.host),
+        2,
+        "one recovery exchange: a challenge and its proof"
+    );
+    let recovered = client.published().expect("recovery published the new leaf");
+    assert!(recovered.not_after() > recovering.expired.certificate.not_after());
+}
+
+/// A leaf this device's clock calls current, with more than a day left,
+/// never makes the link loop recover: no recovery request reaches the server
+/// while the device links. The CA stays locked so live renewal cannot run.
+#[tokio::test]
+async fn a_leaf_current_by_the_device_clock_causes_no_recovery() {
+    let recovering = Recovering::start_locked(now() + 3 * 86_400).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let client = recovering.client(&server);
+    until_online(
+        &server.hosts,
+        recovering.host,
+        true,
+        Duration::from_secs(20),
+        "the device links over /remote/agent",
+    )
+    .await;
+    // sleep: give a wrongly triggered recovery time to reach the server.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(signed_attempts(&server, recovering.host), 0);
+    assert!(client.published().is_none());
+}
+
+/// A retired device whose leaf expired asks to recover, the server answers
+/// that it was removed, and the link loop ends with the retirement error
+/// instead of dialling on (#1053).
+#[tokio::test]
+async fn a_retirement_answer_ends_the_link_loop() {
+    let recovering = Recovering::start().await;
+    recovering
+        .store
+        .revoke("owner", recovering.host, now())
+        .await
+        .unwrap();
+    crate::enrollment::authority::tests::finish_fixture_cleanup(&recovering.pool, recovering.host)
+        .await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let mut client = recovering.client(&server);
+    let ended = tokio::time::timeout(Duration::from_secs(20), &mut client.task)
+        .await
+        .expect("the link loop ends after a retirement answer")
+        .unwrap();
+    let error = ended.expect_err("retirement ends the loop with an error");
+    assert!(
+        infraternal_link::supervisor::is_retired(&error),
+        "the loop ends with the retirement error, not {error:?}"
+    );
+}
+
+/// A device whose expired leaf cannot recover yet (the CA is locked, so every
+/// recovery is denied) keeps its link loop running and keeps asking, paced
+/// by the loop's backoff (200 ms, doubling): a handful of requests in a few
+/// seconds, never a spin.
+#[tokio::test]
+async fn a_denied_recovery_keeps_the_loop_running_at_backoff_pace() {
+    let recovering = Recovering::start_locked(now() - 60).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let client = recovering.client(&server);
+    // sleep: let the loop retry for a fixed window.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let attempts = signed_attempts(&server, recovering.host);
+    assert!(
+        (2..=8).contains(&attempts),
+        "{attempts} denied recovery requests in 6 s"
+    );
+    assert!(!client.task.is_finished(), "the link loop keeps running");
+    assert!(!server.hosts.online(recovering.host).await);
+}
+
+/// A device whose clock runs behind the server's: the server refuses a leaf
+/// the device still calls current, with less than a day left (#1053). On the
+/// web port that refusal is only a failed link, so the loop recovers once for
+/// that leaf, and only once however often the link fails again.
+///
+/// The server cannot be given its own clock here, so the refusal comes from
+/// the ledger instead: the row says the leaf is not valid yet. The server then
+/// denies the recovery too (the leaf has not expired), which is what makes the
+/// "only once" visible.
+#[tokio::test]
+async fn a_refused_leaf_in_its_last_day_recovers_once() {
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    sqlx::query("UPDATE remote_certificates SET not_before=? WHERE host_id=?")
+        .bind(now() + 86_400)
+        .bind(recovering.host.as_bytes().as_slice())
+        .execute(&recovering.pool)
+        .await
+        .unwrap();
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let client = recovering.client(&server);
+    // sleep: let the refused link fail and retry several times.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        signed_attempts(&server, recovering.host),
+        1,
+        "one recovery request for the refused leaf"
+    );
+    assert!(!client.task.is_finished(), "the link loop keeps running");
+    assert!(!server.hosts.online(recovering.host).await);
 }
 
 /// The case J1163 could not close: the server sits behind a TLS-terminating

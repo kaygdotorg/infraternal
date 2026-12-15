@@ -225,6 +225,16 @@ impl Service {
         }
     }
 
+    /// Signed recovery requests (challenges and proofs) `host` has made in the
+    /// current rate window, so a test can count how often an infraternal agent
+    /// asked without reaching into the limiter.
+    #[cfg(test)]
+    pub(crate) fn signed_attempts(&self, host: Uuid) -> u16 {
+        self.limiter.hosts.lock().map_or(0, |hosts| {
+            hosts.get(&host).map_or(0, |bucket| bucket.attempts)
+        })
+    }
+
     /// Consume at most one challenge and one proof, then retire the restricted TLS channel.
     pub(crate) async fn serve(&self, channel: TcpTls, source: IpAddr) {
         let exchange = async {
