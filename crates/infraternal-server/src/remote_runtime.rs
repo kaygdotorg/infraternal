@@ -361,19 +361,41 @@ impl RemoteHosts {
     /// The TCP/TLS acceptor the listeners use for a handshake starting now.
     /// `/remote/agent` runs its inner leg-B TLS with it, so the HTTPS link
     /// serves exactly the leaf QUIC and TCP/TLS serve, rotation included
-    /// (#559). `None` before the listeners start; the route then admits
-    /// nothing.
-    pub(crate) fn current_acceptor(&self) -> Option<remote_tls::ServerConfig> {
-        let factory = self.3.lock().ok()?;
-        factory.as_ref().map(|factory| factory.tls.current())
+    /// (#559). `Ok(None)` before the listeners start; `Err` if the listener
+    /// lock was poisoned (#1073).
+    pub(crate) fn current_acceptor(&self) -> io::Result<Option<remote_tls::ServerConfig>> {
+        let factory = self
+            .3
+            .lock()
+            .map_err(|_| io::Error::other("remote listener lock poisoned"))?;
+        Ok(factory.as_ref().map(|factory| factory.tls.current()))
     }
 
     /// Use the same device lease registry for WebSocket and QUIC admission.
-    pub(crate) fn device_links(&self) -> Option<Arc<crate::remote_device_link::DeviceLinks>> {
-        let factory = self.3.lock().ok()?;
-        factory
+    /// `Ok(None)` before the listeners start; `Err` if the listener lock was
+    /// poisoned (#1073).
+    pub(crate) fn device_links(
+        &self,
+    ) -> io::Result<Option<Arc<crate::remote_device_link::DeviceLinks>>> {
+        let factory = self
+            .3
+            .lock()
+            .map_err(|_| io::Error::other("remote listener lock poisoned"))?;
+        Ok(factory
             .as_ref()
-            .map(|factory| factory.limits.devices.clone())
+            .map(|factory| factory.limits.devices.clone()))
+    }
+
+    /// Poison the listener factory lock so upgrade tests can verify that a poisoned lock
+    /// returns an internal error instead of "not ready" (#1073).
+    #[cfg(test)]
+    pub(crate) fn poison_listener_lock_for_test(&self) {
+        let lock = self.3.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = lock.lock().unwrap();
+            panic!("intentional listener lock poison for test");
+        })
+        .join();
     }
 
     /// Read the live plugin runtime for scoped device mesh coordination.
