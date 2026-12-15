@@ -424,7 +424,7 @@ impl Failure {
                 "Ask an administrator to restore ownership before you retry.",
             ),
             Self::InstallConflict => (
-                "Can't install infraternal with this host's current setup.",
+                "Can't install infraternal with this device's current setup.",
                 "Resolve the conflict shown above, then run infraternal up again.",
             ),
             Self::MissingNft(distribution) => (
