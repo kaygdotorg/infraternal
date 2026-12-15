@@ -119,6 +119,61 @@ fn a_base_entry_from_another_device_refuses() {
     }
 }
 
+/// The scan for an install `up` didn't make skips exactly the names the base check accepts:
+/// one list, [`SERVER_BASE_ENTRIES`], names every entry the table above lets in, and nothing
+/// else. Two lists drifted once, and every system server read its own `releases/` and `tls/`
+/// as foreign (#1060).
+#[test]
+fn the_skipped_names_are_exactly_the_allowed_server_entries() {
+    use EntryKind::{Directory, File};
+    let (server, group) = SERVER;
+    let allowed: std::collections::BTreeSet<&str> = [
+        ("server", Directory, server, group, 0o700),
+        ("releases", Directory, 0, 0, 0o755),
+        ("tls", Directory, 0, group, 0o750),
+        (POLICY, File, 0, 0, 0o600),
+        ("join", Directory, 0, 0, 0o700),
+    ]
+    .into_iter()
+    .filter(|&(name, kind, uid, gid, mode)| {
+        base_entry_allowed(name.as_bytes(), kind, uid, gid, mode, true, OWNERS)
+    })
+    .map(|(name, ..)| name)
+    .collect();
+    let listed: std::collections::BTreeSet<&str> = SERVER_BASE_ENTRIES.into_iter().collect();
+    assert_eq!(listed, allowed);
+}
+
+/// Each installer path this test names (by hand: the constants `server init --system` writes
+/// in `/var/lib/infraternal` today, from `install_units`, `tls_sync` and the mesh firewall
+/// policy) starts with a name the list holds (#1060). The values come from the installer's
+/// constants, so a moved path is checked; a new install path is not, until it is added here.
+#[cfg(feature = "plugin-server")]
+#[test]
+fn every_entry_server_init_writes_in_the_base_is_listed() {
+    use crate::install::units;
+    let written = [
+        units::SERVER_DATA,
+        units::ROOT_IMAGE,
+        units::INSTALLED_RECORD,
+        units::CURRENT_WEB,
+        units::TLS_DIR,
+        units::RELEASE_REQUEST,
+        crate::tls_sync::DEFAULT_DESTINATION,
+        infraternal_plugin_mesh::host_firewall::SERVER_POLICY_PATH,
+    ];
+    for path in written {
+        let inside = std::path::Path::new(path)
+            .strip_prefix(units::BASE)
+            .unwrap_or_else(|_| panic!("{path} is outside {}", units::BASE));
+        let first = inside.iter().next().unwrap().to_str().unwrap();
+        assert!(
+            SERVER_BASE_ENTRIES.contains(&first),
+            "{path}: {first} is not listed"
+        );
+    }
+}
+
 /// The base check reads the device from each entry itself: a real private `join` folder
 /// passes on the base's own device and refuses for any other one, so the flag the table tests
 /// set by hand is the one production derives (#901).

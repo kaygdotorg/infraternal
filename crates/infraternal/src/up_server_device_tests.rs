@@ -351,6 +351,59 @@ fn facts_on_a_fresh_root_say_nothing_is_installed() {
     assert_eq!(classify(facts), Some(State::Foreign));
 }
 
+/// The data folder as `server init --system` leaves it, before the server's own device is
+/// added: the installer paths listed here by hand, each taken from its constant
+/// (`install_units`, `tls_sync`, the mesh firewall policy) so a moved path moves here too.
+/// A new install path is not in this fixture until it is added. They are the server's data
+/// with its update request folder, the release image, web build and record, the certificate
+/// copy and the firewall policy, then the modes install gives the top entries.
+/// Nothing here is an agent install, so the facts say nothing is installed and `up` has to
+/// run (#1060). The other fixtures in this file never made `releases/` or `tls/`, which is
+/// why a scan list without them passed every test while every real server skipped its own
+/// device.
+#[test]
+fn a_fresh_server_init_layout_reads_as_nothing_installed() {
+    use crate::install::units;
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = PrivateRoot::new();
+    let under = |path: &str| path.trim_start_matches('/').to_owned();
+    let request = std::path::Path::new(units::RELEASE_REQUEST)
+        .parent()
+        .unwrap();
+    for folder in [
+        units::SERVER_DATA,
+        request.to_str().unwrap(),
+        units::CURRENT_WEB,
+        units::TLS_DIR,
+        crate::tls_sync::DEFAULT_DESTINATION,
+    ] {
+        root.folders(&under(folder));
+    }
+    for file in [
+        units::ROOT_IMAGE,
+        units::INSTALLED_RECORD,
+        infraternal_plugin_mesh::host_firewall::SERVER_POLICY_PATH,
+    ] {
+        let path = root.0.join(under(file));
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    // Last, since `folders` gives each folder on the way 0755.
+    for (folder, mode) in [(units::SERVER_DATA, 0o700), (units::TLS_DIR, 0o750)] {
+        let path = root.0.join(under(folder));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let facts = facts_of(&root.0, || panic!("nothing installed, nothing to ask")).unwrap();
+    assert_eq!(facts, Facts::default());
+    assert_eq!(classify(facts), None);
+    // And `server init` prints nothing above a line it doesn't end with.
+    let owner = nix::unistd::geteuid().as_raw();
+    assert_eq!(
+        super::opening(&root.0, owner, ORIGIN, || true),
+        (None, None)
+    );
+}
+
 /// A private filesystem root for one test, removed when it ends.
 struct PrivateRoot(std::path::PathBuf);
 
