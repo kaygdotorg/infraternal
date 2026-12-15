@@ -64,7 +64,21 @@ pub(crate) struct Removal {
     taps: Arc<Mutex<HashMap<String, Pending>>>,
     admission: Arc<Semaphore>,
 }
-/// The live requester must own the exact host they asked to remove.
+/// Whether `host` is currently recorded as the agent on this server (#901).
+async fn is_server_agent<'e, E>(exec: E, host: Uuid) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM server_settings WHERE id=1 AND server_agent_host_id=?)",
+    )
+    .bind(host.as_bytes().as_slice())
+    .fetch_one(exec)
+    .await
+}
+
+/// The live requester must own the exact host they asked to remove, and the host must not be the
+/// server's own agent (#901).
 struct OwnsHost(Uuid);
 
 impl infraternal_plugin_api::authority::Grant for OwnsHost {
@@ -78,6 +92,12 @@ impl infraternal_plugin_api::authority::Grant for OwnsHost {
         Result<bool, infraternal_plugin_api::authority::Refusal>,
     > {
         Box::pin(async move {
+            if is_server_agent(&mut **tx, self.0)
+                .await
+                .map_err(|_| infraternal_plugin_api::authority::Refusal::Unavailable)?
+            {
+                return Ok(false);
+            }
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL)")
                 .bind(self.0.as_bytes().as_slice()).bind(person).fetch_one(&mut **tx).await
                 .map_err(|_| infraternal_plugin_api::authority::Refusal::Unavailable)
@@ -203,6 +223,9 @@ impl Removal {
         person: &str,
         host: Uuid,
     ) -> Result<String, crate::auth::Error> {
+        if is_server_agent(&self.pool, host).await? {
+            return Err(crate::auth::Error::Denied);
+        }
         let (address, hostname, os): (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
             "SELECT b.address,h.hostname,COALESCE(b.os,h.reported_os,h.device_os) FROM remote_hosts h
              JOIN users u ON u.id=h.owner_id LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id
@@ -647,6 +670,9 @@ impl Removal {
         person: &str,
         host: Uuid,
     ) -> Result<(String, String), crate::auth::Error> {
+        if is_server_agent(&mut **tx, host).await? {
+            return Err(crate::auth::Error::Denied);
+        }
         let (address, hostname, os, detail) =
             sqlx::query_as::<_, (String, Option<String>, Option<String>, String)>(
             "SELECT COALESCE(b.address,''),h.hostname,COALESCE(b.os,h.reported_os),
@@ -702,6 +728,9 @@ impl Removal {
             .bind(entry.host.as_bytes().as_slice())
             .execute(&mut *tx)
             .await?;
+        if is_server_agent(&mut *tx, entry.host).await? {
+            return Err(crate::auth::Error::Denied);
+        }
         let live = now.max(crate::runtime::unix_seconds().map_err(|_| crate::auth::Error::Denied)?);
         if entry.expires <= live {
             return Err(crate::auth::Error::Denied);
@@ -860,6 +889,9 @@ impl Removal {
             .bind(entry.host.as_bytes().as_slice())
             .execute(&mut *tx)
             .await?;
+        if is_server_agent(&mut *tx, entry.host).await? {
+            return Err(crate::auth::Error::Denied);
+        }
         let live = now.max(crate::runtime::unix_seconds().map_err(|_| crate::auth::Error::Denied)?);
         let audit_id = match &authority {
             RemovalProof::Approved(proof) => {

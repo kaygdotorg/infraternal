@@ -2860,3 +2860,57 @@ async fn browser_host_wait_denies_closure_with_ready_timeout_and_update() {
         );
     }
 }
+
+/// The host recorded in `server_settings.server_agent_host_id` cannot be removed through review,
+/// browser approval, API-key review, or an already-opened review (#901).
+#[tokio::test]
+async fn server_agent_host_removal_is_refused() {
+    use infraternal_plugin_api::authority::Surface;
+
+    let f = fixture().await;
+    let server_agent = owned_host(&f).await;
+    let other = owned_host(&f).await;
+    let service = removal(&f);
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+        .bind(server_agent.as_bytes().as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        service.start(&f.session, server_agent, true, NOW).await,
+        Err(crate::auth::Error::Denied)
+    ));
+    assert!(matches!(
+        service.review_with_key(&f.user, server_agent).await,
+        Err(crate::auth::Error::Denied)
+    ));
+    assert!(matches!(
+        service
+            .request_browser_removal(&f.session, server_agent, None, Surface::Web, None, NOW)
+            .await,
+        Err(crate::auth::Error::Denied)
+    ));
+
+    // A review opened before the host became the server agent is still refused on apply.
+    let started = service.start(&f.session, other, true, NOW).await.unwrap();
+    let review = str_field(&started, "review");
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+        .bind(other.as_bytes().as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.finish_host(&f.session, other, review, NOW).await,
+        Err(crate::auth::Error::Denied)
+    ));
+    assert!(live(&f, other).await);
+
+    // Moving the mark back lets the other host be reviewed for removal again.
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+        .bind(server_agent.as_bytes().as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    service.start(&f.session, other, true, NOW).await.unwrap();
+}
