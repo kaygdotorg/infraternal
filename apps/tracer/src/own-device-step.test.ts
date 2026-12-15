@@ -138,6 +138,15 @@ const STEP = readFileSync(join(import.meta.dir, "own-device-step.on-demand.ts"),
 /** The step's link reader, as source. */
 const LINK_SOURCE = readFileSync(join(import.meta.dir, "own-device-link.ts"), "utf8");
 
+test("setup's approval asks the server to record the agent on your server", () => {
+  const main = readFileSync(join(import.meta.dir, "main.ts"), "utf8");
+  const start = main.indexOf("async function showOwnDeviceStep");
+  const end = main.indexOf("function showWelcome", start);
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  expect(main.slice(start, end)).toContain("ownDevice: true,");
+});
+
 test("the step asks the server nothing, so it can't approve, suggest or preselect a join the server lists (§7.2)", () => {
   for (const source of [STEP, LINK_SOURCE]) {
     const imports = [...source.matchAll(/^import .* from "(.+)";$/gm)].map((match) => match[1]);

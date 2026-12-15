@@ -57,7 +57,13 @@ async function installEngine(page: Page, config: EngineConfig = {}): Promise<voi
         return { name: device, mode: "system", uid: undefined, inMesh: true, operation: () => "add", free: () => undefined };
       },
       async roster() { return { generation: 1, release: () => undefined }; },
-      async unlock() {
+      async unlock(code: string, _signal?: AbortSignal, _deadline?: number, ownDevice?: boolean) {
+        const response = await fetch("/auth/device-approve-finish", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ code, ceremony: "fixture", proof: {}, ...(ownDevice ? { own_device: true } : {}) }),
+        });
+        if (!response.ok) throw { status: response.status, message: "This request expired or was already used." };
         return {
           answer() {
             state.answered += 1;
@@ -80,14 +86,23 @@ function watchAuth(page: Page): string[] {
   return paths;
 }
 
+/** The `/auth/device-approve-finish` bodies each page sent, in order. */
+const approvalFinishes = new WeakMap<Page, Array<Record<string, unknown>>>();
+
 /**
- * The server's side of the request: its review (or `inspectStatus` to refuse it), and `link-status` answering
- * `status` once the answer is sent.
+ * The server's side of the request: its review (or `inspectStatus` to refuse it), the approval finish body, and
+ * `link-status` answering `status` once the answer is sent.
  */
 async function joinRoutes(page: Page, options: { review?: Record<string, unknown>; inspectStatus?: number; status?: Record<string, unknown> } = {}): Promise<void> {
+  const finishes: Array<Record<string, unknown>> = [];
+  approvalFinishes.set(page, finishes);
   await page.route("**/auth/device-inspect", (route) => options.inspectStatus
     ? route.fulfill({ status: options.inspectStatus, json: { error: "expired" } })
     : route.fulfill({ json: { kind: "join_machine", hostname: DEVICE, mode: "system", key_fingerprint: FINGERPRINT, link: LINK_FIELDS, ...options.review } }));
+  await page.route("**/auth/device-approve-finish", async (route) => {
+    finishes.push(route.request().postDataJSON() as Record<string, unknown>);
+    await route.fulfill({ json: { ok: true } });
+  });
   await page.route("**/auth/link-propose", (route) => route.fulfill({ json: { state: "waiting_host", resigns_left: 3 } }));
   await page.route("**/auth/link-status", (route) => route.fulfill({ json: options.status ?? { state: "committed", resigns_left: 3 } }));
 }
@@ -181,6 +196,8 @@ test("a pasted link goes to the approval screen, and an approved device ends set
   // The field's text is gone with the step; the approval still needs its own passkey tap.
   await page.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("heading", { name: `${DEVICE} is a device now` })).toBeVisible();
+  // The setup approval carries own_device:true so the server records the agent on your server (#901).
+  expect(approvalFinishes.get(page)?.at(-1)).toMatchObject({ code: CODE, own_device: true });
   // A fresh device's commit carries no "rejoined", so the card never says it is back.
   await expect(page.getByRole("heading", { name: `${DEVICE} is back on your devices` })).toHaveCount(0);
   await page.getByRole("button", { name: "Open infraternal" }).click();
