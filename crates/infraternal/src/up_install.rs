@@ -2183,11 +2183,8 @@ impl Install {
             // this rollback from the journal (#801 L1).
             if let Err(error) = run_systemctl(&self.systemctl, &["daemon-reload"], None) {
                 self.held = true;
-                eprintln!(
-                    "infraternal up: up put the files it had written back as they were, but the service manager didn't reload them, so up kept its records and started nothing. Run sudo systemctl daemon-reload, then run the same infraternal up command again: it finishes putting things back, then goes on."
-                );
                 return Err(io::Error::other(format!(
-                    "The service manager didn't reload after the rollback: {error}"
+                    "infraternal up: up put the files it had written back as they were, but the service manager didn't reload them ({error}), so up kept its records and started nothing.\n→ Run sudo systemctl daemon-reload, then run the same infraternal up command again."
                 )));
             }
         }
@@ -2321,25 +2318,34 @@ impl Install {
         }
         Ok(())
     }
+    /// Run rollback for `Drop` and return the single status or refusal line to print, if any.
+    fn drop_message(&mut self) -> Option<String> {
+        if self.held {
+            return None;
+        }
+        let started = !self.created.is_empty();
+        if let Err(error) = self.rollback() {
+            if self.held {
+                Some(error.to_string())
+            } else {
+                Some(
+                    "Could not finish rollback of this infraternal installation. Retry infraternal up to recover its private journal."
+                        .to_owned(),
+                )
+            }
+        } else if started && !self.committed && self.left.is_empty() {
+            Some("Removed the unfinished system installation.".to_owned())
+        } else {
+            None
+        }
+    }
 }
 
 impl Drop for Install {
     /// Normal errors and handled signals use the same cleanup as next-run durable recovery.
     fn drop(&mut self) {
-        if self.held {
-            return;
-        }
-        let started = !self.created.is_empty();
-        if let Err(error) = self.rollback() {
-            if self.held {
-                eprintln!("{error}");
-            } else {
-                eprintln!(
-                    "Could not finish rollback of this infraternal installation. Retry infraternal up to recover its private journal."
-                );
-            }
-        } else if started && !self.committed && self.left.is_empty() {
-            eprintln!("Removed the unfinished system installation.");
+        if let Some(line) = self.drop_message() {
+            eprintln!("{line}");
         }
     }
 }

@@ -721,12 +721,13 @@ impl Install {
 ///
 /// Returns `(all_removed, left)`:
 /// - `Ok(None)` (`NotFound`) is already gone.
-/// - `Err(_)` from `existing()` sets `all_removed = false` so the journal stays.
+/// - `Err(error)` from `existing()` sets `all_removed = false` so the journal stays and
+///   records `Couldn't check <path> (<error>), so up kept it and the install journal.`.
 /// - An inode mismatch keeps the path, records `Left <path> because it belongs to another
-///   installation.`, and sets `all_removed = false` when the path is `plist_path` so the
-///   journal stays for a renamed foreign plist.
+///   installation.`, and when the path is `plist_path` also sets `all_removed = false` and
+///   appends `→ Move <path> aside, then run infraternal up again.`.
 /// - A same-inode `plist_path` failing `plist_is_ours` keeps the plist and journal and
-///   records the same `Left <path>` line.
+///   records the same `Left <path>` line with the `→ Move <path> aside` next step.
 /// - `DirectoryNotEmpty` keeps the folder and records `Left <path> because it contains other
 ///   files.`.
 fn rollback_entries(

@@ -2060,28 +2060,49 @@ impl Drop for Install {
                 eprintln!("{line}");
             }
         }
-        let result = match (local_removed, helper_removed) {
-            (true, Ok(true)) => {
-                "Removed the unfinished user-mode installation and its mesh helper."
-            }
-            (true, Ok(false)) if self.helper_existed => {
-                "Kept the existing mesh helper. Run infraternal up again to reuse it."
-            }
-            (true, Ok(false)) if !self.left.is_empty() => return,
-            (true, Ok(false)) => "No user-mode installation was left by this attempt.",
-            (false, Ok(_)) => {
-                "Some user-mode files remain. Remove the unfinished installation before retrying."
-            }
-            (_, Err(_)) => {
+        match drop_summary(
+            local_removed,
+            helper_removed.as_ref().ok().copied(),
+            self.helper_existed,
+            !self.left.is_empty(),
+        ) {
+            Some(result) => eprintln!("{result}"),
+            None if helper_removed.is_err() => {
                 eprintln!(
                     "Cleanup could not be confirmed. Run infraternal up again to reuse the helper, or run sudo {} {} to remove it.",
                     macos_helper::installed_binary(),
                     macos_helper::REMOVE_ENTRY,
                 );
-                return;
             }
-        };
-        eprintln!("{result}");
+            None => {}
+        }
+    }
+}
+
+/// Summary line printed by [`Install`]'s `Drop` after any `Left <path>` lines (#1075).
+///
+/// Returns `None` when `helper_removed` is `Err` (the caller prints the helper cleanup
+/// command) or when local paths were left behind and no helper was removed or kept.
+fn drop_summary(
+    local_removed: bool,
+    helper_removed: Option<bool>,
+    helper_existed: bool,
+    has_left: bool,
+) -> Option<&'static str> {
+    match (local_removed, helper_removed) {
+        (true, Some(true)) if has_left => Some("Removed the mesh helper this attempt installed."),
+        (true, Some(true)) => {
+            Some("Removed the unfinished user-mode installation and its mesh helper.")
+        }
+        (true, Some(false)) if helper_existed => {
+            Some("Kept the existing mesh helper. Run infraternal up again to reuse it.")
+        }
+        (true, Some(false)) if has_left => None,
+        (true, Some(false)) => Some("No user-mode installation was left by this attempt."),
+        (false, Some(_)) => {
+            Some("Some user-mode files remain. Remove the unfinished installation before retrying.")
+        }
+        (_, None) => None,
     }
 }
 
@@ -3167,5 +3188,24 @@ mod agent_status_tests {
         );
         install.committed = true;
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// When a folder was kept and this attempt's helper was removed, `Drop` says only that
+    /// the mesh helper was removed rather than claiming the whole install was removed (#1075).
+    #[test]
+    fn drop_summary_reports_only_helper_removal_when_a_folder_was_kept() {
+        assert_eq!(
+            super::drop_summary(true, Some(true), false, true),
+            Some("Removed the mesh helper this attempt installed.")
+        );
+        assert_eq!(
+            super::drop_summary(true, Some(true), false, false),
+            Some("Removed the unfinished user-mode installation and its mesh helper.")
+        );
+        assert_eq!(super::drop_summary(true, Some(false), false, true), None);
+        assert_eq!(
+            super::drop_summary(true, Some(false), true, true),
+            Some("Kept the existing mesh helper. Run infraternal up again to reuse it.")
+        );
     }
 }
