@@ -12,6 +12,32 @@ fn words(exec: &str) -> Vec<String> {
     infraternal_status::exec_words(exec).unwrap()
 }
 
+/// Adopting publishes the installed image as the CLI copy through `cli_swap`, and a conforming
+/// identical copy is left untouched (#1062).
+#[test]
+fn adopt_publishes_the_cli_copy_through_the_shared_steps() {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = std::env::temp_dir().join(format!("adopt-cli-{}", uuid::Uuid::new_v4().simple()));
+    let paths = cli_link::CliPaths {
+        lib_dir: root.join("lib"),
+        path_link: root.join("bin/infraternal"),
+    };
+    let image = root.join("image");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&image, b"server image").unwrap();
+
+    publish_cli_copy(&image, &paths).unwrap();
+    assert_eq!(std::fs::read(&paths.path_link).unwrap(), b"server image");
+    let inode = std::fs::symlink_metadata(paths.active()).unwrap().ino();
+    publish_cli_copy(&image, &paths).unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(paths.active()).unwrap().ino(),
+        inode,
+        "a conforming identical copy was changed"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The production unit becomes the boot pointer with every flag but `--web-root`, and a second rewrite is a no-op.
 #[test]
 fn the_rewrite_starts_the_boot_pointer_and_keeps_every_other_flag() {
