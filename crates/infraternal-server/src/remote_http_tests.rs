@@ -505,6 +505,104 @@ async fn an_invitation_without_a_remote_listener_names_only_the_public_origin() 
     assert_eq!(joined.server_name, "localhost");
 }
 
+/// The invitation, the approved device-code join and the root successor's invitation, each
+/// issued through the production assembly (`remote_router`, with the endpoint the runtime
+/// advertises once its listener binds), not a hand-built router (Q15, Q16, #1053). With no
+/// `--remote-listen` none names a direct endpoint; with a specific one, each names the
+/// address the listener actually bound, never port 0.
+#[tokio::test]
+async fn production_invitations_name_an_endpoint_only_with_a_remote_listener() {
+    for listen in [None, Some("127.0.0.1:0".parse().unwrap())] {
+        let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+        let auth = Auth::new(
+            pool.clone(),
+            "auth.example.test",
+            "https://auth.example.test",
+        )
+        .await
+        .unwrap();
+        let token = session(&pool).await;
+        let data = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".cache/codex-scratch/remote-agents/production-invitations")
+            .join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&data).unwrap();
+        let (remote_api, listeners, issuer) =
+            crate::runtime::remote_demo_tests::shipping_route::production_remote(
+                auth.clone(),
+                pool.clone(),
+                &data,
+                listen,
+            )
+            .await;
+        let expected = listen.map(|_| listeners.as_ref().unwrap().local_addr().unwrap());
+        assert!(expected.is_none_or(|bound| bound.port() != 0));
+        let app = crate::auth::router_with_invitation_issuer(auth.clone(), Some(issuer.clone()))
+            .merge(remote_api);
+
+        let key = PKey::generate_ed25519().unwrap();
+        let key_digest = openssl::sha::sha256(&key.raw_public_key().unwrap());
+        let invited = request(
+            &app,
+            "/remote/invitations",
+            json!({"host_id":host,"mode":"rootless","execution_uid":1002,"expected_key_digest":key_digest}),
+            Some(&token),
+            "https://auth.example.test",
+        )
+        .await;
+        assert_eq!(invited.status(), StatusCode::OK);
+        let invited: JoinInvitation =
+            serde_json::from_slice(&invited.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(invited.endpoint, expected, "invitation, listen {listen:?}");
+
+        let now = super::now().unwrap();
+        let approved = approve_and_redeem_machine_join(
+            &app,
+            &auth,
+            &token,
+            Uuid::new_v4(),
+            ("user", 1002),
+            &PKey::generate_ed25519().unwrap(),
+            now,
+        )
+        .await;
+        assert_eq!(approved.status(), StatusCode::OK);
+        let approved: JoinInvitation =
+            serde_json::from_slice(&approved.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            approved.endpoint, expected,
+            "approved join, listen {listen:?}"
+        );
+
+        // A root upgrade in its installing step, as `remote_promotion` leaves it.
+        let attempt = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO remote_host_promotions(attempt,host_id,person,method,account,from_uid,\
+             from_fingerprint,link_generation,state,rooted,started_at,expires_at) \
+             VALUES(?,?,'owner','sudo','person',1002,?,?,'installing',1,?,?)",
+        )
+        .bind(attempt.as_bytes().as_slice())
+        .bind(host.as_bytes().as_slice())
+        .bind([1_u8; 32].as_slice())
+        .bind([2_u8; 16].as_slice())
+        .bind(now - 30)
+        .bind(now + 600)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let successor = issuer
+            .issue_successor(attempt, host, &[5; 32], now)
+            .await
+            .unwrap();
+        assert_eq!(successor.endpoint, expected, "successor, listen {listen:?}");
+
+        drop((app, listeners, store));
+        auth.close_database().await;
+        let _ = std::fs::remove_dir_all(data);
+    }
+}
+
 /// An invitation is bound to its key digest, used once, keeps its token while the CA is locked, and publishes the
 /// public origin plus the direct QUIC endpoint (#146).
 #[tokio::test]

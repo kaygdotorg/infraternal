@@ -4723,7 +4723,7 @@ mod device_code_admission_tests {
 
 #[cfg(all(test, feature = "remote"))]
 #[path = "remote_demo_tests.rs"]
-mod remote_demo_tests;
+pub(crate) mod remote_demo_tests;
 
 #[cfg(all(test, feature = "ssh"))]
 #[path = "key_runtime_tests.rs"]
