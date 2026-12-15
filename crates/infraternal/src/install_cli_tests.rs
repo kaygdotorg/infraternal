@@ -259,22 +259,27 @@ fn an_identical_copy_with_the_wrong_mode_is_replaced_not_changed() {
     machine.rewrite_binary(b"release two");
     machine.publish().unwrap();
     fs::set_permissions(machine.active(), fs::Permissions::from_mode(0o700)).unwrap();
-    let image = fs::metadata(machine.active()).unwrap();
-    let unlabelled = |_: &File| -> io::Result<bool> { Ok(false) };
-    let steps = Steps {
-        label: &no_label,
-        labelled: &unlabelled,
-        sync: &sync_folder,
-    };
+    let old = File::open(machine.active()).unwrap();
+    let image = old.metadata().unwrap();
+    assert_eq!(image.mode() & 0o7777, 0o700);
 
+    // The labelled stub reports true, so only the 0700 mode sends this identical copy
+    // through the staged swap.
     assert_eq!(
-        publish(&machine.binary, &machine.layout(), &steps).unwrap(),
+        publish(&machine.binary, &machine.layout(), &steps(&sync_folder)).unwrap(),
         PublishOutcome::Unchanged
     );
     let after = fs::metadata(machine.active()).unwrap();
     assert_ne!(after.ino(), image.ino(), "the copy was changed in place");
     assert_eq!(after.mode() & 0o7777, 0o755);
     assert_eq!(fs::read(machine.active()).unwrap(), b"release two");
+    let old_after = old.metadata().unwrap();
+    assert_eq!(old_after.ino(), image.ino());
+    assert_eq!(
+        old_after.mode() & 0o7777,
+        0o700,
+        "the old copy's mode was changed"
+    );
     assert_eq!(fs::read(machine.previous()).unwrap(), b"release one");
     assert_eq!(
         machine.lib_names(),
