@@ -146,7 +146,8 @@ export const SERVER_INIT_COMMAND = [
   "  --public-origin https://<domain> \\",
   "  --tls-cert <certificate.pem> --tls-key <key.pem> \\",
   "  --remote-listen <address>:<port> \\",
-  "  --host-firewall-allow '*,*,tcp,22'",
+  "  --host-firewall-allow '*,*,tcp,22' \\",
+  "  --host-firewall-allow '*,*,tcp,443'",
 ].join("\n");
 
 /**
@@ -171,7 +172,7 @@ ${command(MANUAL_CHECK)}
 <h2>2. Set up the server</h2>
 <p>The installer puts the signed release in <code>/opt/infraternal</code>, a folder only root can change, and prints the command that sets up the server, the same as below. Replace each <code>&lt;…&gt;</code> with your own value, and add <code>--dry-run</code> first to see the plan.</p>
 ${command(SERVER_INIT_COMMAND)}
-<p>The server listens on <code>127.0.0.1:7443</code>. A reverse proxy in front must pass TCP port 443 through to it by name, without decrypting. Change <code>22</code> if <code>sshd</code> listens on another port.</p>
+<p>The server listens on <code>127.0.0.1:7443</code>. A reverse proxy in front must pass TCP port 443 through to it by name, without decrypting; the second <code>--host-firewall-allow</code> opens port 443 for it, because the server's host firewall drops everything it was not told to open. Change <code>22</code> if <code>sshd</code> listens on another port.</p>
 <p>Installing by hand instead? Put <code>infraternal</code>, <code>infraternal-web.tar</code>, <code>VERSION</code>, <code>SHA256SUMS</code>, <code>SHA256SUMS.sig</code> and <code>SHA256SUMS.csig</code> from the release together in a folder only root can change, such as <code>/opt/infraternal</code>, with the program executable, and run the same command from there.</p>
 <p>Then <code>sudo infraternal server setup-token</code> prints the one-time setup code you use to create the first account.</p>
 <h2>3. Open the app</h2>

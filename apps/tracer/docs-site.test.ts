@@ -113,7 +113,7 @@ test("the install page shows the server init command the installer prints (#1055
     expect(printed).not.toBeNull();
     const options = (text: string) => [...text.matchAll(/--[a-z][a-z-]*/g)].map((match) => match[0]);
     expect(options(SERVER_INIT_COMMAND)).toEqual(options(printed![1]!));
-    expect(SERVER_INIT_COMMAND).toContain("--host-firewall-allow '*,*,tcp,22'");
+    expect(SERVER_INIT_COMMAND).toContain("--host-firewall-allow '*,*,tcp,22' \\\n  --host-firewall-allow '*,*,tcp,443'");
   } finally { await rm(out, { recursive: true, force: true }); }
 });
 

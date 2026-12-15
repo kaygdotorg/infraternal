@@ -752,7 +752,8 @@ main \"\$@\"" sh --root-install "$st_on" "$se_on" "$color_true" "$color_light" "
   --public-origin https://<domain> \\
   --tls-cert <certificate.pem> --tls-key <key.pem> \\
   --remote-listen <address>:<port> \\
-  --host-firewall-allow '*,*,tcp,$ssh_port'"
+  --host-firewall-allow '*,*,tcp,$ssh_port' \\
+  --host-firewall-allow '*,*,tcp,443'"
 
   printf '\n'
   style_pair 11 Program "$dir/infraternal" path
@@ -768,7 +769,8 @@ and add --dry-run first to see the plan:"
   done
   printf '\n'
   say_next 1 "The server listens on 127.0.0.1:7443. A reverse proxy in front must pass TCP
-port 443 through to it by name, without decrypting"
+port 443 through to it by name, without decrypting; the second --host-firewall-allow
+opens port 443 for it"
   say_next 1 "--host-firewall-allow keeps sshd's port $ssh_port open; change $ssh_port if sshd
 listens on another port"
     exit 0

@@ -244,7 +244,8 @@ test("a good release lands whole in a closed folder, and the server init line fo
           "      --public-origin https://<domain> \\",
           "      --tls-cert <certificate.pem> --tls-key <key.pem> \\",
           "      --remote-listen <address>:<port> \\",
-          "      --host-firewall-allow '*,*,tcp,2222'",
+          "      --host-firewall-allow '*,*,tcp,2222' \\",
+          "      --host-firewall-allow '*,*,tcp,443'",
         ].join("\n"),
       );
       expect(result.stdout).not.toContain("sudo ");
@@ -738,11 +739,13 @@ test("every option in the printed server init line is one server init accepts", 
   }
   // What a reachable, joinable system server needs today (#1055 B2 to B5, B7).
   // No --listen: 443 belongs to the edge (D537), so the server keeps its default local listener behind a passthrough.
-  expect(printed).toEqual(["system", "public-origin", "tls-cert", "tls-key", "remote-listen", "host-firewall-allow"]);
-  expect(hints).toEqual(["dry-run", "host-firewall-allow"]);
+  // Two firewall rules: server init's host table drops all input it was not told to open, and opens only the listeners
+  // it runs itself (not 443), so sshd's port and the passthrough's 443 each need one.
+  expect(printed).toEqual(["system", "public-origin", "tls-cert", "tls-key", "remote-listen", "host-firewall-allow", "host-firewall-allow"]);
+  expect(hints).toEqual(["dry-run", "host-firewall-allow", "host-firewall-allow"]);
   const main = await readFile(resolve(REPO_ROOT, "crates/infraternal/src/main.rs"), "utf8");
   expect(main).toContain("SocketAddr::from(([127, 0, 0, 1], 7443))");
-  expect(script).toContain("The server listens on 127.0.0.1:7443. A reverse proxy in front must pass TCP\nport 443 through to it by name, without decrypting");
+  expect(script).toContain("The server listens on 127.0.0.1:7443. A reverse proxy in front must pass TCP\nport 443 through to it by name, without decrypting; the second --host-firewall-allow\nopens port 443 for it");
   // The firewall rule has the four fields the code parses: INTERFACE,SOURCE,tcp|udp,PORT.
-  expect(line![1]).toMatch(/--host-firewall-allow '\*,\*,tcp,\$ssh_port$/);
+  expect(line![1]).toMatch(/--host-firewall-allow '\*,\*,tcp,\$ssh_port' \\\\\n  --host-firewall-allow '\*,\*,tcp,443$/);
 });
