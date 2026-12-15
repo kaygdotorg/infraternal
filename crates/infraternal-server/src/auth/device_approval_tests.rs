@@ -572,7 +572,7 @@ async fn a_join_is_refused_while_host_connections_are_locked_and_approves_after(
     );
 }
 
-/// own_device is only for an owner's host join; a phone join and a CLI sign-in refuse it as
+/// `own_device` is only for an owner's host join; a phone join and a CLI sign-in refuse it as
 /// invalid without approving the request (#901).
 #[tokio::test]
 async fn own_device_is_refused_on_phone_and_sign_in_approvals() {

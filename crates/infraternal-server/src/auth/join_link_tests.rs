@@ -2120,7 +2120,7 @@ async fn owner_can_move_server_agent_mark_to_a_new_host() {
     );
 }
 
-/// A same-session second tap replaces the relay's own_device flag, so a first Inbox tap
+/// A same-session second tap replaces the relay's `own_device` flag, so a first Inbox tap
 /// (false) followed by setup's tap (true) still records the host after commit (#901).
 #[tokio::test]
 async fn a_second_same_session_tap_uses_the_new_own_device_flag() {
@@ -2159,7 +2159,7 @@ async fn a_second_same_session_tap_uses_the_new_own_device_flag() {
     );
 }
 
-/// A revoked or foreign-owned remote_hosts row never receives the server agent mark, and the
+/// A revoked or foreign-owned `remote_hosts` row never receives the server agent mark, and the
 /// previous live mark stays (#901).
 #[tokio::test]
 async fn own_device_mark_skips_revoked_and_foreign_host_rows() {
@@ -2196,8 +2196,8 @@ async fn own_device_mark_skips_revoked_and_foreign_host_rows() {
     }
 }
 
-/// A key replacement approval with own_device never writes the server agent mark; only an
-/// AddMachine commit can set or move it (#901).
+/// A key replacement approval with `own_device` never writes the server agent mark; only an
+/// `AddMachine` commit can set or move it (#901).
 #[tokio::test]
 async fn own_device_on_key_replacement_leaves_the_server_agent_mark() {
     let (mut f, mut approver) = keeper_fixture().await;
@@ -2269,7 +2269,7 @@ async fn own_device_on_key_replacement_leaves_the_server_agent_mark() {
 #[tokio::test]
 async fn own_device_flag_is_only_for_owner_host_adds() {
     // Host review carries the session's owner status for the browser's owner-only choice.
-    let (mut f, _approver) = keeper_fixture().await;
+    let (f, _approver) = keeper_fixture().await;
     let host = Host::new("build-01");
     let (_, code) = start(&f, &host, true).await;
     let review = f
