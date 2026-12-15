@@ -198,7 +198,8 @@ export function installCommandFor(origin: string, channel: ReleaseChannel): stri
 /**
  * The `server init` command printed by `scripts/release/install.sh` for the default `/opt/infraternal` folder, with sshd's
  * usual port and the passthrough port opened in the host firewall (#1055, D537). `server init` seeds root's release folder
- * from the program's own folder. Tests compare the user install guide, the installer and the site's copy to this line.
+ * from the program's own folder. This is the only copy: the install page (site-build.ts) imports it, and tests compare the
+ * user install guide and the installer's printed line to it.
  */
 export const SERVER_INIT_COMMAND = [
   "sudo /opt/infraternal/infraternal server init --system \\",

@@ -220,14 +220,9 @@ test("the install guide gives the shipped install commands, and the README links
 
   const initBlock = shellBlocks.find((block) => /\bserver init\s+--system\b/.test(block));
   expect(initBlock, "the server init block").toBeDefined();
-  // The guide's init line equals the shared constant, the site's SERVER_INIT_COMMAND, and the
-  // installer's printed line.
+  // The guide's init line equals the one shared constant (the install page imports it too, and
+  // docs-site.test.ts checks the page shows it) and the installer's printed line.
   expect(initBlock).toBe(SERVER_INIT_COMMAND);
-  const site = await readFile(resolve(root, "apps/tracer/site-build.ts"), "utf8");
-  const siteConstant = /export const SERVER_INIT_COMMAND = \[([\s\S]*?)\]\.join\("\\n"\);/.exec(site);
-  expect(siteConstant, "site-build SERVER_INIT_COMMAND array").not.toBeNull();
-  const lines = [...siteConstant![1]!.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((match) => JSON.parse(`"${match[1]}"`) as string);
-  expect(initBlock, "the guide and site-build SERVER_INIT_COMMAND").toBe(lines.join("\n"));
 
   const installer = await readFile(resolve(root, "scripts/release/install.sh"), "utf8");
   const printed = /init_line="\$\{as_root\}\$dir\/infraternal server init([\s\S]*?)"\n/.exec(installer);

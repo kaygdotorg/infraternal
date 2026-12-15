@@ -25,7 +25,7 @@ import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { buildDocs, INDEX_SLUG, readUserDocs, redirectPage, USER_DOCS_DIR, type DocsIndexPage } from "./docs-build";
 import { figures, type FigureManifest } from "./docs-figure";
-import { DEFAULT_SITE_ORIGIN, installCommandFor, SERVER_IMAGE_NAME } from "./install-release";
+import { DEFAULT_SITE_ORIGIN, installCommandFor, SERVER_IMAGE_NAME, SERVER_INIT_COMMAND } from "./install-release";
 import { AUDIENCES, escapeHtml, sitePage, type Audience } from "./site-chrome";
 
 /** The repository root, found from this file's place (`apps/tracer/`). */
@@ -160,20 +160,6 @@ export const MANUAL_CHECK = [
   ' SHA256SUMS | sha256sum --strict --check`,
   'test "$(wc -c < SHA256SUMS.csig)" -eq 3373 && echo "All six files check out"',
 ].join(" &&\n");
-
-/**
- * The `server init` command the install page shows: the one `scripts/release/install.sh` prints for the default folder, with
- * sshd's usual port (#1055). `server init` seeds root's release folder from the program's own folder, so the program runs from
- * where the installer put the whole signed release. docs-site.test.ts checks that both name the same options.
- */
-export const SERVER_INIT_COMMAND = [
-  "sudo /opt/infraternal/infraternal server init --system \\",
-  "  --public-origin https://<domain> \\",
-  "  --tls-cert <certificate.pem> --tls-key <key.pem> \\",
-  "  --remote-listen <address>:<port> \\",
-  "  --host-firewall-allow '*,*,tcp,22' \\",
-  "  --host-firewall-allow '*,*,tcp,443'",
-].join("\n");
 
 /**
  * The install page. Resolves the current release through the signed channel pointer (`stable` by default;

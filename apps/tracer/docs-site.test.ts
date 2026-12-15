@@ -8,7 +8,8 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildSite, MANUAL_CHECK, SERVER_INIT_COMMAND, writeFlatRedirects } from "./site-build";
+import { SERVER_INIT_COMMAND } from "./install-release";
+import { buildSite, MANUAL_CHECK, writeFlatRedirects } from "./site-build";
 import { escapeHtml } from "./site-chrome";
 
 test("old flat /docs/<page>/ addresses redirect to /docs/user/, and audience folders stay real pages", async () => {
