@@ -882,6 +882,17 @@ const CRASH_PHASES: [CrashPhase; 6] = [
     CrashPhase::Replied,
 ];
 
+/// How long [`audit_recovers_after_proxy_death_at_each_phase`] waits for its child process to
+/// reach a phase, and for the restarted child to finish: a guard against a hang only, never a
+/// speed limit (#1050).
+///
+/// Each wait is for a fresh run of this test binary: exec, runtime start, audit open, the TLS
+/// origin call and the audit appends. On a loaded build host that took longer than the 5 s
+/// these waits used to allow (TRAIN run 72032). A child that dies early still fails at once,
+/// because the phase wait checks the child on every turn.
+#[cfg(target_os = "linux")]
+const AUDIT_CHILD_HANG: Duration = Duration::from_secs(300);
+
 /// Signal that the selected point was reached, then wait for the parent's SIGKILL.
 #[cfg(target_os = "linux")]
 fn stop_at_checkpoint(directory: &std::path::Path) -> ! {
@@ -997,7 +1008,7 @@ async fn audit_recovers_after_proxy_death_at_each_phase() {
             .env("INFRATERNAL_AUDIT_CRASH_PHASE", index.to_string())
             .spawn()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(AUDIT_CHILD_HANG, async {
             while !directory.path().join("at-phase").exists() {
                 assert!(
                     child.try_wait().unwrap().is_none(),
@@ -1008,7 +1019,7 @@ async fn audit_recovers_after_proxy_death_at_each_phase() {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("the child never reached phase {phase:?}"));
         child.kill().await.unwrap();
         let status = child.wait().await.unwrap();
         assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
@@ -1022,13 +1033,13 @@ async fn audit_recovers_after_proxy_death_at_each_phase() {
             }
         );
         let restart = tokio::time::timeout(
-            Duration::from_secs(5),
+            AUDIT_CHILD_HANG,
             proxy_process
                 .env_remove("INFRATERNAL_AUDIT_CRASH_PHASE")
                 .status(),
         )
         .await
-        .unwrap()
+        .unwrap_or_else(|_| panic!("the restarted proxy never finished at phase {phase:?}"))
         .unwrap();
         assert!(
             restart.success(),
