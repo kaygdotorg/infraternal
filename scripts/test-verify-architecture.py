@@ -468,6 +468,25 @@ def ci_lanes_cover_gate():
         assert not selected(gate_patterns, ref), (ref, gate_patterns)
         assert not selected(branch_patterns_list, ref), (ref, branch_patterns_list)
 
+    def concurrency_group(workflow):
+        """Read the one concurrency `group:` expression verbatim."""
+        lines = [line.strip() for line in workflow.splitlines()
+                 if line.strip().startswith("group:")]
+        assert len(lines) == 1, lines
+        return lines[0].split(":", 1)[1].strip()
+
+    gate_group = concurrency_group(gate)
+    branch_group = concurrency_group(branch)
+    assert "${{ forgejo.ref }}" in gate_group and "${{ forgejo.ref }}" in branch_group
+    assert gate_group != branch_group, (gate_group, branch_group)
+    assert gate_group.split("${{ forgejo.ref }}")[0] != branch_group.split("${{ forgejo.ref }}")[0]
+    # Forgejo lowercases concurrency group names and cancels across workflows: a
+    # case-only branch push must not land in the gate-ref workflow's group.
+    for ref in ("refs/heads/dev", "refs/heads/Dev", "refs/heads/MAIN", "refs/heads/Train/x"):
+        gate_key = gate_group.replace("${{ forgejo.ref }}", ref).lower()
+        branch_key = branch_group.replace("${{ forgejo.ref }}", ref).lower()
+        assert gate_key != branch_key, (ref, gate_group, branch_group)
+
     def lane_inputs(workflow):
         """The lane inputs of the reusable workflow calls in this workflow."""
         return re.findall(

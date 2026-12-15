@@ -27,10 +27,13 @@ on:
 # matters. Forgejo's implicit default did not cancel queued runs (#6201 waited
 # behind its branch's newer #6222, 2026-12-08), so the group is explicit. The
 # group is per branch ref, so pushes to different branches never cancel each
-# other. Pushes to dev cancel older dev runs too: the newer dev head contains
-# the older one.
+# other. It has its own `gate-full-` prefix because Forgejo lowercases group
+# names and cancels across workflows, so gate-branch.yml's separate prefix
+# keeps a push to a mixed-case branch such as Dev from cancelling dev's full
+# run (#1046). Pushes to dev cancel older dev runs too: the newer dev head
+# contains the older one.
 concurrency:
-  group: gate-${{ forgejo.ref }}
+  group: gate-full-${{ forgejo.ref }}
   cancel-in-progress: true
 
 jobs:

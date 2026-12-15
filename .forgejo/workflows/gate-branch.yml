@@ -18,10 +18,12 @@ on:
     # Case-sensitive: every branch except wip/** save points and the gate refs.
     branches: ['**', '!wip/**', '!dev', '!main', '!train/**']
 
-# Same per-branch cancellation group as gate.yml; a branch is handled by only
-# one of the two workflows.
+# A newer push to the same branch cancels its older scripts-only run. The
+# `gate-branch-` prefix differs from gate.yml because Forgejo lowercases group
+# names and cancels across workflows, so a push to a mixed-case branch such as
+# Dev must not cancel dev's full gate run (#1046).
 concurrency:
-  group: gate-${{ forgejo.ref }}
+  group: gate-branch-${{ forgejo.ref }}
   cancel-in-progress: true
 
 jobs:

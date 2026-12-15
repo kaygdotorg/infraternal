@@ -48,7 +48,11 @@ How it fits together:
   lane (`tests`, `host`, `cross`, `scripts`); any other branch push except the
   excluded `wip/**` save points starts only the `scripts` job. The split uses
   case-sensitive push branch filters because Forgejo folds case for expression
-  equality and `startsWith`. tests, host and cross run on `x86-gate`; scripts
+  equality and `startsWith`. The two entry workflows use distinct per-branch
+  concurrency group prefixes (`gate-full-` and `gate-branch-`), because
+  Forgejo lowercases group names and cancels across workflows, so a push to a
+  mixed-case branch cannot cancel a gate-ref run. tests, host and cross run on
+  `x86-gate`; scripts
   runs on `gate-any`, a label every runner carries (build-std too), so it takes
   any free slot. Both compute hosts carry both `gate-any` and `x86-gate`, so a
   branch push's scripts job can occupy a slot on a compute host alongside a
