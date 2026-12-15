@@ -1001,8 +1001,12 @@ async fn a_denied_recovery_keeps_the_loop_running_at_backoff_pace() {
 #[tokio::test]
 async fn a_refused_leaf_in_its_last_day_recovers_once() {
     let recovering = Recovering::start_locked(now() + 3600).await;
-    sqlx::query("UPDATE remote_certificates SET not_before=? WHERE host_id=?")
-        .bind(now() + 86_400)
+    // The schema requires exactly seven days between the bounds, so both move
+    // together, from one snapshot of the clock.
+    let not_before = now() + 86_400;
+    sqlx::query("UPDATE remote_certificates SET not_before=?, not_after=? WHERE host_id=?")
+        .bind(not_before)
+        .bind(not_before + 604_800)
         .bind(recovering.host.as_bytes().as_slice())
         .execute(&recovering.pool)
         .await
