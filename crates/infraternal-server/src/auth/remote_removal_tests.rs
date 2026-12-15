@@ -2979,7 +2979,7 @@ async fn server_agent_host_removal_is_refused() {
     let (status, body) = removal_json(
         &app,
         &f.session,
-        "/remote/hosts/revocations",
+        "/remote/revocations",
         json!({"host_id": other}),
     )
     .await;
