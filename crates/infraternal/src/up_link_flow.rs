@@ -1131,6 +1131,38 @@ thread_local! {
     /// and with which keys, which it then reads from disk without making any (#801 L1).
     pub(super) static TEST_STOP_AFTER_HOLDER: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
+    /// The answer [`preflight_device_connections`] gives on this thread instead of contacting
+    /// `/remote/agent`, so entry tests can stand in for a ready or not-ready server without TLS
+    /// (#1078).
+    pub(super) static TEST_DEVICE_PREFLIGHT: std::cell::Cell<Option<Result<(), Failure>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Check that the server's device connections are set up before [`Link::begin`] prints the
+/// privilege explainer or starts `sudo` (#1078).
+///
+/// Reuses `remote::preflight_machine_join` (read-only, no privileges, no local state) so an
+/// early Enter at `server init`'s own-device prompt returns [`Failure::ServerNotReady`]
+/// without asking for administrator access or printing "No system service was installed.".
+/// `--abort` skips it because aborting a local pending join does not need device connections.
+///
+/// # Errors
+/// Returns [`Failure::ServerNotReady`] when the server has not finished "Set up device
+/// connections", or the mapped remote failure when `/remote/agent` preflight fails.
+pub(super) async fn preflight_device_connections(
+    origin: &str,
+    flags: LinkFlags,
+) -> Result<(), Failure> {
+    if flags.abort {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if let Some(answer) = TEST_DEVICE_PREFLIGHT.get() {
+        return answer;
+    }
+    crate::remote::preflight_machine_join(origin)
+        .await
+        .map_err(|error| super::map_remote_failure(&error))
 }
 
 /// Check where `up` runs before anything is drawn or asked for (§4, §7 "Re-joining" step 1),
@@ -1559,6 +1591,20 @@ async fn approve_rejoin(
         .during(approval)
         .await
         .unwrap_or(Err(Failure::Failed))
+}
+
+/// `up --rejoin --abort` on a device with no install: there is no re-joining state to leave.
+pub(super) fn nothing_to_abort(json_output: bool) -> std::process::ExitCode {
+    super::emit(
+        super::CommandResult::new(
+            "up",
+            super::CommandState::Ready,
+            "This device has no install, so it is not re-joining.",
+            serde_json::json!({"rejoin": "none"}),
+        ),
+        json_output,
+        super::Exit::Ok,
+    )
 }
 
 /// The result of `--rejoin --abort` on an installed device.

@@ -473,6 +473,13 @@ pub(crate) async fn prepare_join_key(origin: &str, data: &Path) -> io::Result<[u
     prepared_key_digest(data)
 }
 
+/// Verify that the server's public `/remote/agent` route is ready for device connections,
+/// without touching local state or asking for privileges (#1078).
+#[cfg(machine_up)]
+pub(crate) async fn preflight_machine_join(origin: &str) -> io::Result<()> {
+    preflight(origin, None, true).await
+}
+
 /// Verify the server route and generate the new approval key without touching local state.
 #[cfg(machine_up)]
 pub(crate) async fn prepare_machine_join_key(

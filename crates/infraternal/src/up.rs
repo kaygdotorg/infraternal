@@ -1089,12 +1089,13 @@ pub(crate) async fn run(
     // for anything, and the root helper holds the identity key and names the installation ID,
     // so a second run reuses both.
     let terminal = link_flow::open_terminal(flags)?;
+    link_flow::preflight_device_connections(&origin, flags).await?;
     let mut link = match link_flow::Link::begin(sudo, flags, &hostname, terminal, json_output)
         .await
         .inspect_err(|_| eprintln!("{}", nothing_installed()))?
     {
         link_flow::Begun::Offer(link) => *link,
-        link_flow::Begun::Aborted => return Ok(nothing_to_abort(json_output)),
+        link_flow::Begun::Aborted => return Ok(link_flow::nothing_to_abort(json_output)),
     };
     let host_id = link.host_id();
     #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
@@ -1282,20 +1283,6 @@ async fn settled_as_installed(
         .await?
         .split(|byte| *byte == b'\n')
         .any(|line| line == SETTLED_INSTALLED_MARKER.as_bytes()))
-}
-
-/// `up --rejoin --abort` on a device with no install: there is no re-joining state to leave.
-fn nothing_to_abort(json_output: bool) -> ExitCode {
-    emit(
-        CommandResult::new(
-            "up",
-            CommandState::Ready,
-            "This device has no install, so it is not re-joining.",
-            json!({"rejoin": "none"}),
-        ),
-        json_output,
-        Exit::Ok,
-    )
 }
 
 /// Parse the small administrator-rule list used by a fresh system installation.

@@ -98,6 +98,7 @@ impl Drop for Substitute {
     fn drop(&mut self) {
         TEST_MACHINE.set(None);
         TEST_SERVER_CHECK.set(None);
+        super::link_flow::TEST_DEVICE_PREFLIGHT.set(None);
         super::TEST_EXECUTABLE.set(None);
         super::link_flow::TEST_TERMINAL.set(None);
         let _ = fs::remove_dir_all(&self.0);
@@ -273,8 +274,10 @@ fn as_the_person_runs<R>(through_helper: bool, run: impl FnOnce() -> R) -> R {
         plain
     });
     let server_check = TEST_SERVER_CHECK.get();
+    let device_preflight = super::link_flow::TEST_DEVICE_PREFLIGHT.get();
     if through_helper {
         TEST_SERVER_CHECK.set(Some(Ok(())));
+        super::link_flow::TEST_DEVICE_PREFLIGHT.set(Some(Ok(())));
         super::link_flow::TEST_TERMINAL.set(Some(
             fs::OpenOptions::new()
                 .write(true)
@@ -286,6 +289,7 @@ fn as_the_person_runs<R>(through_helper: bool, run: impl FnOnce() -> R) -> R {
     TEST_MACHINE.with_borrow_mut(|machine| machine.as_mut().unwrap().sudo = plain_sudo);
     if through_helper {
         TEST_SERVER_CHECK.set(server_check);
+        super::link_flow::TEST_DEVICE_PREFLIGHT.set(device_preflight);
         super::link_flow::TEST_TERMINAL.set(None);
     }
     result
@@ -3290,4 +3294,235 @@ fn every_printed_recovery_curl_forces_https() {
         curls, 3,
         "each printed way out must carry its download command"
     );
+}
+/// Read all bytes written to the slave side of a PTY until it closes (`EOF` or `EIO` on Linux).
+fn read_pty_to_end(master: &mut fs::File) -> String {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        match io::Read::read(master, &mut chunk) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            // Linux returns EIO once the last slave descriptor closes.
+            Err(error) if error.raw_os_error() == Some(nix::libc::EIO) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("reading PTY stderr failed: {error}"),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Run `infraternal <arguments>` in a child ([`preflight_cli_child`]) with a real PTY on
+/// stderr so the privilege explainer prints when `Link::begin` is reached, and with the
+/// requested `/remote/agent` preflight answer (`not_ready`, `ready`, or `unreachable`).
+fn preflight_cli(
+    machine: &Substitute,
+    listener: &TcpListener,
+    preflight: &str,
+    arguments: &[&str],
+) -> Printed {
+    let tty = nix::pty::openpty(None, None).unwrap();
+    let mut master = fs::File::from(tty.master);
+    let slave = fs::File::from(tty.slave);
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "up::entry_tests::preflight_cli_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("UP_TEST_CLI_ROOT", &machine.0)
+        .env("UP_TEST_PREFLIGHT", preflight)
+        .env(
+            "UP_TEST_CLI_ARGS",
+            ["infraternal"]
+                .iter()
+                .chain(arguments)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .env("TERM", "xterm")
+        .env_remove("NO_COLOR")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(slave);
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let stderr_reader = std::thread::spawn(move || read_pty_to_end(&mut master));
+    let mut stdout = Vec::new();
+    io::Read::read_to_end(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    let status = child.wait().unwrap();
+    let stderr = stderr_reader.join().unwrap();
+    let printed = Printed {
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr,
+    };
+    assert!(status.success(), "{printed}");
+    assert!(
+        printed.stdout.contains("test result: ok. 1 passed"),
+        "{printed}"
+    );
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "up contacted the server directly: {printed}"
+    );
+    printed
+}
+
+/// The child [`preflight_cli`] starts: runs `up` through the real command dispatch with a
+/// healthy `/healthz`, a stand-in terminal, and the requested `/remote/agent` preflight
+/// answer, using `helper-sudo` if `up` reaches `Link::begin`. Run alone it does nothing.
+#[test]
+#[ignore = "the command-line child of preflight_cli; the parent starts it with its environment"]
+fn preflight_cli_child() {
+    let (Some(root), Ok(preflight), Ok(arguments)) = (
+        std::env::var_os("UP_TEST_CLI_ROOT"),
+        std::env::var("UP_TEST_PREFLIGHT"),
+        std::env::var("UP_TEST_CLI_ARGS"),
+    ) else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    super::TEST_EXECUTABLE.set(Some(root.join("tools/infraternal")));
+    let mut machine = machine_at(&root, false);
+    machine.sudo = vec![root.join("tools/helper-sudo")];
+    TEST_MACHINE.set(Some(machine));
+    TEST_SERVER_CHECK.set(Some(Ok(())));
+    let answer = match preflight.as_str() {
+        "not_ready" => Err(Failure::ServerNotReady),
+        "ready" => Ok(()),
+        "unreachable" => Err(Failure::Unreachable),
+        other => panic!("unknown UP_TEST_PREFLIGHT value: {other}"),
+    };
+    super::link_flow::TEST_DEVICE_PREFLIGHT.set(Some(answer));
+    super::link_flow::TEST_TERMINAL.set(Some(
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap(),
+    ));
+    let arguments = arguments.split('\n').collect::<Vec<_>>();
+    let registry = crate::cli::actions::registry_for(Some("up")).unwrap();
+    let matches = crate::cli::command_tree::build(&registry)
+        .try_get_matches_from(arguments.iter().copied())
+        .unwrap();
+    let selected = crate::cli::command_tree::selected(&matches);
+    let json = matches.get_flag("json");
+    let _ = crate::dispatch_selected_action(&registry, &selected, json);
+    TEST_MACHINE.set(None);
+    TEST_SERVER_CHECK.set(None);
+    super::link_flow::TEST_DEVICE_PREFLIGHT.set(None);
+    super::link_flow::TEST_TERMINAL.set(None);
+    super::TEST_EXECUTABLE.set(None);
+}
+
+/// #1078: when the server's device connections are not set up yet, `up` stops at the
+/// read-only preflight before `Link::begin` prints the privilege explainer, starts `sudo`,
+/// or prints "No system service was installed.". Both `--json` (the `server init` own-device
+/// prompt path) and plain text show only the not-ready answer.
+#[test]
+fn server_not_ready_stops_before_sudo_and_explainer() {
+    let machine = Substitute::new(false);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let (listener, server) = quiet_server();
+
+    let json_run = preflight_cli(&machine, &listener, "not_ready", &["up", &server, "--json"]);
+    assert_eq!(machine.sudo_runs(), "", "not-ready must not run sudo");
+    for forbidden in [
+        "No system service was installed.",
+        "This device joins your server",
+        "administrator",
+        "sudo",
+    ] {
+        assert!(
+            !json_run.stderr.contains(forbidden),
+            "forbidden text {forbidden:?} reached stderr:\n{json_run}"
+        );
+    }
+    let json_line = json_run
+        .stdout
+        .lines()
+        .find(|line| line.starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON envelope in stdout:\n{json_run}"));
+    let envelope: serde_json::Value = serde_json::from_str(json_line).unwrap();
+    assert_eq!(envelope["ok"], false, "{json_line}");
+    assert_eq!(
+        envelope["data"]["device_connections"], "not_ready",
+        "{json_line}"
+    );
+    #[cfg(feature = "plugin-server")]
+    assert_eq!(
+        super::server_device::read_end(false, json_line.as_bytes()),
+        super::server_device::Ended::ServerNotReady
+    );
+
+    let text_run = preflight_cli(&machine, &listener, "not_ready", &["up", &server]);
+    assert_eq!(machine.sudo_runs(), "", "not-ready must not run sudo");
+    assert!(
+        text_run.both().contains("isn't ready to add devices"),
+        "{text_run}"
+    );
+    assert!(
+        text_run.both().contains("Set up device connections"),
+        "{text_run}"
+    );
+    for forbidden in [
+        "No system service was installed.",
+        "This device joins your server",
+    ] {
+        assert!(
+            !text_run.stderr.contains(forbidden),
+            "forbidden text {forbidden:?} reached stderr:\n{text_run}"
+        );
+    }
+}
+
+/// #1078: once the server's device connections are ready, `up` proceeds to the privilege
+/// explainer and `sudo` helper unchanged.
+#[test]
+fn ready_server_runs_explainer_and_sudo_as_before() {
+    let machine = Substitute::new(false);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let (listener, server) = quiet_server();
+
+    let run = preflight_cli(&machine, &listener, "ready", &["up", &server, "--json"]);
+    let runs = machine.sudo_runs();
+    assert!(runs.contains("__up-system"), "sudo was not called: {runs}");
+    assert_eq!(runs.lines().count(), 1, "{runs}");
+    assert!(
+        run.stderr.contains("This device joins your server"),
+        "privilege explainer missing from PTY stderr:\n{run}"
+    );
+}
+
+/// #1078: when `/remote/agent` is unreachable during preflight, `up` stops before `sudo`
+/// and prints the existing unreachable error unchanged.
+#[test]
+fn unreachable_preflight_stops_before_sudo_with_existing_error() {
+    let machine = Substitute::new(false);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    let (listener, server) = quiet_server();
+
+    let run = preflight_cli(&machine, &listener, "unreachable", &["up", &server]);
+    assert_eq!(machine.sudo_runs(), "", "unreachable must not run sudo");
+    assert!(
+        run.both()
+            .contains(&format!("Couldn't reach {server} over HTTPS.")),
+        "{run}"
+    );
+    for forbidden in [
+        "No system service was installed.",
+        "This device joins your server",
+    ] {
+        assert!(
+            !run.stderr.contains(forbidden),
+            "forbidden text {forbidden:?} reached stderr:\n{run}"
+        );
+    }
 }

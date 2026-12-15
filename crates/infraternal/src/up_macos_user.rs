@@ -475,7 +475,7 @@ pub(crate) async fn run(
         .await;
     }
     if !installed && flags.abort {
-        return Ok(super::nothing_to_abort(json_output));
+        return Ok(link_flow::nothing_to_abort(json_output));
     }
     if env::var_os("INFRATERNAL_INSTALLER_JOIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
         if installer_already_joined(&paths, uid, &origin, &executable)? {
