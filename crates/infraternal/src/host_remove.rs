@@ -171,6 +171,19 @@ fn command_result(value: Value, finish: bool, machine: bool) -> CommandResult<Va
     result
 }
 
+/// Read a 409 response as the plain sentence the CLI shows. Other statuses and malformed
+/// bodies return `None`, keeping the generic refusal.
+fn conflict_failure(status: hyper::StatusCode, bytes: &[u8]) -> Option<RequestFailure> {
+    if status != hyper::StatusCode::CONFLICT {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let message = value["error"]
+        .as_str()
+        .filter(|text| !text.is_empty() && text.len() <= 256)?;
+    Some(RequestFailure::Refused(message.to_owned()))
+}
+
 /// Post `body` to `path` on `server` over verified TLS with the session cookie,
 /// and read a bounded JSON answer or a typed approval challenge.
 async fn request(
@@ -228,18 +241,14 @@ async fn request(
         .await
         .map_err(|_| RequestFailure::Denied)?;
     let status = response.status();
-    if status == hyper::StatusCode::CONFLICT {
-        let bytes = http_body_util::Limited::new(response.into_body(), 32768)
-            .collect()
-            .await
-            .map_err(|_| RequestFailure::Denied)?
-            .to_bytes();
-        let value: Value = serde_json::from_slice(&bytes).map_err(|_| RequestFailure::Denied)?;
-        let message = value["error"]
-            .as_str()
-            .filter(|text| !text.is_empty() && text.len() <= 256)
-            .ok_or(RequestFailure::Denied)?;
-        return Err(RequestFailure::Refused(message.to_owned()));
+    let bytes = http_body_util::Limited::new(response.into_body(), 32768)
+        .collect()
+        .await
+        .map_err(|_| RequestFailure::Denied)?
+        .to_bytes();
+    drop(task);
+    if let Some(failure) = conflict_failure(status, &bytes) {
+        return Err(failure);
     }
     if !matches!(
         status,
@@ -247,12 +256,6 @@ async fn request(
     ) {
         return Err(RequestFailure::Denied);
     }
-    let bytes = http_body_util::Limited::new(response.into_body(), 32768)
-        .collect()
-        .await
-        .map_err(|_| RequestFailure::Denied)?
-        .to_bytes();
-    drop(task);
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| RequestFailure::Denied)?;
     if status == hyper::StatusCode::PRECONDITION_REQUIRED
         && (value["type"] != "challenge" || value["action_id"] != "remote.host.remove")
@@ -327,5 +330,25 @@ mod tests {
         assert_eq!(human.state, crate::cli::output::CommandState::Ready);
         let machine = super::command_result(value, true, true);
         assert_eq!(machine.data["left"], serde_json::json!(["infraternal0"]));
+    }
+    /// A 409 reply carries the server's plain protected-host sentence into the CLI failure.
+    #[test]
+    fn conflict_status_returns_the_server_agent_sentence() {
+        let body = br#"{"error":"This is the agent on your server, so it can't be removed.","code":"server_agent"}"#;
+        match super::conflict_failure(hyper::StatusCode::CONFLICT, body) {
+            Some(super::RequestFailure::Refused(message)) => assert_eq!(
+                message,
+                "This is the agent on your server, so it can't be removed."
+            ),
+            _ => panic!("the CLI did not keep the server's 409 sentence"),
+        }
+        assert!(
+            super::conflict_failure(hyper::StatusCode::FORBIDDEN, body).is_none(),
+            "only a 409 carries the protected-host reason"
+        );
+        assert!(
+            super::conflict_failure(hyper::StatusCode::CONFLICT, b"not json").is_none(),
+            "a malformed 409 body falls back to the generic refusal"
+        );
     }
 }
