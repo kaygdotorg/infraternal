@@ -8,7 +8,8 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildSite, writeFlatRedirects } from "./site-build";
+import { buildSite, SERVER_INIT_COMMAND, writeFlatRedirects } from "./site-build";
+import { escapeHtml } from "./site-chrome";
 
 test("old flat /docs/<page>/ addresses redirect to /docs/user/, and audience folders stay real pages", async () => {
   const out = await mkdtemp(join(tmpdir(), "site-"));
@@ -93,6 +94,25 @@ test("/install serves the shell entry point and keeps the browser installer", as
   expect(shell.headers.get("Vary")).toBe("Accept");
   expect(onRequestGet(request("/install", "text/html")).headers.get("Location")).toBe("https://infraternal.com/install/");
   expect(await onRequestGet(request("/install/", "text/html")).text()).toBe("Browser install page");
+});
+
+test("the install page shows the server init command the installer prints (#1055)", async () => {
+  const out = await mkdtemp(join(tmpdir(), "site-"));
+  try {
+    const site = join(out, "site");
+    await buildSite({ out: site });
+    const html = await readFile(join(site, "install", "index.html"), "utf8");
+    expect(html).toContain(escapeHtml(SERVER_INIT_COMMAND));
+    expect(html).not.toContain("chmod +x infraternal");
+    expect(html).toContain("sudo infraternal server setup-token");
+    // The same options, in the same order, as the line install.sh prints.
+    const script = await readFile(join(import.meta.dirname, "../../scripts/release/install.sh"), "utf8");
+    const printed = /init_line="\$\{as_root\}\$dir\/infraternal server init([\s\S]*?)'"\n/.exec(script);
+    expect(printed).not.toBeNull();
+    const options = (text: string) => [...text.matchAll(/--[a-z][a-z-]*/g)].map((match) => match[0]);
+    expect(options(SERVER_INIT_COMMAND)).toEqual(options(printed![1]!));
+    expect(SERVER_INIT_COMMAND).toContain("--host-firewall-allow '*,*,tcp,22'");
+  } finally { await rm(out, { recursive: true, force: true }); }
 });
 
 test("the install page resolves releases dynamically without hardcoded versions, placeholder links, or pushing edge", async () => {

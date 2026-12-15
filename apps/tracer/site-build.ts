@@ -124,6 +124,19 @@ function downloads(): string {
 }
 
 /**
+ * The `server init` command the install page shows: the one `scripts/release/install.sh` prints for the default folder, with
+ * sshd's usual port (#1055). `server init` seeds root's release folder from the program's own folder, so the program runs from
+ * where the installer put the whole signed release. docs-site.test.ts checks that both name the same options.
+ */
+export const SERVER_INIT_COMMAND = [
+  "sudo /opt/infraternal/infraternal server init --system \\",
+  "  --public-origin https://<domain> \\",
+  "  --tls-cert <certificate.pem> --tls-key <key.pem> \\",
+  "  --remote-listen <address>:<port> \\",
+  "  --host-firewall-allow '*,*,tcp,22'",
+].join("\n");
+
+/**
  * The install page. Resolves the current release through the signed channel pointer (`stable` by default;
  * `edge` only when `?channel=edge` is explicitly requested) and never hard-codes a version or pushes edge builds.
  */
@@ -142,9 +155,12 @@ ${downloads()}
 <p class="install-status" data-install-status aria-live="polite"></p>
 <p>Every file has a checksum and a signature next to it. Download <a href="/allowed_signers">allowed_signers</a> and check them before you run anything.</p>
 ${command("ssh-keygen -Y verify -f allowed_signers -I release@infraternal.com -n infraternal-release -s SHA256SUMS.sig < SHA256SUMS\nsha256sum --check --ignore-missing SHA256SUMS")}
-<h2>2. Run the server</h2>
-<p>Set it up as a service on the host that will be your server. <code>--dry-run</code> prints the plan first. The server then prints a one-time setup code you use to create the first account.</p>
-${command("chmod +x infraternal\n./infraternal server init --dry-run")}
+<h2>2. Set up the server</h2>
+<p>The installer puts the signed release in <code>/opt/infraternal</code>, a folder only root can change, and prints the command that sets up the server, the same as below. Replace each <code>&lt;…&gt;</code> with your own value, and add <code>--dry-run</code> first to see the plan.</p>
+${command(SERVER_INIT_COMMAND)}
+<p>The server listens on <code>127.0.0.1:7443</code>. A reverse proxy in front must pass TCP port 443 through to it by name, without decrypting. Change <code>22</code> if <code>sshd</code> listens on another port.</p>
+<p>Installing by hand instead? Put <code>infraternal</code>, <code>infraternal-web.tar</code>, <code>VERSION</code>, <code>SHA256SUMS</code>, <code>SHA256SUMS.sig</code> and <code>SHA256SUMS.csig</code> from the release together in a folder only root can change, such as <code>/opt/infraternal</code>, with the program executable, and run the same command from there.</p>
+<p>Then <code>sudo infraternal server setup-token</code> prints the one-time setup code you use to create the first account.</p>
 <h2>3. Open the app</h2>
 <p>There is nothing to install on your devices: open your server's address in a browser. On an iPhone, choose Share, then Add to Home Screen.</p>
 <p>Then add your first host.</p><p class="link-row"><a href="/docs/user/start/">Get started</a><a href="/docs/admin/">Admin guide</a></p>
