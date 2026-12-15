@@ -67,8 +67,9 @@ pub(crate) const PROOF_READ_BUDGET: usize = 16 * 1024;
 /// last up to 20 s, so they get their own pool instead of the 64 link
 /// handshake slots (#1053).
 const RECOVERY_SLOTS: usize = 8;
-/// Recovery exchanges one source network may run at once. A device recovers
-/// once per expired leaf, so one is plenty.
+/// Recovery exchanges one source network may run at once: an IPv4 address or
+/// an IPv6 /48 (`runtime::recovery_network`). A device recovers once per
+/// expired leaf, so one is plenty.
 const RECOVERY_SOURCE_SLOTS: usize = 1;
 
 /// Caps how many bytes an unauthenticated `/remote/agent` socket may read
@@ -209,8 +210,9 @@ impl Api {
             admission,
             sources,
             recovery: Arc::new(Semaphore::new(RECOVERY_SLOTS)),
-            recovery_sources: Arc::new(crate::remote_admission::SourceSlots::new(
+            recovery_sources: Arc::new(crate::remote_admission::SourceSlots::keyed(
                 RECOVERY_SOURCE_SLOTS,
+                crate::runtime::recovery_network,
             )),
             refusals,
         }

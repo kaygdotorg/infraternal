@@ -1923,6 +1923,18 @@ pub(crate) fn device_source(source: IpAddr) -> IpAddr {
     }
 }
 
+/// The network a certificate-free recovery peer is accounted to on the web
+/// port: the IPv4 address (an office behind one NAT address is one source, and
+/// a /24 would lump neighbours together), or the IPv6 /48. Any VPS gets a /64
+/// or more, so keying on the /64 would let one cheap allocation take every
+/// recovery slot (#1053).
+pub(crate) fn recovery_network(source: IpAddr) -> IpAddr {
+    match device_source(source) {
+        v4 @ IpAddr::V4(_) => v4,
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !((1_u128 << 80) - 1)).into()),
+    }
+}
+
 /// The enclosing network anonymous browser callers share a budget in: the
 /// IPv4 /24, or the IPv6 /48 (a site or tunnel-broker allocation). One such
 /// network can spend only its own budget, never everyone's (#263, J145 P2-1).

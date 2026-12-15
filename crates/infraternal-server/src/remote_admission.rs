@@ -8,25 +8,34 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// Buckets retain only weak references between requests; the map itself is bounded.
 pub(crate) struct SourceSlots {
     limit: usize,
+    /// Maps a peer address to the source it is counted under.
+    key: fn(IpAddr) -> IpAddr,
     buckets: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
 }
 impl SourceSlots {
     /// Creates a limiter that allows at most `limit` simultaneous holders per source address.
     pub(crate) fn new(limit: usize) -> Self {
+        Self::keyed(limit, crate::runtime::device_source)
+    }
+    /// Like [`SourceSlots::new`], but counts each peer under the source `key`
+    /// gives its address, for a pool whose sources are wider networks (the
+    /// web port's recovery slots use `runtime::recovery_network`, #1053).
+    pub(crate) fn keyed(limit: usize, key: fn(IpAddr) -> IpAddr) -> Self {
         Self {
             limit,
+            key,
             buckets: Mutex::default(),
         }
     }
     /// Takes one slot for `address`, or returns `None` when that source is at its
     /// limit or the table of tracked sources (4096) is full of live ones. Drop the permit
-    /// to give the slot back. A source is an IPv4 address or an IPv6 /64, the network
+    /// to give the slot back. By default a source is an IPv4 address or an IPv6 /64, the network
     /// unit auth already uses (`device_source`, #263): one machine with a routed /64
     /// could otherwise take a fresh quota per address and fill every lane (#572).
     /// IPv4-mapped IPv6 addresses count as their IPv4 address, and ports are not part
     /// of the key. Finished sources are pruned only when the table fills up.
     pub(crate) fn reserve(&self, address: IpAddr) -> Option<OwnedSemaphorePermit> {
-        let address = crate::runtime::device_source(address);
+        let address = (self.key)(address);
         let mut buckets = self.buckets.lock().ok()?;
         let semaphore = if let Some(semaphore) = buckets.get(&address).and_then(Weak::upgrade) {
             semaphore
@@ -46,7 +55,7 @@ impl SourceSlots {
     /// True when more than half of the slots of `address`'s source are held right
     /// now. A source with no live slots is not under pressure.
     pub(crate) fn more_than_half_held(&self, address: IpAddr) -> bool {
-        let address = crate::runtime::device_source(address);
+        let address = (self.key)(address);
         self.buckets
             .lock()
             .ok()
@@ -89,6 +98,25 @@ mod tests {
         assert!(slots.reserve("2001:db8:0:2::1".parse().unwrap()).is_some());
         drop(held);
         assert!(slots.reserve("2001:db8:0:1::9".parse().unwrap()).is_some());
+    }
+    /// #1053: the web port's recovery slots count an IPv6 peer under its /48,
+    /// so a /48 full of /64s is one source, while each IPv4 address stays its
+    /// own (one office's NAT address does not lock out its neighbours).
+    #[test]
+    fn recovery_slots_count_one_ipv6_slash_48_and_each_ipv4_address() {
+        let slots = SourceSlots::keyed(1, crate::runtime::recovery_network);
+        let held = slots.reserve("2001:db8:1:1::1".parse().unwrap()).unwrap();
+        assert!(
+            slots
+                .reserve("2001:db8:1:ffff::2".parse().unwrap())
+                .is_none()
+        );
+        assert!(slots.reserve("2001:db8:2::1".parse().unwrap()).is_some());
+        let office = slots.reserve("192.0.2.1".parse().unwrap()).unwrap();
+        assert!(slots.reserve("192.0.2.1".parse().unwrap()).is_none());
+        assert!(slots.reserve("192.0.2.2".parse().unwrap()).is_some());
+        drop((held, office));
+        assert!(slots.reserve("2001:db8:1:2::9".parse().unwrap()).is_some());
     }
     /// Measures hot-path admission with 1000 concurrently represented sources.
     #[test]
