@@ -18,9 +18,9 @@ Everything is in two files:
 1. Push the branch. The `Gate` workflow runs the `scripts` lane on its head;
    a full gate for the branch is still run locally before it is marked ready
    (docs/operations/ci.md, #1046).
-2. When that gate is green, mark the branch ready with its merge message.
-   If the branch changes `.forgejo/workflows/train.yml`, wait for the
-   orchestrator's review first (see "Trust boundary" below).
+2. When the local full gate is green, mark the branch ready with its merge
+   message. If the branch changes `.forgejo/workflows/train.yml`, wait for
+   the orchestrator's review first (see "Trust boundary" below).
    The message must name the issue (`#N`), because the train reports there:
 
    ```sh
@@ -39,14 +39,17 @@ last green tags. `scripts/merge-train unready <name>` takes a branch out.
 
 ## What one train does
 
-The push of a `ready/*` tag starts the `Merge train` workflow on the `x86_64`
+The push of a `ready/*` tag starts the `Merge train` workflow on the `x86-gate`
 runner. One train runs at a time (concurrency group `merge-train`). A second
 push queues behind the running one.
 
 1. **Collect.** Read every `ready/*` tag, oldest first. For each one, ask
-   Forgejo for the branch gate's status on that exact commit (context
-   `Gate / verify-fast (push)`, matched exactly; `MERGE_TRAIN_GATE_CONTEXT`
-   in the workflow's environment replaces it if the gate is renamed):
+   Forgejo for the branch push's scripts-lane status on that exact commit
+   (context `Gate / verify scripts (push)`, matched exactly;
+   `MERGE_TRAIN_GATE_CONTEXT` in the workflow's environment replaces it if the
+   workflow or job is renamed). Branch pushes run only the scripts lane
+   (#1046); the job still runs the full gate locally before marking ready, and
+   the train gates each merged batch with the full `scripts/verify fast`:
    - green: the branch can go into a batch;
    - red: dropped, and its issue is told;
    - running or missing: left for a later train (see "Known limits"). So is

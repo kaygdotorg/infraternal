@@ -493,19 +493,22 @@ class ForgeStatusTests(unittest.TestCase):
 
     def test_only_the_branch_gate_counts(self):
         """The train's own status on the same commit (a tag push) is ignored."""
-        gate = {"context": "Gate / verify-fast (push)", "status": "success"}
+        gate = {"context": "Gate / verify scripts (push)", "status": "success"}
         train = {"context": "Merge train / train (push)", "status": "failure"}
         self.assertEqual(self.state([gate, train]), "success")
         self.assertEqual(self.state([train]), "missing")
         self.assertEqual(self.state([]), "missing")
 
     def test_context_is_exact(self):
-        """Only `Gate / verify-fast (push)` counts: not another event, not a longer job name."""
-        other_event = {"context": "Gate / verify-fast (pull_request)", "status": "failure"}
-        longer = {"context": "Gate / verify-fast-nightly (push)", "status": "failure"}
-        gate = {"context": "Gate / verify-fast (push)", "status": "success"}
-        self.assertEqual(self.state([other_event, longer, gate]), "success")
-        self.assertEqual(self.state([other_event, longer]), "missing")
+        """Only `Gate / verify scripts (push)` counts: not another event, lane or job name."""
+        other_event = {"context": "Gate / verify scripts (pull_request)", "status": "failure"}
+        longer = {"context": "Gate / verify scripts-nightly (push)", "status": "failure"}
+        other_lanes = [{"context": name, "status": "failure"}
+                       for name in ("Gate / verify tests (push)", "Gate / verify host (push)",
+                                    "Gate / verify cross (push)")]
+        gate = {"context": "Gate / verify scripts (push)", "status": "success"}
+        self.assertEqual(self.state([other_event, longer, *other_lanes, gate]), "success")
+        self.assertEqual(self.state([other_event, longer, *other_lanes]), "missing")
 
     def test_unreachable_forge_or_empty_answer_is_pending_or_missing(self):
         """An API error keeps the branch waiting; an empty or odd answer means no status yet."""
@@ -534,8 +537,8 @@ class ForgeStatusTests(unittest.TestCase):
 
     def test_running_and_failed(self):
         """A running gate is pending; a failed or errored one is failure."""
-        self.assertEqual(self.state([{"context": "Gate / verify-fast (push)", "status": "pending"}]), "pending")
-        self.assertEqual(self.state([{"context": "Gate / verify-fast (push)", "status": "error"}]), "failure")
+        self.assertEqual(self.state([{"context": "Gate / verify scripts (push)", "status": "pending"}]), "pending")
+        self.assertEqual(self.state([{"context": "Gate / verify scripts (push)", "status": "error"}]), "failure")
 
 
 class GateEnvTests(unittest.TestCase):
