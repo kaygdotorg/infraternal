@@ -257,8 +257,7 @@ standalone TLS (`--tls-cert <cert> --tls-key <key>`) or a trusted reverse proxy
 (`--behind-proxy --trusted-proxy <ip-or-cidr>`, both required together),
 `server init` exits 0 and the service restarts in a loop with
 `invalid server configuration`. Pass `--public-origin https://<name>` (without
-it, setting up the server's own device is skipped; known issue #1058: that
-post-init step currently fails) and `--remote-listen <address>:<port>` (required
+it, setting up the server's own device is skipped) and `--remote-listen <address>:<port>` (required
 so devices can join and connect; without it, enrollment returns
 `503 Service Unavailable` and the relay stays off; `server init` opens the
 `--remote-listen` port in its own firewall automatically). Always pass

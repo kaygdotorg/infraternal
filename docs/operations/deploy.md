@@ -230,8 +230,7 @@ sudo infraternal server init --system \
     proxy-facing address) and pass `--behind-proxy --trusted-proxy <ip-or-cidr>`
     (both flags are required together).
 - **Public origin (`--public-origin`):** required for the server's own computer
-  to be set up as a device; without it, that step is skipped. Known issue:
-  setting up the server's own device currently fails after `server init` (#1058).
+  to be set up as a device; without it, that step is skipped.
 - **Remote device listener (`--remote-listen`):** required so devices, including
   the server's own computer, can join and connect. Without `--remote-listen`,
   enrollment endpoints return `503 Service Unavailable` and the relay stays off.
