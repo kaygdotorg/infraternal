@@ -249,6 +249,28 @@ folder left by a server that ran as root is refused: move it aside first.
 Running the command again on an installed server keeps its data and rewrites
 only the units that changed.
 
+**Required flags and listen default.** `--listen` defaults to `127.0.0.1:7443`
+(loopback only); the public port-443 setup is pending. Without either
+standalone TLS (`--tls-cert <cert> --tls-key <key>`) or a trusted reverse proxy
+(`--behind-proxy --trusted-proxy <ip-or-cidr>`, both required together),
+`server init` exits 0 and the service restarts in a loop with
+`invalid server configuration`. Pass `--public-origin https://<name>` (without
+it, setting up the server's own device is skipped; known issue #1058: that
+post-init step currently fails) and `--remote-listen <address>:<port>` (required
+so devices can join and connect; without it, enrollment returns
+`503 Service Unavailable` and the relay stays off; `server init` opens the
+`--remote-listen` port in its own firewall automatically). Always pass
+`--host-firewall-allow '*,*,tcp,22'` (or your `sshd` port), even over SSH,
+because `sudo` with `env_reset` drops `SSH_CONNECTION` (#1057):
+
+```sh
+sudo infraternal server init --system \
+  --public-origin https://<name> \
+  --tls-cert <cert> --tls-key <key> \
+  --remote-listen <address>:<port> \
+  --host-firewall-allow '*,*,tcp,22'
+```
+
 **Rolling back an update.** On this server only root rolls back an update
 that was already accepted:
 

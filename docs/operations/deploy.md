@@ -203,10 +203,48 @@ AF_NETLINK`, empty `CapabilityBoundingSet=` and `AmbientCapabilities=`,
 Netlink is allowed so the server's own infraternal agent can watch network
 changes. Without capabilities it can only read links and addresses.
 
+### Required flags and listen address
+
+A working system install passes the server's public origin, TLS or reverse-proxy
+flags, remote device listener, and an explicit SSH firewall rule:
+
+```sh
+sudo infraternal server init --system \
+  --public-origin https://<name> \
+  --tls-cert <cert> --tls-key <key> \
+  --remote-listen <address>:<port> \
+  --host-firewall-allow '*,*,tcp,22'
+```
+
+- **Listen address (`--listen`):** defaults to `127.0.0.1:7443` (loopback only).
+  The public port-443 setup is pending.
+- **HTTPS (`--tls-cert` and `--tls-key`, or `--behind-proxy` and `--trusted-proxy`):**
+  without either standalone TLS files or a trusted reverse proxy, `server init`
+  exits 0 and the service restarts in a loop with `invalid server configuration`.
+  Choose one shape:
+  - **Direct TLS:** pass `--tls-cert <cert> --tls-key <key>` (with `--listen <address>:<port>`
+    if you want the server to listen outside loopback).
+  - **Behind a reverse proxy:** keep `--listen 127.0.0.1:7443` (or your
+    proxy-facing address) and pass `--behind-proxy --trusted-proxy <ip-or-cidr>`
+    (both flags are required together).
+- **Public origin (`--public-origin`):** required for the server's own computer
+  to be set up as a device; without it, that step is skipped. Known issue:
+  setting up the server's own device currently fails after `server init` (#1058).
+- **Remote device listener (`--remote-listen`):** required so devices, including
+  the server's own computer, can join and connect. Without `--remote-listen`,
+  enrollment endpoints return `503 Service Unavailable` and the relay stays off.
+  `server init` opens the `--remote-listen` port in its own host firewall
+  automatically.
+- **SSH firewall rule (`--host-firewall-allow`):** always pass
+  `--host-firewall-allow '*,*,tcp,22'` (or your `sshd` port) on a system
+  install, even over SSH, because `sudo` with `env_reset` drops `SSH_CONNECTION`
+  (#1057).
+
 ### Ports come from systemd
 
-systemd binds every port and hands the open socket to the server, so the server
-never needs root to listen on 443. The client's real address reaches the server
+systemd binds every port named by `--listen` (default `127.0.0.1:7443`) and
+`--remote-listen` and hands the open sockets to the server, so the server never
+needs root to listen on 443. The client's real address reaches the server
 unchanged, so rate limits per source address keep working. Each socket uses
 `FreeBind=yes`, so an address the device does not have yet at boot is still
 bound. The server checks that each socket it receives is the address its flags
