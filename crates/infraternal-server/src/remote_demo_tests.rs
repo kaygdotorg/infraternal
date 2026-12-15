@@ -1479,6 +1479,7 @@ mod uninstall_delivery;
 #[path = "remote_renewal_cli_tests.rs"]
 mod renewal_cli;
 
+/// The production router's remote routes, and the production remote assembly other tests reuse.
 #[path = "remote_shipping_route_tests.rs"]
 pub(crate) mod shipping_route;
 

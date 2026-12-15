@@ -524,6 +524,9 @@ impl Drop for LocalRuntime {
     }
 }
 
+/// Start the real server binary as root in a transient unit for the browser case, with its
+/// database, CA folder and runtime inside the fixture, and return the fixture, its runtime
+/// folder, the unit and the server's address.
 async fn local_browser_fixture() -> (UnlockFixture, LocalRuntime, Unit, SocketAddr) {
     assert!(nix::unistd::Uid::effective().is_root());
     let f = shipping_auth_fixture().await;

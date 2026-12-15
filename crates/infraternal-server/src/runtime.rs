@@ -4721,6 +4721,7 @@ mod device_code_admission_tests {
     }
 }
 
+/// Remote serving through the real runtime, and the production assembly the remote tests share.
 #[cfg(all(test, feature = "remote"))]
 #[path = "remote_demo_tests.rs"]
 pub(crate) mod remote_demo_tests;
