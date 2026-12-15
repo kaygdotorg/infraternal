@@ -37,7 +37,8 @@ Sizes below are from a small single-owner server with a handful of hosts.
   `systemctl cat infraternal-server` (the name `server init --system` gives
   it; check `systemctl list-units 'infraternal*'` if yours differs). Note
   every flag: `--data`, `--remote-ca-dir`, `--public-origin`, `--listen`,
-  `--remote-listen`, `--relay-port`, `--behind-proxy`, `--trusted-proxy`,
+  `--remote-listen` (an optional direct device port, often absent), `--relay-port`,
+  `--behind-proxy`, `--trusted-proxy`,
   `--tls-*`, `--passkey-domain`, `--no-relay`, the `--host-firewall-*` rules
   and `--web-root`. You will repeat them on the new machine with the new
   machine's own addresses; keep `--passkey-domain` exactly as it was. Also
@@ -183,7 +184,7 @@ flags you noted. The examples are for a system install with
    firewall that could cut off your own SSH session. For now `server init
    --system` also needs an sshd installed on NEW (it may stay disabled), and an
    SSH rule that is not pinned to one source address (#867).
-   `--remote-listen` and the relay: see section 6.
+   The optional `--remote-listen` and the relay: see section 6.
 6. **Watch NEW start.** `server init` starts the service itself:
    ```sh
    ssh NEW 'sudo systemctl status infraternal-server; sudo journalctl -u infraternal-server -n 50'
@@ -223,10 +224,14 @@ flags you noted. The examples are for a system install with
 
 ## 6. Things that do not follow on their own
 
-- **The direct leg-B endpoint.** Hosts saved the old `--remote-listen` address
-  (for example `10.0.0.5:7443`). After the move that address is dead,
-  and hosts keep using the HTTPS fallback on the public address, which works.
-  To give them a direct path again, re-add the host or reinstall its infraternal agent.
+- **The direct leg-B endpoint (optional).** Without `--remote-listen`, devices
+  connect through the public origin's web port and nothing changes here. When
+  OLD had `--remote-listen`, hosts saved its address (for example
+  `10.0.0.5:7443`). After the move that address is dead, and hosts keep using
+  the HTTPS link on the public address, which works. To give them a direct path
+  again, re-add the host or reinstall its infraternal agent. Behind cloud NAT,
+  pass `--remote-listen 0.0.0.0:<port>` on NEW, so devices are told the public
+  origin's host with that port.
 - **The relay** runs beside the server on the UDP port `--relay-port` names
   (443 when the flag is absent; none with `--no-relay`). On NEW that port must
   be reachable from outside, for example a UDP forward on your router or

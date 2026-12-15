@@ -103,11 +103,11 @@ lists `server init` as the first server-setup command. The legacy
 `infraternal server install` path remains hidden from help and only prints
 migration guidance; it does not create or change a service.
 
-A server started with `--remote-listen` also runs a relay on its host, on
-IPv4 UDP port 443. The relay runs in the host's infraternal agent, not in
-the server process. `--relay-port <port>` moves it to another UDP port and
-`--no-relay` turns it off. A relay port equal to the `--remote-listen` port is
-refused at start. When the port is taken or not allowed, the server keeps
+Every server also runs a relay on its host, on IPv4 UDP port 443, with or
+without `--remote-listen` (Q15, #1053). The relay runs in the host's
+infraternal agent, not in the server process. `--relay-port <port>` moves it
+to another UDP port and `--no-relay` turns it off. When `--remote-listen` is
+set, a relay port equal to its port is refused at start. When the port is taken or not allowed, the server keeps
 running without a relay and logs an error with the cause that names both
 flags. A Linux system server installed with `server init --system` runs
 without root and gets the port from systemd's
@@ -256,10 +256,11 @@ run `server init` and open TCP port 443 in the host firewall; see
 `--tls-cert <cert> --tls-key <key>` so the server ends TLS itself; without
 them, `server init` exits 0 and the service restarts in a loop with
 `invalid server configuration`. Pass `--public-origin https://<name>` (without
-it, setting up the server's own device is skipped) and `--remote-listen <address>:<port>` (required
-so devices can join and connect; without it, enrollment returns
-`503 Service Unavailable` and the relay stays off; `server init` opens the
-`--remote-listen` port in its own firewall automatically). Always pass
+it, setting up the server's own device is skipped). Devices join and connect
+through that origin's web port, so no other TCP port is needed (Q15, #1053).
+`--remote-listen <address>:<port>` is an optional direct device port; behind
+cloud NAT use `0.0.0.0:<port>`, and devices are told the origin's host with
+that port. Always pass
 `--host-firewall-allow '*,*,tcp,22'` (or your `sshd` port), even over SSH,
 because `sudo` with `env_reset` drops `SSH_CONNECTION` (#1057), and pass
 `--host-firewall-allow '*,*,tcp,443'` so the default-drop host firewall admits
@@ -269,7 +270,6 @@ port 443:
 sudo infraternal server init --system \
   --public-origin https://<name> \
   --tls-cert <cert> --tls-key <key> \
-  --remote-listen <address>:<port> \
   --host-firewall-allow '*,*,tcp,22' \
   --host-firewall-allow '*,*,tcp,443'
 ```

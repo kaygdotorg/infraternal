@@ -77,9 +77,13 @@ infraternal server init --system --force \
 ```
 
 The main listener's TCP rule comes from `--listen` and is restricted to
-`--trusted-proxy` while `--behind-proxy` is enabled. The remote listener's TCP
-and UDP rules come from `--remote-listen`, its interface and its allowed source
-networks. The extra rules cover NetBird UDP ingress, SSH, fridge ingress and
+`--trusted-proxy` while `--behind-proxy` is enabled. `--remote-listen` is an
+optional direct device port (Q15, #1053): without it, devices join and connect
+through the public origin. This host keeps it because the address is on its own
+`wt0` interface; a server behind cloud NAT would use `0.0.0.0:<port>` instead,
+and devices are then told the public origin's host with that port. The remote
+listener's TCP and UDP rules come from `--remote-listen`, its interface and its
+allowed source networks. The extra rules cover NetBird UDP ingress, SSH, fridge ingress and
 the proxy health listener. They retain each existing source/interface/port
 allowance while listener-derived rules also match the configured destination.
 A system install needs an explicit TCP admin rule for sshd's port (22 or
