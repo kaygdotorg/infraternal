@@ -114,14 +114,17 @@ impl Snapshot {
     }
 
     /// Whether this unfinished install still owns `unit` under `root`: recorded in `created`
-    /// at the same `(dev, ino)` with bytes `up` wrote ([`super::set_aside::recorded_unit_in`]).
+    /// and its bytes, owner and mode match what `up` wrote ([`super::set_aside::owns_unit`]).
     pub(super) fn owns_unit(
         &self,
         root: &Path,
         owner: u32,
         unit: super::set_aside::ManagedUnit,
     ) -> bool {
-        !self.committed && super::set_aside::recorded_unit_in(&self.created, root, owner, unit)
+        let path = unit.path(root);
+        !self.committed
+            && self.created.iter().any(|entry| entry.path == path)
+            && super::set_aside::owns_unit(&path, owner, unit)
     }
 
     /// Match a current entry against the authenticated publication record.

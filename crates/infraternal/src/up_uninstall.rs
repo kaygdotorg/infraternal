@@ -100,9 +100,14 @@ pub(super) fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Revi
     }
     let host = host(root, owner, &state)?;
     for entry in &state.created {
-        if state.recorded_inode(&entry.path)
-            && entry.path != root.join(SERVICE_DATA.trim_start_matches('/'))
-        {
+        let owned = if entry.path == root.join(UNIT) {
+            super::set_aside::owns_unit(&entry.path, owner, super::set_aside::ManagedUnit::Agent)
+        } else if entry.path == root.join(FIREWALL_UNIT) {
+            super::set_aside::owns_unit(&entry.path, owner, super::set_aside::ManagedUnit::Firewall)
+        } else {
+            state.recorded_inode(&entry.path)
+        };
+        if owned && entry.path != root.join(SERVICE_DATA.trim_start_matches('/')) {
             paths.push(entry.path.clone());
         }
     }
@@ -134,16 +139,18 @@ pub(super) fn host(root: &Path, owner: u32, state: &Snapshot) -> io::Result<Uuid
     let unit = root.join(UNIT);
     check_ancestors(root, &data, owner)?;
     check_ancestors(root, &unit, owner)?;
-    if existing(&unit)?.is_some() && !state.recorded_inode(&unit)
+    let unit_ours = super::set_aside::owns_unit(&unit, owner, super::set_aside::ManagedUnit::Agent);
+    if existing(&unit)?.is_some() && !unit_ours
         || existing(&data)?.is_some() && !state.recorded_inode(&data)
     {
-        return Err(refused(
-            "The Linux installation changed after it was recorded.",
-        ));
+        return Err(refused(format!(
+            "The Linux installation changed after it was recorded, so up did not touch its files.\n→ Inspect {} and stop {SERVICE_NAME} with sudo systemctl stop {SERVICE_NAME} before removing it by hand.",
+            unit.display(),
+        )));
     }
     match state.uninstalling {
         Some(host) => Ok(host),
-        None if state.recorded_inode(&unit) && state.recorded_inode(&data) => {
+        None if unit_ours && state.recorded_inode(&data) => {
             crate::remote::local_enrolled_host(&data, owner)
         }
         None => Err(refused("The Linux installation receipt is incomplete.")),
@@ -174,13 +181,14 @@ pub(crate) fn remove(expected: Uuid, keep: bool, anchor: &str) -> io::Result<Vec
     let root = Path::new("/");
     let manager = crate::trusted_program::trusted_program(&SYSTEMCTL_CANDIDATES, 0)
         .map_err(|_| refused("Could not resolve the system service manager."))?;
-    remove_system(
+    remove_system_with_stop_check(
         root,
         0,
         expected,
         keep,
         anchor,
         |args| run_systemctl(&manager, args, None),
+        || super::service_stopped(&manager),
         |filesystem, snapshot| {
             let runtime = infraternal_agent::sessions::state_path(None)?;
             tokio::runtime::Builder::new_current_thread()
@@ -214,7 +222,40 @@ pub(super) fn remove_system(
     manager: impl Fn(&[&str]) -> io::Result<()>,
     retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
 ) -> io::Result<Vec<String>> {
-    let left = remove_at(root, owner, expected, keep, anchor, &manager, retire)?;
+    remove_system_with_stop_check(
+        root,
+        owner,
+        expected,
+        keep,
+        anchor,
+        manager,
+        || Ok(true),
+        retire,
+    )
+}
+
+/// System uninstall with an explicit service-stopped check for when the unit fails the
+/// ownership proof (#1075).
+fn remove_system_with_stop_check(
+    root: &Path,
+    owner: u32,
+    expected: Uuid,
+    keep: bool,
+    anchor: &str,
+    manager: impl Fn(&[&str]) -> io::Result<()>,
+    service_stopped: impl FnOnce() -> io::Result<bool>,
+    retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
+) -> io::Result<Vec<String>> {
+    let left = remove_at_with_stop_check(
+        root,
+        owner,
+        expected,
+        keep,
+        anchor,
+        &manager,
+        service_stopped,
+        retire,
+    )?;
     super::remote_uninstall::remove_unit(root, &manager)?;
     Ok(left)
 }
@@ -227,6 +268,31 @@ pub(super) fn remove_at(
     keep: bool,
     anchor: &str,
     manager: impl Fn(&[&str]) -> io::Result<()>,
+    retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
+) -> io::Result<Vec<String>> {
+    remove_at_with_stop_check(
+        root,
+        owner,
+        expected,
+        keep,
+        anchor,
+        manager,
+        || Ok(true),
+        retire,
+    )
+}
+
+/// Remove the reviewed join with an explicit `service_stopped` check: when the agent unit
+/// fails the ownership proof and is not stopped, uninstall refuses to delete the binary or
+/// data until the service is shown stopped (#1075).
+pub(super) fn remove_at_with_stop_check(
+    root: &Path,
+    owner: u32,
+    expected: Uuid,
+    keep: bool,
+    anchor: &str,
+    manager: impl Fn(&[&str]) -> io::Result<()>,
+    service_stopped: impl FnOnce() -> io::Result<bool>,
     retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
 ) -> io::Result<Vec<String>> {
     // A pending join left beside the install goes too (#801 L1), under its own lock, which is
@@ -278,19 +344,20 @@ pub(super) fn remove_at(
         // enter removal, and the synced choice fences it after a crash.
         super::remote_uninstall::retire_unit(root, &manager)?;
     }
-    if super::set_aside::recorded_unit_in(
-        &state.created,
-        root,
-        owner,
-        super::set_aside::ManagedUnit::Agent,
-    ) {
+    let agent_unit = root.join(UNIT);
+    if super::set_aside::owns_unit(&agent_unit, owner, super::set_aside::ManagedUnit::Agent) {
         manager(&["stop", SERVICE_NAME])?;
+    } else if !service_stopped()? {
+        return Err(refused(format!(
+            "{} is not an unmodified infraternal up unit and {SERVICE_NAME} is still running, so up kept the binary and data.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, then run infraternal up --uninstall again.",
+            agent_unit.display(),
+        )));
     }
     let (mut left, shared_loader) = retire(root, &state)?;
+    let firewall_unit = root.join(FIREWALL_UNIT);
     if !shared_loader
-        && super::set_aside::recorded_unit_in(
-            &state.created,
-            root,
+        && super::set_aside::owns_unit(
+            &firewall_unit,
             owner,
             super::set_aside::ManagedUnit::Firewall,
         )
@@ -303,7 +370,6 @@ pub(super) fn remove_at(
     // Delete manager paths and reload before removing the running image. A
     // retry still has an executable even if activation cleanup fails.
     let unit_dir = root.join("etc/systemd/system");
-    let firewall_unit = root.join(FIREWALL_UNIT);
     let firewall_wants = root.join(FIREWALL_WANTS);
     for entry in state
         .created
@@ -314,7 +380,7 @@ pub(super) fn remove_at(
         if shared_loader && (entry.path == firewall_unit || entry.path == firewall_wants) {
             continue;
         }
-        remove_entry(root, owner, entry, &mut left)?;
+        remove_entry(root, owner, &state.created, entry, &mut left)?;
     }
     manager(&["daemon-reload"])?;
     left.extend(crate::up_link_helper::left_lines(&join, marker, cleared));
@@ -329,7 +395,7 @@ pub(super) fn remove_at(
             && !image.starts_with(&entry.path)
             && !command.starts_with(&entry.path)
     }) {
-        remove_entry(root, owner, entry, &mut left)?;
+        remove_entry(root, owner, &state.created, entry, &mut left)?;
     }
     for entry in state.created.iter().rev().filter(|entry| {
         entry.path == command
@@ -337,7 +403,7 @@ pub(super) fn remove_at(
             || image.starts_with(&entry.path)
             || command.starts_with(&entry.path)
     }) {
-        remove_entry(root, owner, entry, &mut left)?;
+        remove_entry(root, owner, &state.created, entry, &mut left)?;
     }
     journal.finish_removal(owner)?;
     Ok(left)
@@ -347,6 +413,7 @@ pub(super) fn remove_at(
 fn remove_entry(
     root: &Path,
     owner: u32,
+    created: &[super::Created],
     entry: &super::Created,
     left: &mut Vec<String>,
 ) -> io::Result<()> {
@@ -355,16 +422,16 @@ fn remove_entry(
         return Ok(());
     };
     let foreign_unit = if entry.path == root.join(UNIT) {
-        !super::set_aside::recorded_unit_is_ours(
+        !super::set_aside::safe_to_delete(
             &entry.path,
-            entry.identity,
+            created,
             owner,
             super::set_aside::ManagedUnit::Agent,
         )
     } else if entry.path == root.join(FIREWALL_UNIT) {
-        !super::set_aside::recorded_unit_is_ours(
+        !super::set_aside::safe_to_delete(
             &entry.path,
-            entry.identity,
+            created,
             owner,
             super::set_aside::ManagedUnit::Firewall,
         )
@@ -640,8 +707,8 @@ pub(in crate::up) mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Uninstall must neither stop nor delete foreign agent or firewall units that kept
-    /// the recorded inodes (#1075).
+    /// Uninstall must neither stop nor delete a foreign firewall unit that kept the
+    /// recorded inode, and must refuse when the agent unit itself fails the ownership proof (#1075).
     #[test]
     fn linux_up_uninstall_leaves_foreign_units_in_recorded_inodes() {
         let root = std::env::temp_dir().join(format!("lu-{}", Uuid::new_v4().simple()));
@@ -650,18 +717,15 @@ pub(in crate::up) mod tests {
         let host = Uuid::new_v4();
         installed(&root, owner, host);
 
-        let agent_unit = root.join(UNIT);
         let firewall_unit = root.join(FIREWALL_UNIT);
-        for unit in [&agent_unit, &firewall_unit] {
-            let before = fs::symlink_metadata(unit).unwrap();
-            fs::write(unit, b"[Service]\n").unwrap();
-            let after = fs::symlink_metadata(unit).unwrap();
-            assert_eq!(
-                (before.dev(), before.ino()),
-                (after.dev(), after.ino()),
-                "the replacement did not keep the recorded inode"
-            );
-        }
+        let before = fs::symlink_metadata(&firewall_unit).unwrap();
+        fs::write(&firewall_unit, b"[Service]\n").unwrap();
+        let after = fs::symlink_metadata(&firewall_unit).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino()),
+            (after.dev(), after.ino()),
+            "the replacement did not keep the recorded inode"
+        );
 
         let metadata = fs::symlink_metadata(root.join(journal::NAME)).unwrap();
         let anchor = format!("{}:{}", metadata.dev(), metadata.ino());
@@ -684,22 +748,10 @@ pub(in crate::up) mod tests {
         assert!(
             !calls
                 .iter()
-                .any(|call| call == &format!("stop {SERVICE_NAME}")),
-            "uninstall stopped a foreign agent unit: {calls:?}"
-        );
-        assert!(
-            !calls
-                .iter()
                 .any(|call| call == &format!("stop {HOST_FIREWALL_SERVICE}")),
             "uninstall stopped a foreign firewall unit: {calls:?}"
         );
-        assert_eq!(fs::read(&agent_unit).unwrap(), b"[Service]\n");
         assert_eq!(fs::read(&firewall_unit).unwrap(), b"[Service]\n");
-        assert!(
-            left.iter()
-                .any(|line| line.contains(&agent_unit.display().to_string())),
-            "missing left note for foreign agent unit: {left:?}"
-        );
         assert!(
             left.iter()
                 .any(|line| line.contains(&firewall_unit.display().to_string())),

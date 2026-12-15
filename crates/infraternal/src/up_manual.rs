@@ -170,7 +170,13 @@ pub(super) fn foreign_paths(
 ) -> io::Result<Found> {
     let mut paths = Vec::new();
     for relative in SERVICE_FILES {
-        if remaining(&root.join(relative), recovery)?.is_some() {
+        let path = root.join(relative);
+        let owned = if relative == SERVICE_FILES[0] {
+            recovery.owns_unit(root, owner, super::set_aside::ManagedUnit::Agent)
+        } else {
+            recovery.owns(&path)
+        };
+        if !owned && existing(&path)?.is_some() {
             paths.push(relative.to_owned());
         }
     }

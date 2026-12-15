@@ -104,6 +104,9 @@ const KNOWN_UNITS: [(&str, &str); 3] = [
 ];
 
 /// Every host firewall unit text `up` has written (#1075).
+///
+/// The brief unmarked dev unit from commit `8206f4864f` (replaced 6 hours later by
+/// `35b8df5678`) was never shipped and is intentionally omitted (D548).
 const KNOWN_FIREWALL_UNITS: [(&str, &str); 1] = [(
     "current",
     "# Managed by infraternal: host-firewall/v1\n[Unit]\nDescription=infraternal host input firewall\nDefaultDependencies=no\nAfter=local-fs.target\nBefore=network-pre.target\nWants=network-pre.target\n\n[Service]\nType=oneshot\nExecStart=/var/lib/infraternal/bin/infraternal __host-firewall-apply\nRemainAfterExit=yes\n\n[Install]\nWantedBy=network-pre.target\n",
@@ -115,7 +118,7 @@ pub(super) fn current_firewall_unit() -> &'static str {
     KNOWN_FIREWALL_UNITS[0].1
 }
 
-/// Which `up`-written unit file [`recorded_unit_is_ours`] checks (#1075).
+/// Which `up`-written unit file [`owns_unit`] and [`safe_to_delete`] check (#1075).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ManagedUnit {
     /// `etc/systemd/system/infraternal-agent.service`.
@@ -142,24 +145,28 @@ impl ManagedUnit {
     }
 }
 
+/// Verified descriptor stat and matched known text from [`read_verified_unit`].
+struct VerifiedUnit {
+    /// `fstat` of the opened unit descriptor.
+    stat: FileStat,
+    /// Matching text from [`KNOWN_UNITS`] or [`KNOWN_FIREWALL_UNITS`].
+    text: &'static str,
+}
+
 /// Read an already-opened unit file after checking on the opened descriptor that it is a
-/// regular file owned by `owner`, not group- or world-writable, with link count 1, size
-/// within [`UNIT_LIMIT`], and `(dev, ino)` equal to `expected`. Returns the matching text
-/// from `known`, or `None` when any check fails.
-fn verified_unit_text(
+/// regular file owned by `owner`, not group- or world-writable, size within [`UNIT_LIMIT`],
+/// and bytes equal to one of `known`. Does not check `(dev, ino)` or `st_nlink`.
+fn read_verified_unit(
     fd: OwnedFd,
-    expected: (u64, u64),
     owner: u32,
     known: &[(&str, &'static str)],
-) -> io::Result<Option<&'static str>> {
+) -> io::Result<Option<VerifiedUnit>> {
     use std::io::Read as _;
-    let opened = fstat(&fd)?;
-    if !is(&opened, libc::S_IFREG)
-        || identity(&opened) != expected
-        || opened.st_uid != owner
-        || opened.st_mode & 0o022 != 0
-        || opened.st_nlink != 1
-        || opened.st_size > UNIT_LIMIT
+    let stat = fstat(&fd)?;
+    if !is(&stat, libc::S_IFREG)
+        || stat.st_uid != owner
+        || stat.st_mode & 0o022 != 0
+        || stat.st_size > UNIT_LIMIT
     {
         return Ok(None);
     }
@@ -167,47 +174,85 @@ fn verified_unit_text(
     std::fs::File::from(fd)
         .take(64 * 1024 + 1)
         .read_to_end(&mut bytes)?;
-    Ok(known
+    let Some(text) = known
         .iter()
-        .find_map(|(_, text)| (bytes == text.as_bytes()).then_some(*text)))
+        .find_map(|(_, text)| (bytes == text.as_bytes()).then_some(*text))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(VerifiedUnit { stat, text }))
 }
 
-/// Whether `path` at recorded `(dev, ino)` `expected` still holds bytes `up` wrote for
-/// `unit`: regular file owned by `owner` with no group or other write bits, link count 1,
-/// opened without following links, `fstat` identity rechecked against `expected`, and
-/// bytes equal to a known `up` unit text (#1075).
-pub(super) fn recorded_unit_is_ours(
-    path: &Path,
-    expected: (u64, u64),
-    owner: u32,
-    unit: ManagedUnit,
-) -> bool {
+/// Open `path` without following links or blocking, and verify it with [`read_verified_unit`].
+fn open_verified_unit(path: &Path, owner: u32, unit: ManagedUnit) -> Option<VerifiedUnit> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    let Ok(file) = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
-    else {
-        return false;
-    };
-    matches!(
-        verified_unit_text(file.into(), expected, owner, unit.known()),
-        Ok(Some(_))
-    )
+        .ok()?;
+    read_verified_unit(file.into(), owner, unit.known())
+        .ok()
+        .flatten()
 }
 
-/// Whether `created` records `unit` under `root` and the file at that path still has
-/// the recorded `(dev, ino)` and bytes `up` wrote ([`recorded_unit_is_ours`]).
-pub(super) fn recorded_unit_in(
+/// Whether `path` holds a unit `up` wrote: regular file owned by `owner`, not group- or
+/// world-writable, and bytes equal to a known `up` unit text. Does not check `(dev, ino)`
+/// or `st_nlink` (#1075).
+pub(super) fn owns_unit(path: &Path, owner: u32, unit: ManagedUnit) -> bool {
+    open_verified_unit(path, owner, unit).is_some()
+}
+
+/// Whether `path` has a second hard link that is a recorded `.infraternal-up-*.pending`
+/// staging name in the same folder with the same `(dev, ino)` (`publish` crash window, #1075).
+fn staging_alias_in_same_folder(path: &Path, id: (u64, u64), created: &[super::Created]) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    created.iter().any(|entry| {
+        entry.path != path
+            && entry.identity == id
+            && entry.path.parent() == Some(parent)
+            && entry
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with(".infraternal-up-") && name.ends_with(".pending")
+                })
+            && std::fs::symlink_metadata(&entry.path)
+                .is_ok_and(|meta| (meta.dev(), meta.ino()) == id)
+    })
+}
+
+/// Whether `path` is safe for rollback or uninstall to delete: [`owns_unit`] holds on the
+/// opened descriptor, its `fstat` `(dev, ino)` matches a `created` record for `path`, and
+/// either `st_nlink == 1` or `st_nlink == 2` with the other link being our recorded staging
+/// name in the same folder (#1075).
+pub(super) fn safe_to_delete(
+    path: &Path,
     created: &[super::Created],
-    root: &Path,
     owner: u32,
     unit: ManagedUnit,
 ) -> bool {
-    let path = unit.path(root);
-    created.iter().any(|entry| {
-        entry.path == path && recorded_unit_is_ours(&path, entry.identity, owner, unit)
-    })
+    let Some(verified) = open_verified_unit(path, owner, unit) else {
+        return false;
+    };
+    let id = identity(&verified.stat);
+    if !created
+        .iter()
+        .any(|entry| entry.path == path && entry.identity == id)
+    {
+        return false;
+    }
+    if verified.stat.st_nlink == 1 {
+        return true;
+    }
+    if verified.stat.st_nlink == 2 {
+        return staging_alias_in_same_folder(path, id, created);
+    }
+    false
 }
 
 /// What a set aside moved, for `up` to say where it went.
@@ -374,9 +419,13 @@ fn unit_proof(
         OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
         Mode::empty(),
     )?;
-    let Some(known) = verified_unit_text(fd, identity(stat), owner, &KNOWN_UNITS)? else {
+    let Some(verified) = read_verified_unit(fd, owner, &KNOWN_UNITS)? else {
         return Ok(UnitProof::NotOurs(published));
     };
+    if identity(&verified.stat) != identity(stat) || verified.stat.st_nlink != 1 {
+        return Ok(UnitProof::NotOurs(published));
+    }
+    let known = verified.text;
     if let Some(path) = drop_in(root)? {
         return Ok(UnitProof::NotOurs(path));
     }
@@ -714,8 +763,9 @@ mod tests {
         );
     }
 
-    /// [`recorded_unit_is_ours`] requires the opened descriptor's inode, owner, mode, link
-    /// count and bytes to match (#1075).
+    /// [`owns_unit`] checks owner, mode and bytes (no dev/ino or nlink); [`safe_to_delete`]
+    /// also requires the opened descriptor's `(dev, ino)` to match `created` and `nlink == 1`
+    /// unless the other link is a recorded staging name in the same folder (#1075).
     #[test]
     fn recorded_unit_is_ours_checks_inode_owner_mode_and_bytes() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -727,30 +777,41 @@ mod tests {
         let meta = std::fs::symlink_metadata(&path).unwrap();
         let expected = (meta.dev(), meta.ino());
         let owner = nix::unistd::geteuid().as_raw();
+        let created = [super::super::Created {
+            path: path.clone(),
+            identity: expected,
+            enrollment: false,
+        }];
+        let wrong_inode = [super::super::Created {
+            path: path.clone(),
+            identity: (expected.0, expected.1.wrapping_add(1)),
+            enrollment: false,
+        }];
 
-        assert!(super::recorded_unit_is_ours(
+        assert!(super::owns_unit(&path, owner, super::ManagedUnit::Agent));
+        assert!(super::safe_to_delete(
             &path,
-            expected,
+            &created,
             owner,
             super::ManagedUnit::Agent
         ));
-        assert!(!super::recorded_unit_is_ours(
+        assert!(!super::safe_to_delete(
             &path,
-            (expected.0, expected.1.wrapping_add(1)),
+            &wrong_inode,
             owner,
             super::ManagedUnit::Agent
         ));
-        assert!(!super::recorded_unit_is_ours(
+        assert!(!super::owns_unit(
             &path,
-            expected,
             owner.wrapping_add(1),
             super::ManagedUnit::Agent
         ));
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
-        assert!(!super::recorded_unit_is_ours(
+        assert!(!super::owns_unit(&path, owner, super::ManagedUnit::Agent));
+        assert!(!super::safe_to_delete(
             &path,
-            expected,
+            &created,
             owner,
             super::ManagedUnit::Agent
         ));
@@ -758,9 +819,10 @@ mod tests {
 
         let alias = dir.join("alias.service");
         std::fs::hard_link(&path, &alias).unwrap();
-        assert!(!super::recorded_unit_is_ours(
+        assert!(super::owns_unit(&path, owner, super::ManagedUnit::Agent));
+        assert!(!super::safe_to_delete(
             &path,
-            expected,
+            &created,
             owner,
             super::ManagedUnit::Agent
         ));
@@ -769,9 +831,10 @@ mod tests {
         std::fs::write(&path, b"[Service]\n").unwrap();
         let after = std::fs::symlink_metadata(&path).unwrap();
         assert_eq!((after.dev(), after.ino()), expected);
-        assert!(!super::recorded_unit_is_ours(
+        assert!(!super::owns_unit(&path, owner, super::ManagedUnit::Agent));
+        assert!(!super::safe_to_delete(
             &path,
-            expected,
+            &created,
             owner,
             super::ManagedUnit::Agent
         ));
