@@ -163,6 +163,59 @@ fn link_helper_child() {
     nix::unistd::dup2_stdout(io::stderr()).unwrap();
 }
 
+/// The root helper writes its markers to a closed stdout pipe without panicking and keeps
+/// its computed status (#1074).
+#[test]
+fn the_helper_exits_quietly_when_its_output_pipe_is_closed() {
+    let machine = Substitute::new(true);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "up::entry_tests::closed_pipe_helper_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("UP_TEST_HELPER_ROOT", &machine.0)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "closed-pipe helper child failed: {stderr}"
+    );
+    for forbidden in ["panicked", "Broken pipe", "failed printing to stdout"] {
+        assert!(
+            !stderr.contains(forbidden),
+            "{forbidden} reached stderr: {stderr}"
+        );
+    }
+}
+
+/// The child [`the_helper_exits_quietly_when_its_output_pipe_is_closed`] starts: it points
+/// stdout at a pipe whose reader is already closed, runs the real helper and restores
+/// stdout before the test harness writes its summary. The helper reads EOF on stdin, refuses
+/// the handoff, and must print its usage markers and exit 3 without a panic.
+#[test]
+#[ignore = "the closed-pipe child of the helper test; the parent starts it with its environment"]
+fn closed_pipe_helper_child() {
+    let Some(root) = std::env::var_os("UP_TEST_HELPER_ROOT") else {
+        return;
+    };
+    TEST_MACHINE.set(Some(machine_at(Path::new(&root), true)));
+    let Ok((read, write)) = nix::unistd::pipe() else {
+        return;
+    };
+    io::Write::flush(&mut io::stdout()).ok();
+    drop(read);
+    nix::unistd::dup2_stdout(&write).unwrap();
+    drop(write);
+    let status = super::run_helper("https://mesh.example.org", false);
+    nix::unistd::dup2_stdout(io::stderr()).unwrap();
+    assert_eq!(status, std::process::ExitCode::from(3));
+}
+
 /// Run `up` against a local listener and fail if anything connected to it.
 fn up_without_contact() -> Result<(), Failure> {
     let (listener, server) = quiet_server();

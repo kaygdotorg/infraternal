@@ -1375,25 +1375,33 @@ fn agent_host_firewall_rules(
     Ok(policy.admin_rules.iter().map(ToString::to_string).collect())
 }
 
+/// Write one line of the root helper's stdout protocol. A closed reader is a normal end of
+/// the request (#1074): ignore the write error, print no panic, and keep the computed exit
+/// status.
+fn helper_line(line: &str) {
+    let _ = writeln!(io::stdout().lock(), "{line}");
+}
+
 /// Run only the privileged half requested by `sudo`; all credentials arrive on stdin.
 pub(crate) fn run_helper(server_input: &str, _json_output: bool) -> ExitCode {
     let result = run_helper_inner(server_input, &mut io::stdin().lock());
     if result == Err(Failure::InstallConflict) {
-        println!("UP_PREFLIGHT_REFUSED");
+        helper_line("UP_PREFLIGHT_REFUSED");
     }
     if matches!(result, Err(Failure::MissingNft(_))) {
-        println!("{MISSING_NFT_MARKER}");
+        helper_line(MISSING_NFT_MARKER);
     }
     for (refusal, marker) in LINK_REFUSAL_MARKERS {
         if result == Err(Failure::Link(refusal)) {
-            println!("{marker}");
+            helper_line(marker);
         }
     }
     if let Err(Failure::Refused(reason)) = result {
-        println!("UP_REASON={}", reason.as_str());
+        let reason = reason.as_str();
+        helper_line(&format!("UP_REASON={reason}"));
     }
     let code = result.map_or_else(Failure::exit_code, |()| 0);
-    println!("UP_RESULT={code}");
+    helper_line(&format!("UP_RESULT={code}"));
     ExitCode::from(code)
 }
 
@@ -1438,7 +1446,7 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
         })
     {
         if link_flow::settle_check(&machine, &origin, start_over)? {
-            println!("{SETTLED_INSTALLED_MARKER}");
+            helper_line(SETTLED_INSTALLED_MARKER);
         }
         return Ok(());
     }
@@ -1516,7 +1524,7 @@ fn install_handoff(
     let (result, signal) = termination::scope(|cancelled| async move {
         let result = async {
             cancelled.check().map_err(|_| Failure::Failed)?;
-            println!("UP_STAGE=installation");
+            helper_line("UP_STAGE=installation");
             #[cfg(target_os = "linux")]
             let install = install::Install::begin_accepted(accepted, &systemctl);
             // A join link's install journals what it creates beside the settle marker, so the
@@ -1557,7 +1565,7 @@ fn install_handoff(
                     })?;
                 tokio::task::spawn_blocking(move || pending.copy())
             };
-            println!("UP_STAGE=enrollment");
+            helper_line("UP_STAGE=enrollment");
             let joined = cancelled
                 .during(crate::remote::join_with_key(
                     &join_url,
@@ -1647,10 +1655,8 @@ fn install_handoff(
     if let Some(signal) = signal {
         // Sudo may have owned the foreground terminal. Preserve the install result and
         // terminate by the signal so the unprivileged caller also notices Ctrl-C.
-        println!(
-            "UP_RESULT={}",
-            result.map_or_else(Failure::exit_code, |()| 0)
-        );
+        let code = result.map_or_else(Failure::exit_code, |()| 0);
+        helper_line(&format!("UP_RESULT={code}"));
         infraternal_shim::exit_by_signal(signal);
     }
     result
