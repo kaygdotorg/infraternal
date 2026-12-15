@@ -325,7 +325,7 @@ main() {
         "Install $tool with your package manager, then run the installer again"
     done
   }
-  require_tools awk cat cmp curl find fold mktemp rm sed ssh-keygen tr uname wc
+  require_tools awk cat cmp curl find fold mktemp mv rm sed ssh-keygen tr uname wc
 
   # The account trusted besides uid 0 to own the install folder and everything above it, and
   # the owner root's step gives the files. Tests point both at their own account, so the
@@ -667,8 +667,11 @@ listens on another port"
     install_as_root
   fi
   umask 077
-  staging='' created_parents='' published=0 locked=0 switching=0
-  lock="$dir.lock"
+  staging='' created_parents='' published=0 locked=0 switching=0 dir_validated='' dir_id=''
+  # One fixed, root-owned lock for every server install: /run is a root-owned runtime folder on
+  # Linux, not writable by others and cleared at reboot. A lock beside each target would let
+  # nested targets such as outer and outer/child run at once and delete each other's release.
+  lock=/run/infraternal-install.lock
   # shellcheck disable=SC2329 # run by the EXIT trap below
   cleanup() {
     progress_stop
@@ -682,10 +685,10 @@ listens on another port"
     else
       [ -z "$staging" ] || remove_private_dir "$staging" || say_next 2 "Could not remove $staging"
     fi
-    [ "$locked" = 0 ] || rmdir -- "$lock" 2>/dev/null || :
     if [ "$published" = 0 ]; then
       for c_created in $created_parents; do rmdir -- "$c_created" 2>/dev/null || :; done
     fi
+    [ "$locked" = 0 ] || rmdir -- "$lock" 2>/dev/null || :
   }
   trap cleanup 0
   trap 'exit 129' HUP
@@ -694,6 +697,16 @@ listens on another port"
   if [ "$root_install" = 1 ]; then
     [ "$(id -u)" = "$root_uid" ] ||
       fail "The root step of the installer must run as root" "Run the installer without --root-install"
+    # One install at a time across every target, taken before any parent folder is created and
+    # held through cleanup. mkdir either makes the lock folder or fails, never both; the trap
+    # removes it, and a run that was killed leaves it for the next run to report until someone
+    # who knows no install is running removes it.
+    if ! mkdir -m 0700 -- "$lock" 2>/dev/null; then
+      fail "Another install is running, or one was stopped before it finished" \
+        "If no installer is running, remove $lock (sudo rmdir $lock),
+then run the installer again"
+    fi
+    locked=1
     # The folders above the install folder that do not exist yet, root's and open to
     # reading, the way /opt is. The install folder itself appears only when it is published.
     # A failed install removes them again, deepest first (see cleanup).
@@ -705,17 +718,8 @@ listens on another port"
       created_parents="$c_missing $created_parents"
     done
     # The folder first, before anything is written beside it: the parent must be one only
-    # root can change (see check_install_dir) for the lock, the staging and the switch.
+    # root can change (see check_install_dir) for the staging and the switch.
     check_install_dir
-    # One install into a folder at a time. The lock is a folder beside it: mkdir either
-    # makes it or fails, never both. The trap removes it; a run that was killed leaves it,
-    # and the next run refuses until someone who knows no install is running removes it.
-    if ! mkdir -m 0700 -- "$lock" 2>/dev/null; then
-      fail "Another install into $dir is running, or one was stopped before it finished" \
-        "If no installer is running, remove $lock (sudo rmdir $lock),
-then run the installer again"
-    fi
-    locked=1
     # Root's private staging: made by root, mode 0700, beside the install folder so the
     # finished release moves into place by rename, and never under TMPDIR, which the
     # person controls. Every downloaded file lands in `release/` inside it, and an old
@@ -754,8 +758,15 @@ then run the installer again"
       fi
       remove_stage "$c_stale" || say_next 2 "Could not remove $c_stale; the next install tries again"
     done
-    # The folder again, under the lock: this is the state root acts on.
+    # The folder again, under the lock: this is the state root acts on. Record whether it was
+    # absent or a marked release so the switch can refuse any change made during the download.
     check_install_dir
+    dir_validated=absent dir_id=''
+    if [ -e "$dir" ] || [ -L "$dir" ]; then
+      dir_validated=present
+      dir_id="$(stat -c '%d %i' -- "$dir")" ||
+        fail "Could not inspect $dir" "Run the installer again"
+    fi
     release_dir="$staging/release"
     mkdir -- "$release_dir"
   else
@@ -1104,18 +1115,35 @@ do not trust this release source"
   chmod 0755 -- "$release_dir/infraternal"
   chmod 0755 -- "$release_dir"
   chown -- "$root_uid:$root_gid" "$release_dir"
+  # The destination must still be what this run validated before it downloaded: absent, or the
+  # same marked release folder. Anything that appeared or changed in the meantime is refused
+  # and preserved instead of being moved away or overwritten.
+  if [ "$dir_validated" = absent ]; then
+    [ ! -e "$dir" ] && [ ! -L "$dir" ] ||
+      fail "$dir appeared while the installer was running; nothing was replaced" \
+        "Move it aside or pass --dir with another folder, then run the installer again"
+  else
+    check_install_dir
+    [ -e "$dir" ] && [ ! -L "$dir" ] ||
+      fail "$dir changed while the installer was running; nothing was replaced" \
+        "Run the installer again, or pass --dir with another folder"
+    [ "$(stat -c '%d %i' -- "$dir")" = "$dir_id" ] ||
+      fail "$dir changed while the installer was running; nothing was replaced" \
+        "Run the installer again, or pass --dir with another folder"
+  fi
   # The switch: the whole verified folder replaces the old one in two renames, under the
   # lock, so a reader sees the old release or the new one, never a mix. The old release
   # moves into this run's marked staging as old/, which the trap removes with the staging.
   # If anything stops the run between the renames, the trap renames it back; a run killed
   # outright leaves it in that staging, where the next run finds it and puts it back.
-  if [ -e "$dir" ] || [ -L "$dir" ]; then
+  # mv -T refuses to move the new folder inside a directory that appeared at the target.
+  if [ "$dir_validated" = present ]; then
     switching=1
     mv -- "$dir" "$staging/old"
   fi
   # (The only moment $dir is missing.)
   : between-switch-renames
-  mv -- "$release_dir" "$dir"
+  mv -T -- "$release_dir" "$dir"
   switching=0 published=1
   # Check what landed: the folder and everything in it must now be root's and closed.
   check_install_dir

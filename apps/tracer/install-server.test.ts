@@ -27,7 +27,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 /** Repository root resolved from `apps/tracer/`. */
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
@@ -76,10 +76,12 @@ async function signer(dir: string): Promise<{ allowedSignersLine: string; sign(p
  */
 async function standIn(path: string, allowedSignersLine: string, rootUid: number = process.getuid!(), edits: [string, string][] = []): Promise<string> {
   const raw = await readFile(INSTALL_SCRIPT, "utf8");
+  const testLock = join(dirname(path), "global-install.lock");
   const script = raw
     .replace('os="$(uname -s)"', "os=Linux")
     .replace('arch="$(uname -m)"', "arch=x86_64")
     .replace("root_uid=0 root_gid=0", `root_uid=${rootUid} root_gid=${rootUid === 0 ? 0 : process.getgid!()}`)
+    .replace("lock=/run/infraternal-install.lock", `lock='${testLock}'`)
     .replace(/printf '%s\\n' \\\n(?: {4}'[^'\n]*' \\\n)+ {4}> "\$staging\/allowed_signers"/, `printf '%s\\n' '${allowedSignersLine}' > "$staging/allowed_signers"`);
   for (const changed of ["os=Linux", "arch=x86_64", `root_uid=${rootUid} `, allowedSignersLine]) expect(script).toContain(changed);
   let edited = script;
@@ -470,7 +472,7 @@ test("an install switches the whole folder under a lock, and survives being stop
       const script = await standIn(join(dir, "install.sh"), line);
       const opt = join(dir, "opt");
       const target = join(opt, "infraternal");
-      const lock = `${target}.lock`;
+      const lock = join(dir, "global-install.lock");
       const installed = async (version: string): Promise<void> => {
         expect((await readdir(target)).sort()).toEqual([...INSTALLED_FILES].sort());
         const marker = await lstat(join(target, INSTALL_MARKER));
@@ -507,7 +509,7 @@ test("an install switches the whole folder under a lock, and survives being stop
       // The next run refuses while the lock is there, says how to clear it, and changes nothing.
       const blocked = await run(script, ["--dir", target], release.origin);
       expect(blocked.code).toBe(1);
-      expect(blocked.stderr).toContain(`Another install into ${target} is running, or one was stopped before it finished\n\n-> If no installer is running, remove ${lock} (sudo rmdir ${lock}),\n   then run the installer again\n`);
+      expect(blocked.stderr).toContain(`Another install is running, or one was stopped before it finished\n\n-> If no installer is running, remove ${lock} (sudo rmdir ${lock}),\n   then run the installer again\n`);
       expect(await absent(target)).toBe(true);
       expect(await readFile(join(stage, "old", "VERSION"), "utf8")).toBe("1.4.0\n");
 
@@ -548,7 +550,7 @@ test("an install switches the whole folder under a lock, and survives being stop
       await serve("1.4.0");
       const busy = await run(script, ["--dir", target], release.origin);
       expect(busy.code).toBe(1);
-      expect(busy.stderr).toContain(`Another install into ${target} is running`);
+      expect(busy.stderr).toContain(`Another install is running`);
       await serve("1.4.1");
       await installed("1.4.1");
       await rm(lock, { recursive: true });
@@ -618,6 +620,61 @@ test("an install switches the whole folder under a lock, and survives being stop
     }
   });
 }, 30_000);
+
+test("installs into outer and outer/child serialize, so the parent never deletes the child (#1055)", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      const line = release.key.allowedSignersLine;
+      release.files = await release.make("1.4.0", "stable");
+      const outer = join(dir, "opt", "outer");
+      const child = join(outer, "child");
+      // The child runs inside the parent's root step, after the parent holds the global lock and has validated
+      // outer absent. It must be refused there instead of creating outer/child for the parent to move away and delete.
+      const childScript = await standIn(join(dir, "child.sh"), line);
+      const childRc = join(dir, "child.rc");
+      const childOut = join(dir, "child.out");
+      const childErr = join(dir, "child.err");
+      const inject = `    mkdir -- "$release_dir"\n    child_status=0; sh '${childScript}' --dir '${child}' > '${childOut}' 2> '${childErr}' || child_status=$?; printf '%s\\n' "$child_status" > '${childRc}'\n`;
+      const parentScript = await standIn(join(dir, "parent.sh"), line, process.getuid!(), [['    mkdir -- "$release_dir"\n', inject]]);
+      const parent = await run(parentScript, ["--dir", outer], release.origin);
+      expect(parent.code).toBe(0);
+      expect(await readFile(join(outer, "VERSION"), "utf8")).toBe("1.4.0\n");
+      const status = (await readFile(childRc, "utf8")).trim();
+      if (status === "0") {
+        // If an ordering lets the child run first, it must still survive the parent's install.
+        expect(await readFile(join(child, "VERSION"), "utf8")).toBe("1.4.0\n");
+      } else {
+        expect(status).toBe("1");
+        expect(await readFile(childErr, "utf8")).toContain("Another install is running");
+        expect(await absent(child)).toBe(true);
+      }
+    } finally {
+      release.stop();
+    }
+  });
+});
+
+test("an install refuses a folder that appeared while it was downloading, and keeps it (#1055)", async () => {
+  await scratch(async (dir) => {
+    const release = await releaseServer(dir);
+    try {
+      const line = release.key.allowedSignersLine;
+      release.files = await release.make("1.4.0", "stable");
+      const target = join(dir, "opt", "infraternal");
+      // The folder appears after the root step validated the destination absent and before it publishes.
+      const inject = `    mkdir -- "$release_dir"\n    mkdir -- '${target}'\n    printf 'mine\\n' > '${join(target, "keep")}'\n`;
+      const script = await standIn(join(dir, "appeared.sh"), line, process.getuid!(), [['    mkdir -- "$release_dir"\n', inject]]);
+      const result = await run(script, ["--dir", target], release.origin);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(`${target} appeared while the installer was running; nothing was replaced\n`);
+      expect(await readFile(join(target, "keep"), "utf8")).toBe("mine\n");
+      expect(await absent(join(target, "VERSION"))).toBe(true);
+    } finally {
+      release.stop();
+    }
+  });
+});
 
 test("only staging this installer made is cleared; other folders with a similar name survive success and failure (#1055)", async () => {
   await scratch(async (dir) => {
