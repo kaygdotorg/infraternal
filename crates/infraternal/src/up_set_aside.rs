@@ -235,6 +235,14 @@ fn staging_alias_in_same_folder(path: &Path, id: (u64, u64), created: &[super::C
 /// opened descriptor, its `fstat` `(dev, ino)` matches a `created` record for `path`, and
 /// either `st_nlink == 1` or `st_nlink == 2` with the other link being our recorded staging
 /// name in the same folder (#1075).
+///
+/// The nlink-2 staging alias must sit in the unit's own folder: on a real host
+/// `/etc/systemd/system` exists before `up` runs, so `publish`'s staging file is made in that
+/// same folder by `temporary`; only a scratch root where `up` created the folder itself would
+/// stage in an ancestor, and this check stays stricter than matching any recorded staging name.
+///
+/// The proof and the caller's removal are both by path: swapping the file between them needs
+/// write access to the unit's folder, the same privilege as the delete itself.
 pub(super) fn safe_to_delete(
     path: &Path,
     created: &[super::Created],

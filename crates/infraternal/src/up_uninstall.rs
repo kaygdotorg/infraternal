@@ -52,6 +52,17 @@ pub(crate) fn review(caller: u32) -> io::Result<Review> {
     review_at(Path::new("/"), 0, caller)
 }
 
+/// Whether review should list a journaled unit path: only a unit the delete will actually
+/// remove, so the review matches what removal leaves behind (#1075).
+fn unit_in_uninstall_review(
+    path: &Path,
+    state: &Snapshot,
+    owner: u32,
+    unit: super::set_aside::ManagedUnit,
+) -> bool {
+    super::set_aside::safe_to_delete(path, &state.created, owner, unit)
+}
+
 /// Keep fixture discovery on the same path as the production review.
 pub(super) fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Review> {
     let state = journal::inspect(root, owner)?;
@@ -101,9 +112,19 @@ pub(super) fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Revi
     let host = host(root, owner, &state)?;
     for entry in &state.created {
         let is_ours = if entry.path == root.join(UNIT) {
-            super::set_aside::owns_unit(&entry.path, owner, super::set_aside::ManagedUnit::Agent)
+            unit_in_uninstall_review(
+                &entry.path,
+                &state,
+                owner,
+                super::set_aside::ManagedUnit::Agent,
+            )
         } else if entry.path == root.join(FIREWALL_UNIT) {
-            super::set_aside::owns_unit(&entry.path, owner, super::set_aside::ManagedUnit::Firewall)
+            unit_in_uninstall_review(
+                &entry.path,
+                &state,
+                owner,
+                super::set_aside::ManagedUnit::Firewall,
+            )
         } else {
             state.recorded_inode(&entry.path)
         };
@@ -140,22 +161,27 @@ pub(super) fn host(root: &Path, owner: u32, state: &Snapshot) -> io::Result<Uuid
     check_ancestors(root, &data, owner)?;
     check_ancestors(root, &unit, owner)?;
     let unit_ours = super::set_aside::owns_unit(&unit, owner, super::set_aside::ManagedUnit::Agent);
-    if existing(&unit)?.is_some() && !unit_ours
-        || existing(&data)?.is_some() && !state.recorded_inode(&data)
-    {
+    if existing(&unit)?.is_some() && !unit_ours {
         return Err(refused(format!(
-            "The Linux installation changed after it was recorded, so up did not touch its files.\n→ Inspect {} and stop {SERVICE_NAME} with sudo systemctl stop {SERVICE_NAME} before removing it by hand.",
+            "{} is not the infraternal-agent.service unit infraternal up recorded, so up did not touch the installation's files.\n→ Move {} aside to a folder you keep, then run infraternal uninstall --system again.",
             unit.display(),
+            unit.display(),
+        )));
+    }
+    if existing(&data)?.is_some() && !state.recorded_inode(&data) {
+        return Err(refused(format!(
+            "{} changed after infraternal up recorded it, so up did not touch the installation's data.\n→ Move the replacement aside and put the folder infraternal up recorded back at {}, then run infraternal uninstall --system again.",
+            data.display(),
+            data.display(),
         )));
     }
     match state.uninstalling {
         Some(host) => Ok(host),
-        None if unit_ours && state.recorded_inode(&data) => {
-            crate::remote::local_enrolled_host(&data, owner)
-        }
-        None => Err(refused(
-            "The Linux installation receipt is incomplete, so up did not remove anything.\n→ Run infraternal up again to review the installation, then run infraternal up --uninstall again.",
-        )),
+        None if state.recorded_inode(&data) => crate::remote::local_enrolled_host(&data, owner),
+        None => Err(refused(format!(
+            "The Linux installation receipt is incomplete, so up did not remove anything.\n→ Restore the recorded data folder at {}, then run infraternal uninstall --system again.",
+            data.display(),
+        ))),
     }
 }
 
@@ -269,7 +295,7 @@ pub(super) fn remove_at_with_stop_check(
         || host(root, owner, &state)? != expected
     {
         return Err(refused(
-            "The Linux installation changed after the uninstall review, so up removed nothing.\n→ Run infraternal up again to review the installation, then run infraternal up --uninstall again.",
+            "The Linux installation changed after the uninstall review, so up removed nothing.\n→ Run infraternal uninstall --system again to review the installation.",
         ));
     }
     let base = root.join(BASE);
@@ -309,7 +335,7 @@ pub(super) fn remove_at_with_stop_check(
         manager(&["stop", SERVICE_NAME])?;
     } else if !service_stopped()? {
         return Err(refused(format!(
-            "{} is not an unmodified infraternal up unit and {SERVICE_NAME} is still running, so up kept the binary and data.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, then run infraternal up --uninstall again.",
+            "{} is missing or not up's own unit, and {SERVICE_NAME} is still running, so up kept the binary and data.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, then run infraternal uninstall --system again.",
             agent_unit.display(),
         )));
     }

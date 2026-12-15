@@ -209,8 +209,8 @@ fn publish_crash_nlink_two_with_recorded_staging_is_ours_and_safe_to_delete() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// `up_uninstall::review_at` omits a same-inode foreign firewall unit and `up_uninstall::host`
-/// refuses a same-inode foreign agent unit with a plain next-step line (#1075).
+/// `up_uninstall::review_at` omits a same-inode foreign firewall unit and a restored agent
+/// unit that delete would leave, and `up_uninstall::host` names the cause with a next step (#1075).
 #[test]
 fn uninstall_review_and_host_use_unit_ownership_proof() {
     let root = std::env::temp_dir().join(format!("urh-{}", Uuid::new_v4().simple()));
@@ -233,8 +233,8 @@ fn uninstall_review_and_host_use_unit_ownership_proof() {
         "review listed a foreign firewall unit in the recorded inode"
     );
 
-    // Replace the agent unit with our own bytes at a new inode: review still lists it by the
-    // proof, not by the recorded inode.
+    // Restore the agent unit with our own bytes at a new inode and an extra non-staging hard
+    // link: review uses safe_to_delete, so it does not list a unit delete would leave.
     let agent_unit = root.join("etc/systemd/system/infraternal-agent.service");
     let earlier = root.join("earlier-agent.service");
     fs::rename(&agent_unit, &earlier).unwrap();
@@ -242,10 +242,13 @@ fn uninstall_review_and_host_use_unit_ownership_proof() {
     fs::write(&fresh, systemd_unit()).unwrap();
     fs::set_permissions(&fresh, fs::Permissions::from_mode(0o644)).unwrap();
     fs::rename(&fresh, &agent_unit).unwrap();
+    let backup_link = root.join("agent-unit-backup.service");
+    fs::hard_link(&agent_unit, &backup_link).unwrap();
+    assert_eq!(fs::symlink_metadata(&agent_unit).unwrap().nlink(), 2);
     let rescanned = uninstall::review_at(&root, owner, owner).unwrap();
     assert!(
-        rescanned.paths.contains(&agent_unit),
-        "review omitted up's own agent unit at a new inode"
+        !rescanned.paths.contains(&agent_unit),
+        "review listed an agent unit that remove would leave"
     );
 
     let ag_before = fs::symlink_metadata(&agent_unit).unwrap();
@@ -258,9 +261,57 @@ fn uninstall_review_and_host_use_unit_ownership_proof() {
     let state = journal::inspect(&root, owner).unwrap();
     let err = uninstall::host(&root, owner, &state).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    let message = err.to_string();
     assert!(
-        err.to_string().contains('→'),
-        "host refusal missing next-step arrow: {err}"
+        message.contains(&agent_unit.display().to_string()),
+        "host refusal did not name the unit: {message}"
+    );
+    assert!(
+        message.contains("not the infraternal-agent.service unit"),
+        "host refusal did not say why the unit failed: {message}"
+    );
+    assert!(
+        message.contains('→') && message.contains("infraternal uninstall --system"),
+        "host refusal missing next-step arrow or command: {message}"
+    );
+    assert!(
+        !message.contains("remove it by hand"),
+        "host refusal sent the person to remove files by hand: {message}"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// A changed data folder has its own host refusal naming that folder and a restore step (#1075).
+#[test]
+fn uninstall_host_names_changed_data_folder_and_next_step() {
+    let root = std::env::temp_dir().join(format!("uhd-{}", Uuid::new_v4().simple()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let owner = nix::unistd::geteuid().as_raw();
+    uninstall::tests::installed(&root, owner, Uuid::new_v4());
+    let data = root.join("var/lib/infraternal/agent");
+    let earlier = root.join("earlier-data-folder");
+    fs::rename(&data, &earlier).unwrap();
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("keep"), b"replacement data").unwrap();
+    let state = journal::inspect(&root, owner).unwrap();
+    let err = uninstall::host(&root, owner, &state).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    let message = err.to_string();
+    assert!(
+        message.contains(&data.display().to_string()),
+        "host refusal did not name the data folder: {message}"
+    );
+    assert!(
+        !message.contains("infraternal-agent.service"),
+        "data refusal also named the unit: {message}"
+    );
+    assert!(
+        message.contains('→') && message.contains("infraternal uninstall --system"),
+        "data refusal missing next-step arrow or command: {message}"
+    );
+    assert!(
+        !message.contains("remove it by hand"),
+        "data refusal sent the person to remove files by hand: {message}"
     );
     fs::remove_dir_all(&root).unwrap();
 }
@@ -315,9 +366,14 @@ fn uninstall_refuses_to_delete_binary_and_data_when_unit_fails_proof_and_service
     .unwrap_err();
 
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    let message = err.to_string();
     assert!(
-        err.to_string().contains('→'),
-        "uninstall stop refusal missing next-step arrow: {err}"
+        message.contains("missing") && !message.contains("unmodified"),
+        "uninstall stop refusal did not say the unit is missing: {message}"
+    );
+    assert!(
+        message.contains('→') && message.contains("infraternal uninstall --system"),
+        "uninstall stop refusal missing next-step arrow or command: {message}"
     );
     let logged = calls.into_inner();
     assert!(
