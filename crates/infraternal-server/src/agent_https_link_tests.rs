@@ -88,8 +88,19 @@ fn serve_app(
     store: EnrollmentStore,
     https: Option<&Identity>,
 ) -> Server {
-    let app = crate::remote_agent_http::router(hosts.clone(), store)
-        .into_make_service_with_connect_info::<SocketAddr>();
+    let app = crate::remote_agent_http::router(hosts.clone(), store);
+    serve_router(listeners, hosts, app, https)
+}
+
+/// [`serve_app`] with the agent routes `app` already built, so a case can
+/// choose the route's limits.
+fn serve_router(
+    listeners: RemoteListeners,
+    hosts: RemoteHosts,
+    app: axum::Router,
+    https: Option<&Identity>,
+) -> Server {
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
@@ -540,6 +551,31 @@ impl Recovering {
     /// Start the server serving leg-B `leaf`, listeners on loopback as with no
     /// `--remote-listen`, and the web port's `/remote/agent` over HTTPS.
     async fn serve(&self, leaf: &Identity) -> Server {
+        let (listeners, hosts) = self.listeners(leaf).await;
+        serve_app(listeners, hosts, self.store.clone(), Some(&self.https))
+    }
+
+    /// [`Recovering::serve`] with the web port's route under `limits`,
+    /// writing its refusal lines to `refusals`.
+    async fn serve_limited(
+        &self,
+        leaf: &Identity,
+        limits: &crate::remote_agent_http::TestLimits,
+        refusals: Arc<crate::remote_link_refusals::LinkRefusals>,
+    ) -> Server {
+        let (listeners, hosts) = self.listeners(leaf).await;
+        let app = crate::remote_agent_http::router_with_limits(
+            hosts.clone(),
+            self.store.clone(),
+            limits,
+            refusals,
+        );
+        serve_router(listeners, hosts, app, Some(&self.https))
+    }
+
+    /// Start the loopback listeners serving leg-B `leaf` with recovery, and
+    /// the registry `/remote/agent` admits into.
+    async fn listeners(&self, leaf: &Identity) -> (RemoteListeners, RemoteHosts) {
         let hosts = RemoteHosts::from_source(Some(self.source.clone()));
         let listeners = RemoteListeners::start_with_recovery(
             crate::remote_startup::listener_address(None),
@@ -554,7 +590,7 @@ impl Recovering {
         .await
         .unwrap();
         assert!(listeners.local_addr().unwrap().ip().is_loopback());
-        serve_app(listeners, hosts, self.store.clone(), Some(&self.https))
+        (listeners, hosts)
     }
 
     /// The device's enrollment as the infraternal agent holds it: no direct
@@ -809,8 +845,6 @@ async fn the_running_web_port_link_recovers_a_leaf_that_expired_and_links_again(
 /// once before its first web-port link (#1053): exactly one recovery exchange,
 /// a challenge and its proof, reaches the server, and the device then links
 /// with the recovered leaf (the expired one is refused at the handshake).
-/// The infraternal agent's startup check does not recover a second time in
-/// front of the loop's own check.
 #[tokio::test]
 async fn the_link_loop_recovers_once_before_its_first_link() {
     let recovering = Recovering::start().await;
@@ -832,6 +866,18 @@ async fn the_link_loop_recovers_once_before_its_first_link() {
     );
     let recovered = client.published().expect("recovery published the new leaf");
     assert!(recovered.not_after() > recovering.expired.certificate.not_after());
+}
+
+/// The web port's own limits, as `router` sets them, for a case that only
+/// needs to read the refusal log.
+fn production_limits() -> crate::remote_agent_http::TestLimits {
+    crate::remote_agent_http::TestLimits {
+        link: 64,
+        link_per_source: 4,
+        recovery: crate::remote_agent_http::RECOVERY_SLOTS,
+        recovery_per_source: 1,
+        first_frame: crate::remote_agent_http::RECOVERY_FIRST_FRAME,
+    }
 }
 
 /// A leaf this device's clock calls current, with more than a day left,
@@ -1771,61 +1817,259 @@ async fn the_web_port_serves_recovery_only_to_a_certificate_free_peer_on_remote_
     );
 }
 
+/// A certificate-free peer's inner TLS session inside the web port's
+/// WebSocket, with that WebSocket within reach for raw frames.
+type RecoveryPeer = tokio_openssl::SslStream<WebSocketCarrier<tokio_openssl::SslStream<TcpStream>>>;
+
 /// Open `/remote/agent` on the web port at `app` and finish `client`'s TLS
 /// handshake inside it, then hold the connection without sending a byte, as a
 /// slow or hostile recovery peer would. `None` when the server refused the
-/// upgrade or the handshake.
-async fn silent_peer(
-    app: SocketAddr,
-    https: &X509,
-    client: &SslConnector,
-) -> Option<tokio_openssl::SslStream<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>> {
-    let carrier = remote_websocket::open_carrier(
-        &format!("https://localhost:{}", app.port()),
-        "/remote/agent",
-        Some(https),
-        false,
+/// upgrade or the handshake. The outer HTTPS session is not under test, so
+/// this peer does not check the web port's certificate.
+async fn silent_peer(app: SocketAddr, client: &SslConnector) -> Option<RecoveryPeer> {
+    let tcp = TcpStream::connect(app).await.ok()?;
+    let mut outer = SslConnector::builder(SslMethod::tls_client()).unwrap();
+    outer.set_verify(SslVerifyMode::NONE);
+    outer.set_alpn_protos(b"\x08http/1.1").unwrap();
+    let ssl = outer
+        .build()
+        .configure()
+        .unwrap()
+        .into_ssl("localhost")
+        .unwrap();
+    let mut outer = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
+    std::pin::Pin::new(&mut outer).connect().await.ok()?;
+    let (socket, _) = tokio_tungstenite::client_async_with_config(
+        format!("wss://localhost:{}/remote/agent", app.port()),
+        outer,
+        Some(carrier_config()),
     )
     .await
     .ok()?;
     let ssl = client.configure().unwrap().into_ssl("localhost").unwrap();
-    let mut stream = tokio_openssl::SslStream::new(ssl, carrier).unwrap();
+    let mut stream = tokio_openssl::SslStream::new(ssl, WebSocketCarrier::new(socket)).unwrap();
     std::pin::Pin::new(&mut stream).connect().await.ok()?;
     Some(stream)
 }
 
-/// Recovery on the web port runs on its own small pool (#1053): a burst of
-/// silent recovery peers, more than one source has link handshake slots,
-/// cannot hold those slots for the up to 20 s an exchange may take, so a
-/// device on the same network still links while they wait.
-#[tokio::test]
-async fn a_burst_of_recovery_attempts_leaves_link_slots_free() {
-    let recovering = Recovering::start_locked(now() + 3600).await;
-    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
-    let server = recovering.serve(&leaf).await;
-    let https = &recovering.https.certificate;
-    let free_peer = probe_client(
+/// The certificate-free recovery client every case here uses.
+fn free_peer(recovering: &Recovering) -> SslConnector {
+    probe_client(
         std::slice::from_ref(&recovering.root),
         None,
         RECOVERY_ALPN,
         false,
         "X25519MLKEM768",
-    );
-    // One source has four link handshake slots; six peers would fill them.
-    let mut held = Vec::new();
-    for _ in 0..6 {
-        held.push(silent_peer(server.app, https, &free_peer).await);
+    )
+}
+
+/// Route limits with one recovery pool of `recovery` slots in all and
+/// `per_source` per network, and a first-request wait long enough that no
+/// case here runs into it.
+fn recovery_limits(recovery: usize, per_source: usize) -> crate::remote_agent_http::TestLimits {
+    crate::remote_agent_http::TestLimits {
+        recovery,
+        recovery_per_source: per_source,
+        first_frame: Duration::from_secs(30),
+        ..production_limits()
     }
-    assert!(
-        held.iter().any(Option::is_some),
-        "the recovery peers reached the server"
-    );
-    // sleep: let the server finish each peer's handshake and pick its pool.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// A recovery exchange gives back its link handshake slots as soon as it
+/// takes a recovery slot (#1053): with one link handshake slot in all and one
+/// per source, a silent recovery peer that waits in its exchange leaves that
+/// slot free, so a device from the same address links while it waits.
+#[tokio::test]
+async fn a_waiting_recovery_peer_leaves_the_only_link_slot_free() {
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let limits = crate::remote_agent_http::TestLimits {
+        link: 1,
+        link_per_source: 1,
+        ..recovery_limits(crate::remote_agent_http::RECOVERY_SLOTS, 1)
+    };
+    let server = recovering
+        .serve_limited(&leaf, &limits, Arc::default())
+        .await;
+    let https = &recovering.https.certificate;
+    let held = silent_peer(server.app, &free_peer(&recovering))
+        .await
+        .expect("the recovery peer reaches the server");
+    // sleep: let the server finish the peer's handshake and move it to a recovery slot.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     recovering
         .agent(copy(&recovering.expired))
         .admitted(server.app, https)
         .await
-        .expect("a device links while recovery peers wait in their exchanges");
+        .expect("a device links while a recovery peer waits in its exchange");
     drop(held);
+}
+
+/// The recovery pool holds both of its limits (#1053): one exchange per source
+/// network at a time, and no more than the pool's size in all. While one
+/// silent peer holds a slot, a second recovery from the same address gets no
+/// answer when only the per-network limit stops it, and also when only the
+/// pool's size does. Once the holder leaves, the same request is answered,
+/// which shows the request itself would have reached the service.
+#[tokio::test]
+async fn the_recovery_pool_holds_its_per_network_and_total_limits() {
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let https = &recovering.https.certificate;
+    let client = free_peer(&recovering);
+    // (limits, which limit the holder fills)
+    for (limits, full) in [
+        (recovery_limits(2, 1), "its network's one slot"),
+        (recovery_limits(1, 2), "the pool's one slot"),
+    ] {
+        let server = recovering
+            .serve_limited(&leaf, &limits, Arc::default())
+            .await;
+        let held = silent_peer(server.app, &client)
+            .await
+            .expect("the holder reaches the server");
+        // sleep: let the server move the holder to its recovery slot.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !recovery_answered(server.app, https, "/remote/agent", &client).await,
+            "a recovery is turned away while the holder fills {full}"
+        );
+        drop(held);
+        // sleep: let the server see the holder leave and give its slot back.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            recovery_answered(server.app, https, "/remote/agent", &client).await,
+            "the same recovery is answered once {full} is free"
+        );
+    }
+}
+
+/// A recovery peer that stays silent after its handshake loses its slot after
+/// `RECOVERY_FIRST_FRAME` (2 s), not the 5 s every later frame gets (#1053),
+/// and a device whose leaf expired, waiting behind it for the only recovery
+/// slot, still recovers and links.
+#[tokio::test]
+async fn a_silent_recovery_peer_is_cut_off_and_a_device_still_recovers() {
+    let recovering = Recovering::start().await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let limits = crate::remote_agent_http::TestLimits {
+        first_frame: crate::remote_agent_http::RECOVERY_FIRST_FRAME,
+        ..recovery_limits(1, 1)
+    };
+    let server = recovering
+        .serve_limited(&leaf, &limits, Arc::default())
+        .await;
+    let mut held = silent_peer(server.app, &free_peer(&recovering))
+        .await
+        .expect("the silent peer reaches the server");
+    let client = recovering.client(&server);
+    let mut byte = [0; 1];
+    // A fixed bound, not one derived from the constant: 2 s plus a margin,
+    // and still under the 5 s every later frame gets.
+    let cut = tokio::time::timeout(Duration::from_secs(4), held.read(&mut byte)).await;
+    assert!(
+        matches!(cut, Ok(Ok(0) | Err(_))),
+        "the server kept a silent recovery peer past its first-request wait: {cut:?}"
+    );
+    until_online(
+        &server.hosts,
+        recovering.host,
+        true,
+        Duration::from_secs(30),
+        "the device recovers once the silent peer is cut off, and links",
+    )
+    .await;
+    assert!(
+        client.published().is_some(),
+        "recovery published the new leaf"
+    );
+}
+
+/// Taking a recovery slot spends the source's recovery budget even when the
+/// peer never sends a request (#1053): after `MAX_SOURCE_ATTEMPTS` silent
+/// handshakes from one address within the minute, a recovery request from it
+/// gets no answer, though no request was ever read and every slot is free
+/// again.
+#[tokio::test]
+async fn silent_recovery_handshakes_spend_the_source_budget() {
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering
+        .serve_limited(
+            &leaf,
+            &recovery_limits(crate::remote_agent_http::RECOVERY_SLOTS, 1),
+            Arc::default(),
+        )
+        .await;
+    let https = &recovering.https.certificate;
+    let client = free_peer(&recovering);
+    let mut held = Vec::new();
+    for _ in 0..crate::remote_recovery::MAX_SOURCE_ATTEMPTS {
+        held.push(
+            silent_peer(server.app, &client)
+                .await
+                .expect("each silent peer finishes its handshake"),
+        );
+    }
+    drop(held);
+    // sleep: let the server see every silent peer leave and give its slot back.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !recovery_answered(server.app, https, "/remote/agent", &client).await,
+        "silent handshakes spent the source's recovery budget"
+    );
+}
+
+/// A recovery peer never proved a key, so after its handshake the read budget
+/// is raised by `RECOVERY_READ_BUDGET`, not lifted (#1053): WebSocket pings
+/// count against it, and a ping flood ends the socket once it is spent. Every
+/// ping answered would mean the budget was lifted.
+#[tokio::test]
+async fn a_recovery_peer_ping_flood_ends_at_its_read_budget() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    /// More pings than the budget can hold: 1500 frames of 131 bytes are
+    /// about 192 KiB, more than twice the at most 88 KiB allowed.
+    const PINGS: usize = 1500;
+    let recovering = Recovering::start_locked(now() + 3600).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering
+        .serve_limited(
+            &leaf,
+            &recovery_limits(crate::remote_agent_http::RECOVERY_SLOTS, 1),
+            Arc::default(),
+        )
+        .await;
+    let mut peer = silent_peer(server.app, &free_peer(&recovering))
+        .await
+        .expect("the recovery peer reaches the server");
+    let socket = peer.get_mut().get_mut();
+    let payload = bytes::Bytes::from_static(&[0x42; 125]);
+    let mut pongs = 0;
+    'flood: for _ in 0..PINGS {
+        if socket.send(Message::Ping(payload.clone())).await.is_err() {
+            break;
+        }
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), socket.next()).await {
+                Ok(Some(Ok(Message::Pong(_)))) => {
+                    pongs += 1;
+                    break;
+                }
+                // The server's TLS session tickets and keepalives are not answers.
+                Ok(Some(Ok(Message::Binary(_) | Message::Ping(_)))) => {}
+                _ => break 'flood,
+            }
+        }
+    }
+    assert!(
+        pongs < PINGS,
+        "every ping was answered: the budget was lifted"
+    );
+    assert!(
+        pongs * 131
+            <= crate::remote_agent_http::PROOF_READ_BUDGET
+                + crate::remote_agent_http::RECOVERY_READ_BUDGET,
+        "answered {pongs} pings, past the recovery read budget"
+    );
 }

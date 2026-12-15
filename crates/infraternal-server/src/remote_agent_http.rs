@@ -260,6 +260,21 @@ impl Api {
             refusals,
         }
     }
+
+    /// The same state with a recovery pool of `slots` in all and `per_source`
+    /// per source network, whose peers get `first_frame` to their first
+    /// request, so a test can fill the pool without many source networks.
+    #[cfg(test)]
+    #[must_use]
+    fn with_recovery(mut self, slots: usize, per_source: usize, first_frame: Duration) -> Self {
+        self.recovery = Arc::new(Semaphore::new(slots));
+        self.recovery_sources = Arc::new(crate::remote_admission::SourceSlots::keyed(
+            per_source,
+            crate::runtime::recovery_network,
+        ));
+        self.recovery_first_frame = first_frame;
+        self
+    }
 }
 
 /// Say that a recovery peer was closed unserved, at most once every
@@ -333,6 +348,52 @@ pub(crate) fn router(hosts: RemoteHosts, store: EnrollmentStore) -> Router {
             Arc::new(crate::remote_admission::SourceSlots::new(4)),
             Arc::default(),
         ))
+}
+
+/// The limits a test runs a `/remote/agent` route under, each small enough to
+/// fill from one loopback address.
+#[cfg(test)]
+pub(crate) struct TestLimits {
+    /// Link handshake slots in all.
+    pub(crate) link: usize,
+    /// Link handshake slots per source.
+    pub(crate) link_per_source: usize,
+    /// Recovery slots in all.
+    pub(crate) recovery: usize,
+    /// Recovery slots per source network.
+    pub(crate) recovery_per_source: usize,
+    /// How long a recovery peer may stay silent after its handshake.
+    pub(crate) first_frame: Duration,
+}
+
+/// [`router`] under `limits`, writing refusals to `refusals`, so a test can
+/// fill each pool and read what the route logged.
+#[cfg(test)]
+pub(crate) fn router_with_limits(
+    hosts: RemoteHosts,
+    store: EnrollmentStore,
+    limits: &TestLimits,
+    refusals: Arc<LinkRefusals>,
+) -> Router {
+    Router::new()
+        .route("/remote/agent", get(upgrade))
+        .route("/remote/device", get(upgrade_device))
+        .with_state(
+            Api::new(
+                hosts,
+                store,
+                Arc::new(Semaphore::new(limits.link)),
+                Arc::new(crate::remote_admission::SourceSlots::new(
+                    limits.link_per_source,
+                )),
+                refusals,
+            )
+            .with_recovery(
+                limits.recovery,
+                limits.recovery_per_source,
+                limits.first_frame,
+            ),
+        )
 }
 
 /// Accept the WebSocket upgrade by hand so the socket starts under a
