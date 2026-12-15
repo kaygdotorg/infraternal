@@ -639,7 +639,11 @@ mod tests {
         for folder in ["server", "releases/current/web", "tls", "join"] {
             folders(&root, &format!("var/lib/infraternal/{folder}"));
         }
-        fs::write(root.join("var/lib/infraternal/host-firewall-server.json"), "{}").unwrap();
+        fs::write(
+            root.join("var/lib/infraternal/host-firewall-server.json"),
+            "{}",
+        )
+        .unwrap();
         let none = super::journal::Snapshot::default();
         assert_eq!(
             super::foreign_paths(&root, owner(), &none).unwrap(),

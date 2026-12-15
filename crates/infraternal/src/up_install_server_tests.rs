@@ -166,7 +166,10 @@ fn every_entry_server_init_writes_in_the_base_is_listed() {
             .strip_prefix(units::BASE)
             .unwrap_or_else(|_| panic!("{path} is outside {}", units::BASE));
         let first = inside.iter().next().unwrap().to_str().unwrap();
-        assert!(SERVER_BASE_ENTRIES.contains(&first), "{path}: {first} is not listed");
+        assert!(
+            SERVER_BASE_ENTRIES.contains(&first),
+            "{path}: {first} is not listed"
+        );
     }
 }
 

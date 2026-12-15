@@ -773,8 +773,13 @@ enum EntryKind {
 /// `server init` never added the server's computer as a device (#1060). The tests check that
 /// this list names exactly what [`base_entry_allowed`] accepts, and that it covers every
 /// folder `server init` writes there.
-pub(super) const SERVER_BASE_ENTRIES: [&str; 5] =
-    ["server", "releases", "tls", "host-firewall-server.json", "join"];
+pub(super) const SERVER_BASE_ENTRIES: [&str; 5] = [
+    "server",
+    "releases",
+    "tls",
+    "host-firewall-server.json",
+    "join",
+];
 
 /// Whether one entry of `/var/lib/infraternal` may sit beside the agent's install.
 ///
