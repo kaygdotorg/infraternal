@@ -404,6 +404,7 @@ fn public_origin_invitation_preserves_d168_name_and_its_direct_endpoint() {
     assert_eq!(wire["endpoint"], "10.69.69.89:7443");
 }
 
+/// Each preflight failure names its own fix; an unfinished server names device connections.
 #[test]
 fn preflight_errors_name_https_and_proxy_upgrade_fixes() {
     let unreachable = Failure::Connect.error(io::ErrorKind::NotConnected);
@@ -415,6 +416,11 @@ fn preflight_errors_name_https_and_proxy_upgrade_fixes() {
     assert_eq!(
         public_error(&upgrade),
         "The infraternal agent on this host reached the server over HTTPS, but the server or proxy did not accept the HTTP/1.1 WebSocket upgrade at /remote/agent. Check that the TLS proxy forwards WebSocket upgrades on this path, then try again."
+    );
+    let not_ready = Failure::ServerNotReady.error(io::ErrorKind::NotConnected);
+    assert_eq!(
+        public_error(&not_ready),
+        "The server isn't ready to add devices yet. In the browser, finish \"Set up device connections\", then try again."
     );
 }
 

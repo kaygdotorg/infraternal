@@ -225,6 +225,8 @@ pub(crate) enum Failure {
     Refused(JoinRefusalReason),
     Expired,
     Unreachable,
+    /// The server answered, but its device connections are not set up yet.
+    ServerNotReady,
     /// The address answered, but its HTTPS certificate could not be trusted (or it does not
     /// speak HTTPS), so nothing it says can be believed.
     Certificate,
@@ -277,6 +279,7 @@ impl Failure {
             | Self::Expired
             | Self::Unsupported
             | Self::NotInfraternal
+            | Self::ServerNotReady
             | Self::HostFirewall
             | Self::SudoDenied
             | Self::UntrustedTool
@@ -302,6 +305,7 @@ impl Failure {
             Self::Permission
             | Self::Refused(_)
             | Self::Expired
+            | Self::ServerNotReady
             | Self::SudoDenied
             | Self::UntrustedTool
             | Self::InstallConflict
@@ -329,6 +333,7 @@ impl Failure {
             Self::Refused(reason) => reason.plain_message(),
             Self::Expired => "The host join code expired before approval.",
             Self::Unreachable => "Could not reach the server over HTTPS.",
+            Self::ServerNotReady => "Your server isn't ready to add devices yet.",
             Self::Certificate => "Could not verify the server's HTTPS certificate.",
             Self::NotInfraternal => "No infraternal server answered at that address.",
             Self::Partial => "Service setup or private-key cleanup did not finish.",
@@ -384,6 +389,10 @@ impl Failure {
             Self::Unreachable => (
                 "Couldn't reach the server over HTTPS.",
                 "Check the address and open it in your browser before retrying.",
+            ),
+            Self::ServerNotReady => (
+                self.message(),
+                "In the browser, finish \"Set up device connections\", then try again.",
             ),
             Self::Certificate => (
                 "Couldn't verify the server's HTTPS certificate.",
@@ -1080,12 +1089,13 @@ pub(crate) async fn run(
     // for anything, and the root helper holds the identity key and names the installation ID,
     // so a second run reuses both.
     let terminal = link_flow::open_terminal(flags)?;
+    link_flow::preflight_device_connections(&origin, flags).await?;
     let mut link = match link_flow::Link::begin(sudo, flags, &hostname, terminal, json_output)
         .await
         .inspect_err(|_| eprintln!("{}", nothing_installed()))?
     {
         link_flow::Begun::Offer(link) => *link,
-        link_flow::Begun::Aborted => return Ok(nothing_to_abort(json_output)),
+        link_flow::Begun::Aborted => return Ok(link_flow::nothing_to_abort(json_output)),
     };
     let host_id = link.host_id();
     #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
@@ -1275,20 +1285,6 @@ async fn settled_as_installed(
         .any(|line| line == SETTLED_INSTALLED_MARKER.as_bytes()))
 }
 
-/// `up --rejoin --abort` on a device with no install: there is no re-joining state to leave.
-fn nothing_to_abort(json_output: bool) -> ExitCode {
-    emit(
-        CommandResult::new(
-            "up",
-            CommandState::Ready,
-            "This device has no install, so it is not re-joining.",
-            json!({"rejoin": "none"}),
-        ),
-        json_output,
-        Exit::Ok,
-    )
-}
-
 /// Parse the small administrator-rule list used by a fresh system installation.
 #[cfg(all(
     target_os = "linux",
@@ -1366,25 +1362,33 @@ fn agent_host_firewall_rules(
     Ok(policy.admin_rules.iter().map(ToString::to_string).collect())
 }
 
+/// Write one line of the root helper's stdout protocol. A closed reader is a normal end of
+/// the request (#1074): ignore the write error, print no panic, and keep the computed exit
+/// status.
+fn helper_line(line: &str) {
+    let _ = writeln!(io::stdout().lock(), "{line}");
+}
+
 /// Run only the privileged half requested by `sudo`; all credentials arrive on stdin.
 pub(crate) fn run_helper(server_input: &str, _json_output: bool) -> ExitCode {
     let result = run_helper_inner(server_input, &mut io::stdin().lock());
     if result == Err(Failure::InstallConflict) {
-        println!("UP_PREFLIGHT_REFUSED");
+        helper_line("UP_PREFLIGHT_REFUSED");
     }
     if matches!(result, Err(Failure::MissingNft(_))) {
-        println!("{MISSING_NFT_MARKER}");
+        helper_line(MISSING_NFT_MARKER);
     }
     for (refusal, marker) in LINK_REFUSAL_MARKERS {
         if result == Err(Failure::Link(refusal)) {
-            println!("{marker}");
+            helper_line(marker);
         }
     }
     if let Err(Failure::Refused(reason)) = result {
-        println!("UP_REASON={}", reason.as_str());
+        let reason = reason.as_str();
+        helper_line(&format!("UP_REASON={reason}"));
     }
     let code = result.map_or_else(Failure::exit_code, |()| 0);
-    println!("UP_RESULT={code}");
+    helper_line(&format!("UP_RESULT={code}"));
     ExitCode::from(code)
 }
 
@@ -1429,7 +1433,7 @@ fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<
         })
     {
         if link_flow::settle_check(&machine, &origin, start_over)? {
-            println!("{SETTLED_INSTALLED_MARKER}");
+            helper_line(SETTLED_INSTALLED_MARKER);
         }
         return Ok(());
     }
@@ -1507,7 +1511,7 @@ fn install_handoff(
     let (result, signal) = termination::scope(|cancelled| async move {
         let result = async {
             cancelled.check().map_err(|_| Failure::Failed)?;
-            println!("UP_STAGE=installation");
+            helper_line("UP_STAGE=installation");
             #[cfg(target_os = "linux")]
             let install = install::Install::begin_accepted(accepted, &systemctl);
             // A join link's install journals what it creates beside the settle marker, so the
@@ -1548,7 +1552,7 @@ fn install_handoff(
                     })?;
                 tokio::task::spawn_blocking(move || pending.copy())
             };
-            println!("UP_STAGE=enrollment");
+            helper_line("UP_STAGE=enrollment");
             let joined = cancelled
                 .during(crate::remote::join_with_key(
                     &join_url,
@@ -1638,10 +1642,8 @@ fn install_handoff(
     if let Some(signal) = signal {
         // Sudo may have owned the foreground terminal. Preserve the install result and
         // terminate by the signal so the unprivileged caller also notices Ctrl-C.
-        println!(
-            "UP_RESULT={}",
-            result.map_or_else(Failure::exit_code, |()| 0)
-        );
+        let code = result.map_or_else(Failure::exit_code, |()| 0);
+        helper_line(&format!("UP_RESULT={code}"));
         infraternal_shim::exit_by_signal(signal);
     }
     result
@@ -3108,6 +3110,7 @@ fn map_remote_failure(error: &io::Error) -> Failure {
             | crate::remote::Failure::Upgrade
             | crate::remote::Failure::AgentLink,
         ) => Failure::Unreachable,
+        Some(crate::remote::Failure::ServerNotReady) => Failure::ServerNotReady,
         Some(crate::remote::Failure::JoinRefused(reason)) => Failure::Refused(reason),
         Some(
             crate::remote::Failure::Refused
@@ -3126,6 +3129,7 @@ fn failure_data(failure: Failure) -> serde_json::Value {
         Failure::Refused(reason) => json!({ "reason": reason.as_str() }),
         Failure::Link(refusal) => json!({ "link": refusal.as_str() }),
         Failure::LinkEnded(kind) => json!({ "link": kind.as_str() }),
+        Failure::ServerNotReady => json!({ "device_connections": "not_ready" }),
         _ => json!({}),
     }
 }
@@ -3534,6 +3538,10 @@ mod tests {
         assert_eq!(
             data(Failure::Link(LinkRefusal::InstalledStartOver)),
             json!({ "link": "installed_start_over" })
+        );
+        assert_eq!(
+            data(Failure::ServerNotReady),
+            json!({ "device_connections": "not_ready" })
         );
         assert_eq!(data(Failure::Failed), json!({}));
     }
@@ -4266,6 +4274,23 @@ mod tests {
 
         assert_eq!(failure.exit(), Exit::Failed);
         assert!(failure.message().contains("local"));
+    }
+
+    /// A server without its device connections set up is its own failure, distinct from an
+    /// unreachable server, and its words say device (D469).
+    #[test]
+    fn a_server_not_ready_is_distinct_from_unreachable() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            crate::remote::Failure::ServerNotReady,
+        );
+        let failure = map_remote_failure(&error);
+        assert_eq!(failure, Failure::ServerNotReady);
+        assert_eq!(failure.exit(), Exit::NotAllowed);
+        let (message, next) = failure.text();
+        assert!(message.contains("isn't ready to add devices"), "{message}");
+        assert!(next.contains("Set up device connections"), "{next}");
+        assert!(!format!("{message} {next}").to_lowercase().contains("host"));
     }
 
     /// A missing sudo executable reports which local dependency is unavailable.

@@ -29,7 +29,7 @@ use axum::{
 use hyper_util::rt::TokioIo;
 use infraternal_agent::{
     remote_tls::{self, PresentedCertificate},
-    remote_websocket::{WebSocketCarrier, carrier_config},
+    remote_websocket::{NOT_READY_HEADER, NOT_READY_VALUE, WebSocketCarrier, carrier_config},
 };
 use std::{
     io,
@@ -268,6 +268,20 @@ fn upgrade_carrier(api: Api, mut request: Request, kind: AdmissionKind) -> Respo
     let Ok(permit) = api.admission.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
+    let device = matches!(kind, AdmissionKind::Device);
+    // Refuse before the upgrade when the server has no TLS acceptor (or device link registry):
+    // the agent's preflight reads the marked 503 as unfinished device connections and waits.
+    // This runs after the admission limits so unauthenticated floods hit 429 first without
+    // per-request stderr noise; a poisoned listener lock is a 500 server error, never "not ready"
+    // (#1073).
+    match carrier_readiness(&api.hosts, device) {
+        Ok(true) => {}
+        Ok(false) => return not_ready_response(),
+        Err(error) => {
+            eprintln!("Infraternal HTTPS link failed: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
     tokio::spawn(async move {
         // The permits move into this task, so a failed upgrade returns them.
         let Ok(upgraded) = on_upgrade.await else {
@@ -276,7 +290,6 @@ fn upgrade_carrier(api: Api, mut request: Request, kind: AdmissionKind) -> Respo
         let (budgeted, lift) = ProofBudget::new(TokioIo::new(upgraded), PROOF_READ_BUDGET);
         let socket =
             WebSocketStream::from_raw_socket(budgeted, Role::Server, Some(carrier_config())).await;
-        let device = matches!(kind, AdmissionKind::Device);
         // The host path reports each admission phase itself; a device link's end is reported here.
         if let Err(error) = admit(socket, lift, api, address, source, permit, kind).await
             && device
@@ -285,6 +298,29 @@ fn upgrade_carrier(api: Api, mut request: Request, kind: AdmissionKind) -> Respo
         }
     });
     upgrade_response(accept)
+}
+
+/// Check whether the server's listeners are ready to accept this upgrade: `Ok(true)` when ready,
+/// `Ok(false)` when device connections have not been set up yet, and `Err` when the listener
+/// lock is poisoned (#1073).
+fn carrier_readiness(hosts: &RemoteHosts, device: bool) -> io::Result<bool> {
+    if hosts.current_acceptor()?.is_none() {
+        return Ok(false);
+    }
+    if device && hosts.device_links()?.is_none() {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Refuse an upgrade before accepting it while the server has no TLS acceptor or device links.
+fn not_ready_response() -> Response {
+    let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    response.headers_mut().insert(
+        header::HeaderName::from_static(NOT_READY_HEADER),
+        HeaderValue::from_static(NOT_READY_VALUE),
+    );
+    response
 }
 
 /// Resolve the same trusted client address for all proof-carrying upgrade routes.
@@ -337,10 +373,10 @@ pub(crate) fn websocket_accept(headers: &HeaderMap) -> Option<HeaderValue> {
 }
 
 /// Refuse HTTPS admission before the handshake if the server has no current TLS acceptor.
-fn require_acceptor<T>(acceptor: Option<T>) -> io::Result<T> {
+fn require_acceptor<T>(acceptor: io::Result<Option<T>>) -> io::Result<T> {
     admission_phase(
         "server TLS setup",
-        acceptor.ok_or_else(|| io::ErrorKind::NotConnected.into()),
+        acceptor.and_then(|acceptor| acceptor.ok_or_else(|| io::ErrorKind::NotConnected.into())),
     )
 }
 
@@ -386,7 +422,7 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     if matches!(kind, AdmissionKind::Device) {
         let links = api
             .hosts
-            .device_links()
+            .device_links()?
             .ok_or(io::ErrorKind::NotConnected)?;
         let authority =
             match crate::remote_device_link::admit_within(&api.store, &connection.peer_fingerprint)
@@ -469,11 +505,100 @@ pub(crate) mod tests {
     use std::net::SocketAddr;
     use uuid::Uuid;
 
-    /// A listener without a TLS acceptor refuses before starting mutual TLS.
+    /// A listener without a TLS acceptor refuses before starting mutual TLS, while a
+    /// poisoned listener lock stays an internal error instead of `NotConnected`.
     #[test]
     fn missing_https_tls_acceptor_is_not_connected() {
-        let error = require_acceptor::<()>(None).unwrap_err();
+        let error = require_acceptor::<()>(Ok(None)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        let poisoned = require_acceptor::<()>(Err(io::Error::other("poisoned"))).unwrap_err();
+        assert_eq!(poisoned.kind(), io::ErrorKind::Other);
+    }
+
+    /// Serve `app` on loopback, dial `path` as a WebSocket client, and return the HTTP
+    /// refusal status and optional `NOT_READY_HEADER` value.
+    async fn refused_upgrade(app: Router, path: &str) -> (StatusCode, Option<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let tcp = tokio::net::TcpStream::connect(endpoint).await.unwrap();
+        let error = tokio_tungstenite::client_async(format!("ws://{endpoint}{path}"), tcp)
+            .await
+            .unwrap_err();
+        task.abort();
+        let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+            panic!("expected an HTTP refusal, got {error:?}");
+        };
+        let marker = response
+            .headers()
+            .get(NOT_READY_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        (response.status(), marker)
+    }
+
+    /// Before the CA and listeners exist, `/remote/agent` refuses the upgrade with the marked
+    /// 503 instead of accepting it and closing the inner TLS socket.
+    #[tokio::test]
+    async fn a_server_without_a_tls_acceptor_refuses_the_upgrade_as_not_ready() {
+        let (store, _pool, _host) = crate::enrollment::authority::tests::enrolled().await;
+        let (status, marker) =
+            refused_upgrade(router(RemoteHosts::default(), store), "/remote/agent").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(marker.as_deref(), Some(NOT_READY_VALUE));
+    }
+
+    /// Before the CA and device link registry exist, `/remote/device` refuses the upgrade with
+    /// the marked 503 as well (#1073).
+    #[tokio::test]
+    async fn a_server_without_device_links_refuses_the_device_upgrade_as_not_ready() {
+        let (store, _pool, _host) = crate::enrollment::authority::tests::enrolled().await;
+        let (status, marker) =
+            refused_upgrade(router(RemoteHosts::default(), store), "/remote/device").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(marker.as_deref(), Some(NOT_READY_VALUE));
+    }
+
+    /// A poisoned listener lock is a 500 server error on both `/remote/agent` and
+    /// `/remote/device`, never the marked "not ready" 503 (#1073).
+    #[tokio::test]
+    async fn a_poisoned_listener_lock_returns_internal_server_error_not_not_ready() {
+        let (store, _pool, _host) = crate::enrollment::authority::tests::enrolled().await;
+        let hosts = RemoteHosts::default();
+        hosts.poison_listener_lock_for_test();
+        for path in ["/remote/agent", "/remote/device"] {
+            let (status, marker) =
+                refused_upgrade(router(hosts.clone(), store.clone()), path).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+            assert_eq!(marker, None, "{path}");
+        }
+    }
+
+    /// Per-source and global admission limits refuse with 429 before the not-ready check, so
+    /// unauthenticated floods hit the limits first (#1073).
+    #[tokio::test]
+    async fn admission_limits_refuse_before_the_not_ready_check() {
+        let (store, _pool, _host) = crate::enrollment::authority::tests::enrolled().await;
+        for (admission_slots, source_slots, label) in [
+            (0, 4, "global admission limit"),
+            (64, 0, "per-source admission limit"),
+        ] {
+            let app = Router::new()
+                .route("/remote/agent", get(upgrade))
+                .route("/remote/device", get(upgrade_device))
+                .with_state(Api {
+                    hosts: RemoteHosts::default(),
+                    store: store.clone(),
+                    admission: Arc::new(Semaphore::new(admission_slots)),
+                    sources: Arc::new(crate::remote_admission::SourceSlots::new(source_slots)),
+                    refusals: Arc::default(),
+                });
+            let (status, marker) = refused_upgrade(app, "/remote/agent").await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{label}");
+            assert_eq!(marker, None, "{label}");
+        }
     }
 
     /// A ledger deadline is distinct from an enrollment refusal or retirement lookup.
