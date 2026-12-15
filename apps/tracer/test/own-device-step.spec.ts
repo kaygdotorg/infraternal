@@ -196,7 +196,7 @@ test("a pasted link goes to the approval screen, and an approved device ends set
   // The field's text is gone with the step; the approval still needs its own passkey tap.
   await page.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("heading", { name: `${DEVICE} is a device now` })).toBeVisible();
-  // The setup approval carries own_device:true so the server records the agent on your server (#901).
+  // The setup approval carries own_device:true so the server records the infraternal agent on your server (#901).
   expect(approvalFinishes.get(page)?.at(-1)).toMatchObject({ code: CODE, own_device: true });
   // A fresh device's commit carries no "rejoined", so the card never says it is back.
   await expect(page.getByRole("heading", { name: `${DEVICE} is back on your devices` })).toHaveCount(0);

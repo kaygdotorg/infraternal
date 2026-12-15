@@ -20,7 +20,7 @@ const { registerConsole } = await import("./console.on-demand");
 
 /** The server's name. */
 const SERVER = "atlas";
-/** The host the server recorded as the agent on your server. */
+/** The host the server recorded as the infraternal agent on your server. */
 const LINKED = "0b9f8c2e-4a51-4f0e-9d3a-6c1e2b7a8f10";
 /** The session the saved window shows. */
 const SESSION = "5b0f9a52-61d2-4f37-9a43-2f7c0d4e8a11";

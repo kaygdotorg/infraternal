@@ -82,7 +82,7 @@ export interface LiveSessions extends SessionService {
   devices(): HostEntry[];
   /** Replaces remote admission while keeping locally enrolled hosts whose setup has not finished; returns removed identities. */
   replaceHosts(hosts: (HostEntry & { address?: string })[], keepWhileSettingUp?: readonly string[]): string[];
-  /** The installation ID of the host the server recorded as the agent on your server, or `undefined` (#901). */
+  /** The installation ID of the host the server recorded as the infraternal agent on your server, or `undefined` (#901). */
   ownDevice(): string | undefined;
   /** Whether the first authoritative `remote.host.list` page has been applied. */
   hostsLoaded(): boolean;
@@ -631,7 +631,7 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
   }
 
   /**
-   * The agent on your server, marked by the server as `serverAgent` in `remote.host.list` (#901 Q10): found by its
+   * The infraternal agent on your server, marked by the server as `serverAgent` in `remote.host.list` (#901 Q10): found by its
    * installation ID alone. Its infraternal agent opens terminals like any other device, so it takes the place of the
    * built-in row that can't. A name never finds it: any device can call itself like the server, and a rename changes
    * nothing. No host marked, or the marked host not listed: there is none.

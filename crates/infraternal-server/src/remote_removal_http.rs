@@ -212,7 +212,7 @@ fn failure(error: &crate::auth::Error) -> Refusal {
         crate::auth::Error::FreshRequired => StatusCode::PRECONDITION_REQUIRED.into(),
         crate::auth::Error::Throttled => StatusCode::TOO_MANY_REQUESTS.into(),
         crate::auth::Error::Invalid | crate::auth::Error::Json => StatusCode::BAD_REQUEST.into(),
-        // 409 with the plain reason: the host is the agent on your server (#901, Q10).
+        // 409 with the plain reason: the host is the infraternal agent on your server (#901, Q10).
         crate::auth::Error::ServerAgentProtected => Refusal(
             (
                 StatusCode::CONFLICT,

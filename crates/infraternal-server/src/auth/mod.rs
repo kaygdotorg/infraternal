@@ -260,7 +260,7 @@ pub enum Error {
     /// The host is recorded as the agent running on the server itself and may not be removed or
     /// forgotten (#901, Q10). The plain reason lets HTTP, API and CLI adapters answer 409 with
     /// the same sentence instead of a bare authorization failure.
-    #[error("This is the agent on your server, so it can't be removed.")]
+    #[error("This is the infraternal agent on your server, so it can't be removed.")]
     ServerAgentProtected,
     /// A completed CA copy must remain available after a People role change.
     #[error("last administrator who can unlock the server")]

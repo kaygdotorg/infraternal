@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The agent on your server, recorded by the server as `server_agent: true` in `remote.host.list`
+ * The infraternal agent on your server, recorded by the server as `server_agent: true` in `remote.host.list`
  * (#901 Q10, D512).
  *
  * Before the server marks a host, the Console lists a built-in row named like the server whose New
  * terminal is dimmed: that computer can't serve private terminals yet. A device carrying the
  * server's name changes nothing on its own: any device can call itself that (#901 G3). Once the
  * server marks a host with `server_agent: true`, that host is the server's only row, displays
- * "the agent on your server", offers no manual chooser, and an open by the server's built-in route
+ * "the infraternal agent on your server", offers no manual chooser, and an open by the server's built-in route
  * reaches it by its installation ID.
  */
 import { expect, test, type Page } from "playwright/test";
@@ -50,7 +50,7 @@ test("a device named like the server is not taken for it without server_agent, a
   await expect(root.locator('[data-id="own-device:change"]')).toHaveCount(0);
 });
 
-test("a host marked server_agent is the server's only row, shows the agent on your server label, and has no chooser (#901 Q10)", async ({ page }) => {
+test("a host marked server_agent is the server's only row, shows the infraternal agent on your server label, and has no chooser (#901 Q10)", async ({ page }) => {
   const device = await openConsole(page, { linked: true, serverAgent: true });
   const root = list(page);
   await expect(root.locator(`[data-id="new:${device}"]`)).toBeVisible({ timeout: 30_000 });
@@ -58,7 +58,7 @@ test("a host marked server_agent is the server's only row, shows the agent on yo
   await expect(devices(page).locator("[data-group]")).toHaveCount(1);
   const group = devices(page).locator(`[data-group="${device}"]`);
   await expect(group).toHaveCount(1);
-  await expect(group).toContainText("the agent on your server");
+  await expect(group).toContainText("the infraternal agent on your server");
   await expect(root.locator('[data-id="own-device:choose"]')).toHaveCount(0);
   await expect(root.locator('[data-id="own-device:change"]')).toHaveCount(0);
   await page.screenshot({ path: tracerEvidencePath("FQ10", "server-agent-console.png"), animations: "disabled" });
@@ -66,7 +66,7 @@ test("a host marked server_agent is the server's only row, shows the agent on yo
   await page.reload();
   await expect(root.locator(`[data-id="new:${device}"]`)).toBeVisible({ timeout: 30_000 });
   await expect(devices(page).locator('[data-group="embedded"]')).toHaveCount(0);
-  await expect(devices(page).locator(`[data-group="${device}"]`)).toContainText("the agent on your server");
+  await expect(devices(page).locator(`[data-group="${device}"]`)).toContainText("the infraternal agent on your server");
 });
 
 /** Leases and relay connections the page asks for from now on. */

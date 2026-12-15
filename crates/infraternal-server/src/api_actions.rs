@@ -878,7 +878,7 @@ struct RemovalInput {
 enum ActionFailure {
     /// The ordinary status-only refusal.
     Status(StatusCode),
-    /// The host is the agent on your server (#901, Q10).
+    /// The host is the infraternal agent on your server (#901, Q10).
     ServerAgent,
 }
 impl ActionFailure {

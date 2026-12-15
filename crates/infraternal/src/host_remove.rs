@@ -334,11 +334,11 @@ mod tests {
     /// A 409 reply carries the server's plain protected-host sentence into the CLI failure.
     #[test]
     fn conflict_status_returns_the_server_agent_sentence() {
-        let body = br#"{"error":"This is the agent on your server, so it can't be removed.","code":"server_agent"}"#;
+        let body = br#"{"error":"This is the infraternal agent on your server, so it can't be removed.","code":"server_agent"}"#;
         match super::conflict_failure(hyper::StatusCode::CONFLICT, body) {
             Some(super::RequestFailure::Refused(message)) => assert_eq!(
                 message,
-                "This is the agent on your server, so it can't be removed."
+                "This is the infraternal agent on your server, so it can't be removed."
             ),
             _ => panic!("the CLI did not keep the server's 409 sentence"),
         }

@@ -138,7 +138,7 @@ const STEP = readFileSync(join(import.meta.dir, "own-device-step.on-demand.ts"),
 /** The step's link reader, as source. */
 const LINK_SOURCE = readFileSync(join(import.meta.dir, "own-device-link.ts"), "utf8");
 
-test("setup's approval asks the server to record the agent on your server", () => {
+test("setup's approval asks the server to record the infraternal agent on your server", () => {
   const main = readFileSync(join(import.meta.dir, "main.ts"), "utf8");
   const start = main.indexOf("async function showOwnDeviceStep");
   const end = main.indexOf("function showWelcome", start);

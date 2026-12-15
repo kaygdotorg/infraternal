@@ -64,7 +64,7 @@ pub(crate) struct Removal {
     taps: Arc<Mutex<HashMap<String, Pending>>>,
     admission: Arc<Semaphore>,
 }
-/// Whether `host` is currently recorded as the agent on this server (#901).
+/// Whether `host` is currently recorded as the infraternal agent on this server (#901).
 async fn is_server_agent<'e, E>(exec: E, host: Uuid) -> Result<bool, sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
@@ -77,7 +77,7 @@ where
     .await
 }
 
-/// Whether `person` owns the live host currently marked as the agent on this server. Callers
+/// Whether `person` owns the live host currently marked as the infraternal agent on this server. Callers
 /// use this before reporting the protected-host refusal so a non-owner gets the same refusal as
 /// for any other host that is not theirs (#901, Q10).
 async fn owns_server_agent<'e, E>(exec: E, host: Uuid, person: &str) -> Result<bool, sqlx::Error>

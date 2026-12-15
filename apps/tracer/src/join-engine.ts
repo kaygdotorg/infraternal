@@ -148,7 +148,7 @@ export interface JoinEngine {
   /**
    * The Approve tap for request `code`: binds this person to it and opens their signing key (D533). `signal` stops the
    * passkey prompt and the requests; a caller that gives up still frees a signer that arrives late (`untilAborted`).
-   * When `ownDevice` is set, the server records the committed host as the agent on your server (#901).
+   * When `ownDevice` is set, the server records the committed host as the infraternal agent on your server (#901).
    */
   unlock(code: string, signal: AbortSignal | undefined, deadline: number, ownDevice?: boolean): Promise<JoinSigner>;
 }

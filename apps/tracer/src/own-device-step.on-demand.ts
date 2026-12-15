@@ -249,7 +249,7 @@ export function mountOwnDeviceAdded(host: HTMLElement, device: string, finish: (
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="own-device-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <h1 id="own-device-title"></h1>
-      ${serverAgentSkipped ? `<p class="device-approval-note" id="own-device-server-agent-skipped">This device wasn't set as the agent on your server.</p>` : ""}
+      ${serverAgentSkipped ? `<p class="device-approval-note" id="own-device-server-agent-skipped">This device was added, but not as the infraternal agent on your server. Remove it and add it again to make it the infraternal agent on your server.</p>` : ""}
       <button class="auth-primary auth-login" id="own-device-open" type="button"><span>Open infraternal</span></button>
     </section>
   </section>`;

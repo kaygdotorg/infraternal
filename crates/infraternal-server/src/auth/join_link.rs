@@ -309,7 +309,7 @@ pub(super) struct Relay {
     credential: String,
     /// How the approver reached the request, for the audit record.
     via: &'static str,
-    /// Whether the owner asked to record this committed host as the agent on this server (#901).
+    /// Whether the owner asked to record this committed host as the infraternal agent on this server (#901).
     own_device: bool,
     /// The request's poll-token hash: the host's wake key.
     poll_hash: String,

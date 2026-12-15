@@ -2273,7 +2273,7 @@ async fn own_device_on_key_replacement_leaves_the_server_agent_mark() {
 }
 
 /// The host join review reports whether the signed-in session is the server owner, which the
-/// browser uses to decide whether to show the agent-on-your-server choice (#901).
+/// browser uses to decide whether to show the infraternal-agent-on-your-server choice (#901).
 #[tokio::test]
 async fn host_review_reports_owner_status() {
     // Host review carries the session's owner status for the browser's owner-only choice.

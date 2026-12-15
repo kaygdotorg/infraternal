@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The agent on your server in the sessions service, driven by the server-recorded `serverAgent` flag (#901, Q10):
+ * The infraternal agent on your server in the sessions service, driven by the server-recorded `serverAgent` flag (#901, Q10):
  * before a host is marked, a built-in row named like the server stands for it and can't open private terminals yet;
  * once a host carries `serverAgent: true`, that host is its only row, and every way of opening a terminal by the
  * server's name reaches that host by its installation ID. A device's name never makes it the server's (#901 G3).
@@ -23,7 +23,7 @@ const SERVER = "atlas";
 const LINKED = "0b9f8c2e-4a51-4f0e-9d3a-6c1e2b7a8f10";
 /** Another device, with a name of its own. */
 const OTHER = "5b0f9a52-61d2-4f37-9a43-2f7c0d4e8a11";
-/** A device that also calls itself like the server: a decoy, never marked as the agent on your server. */
+/** A device that also calls itself like the server: a decoy, never marked as the infraternal agent on your server. */
 const TWIN = "7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
 
 /** A service with only what listing and opening use: no terminal is bound here. */

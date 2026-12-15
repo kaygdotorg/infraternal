@@ -28,7 +28,7 @@ export interface ConsoleServices extends TerminalServices {
   readonly setupHandoffs?: HostSetupHandoffs;
   /** The account manages hosts, so a rootless host is offered "Allow full access" (#824). Absent: never offered. */
   readonly canManageHosts?: () => boolean;
-  /** Read-only lookup for the server-recorded agent on your server (#901). */
+  /** Read-only lookup for the server-recorded infraternal agent on your server (#901). */
   readonly ownDevice?: { readonly get: () => string | undefined; readonly ready?: () => boolean };
 }
 
@@ -141,8 +141,8 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority, 
         });
       }
       const heading = note === "offline"
-        ? (host.serverAgent ? `${label} (the agent on your server, offline)` : `${label} (offline)`)
-        : (host.serverAgent ? `${label} (the agent on your server)` : label);
+        ? (host.serverAgent ? `${label} (the infraternal agent on your server, offline)` : `${label} (offline)`)
+        : (host.serverAgent ? `${label} (the infraternal agent on your server)` : label);
       return { id: host.id, heading, items };
     });
     rows = next;
@@ -170,7 +170,7 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
   const setup = mountSetupStatus(context, services.setupHandoffs);
   /**
    * The device this window opens on. The built-in row's route (`embedded`, a window or link saved before the server
-   * marked its agent on your server, #901 Q10) goes to the server-recorded `serverAgent` host's ID while there is
+   * marked its infraternal agent on your server, #901 Q10) goes to the server-recorded `serverAgent` host's ID while there is
    * one: that host's row has then taken the built-in one's place. Read again at every try, so a moved or cleared mark
    * falls back to the built-in row, and the window never binds to the built-in row while the first host list is still
    * loading.

@@ -34,7 +34,7 @@ async fn live(f: &Fixture, host: Uuid) -> bool {
         .unwrap()
 }
 
-/// Record `host` as the agent on your server for a test.
+/// Record `host` as the infraternal agent on your server for a test.
 async fn mark_server_agent(f: &Fixture, host: Uuid) {
     sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
         .bind(host.as_bytes().as_slice())
@@ -43,7 +43,7 @@ async fn mark_server_agent(f: &Fixture, host: Uuid) {
         .unwrap();
 }
 
-/// Read the host currently recorded as the agent on your server.
+/// Read the host currently recorded as the infraternal agent on your server.
 async fn server_agent_mark(f: &Fixture) -> Option<Vec<u8>> {
     sqlx::query_scalar("SELECT server_agent_host_id FROM server_settings WHERE id=1")
         .fetch_one(&f.auth.pool)
@@ -2972,7 +2972,7 @@ async fn server_agent_host_removal_is_refused() {
     assert_eq!(
         body,
         json!({
-            "error": "This is the agent on your server, so it can't be removed.",
+            "error": "This is the infraternal agent on your server, so it can't be removed.",
             "code": "server_agent",
         })
     );
@@ -2986,7 +2986,7 @@ async fn server_agent_host_removal_is_refused() {
     assert_eq!(status, axum::http::StatusCode::CONFLICT);
     assert_eq!(
         body["error"],
-        "This is the agent on your server, so it can't be removed."
+        "This is the infraternal agent on your server, so it can't be removed."
     );
 
     mark_server_agent(&f, forgotten).await;
@@ -2999,7 +2999,7 @@ async fn server_agent_host_removal_is_refused() {
     assert_eq!(
         body,
         json!({
-            "error": "This is the agent on your server, so it can't be removed.",
+            "error": "This is the infraternal agent on your server, so it can't be removed.",
             "code": "server_agent",
         })
     );

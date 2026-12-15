@@ -226,7 +226,7 @@ export interface JoinApprovalReview {
    * closed"). Never set for `device`.
    */
   link?: JoinLinkFields | null;
-  /** True only when the signed-in approver is the server owner: only they see the agent-on-your-server choice (#901). */
+  /** True only when the signed-in approver is the server owner: only they see the infraternal-agent-on-your-server choice (#901). */
   owner?: true;
 }
 

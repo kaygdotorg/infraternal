@@ -61,7 +61,7 @@ export type Approved =
   /**
    * A device, by name: a phone or tablet from its review, or a device whose join link this page approved (D533).
    * `rejoined`: the link brought back a device the server already had, so the screen says it is back (#801 L1 slice c).
-   * `serverAgentSkipped`: the owner asked for the agent-on-your-server mark but the server did not write it (#901).
+   * `serverAgentSkipped`: the owner asked for the infraternal-agent-on-your-server mark but the server did not write it (#901).
    */
   | { kind: "join_machine"; device: string; rejoined?: boolean; serverAgentSkipped?: boolean; back?: () => void };
 
@@ -329,7 +329,7 @@ export function mountDeviceApprovalSuccess(host: HTMLElement, approved: Approved
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <h1 id="device-approval-title">Device approved</h1>
       <p class="auth-lede device-approval-title"></p>
-      ${phone && approved.serverAgentSkipped ? `<p class="device-approval-note" id="device-approval-server-agent-skipped">This device wasn't set as the agent on your server.</p>` : ""}
+      ${phone && approved.serverAgentSkipped ? `<p class="device-approval-note" id="device-approval-server-agent-skipped">This device was added, but not as the infraternal agent on your server. Remove it and add it again to make it the infraternal agent on your server.</p>` : ""}
       ${approved.back ? BACK : ""}
     </section>
   </section>`;
@@ -700,7 +700,7 @@ interface LinkApproval {
   request: Pick<JoinRequestHandle, "name" | "mode" | "uid">;
   /** The link's bounded life: its end aborts whatever runs, wipes the copy and says the request ended. */
   life: LinkLife;
-  /** Only the server owner sees the choice to mark this new device as the agent on your server (#901). */
+  /** Only the server owner sees the choice to mark this new device as the infraternal agent on your server (#901). */
   owner: boolean;
 }
 
@@ -719,7 +719,7 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
       <p class="auth-lede" id="device-approval-lede"></p>
       <div class="device-approval-kv" id="device-approval-facts"></div>
       <p class="device-approval-note">${JOIN_NOT_EXPECTED}</p>
-      ${chooseOwnDevice ? `<label class="auth-check" id="device-approval-own-device-row"><input id="device-approval-own-device" type="checkbox" /><span>This is the agent on your server</span></label>` : ""}
+      ${chooseOwnDevice ? `<label class="auth-check" id="device-approval-own-device-row"><input id="device-approval-own-device" type="checkbox" /><span>This is the infraternal agent on your server</span></label>` : ""}
       ${ACTION_BLOCK}
       ${BACK}
     </section>

@@ -49,7 +49,7 @@ export type JoinApproveResult =
   /**
    * The device's change committed and this tab's roster shows it. `rejoined` is set when an add brought back a
    * device the server already had a row for (its commit carried `"rejoined": true`): the screen then says it is back
-   * rather than new. `serverAgentSkipped` is set when the owner asked for the device to be the agent on your server
+   * rather than new. `serverAgentSkipped` is set when the owner asked for the device to be the infraternal agent on your server
    * but the server's commit guard did not write the mark (#901).
    */
   | { done: true; operation: ApprovedOperation; rejoined?: true; serverAgentSkipped?: true }
@@ -106,7 +106,7 @@ export interface LinkStatus {
   reason?: string;
   /** On `committed` only: the change brought back a device the server already had a row for (join-link-wire §5, §9). */
   rejoined?: true;
-  /** On `committed` only, when the owner asked for it: whether the server wrote the agent-on-your-server mark (#901). */
+  /** On `committed` only, when the owner asked for it: whether the server wrote the infraternal-agent-on-your-server mark (#901). */
   server_agent_marked?: boolean;
 }
 
@@ -172,7 +172,7 @@ export interface JoinApproveRequest {
    * every send, so a timer that never ran (a frozen page, a sleeping phone) can't stretch it (#801).
    */
   deadline: number;
-  /** Record the committed host as the agent on your server (setup step or the owner's join approval choice, #901). */
+  /** Record the committed host as the infraternal agent on your server (setup step or the owner's join approval choice, #901). */
   ownDevice?: boolean;
 }
 

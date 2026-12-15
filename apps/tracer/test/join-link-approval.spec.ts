@@ -69,7 +69,7 @@ interface EngineState {
   published: number;
   freed: number;
   unlocked: string[];
-  /** Whether each Approve tap asked the server to record the host as the agent on your server (#901). */
+  /** Whether each Approve tap asked the server to record the host as the infraternal agent on your server (#901). */
   ownDeviceFlags: boolean[];
   answered: Array<{ secret: number[]; operation: string; origin: string }>;
   signerFreed: number;
@@ -1022,34 +1022,34 @@ for (const profile of [
 }
 
 
-test("the agent-on-your-server choice shows only to the owner on a new-device join and sends own_device: true", async ({ page }) => {
+test("the infraternal-agent-on-your-server choice shows only to the owner on a new-device join and sends own_device: true", async ({ page }) => {
   await installEngine(page, { unlockPosts: true });
   await mockServer(page, { review: { owner: true } });
   await page.goto("about:blank");
   await page.goto(LINK);
   await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
-  const choice = page.getByRole("checkbox", { name: "This is the agent on your server" });
+  const choice = page.getByRole("checkbox", { name: "This is the infraternal agent on your server" });
   await expect(choice).toBeVisible();
   await expect(choice).not.toBeChecked();
-  await page.getByText("This is the agent on your server").click();
+  await page.getByText("This is the infraternal agent on your server").click();
   await expect(choice).toBeChecked();
   await APPROVE(page).click();
   await expect(page.getByRole("heading", { name: "Device approved" })).toBeVisible();
   expect((await engineState(page)).ownDeviceFlags).toEqual([true]);
 });
 
-test("a non-owner and a key replacement offer no agent-on-your-server choice", async ({ page }) => {
+test("a non-owner and a key replacement offer no infraternal-agent-on-your-server choice", async ({ page }) => {
   await installEngine(page);
   await mockServer(page, { review: { owner: false } });
   await page.goto("about:blank");
   await page.goto(LINK);
   await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
-  await expect(page.getByRole("checkbox", { name: "This is the agent on your server" })).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: "This is the infraternal agent on your server" })).toHaveCount(0);
 
   await installEngine(page, { operations: ["replace"] });
   await mockServer(page, { review: { owner: true } });
   await page.goto("about:blank");
   await page.goto(LINK);
   await expect(page.getByRole("heading", { name: "New keys for build-01" })).toBeVisible();
-  await expect(page.getByRole("checkbox", { name: "This is the agent on your server" })).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: "This is the infraternal agent on your server" })).toHaveCount(0);
 });

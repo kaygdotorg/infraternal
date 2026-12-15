@@ -193,7 +193,7 @@ test("readStatus keeps exactly the shape of a relay state", () => {
   }
 });
 
-test("a skipped agent-on-your-server mark is reported on the successful join result", async () => {
+test("a skipped infraternal-agent-on-your-server mark is reported on the successful join result", async () => {
   const w = world({ proposes: [{ state: "waiting_host" }], statuses: [{ state: "committed", server_agent_marked: false }] });
   const result = await approveJoinLink(w.engine, w.transport, {
     code: CODE, secret: new Uint8Array(SECRET), fields: FIELDS, operation: "add", origin: "https://infra.example",

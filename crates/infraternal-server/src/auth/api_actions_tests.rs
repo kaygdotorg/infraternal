@@ -631,7 +631,7 @@ async fn host_facts_keys_use_scopes_and_refuse_foreign_host_ids() {
     }
 }
 
-/// API-key dry runs of removal and Forget refuse the agent on your server with 409 and the
+/// API-key dry runs of removal and Forget refuse the infraternal agent on your server with 409 and the
 /// plain reason, never 404 as if the host did not exist (#901, Q10).
 #[tokio::test]
 async fn server_agent_removal_and_forget_dry_runs_answer_conflict_with_reason() {
@@ -703,7 +703,7 @@ async fn server_agent_removal_and_forget_dry_runs_answer_conflict_with_reason() 
         assert_eq!(
             value,
             json!({
-                "error": "This is the agent on your server, so it can't be removed.",
+                "error": "This is the infraternal agent on your server, so it can't be removed.",
                 "code": "server_agent",
             }),
             "{action}"
