@@ -423,6 +423,44 @@ async fn startup_repairs_a_committed_cli_link_independently_of_the_audit() {
     assert_eq!(published.load(Ordering::Relaxed), 2);
 }
 
+/// Publishing and restoring the CLI copy during an update uses the shared `cli_swap` steps:
+/// a conforming identical copy is left untouched, and a rollback restores the previous or
+/// fallback image with the image rolled back from kept as `infraternal.previous` (#1062).
+#[test]
+fn update_cli_publish_and_restore_use_the_shared_steps() {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = std::env::temp_dir().join(format!("update-cli-{}", uuid::Uuid::new_v4().simple()));
+    let paths = cli_link::CliPaths {
+        lib_dir: root.join("lib"),
+        path_link: root.join("bin/infraternal"),
+    };
+    let releases = root.join("updates/releases");
+    let v1 = releases.join("v1").join("infraternal");
+    let v2 = releases.join("v2").join("infraternal");
+    std::fs::create_dir_all(v1.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(v2.parent().unwrap()).unwrap();
+    std::fs::write(&v1, b"release one").unwrap();
+    std::fs::write(&v2, b"release two").unwrap();
+
+    publish_cli_link_at(&v1, &paths, "v1");
+    assert_eq!(std::fs::read(&paths.path_link).unwrap(), b"release one");
+    let inode = std::fs::symlink_metadata(paths.active()).unwrap().ino();
+    publish_cli_link_at(&v1, &paths, "v1");
+    assert_eq!(
+        std::fs::symlink_metadata(paths.active()).unwrap().ino(),
+        inode,
+        "a conforming identical copy was changed"
+    );
+
+    publish_cli_link_at(&v2, &paths, "v2");
+    std::fs::remove_file(paths.previous()).unwrap();
+    restore_cli_link_at(&paths, &v1);
+    assert_eq!(std::fs::read(paths.active()).unwrap(), b"release one");
+    assert_eq!(std::fs::read(&paths.path_link).unwrap(), b"release one");
+    assert_eq!(std::fs::read(paths.previous()).unwrap(), b"release two");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A database whose write lock is held elsewhere fails the write step.
 #[tokio::test]
 async fn a_database_that_cannot_take_a_write_fails() {
