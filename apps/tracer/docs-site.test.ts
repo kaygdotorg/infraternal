@@ -157,6 +157,10 @@ test("the by-hand check on the install page passes a whole signed release and st
     await fails("sed 's/^[0-9a-f]*  infraternal-web\\.tar$/bad  infraternal-web.tar/' SHA256SUMS > list && mv list SHA256SUMS && rm SHA256SUMS.sig && ssh-keygen -q -Y sign -f ../key -n infraternal-release SHA256SUMS");
     // The same valid row twice: one name with two rows must be refused, not collapsed or checked twice.
     await fails("grep '  infraternal-web\\.tar$' SHA256SUMS > row && cat row >> SHA256SUMS && rm row SHA256SUMS.sig && ssh-keygen -q -Y sign -f ../key -n infraternal-release SHA256SUMS");
+    // A signed extra row that escapes the release folder, both forms the installer refuses: every row is checked
+    // before the three required rows are selected.
+    await fails(`printf '%s  ../VERSION\\n' "$(printf escaped | sha256sum | cut -d' ' -f1)" >> SHA256SUMS && rm SHA256SUMS.sig && ssh-keygen -q -Y sign -f ../key -n infraternal-release SHA256SUMS`);
+    await fails(`printf '%s  /VERSION\\n' "$(printf absolute | sha256sum | cut -d' ' -f1)" >> SHA256SUMS && rm SHA256SUMS.sig && ssh-keygen -q -Y sign -f ../key -n infraternal-release SHA256SUMS`);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 

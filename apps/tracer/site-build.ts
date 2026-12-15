@@ -129,8 +129,10 @@ function downloads(): string {
  * published keys, the program, web app and VERSION checked against it with no file skipped (no `--ignore-missing`), and the
  * composite signature held to its fixed length, the same checks `scripts/release/install.sh` makes before it installs.
  * The signed list must hold exactly one exact `<64 lowercase hex>  <name>` row for each of the three files, so a list
- * that leaves one out, repeats a name or carries a malformed digest cannot pass while the files go unchecked. The
- * selected rows are checked with `sha256sum --strict`, so any warning stops the block.
+ * that leaves one out, repeats a name or carries a malformed digest cannot pass while the files go unchecked. Every
+ * row, including ones not selected below, must have a safe relative name (no leading slash, no `..`, only release
+ * name characters), the same rule `scripts/release/install.sh` and `install-release.ts` apply. The selected rows are
+ * checked with `sha256sum --strict`, so any warning stops the block.
  * The steps are joined with `&&`, so a pasted block stops at the first failure, its status is every step's, and the
  * closing line is printed only when all of them passed.
  */
@@ -145,7 +147,8 @@ export const MANUAL_CHECK = [
     {
       name = substr($0, 67)
       if (length($0) < 67 || substr($0, 65, 2) != "  " ||
-          substr($0, 1, 64) !~ /^[0-9a-f]+$/ || name !~ /^[A-Za-z0-9._\\/-]+$/) bad = 1
+          substr($0, 1, 64) !~ /^[0-9a-f]+$/ || name !~ /^[A-Za-z0-9._\\/-]+$/ ||
+          index(name, "..") || substr(name, 1, 1) == "/") bad = 1
       if (seen[name]++) bad = 1
       if (name in want) { found[name] = 1; line[name] = $0 }
     }
