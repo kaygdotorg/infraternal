@@ -798,25 +798,6 @@ pub(crate) enum SeedPlan {
 /// # Errors
 /// A plain sentence naming what failed.
 pub(crate) fn check_seed(
-    layout: &Layout,
-    source: &SeedSource,
-    hooks: &Hooks,
-) -> Result<SeedPlan, String> {
-    check_seed_at(&layout.base, layout.root_uid, source, hooks)
-}
-
-/// The production [`check_seed`] for a first system install (#1066). It uses the fixed base
-/// and root owner without [`Layout::system`], because `server init` runs the check before it
-/// creates the server account, and the check never reads the server account's folder.
-///
-/// # Errors
-/// A plain sentence naming what failed.
-pub(crate) fn check_system_seed(source: &SeedSource, hooks: &Hooks) -> Result<SeedPlan, String> {
-    check_seed_at(Path::new(BASE), 0, source, hooks)
-}
-
-/// [`check_seed`] on one base folder and root owner; see its docs.
-fn check_seed_at(
     base: &Path,
     root_uid: u32,
     source: &SeedSource,

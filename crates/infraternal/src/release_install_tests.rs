@@ -893,7 +893,12 @@ impl SeedFixture {
             folder: self.source.clone(),
             web,
         };
-        check_seed(&self.layout, &source, &self.hooks())
+        check_seed(
+            &self.layout.base,
+            self.layout.root_uid,
+            &source,
+            &self.hooks(),
+        )
     }
 
     /// Seed from the source folder, with `web` as the unpacked web build to fall back on.

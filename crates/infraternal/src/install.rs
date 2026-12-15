@@ -806,6 +806,22 @@ fn render_firewall_unit() -> Result<String, InstallError> {
     crate::host_firewall_unit::server_unit(program).ok_or(InstallError::Invalid)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// A scratch program a Linux test on this thread stands in for [`service_program`], so
+    /// `server init` can be driven against a scratch release folder (#1066).
+    static TEST_SERVICE_PROGRAM: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux", feature = "release"))]
+thread_local! {
+    /// A scratch base a Linux test on this thread substitutes for `/var/lib/infraternal` in
+    /// the release-folder preflight (#1066).
+    static TEST_SEED_BASE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The running binary: the program the server unit runs, and what a per-user install links
 /// on `PATH` (J719 P2).
 ///
@@ -818,6 +834,10 @@ fn render_firewall_unit() -> Result<String, InstallError> {
 /// itself would loop. On Linux `current_exe` is already the resolved
 /// `/proc/self/exe`, so units written before this keep their exact text.
 pub(super) fn service_program() -> std::io::Result<PathBuf> {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(program) = TEST_SERVICE_PROGRAM.with_borrow(Clone::clone) {
+        return Ok(program);
+    }
     env::current_exe().and_then(fs::canonicalize)
 }
 
@@ -1309,8 +1329,8 @@ fn install_hardened(
             units::SERVER_NAME
         )));
     }
-    let set = unit_set(args, options, origin)?;
     if options.dry_run {
+        let set = unit_set(args, options, origin)?;
         let mut plan_text = hardened_dry_run(args, &set.rendered, &set.stale, &set.plan)?;
         if !set.plan.helper {
             plan_text.push_str(
@@ -1322,17 +1342,15 @@ fn install_hardened(
         return Ok(plan_text + &link_plan(false, &args.data)?);
     }
 
-    // Every check that can refuse runs before the first change: the firewall plan and the
-    // system command's preflight in it (#1062) come before the base folder, the accounts,
-    // ownership and release seeding below.
-    let firewall = plan_firewall(args, options)?;
-    // Root's release folder too: a signed release that fails a check stops here (#1066).
+    // Every check that can refuse runs before the first change: the release folder's
+    // read-only preflight (#1066) and the firewall plan with the system command's preflight
+    // (#1062) come before the base folder, the accounts, ownership and release seeding below.
     #[cfg(feature = "release")]
-    let seed_plan = if set.plan.helper {
-        None
-    } else {
-        Some(check_this_build(args)?)
+    let seed_plan = match check_this_build(args)? {
+        crate::release_install::SeedPlan::Already => None,
+        plan => Some(plan),
     };
+    let firewall = plan_firewall(args, options)?;
     let base = open_base(Path::new(units::BASE))?;
     let (folder, found) = inspect_server_folder(&base)?;
     let known = nix::unistd::User::from_name(units::SERVER_ACCOUNT)
@@ -1392,13 +1410,13 @@ fn install_hardened(
     if let Some(plan) = seed_plan {
         notes.push(seed_from_this_build(args, plan)?);
     }
+    own_server_folder(&base, step, folder, server)?;
+    // Seeding changes the program, the web source and the helper.
+    let set = unit_set(args, options, origin)?;
     #[cfg(not(feature = "release"))]
     if !set.plan.helper {
         notes.push("Updates stay off: this build has no release support.".to_owned());
     }
-    own_server_folder(&base, step, folder, server)?;
-    // Seeding changes the program, the web source and the helper.
-    let set = unit_set(args, options, origin)?;
     let (plan, rendered, stale) = (&set.plan, &set.rendered, &set.stale);
     let unit_dir = Path::new(units::UNIT_DIR);
     let writes = set
@@ -1581,9 +1599,15 @@ fn seed_source(args: &ServerArgs) -> Result<crate::release_install::SeedSource, 
 /// [`InstallError::Hardened`] naming what failed and saying nothing was changed.
 #[cfg(all(target_os = "linux", feature = "release"))]
 fn check_this_build(args: &ServerArgs) -> Result<crate::release_install::SeedPlan, InstallError> {
-    use crate::release_install::{Hooks, check_system_seed};
+    use crate::release_install::{Hooks, check_seed};
     let source = seed_source(args)?;
-    check_system_seed(&source, &Hooks::production()).map_err(|reason| {
+    #[cfg(test)]
+    let base = TEST_SEED_BASE
+        .with_borrow(|base| base.clone())
+        .unwrap_or_else(|| PathBuf::from(units::BASE));
+    #[cfg(not(test))]
+    let base = PathBuf::from(units::BASE);
+    check_seed(&base, 0, &source, &Hooks::production()).map_err(|reason| {
         InstallError::Hardened(format!(
             "root's release folder can't be set up from {}: {reason}; server init stopped \
              before changing anything.",
@@ -2140,6 +2164,76 @@ mod tests {
         assert!(
             ends_with_link_plan(&output),
             "a system firewall plan ends with the PATH link (D395, J755): {output}"
+        );
+    }
+
+    /// #1066: the real system-init entry runs the read-only release-folder preflight before
+    /// any change and stops on a signed release that fails a check.
+    #[cfg(all(target_os = "linux", feature = "release"))]
+    #[test]
+    fn system_init_stops_before_changes_when_the_build_fails_its_release_check() {
+        /// Restores the thread-local init overrides and removes the scratch folder.
+        struct Restore {
+            /// Scratch folder removed on drop.
+            root: PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::TEST_SERVICE_PROGRAM.set(None);
+                super::TEST_SEED_BASE.set(None);
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+        let root = env::temp_dir().join(format!("init-seed-{}", uuid::Uuid::new_v4().simple()));
+        let release = root.join("release");
+        let base = root.join("base");
+        fs::create_dir_all(&release).unwrap();
+        let program = release.join("infraternal");
+        fs::write(&program, b"server image").unwrap();
+        fs::write(release.join("SHA256SUMS"), b"bad signed list\n").unwrap();
+        super::TEST_SERVICE_PROGRAM.set(Some(program));
+        super::TEST_SEED_BASE.set(Some(base));
+        let _restore = Restore { root: root.clone() };
+        let args = ServerArgs {
+            remote: super::super::remote_server::Options::default(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
+            data: PathBuf::from(units::SERVER_DATA),
+            public_origin: Some("https://localhost:47361".to_owned()),
+            passkey_domain: None,
+            web_root: None,
+            tls_cert: None,
+            tls_key: None,
+            behind_proxy: false,
+            trusted_proxies: Vec::new(),
+            host_firewall_listen_interface: None,
+            host_firewall_remote_interface: None,
+            host_firewall_remote_sources: Vec::new(),
+            host_firewall_accept_interfaces: Vec::new(),
+            host_firewall_allow: Vec::new(),
+            host_firewall_off: false,
+        };
+        let options = InstallArgs {
+            system: true,
+            user: false,
+            dry_run: false,
+            force: true,
+            name: units::SERVER_NAME.to_owned(),
+        };
+
+        let text = match install(&args, &options) {
+            Err(InstallError::Hardened(text)) => text,
+            other => panic!("expected the release-folder refusal, got {other:?}"),
+        };
+        assert!(
+            text.contains(&format!(
+                "root's release folder can't be set up from {}",
+                release.display()
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("server init stopped before changing anything"),
+            "{text}"
         );
     }
 
