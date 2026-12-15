@@ -1199,8 +1199,10 @@ do not trust this release source"
     fi
   }
 
-  # Linux join: verify the complete signed release (including SHA256SUMS.csig), put the verified
-  # program in the private folder under HOME, and run it as the person; up asks for sudo itself.
+  # Linux join: verify the Ed25519-signed release (SHA256SUMS.sig, VERSION and payload digest;
+  # SHA256SUMS.csig is held to its fixed 3373-byte length only, as nothing on the join path
+  # verifies the post-quantum composite signature), put the verified program in the private folder
+  # under HOME, and run it as the person; up asks for sudo itself.
   join_linux() {
     style_step "Downloading $version for Linux $arch…"
     fetch_bounded "$base/SHA256SUMS.csig" "$release_dir/SHA256SUMS.csig" 3373
