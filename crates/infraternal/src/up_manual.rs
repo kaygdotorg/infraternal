@@ -935,15 +935,24 @@ mod tests {
             .unwrap()
     }
 
+    /// The shell body of a fake `curl` that finds the `-o` file path and runs `save` with
+    /// `$out` set to it, so download stand-ins do not depend on how many options `curl` got.
+    fn curl_saving(save: &str) -> String {
+        format!(
+            "#!/bin/sh\nout=\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = -o ]; then out=$2; shift; fi; shift; done\n[ -n \"$out\" ] || exit 2\n{save}\n"
+        )
+    }
+
     /// A `curl` stand-in that saves, where `-o` says, an installer stand-in that saves a
     /// program where `--output` says.
     fn serving_installer() -> String {
         let installer = "#!/bin/sh\n[ \"$1\" = --output ] && printf '#!/bin/sh\\n' > \"$2\" && chmod 0755 \"$2\"\n";
-        format!("#!/bin/sh\n[ \"$3\" = -o ] && cat > \"$4\" <<'END'\n{installer}END\n")
+        curl_saving(&format!("cat > \"$out\" <<'END'\n{installer}END"))
     }
 
     /// When the download fails, nothing after it runs. The commands are joined
-    /// by `&&` and the installer is a file `curl -f` must save, so a failed download (where
+    /// by `&&` and the installer is a file `curl -qfsSL --proto '=https' --proto-redir '=https'`
+    /// must save, so a failed download (where
     /// `curl | sh` would hand `sh` nothing and exit 0) stops the list: nothing moves and no
     /// path to run is printed. When every command works, the last one prints the fresh copy's
     /// path, in a new folder only the person can open.
@@ -1057,14 +1066,10 @@ mod tests {
     /// folder is made, and no path to run is printed.
     #[test]
     fn a_download_with_nothing_to_run_moves_nothing() {
-        let saves = |installer: &str| {
-            format!("#!/bin/sh\n[ \"$3\" = -o ] && cat > \"$4\" <<'END'\n{installer}END\n")
-        };
+        let saves =
+            |installer: &str| curl_saving(&format!("cat > \"$out\" <<'END'\n{installer}END"));
         for (case, fetch) in [
-            (
-                "empty body",
-                "#!/bin/sh\n[ \"$3\" = -o ] && : > \"$4\"\n".to_owned(),
-            ),
+            ("empty body", curl_saving(": > \"$out\"")),
             ("no copy saved", saves("#!/bin/sh\nexit 0\n")),
             (
                 "a link for a copy",
@@ -1097,7 +1102,7 @@ mod tests {
         let installer = format!(
             "#!/bin/sh\n[ \"$1\" = --output ] && cat > \"$2\" <<'COPY' && chmod 0755 \"$2\"\n{copy}COPY\n"
         );
-        format!("#!/bin/sh\n[ \"$3\" = -o ] && cat > \"$4\" <<'END'\n{installer}END\n")
+        curl_saving(&format!("cat > \"$out\" <<'END'\n{installer}END"))
     }
 
     /// The way out for `--start-over` on an installed device, pasted whole (#801 L1), with

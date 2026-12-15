@@ -94,7 +94,8 @@ pub(in crate::up) struct Launchd<'a> {
 /// before it worked (#901, as on Linux's `FRESH_COPY_COMMANDS`):
 /// 1. a new folder only the person can open, under their home, with a name nobody chose
 ///    before (`mktemp -d`);
-/// 2. the documented installer, saved to a file there; `curl -f` fails on any error, where
+/// 2. the documented installer, saved to a file there; `curl -qfsSL --proto '=https'`
+///    `--proto-redir '=https'` fails on any error and refuses a redirect off HTTPS, where
 ///    `curl | sh` would hand `sh` nothing, which exits 0;
 /// 3. the installer, which verifies the publisher's signature and notarization and then runs
 ///    `up --system` for this Mac itself (`--join <server> --root`). The person fills in their
@@ -106,7 +107,7 @@ pub(in crate::up) struct Launchd<'a> {
 /// script to keep them the same (D545: a printed step must be one that runs).
 pub(in crate::up) const REINSTALL_COMMANDS: [&str; 3] = [
     r#"fresh=$(mktemp -d "$HOME/infraternal.XXXXXX")"#,
-    r#"curl -fsSL https://infraternal.com/install.sh -o "$fresh/install.sh""#,
+    r#"curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install.sh -o "$fresh/install.sh""#,
     r#"sh "$fresh/install.sh" --join 'https://<your server>' --root"#,
 ];
 
