@@ -131,6 +131,7 @@ impl infraternal_plugin_api::authority::Grant for OwnsHost {
 }
 
 impl Removal {
+    /// The shared server database pool for this removal service.
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
     }
