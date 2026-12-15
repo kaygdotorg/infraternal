@@ -35,6 +35,8 @@ struct Server {
     listeners: RemoteListeners,
     /// The app listener's address.
     app: SocketAddr,
+    /// The devices this server has linked, as `/remote/agent` admits them.
+    hosts: RemoteHosts,
     /// The app listener's task.
     task: tokio::task::JoinHandle<()>,
 }
@@ -86,7 +88,7 @@ fn serve_app(
     store: EnrollmentStore,
     https: Option<&Identity>,
 ) -> Server {
-    let app = crate::remote_agent_http::router(hosts, store)
+    let app = crate::remote_agent_http::router(hosts.clone(), store)
         .into_make_service_with_connect_info::<SocketAddr>();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -113,6 +115,7 @@ fn serve_app(
     Server {
         listeners,
         app: address,
+        hosts,
         task,
     }
 }
@@ -478,29 +481,39 @@ struct Recovering {
     store: EnrollmentStore,
     /// The enrolled device's id.
     host: Uuid,
-    /// The device's leaf, expired a minute ago, with its key.
+    /// The device's leaf with its key: expired a minute ago, unless a case
+    /// chose a later end with [`Recovering::start_locked`].
     expired: Identity,
     /// The certificate the app listener serves.
     https: Identity,
-    /// The recovery signer, unlocked.
+    /// The recovery signer, as the server's code sees it.
     source: Arc<dyn crate::ca::CaKeySource>,
+    /// The same signer, which a case may unlock late.
+    signer: Arc<crate::ca_memory::MemoryCaSource>,
     /// The server's clock health, already healthy.
     clock: Arc<crate::clock_health::ClockHealth>,
 }
 
 impl Recovering {
-    /// Enroll one device whose leaf has just expired.
+    /// Enroll one device whose leaf has just expired, with the CA unlocked.
     async fn start() -> Self {
+        let recovering = Self::start_locked(now() - 60).await;
+        recovering.unlock();
+        recovering
+    }
+
+    /// Enroll one device whose leaf expires at Unix second `not_after`, with
+    /// the CA still locked: the server can then neither renew the leaf live
+    /// nor answer recovery until [`Recovering::unlock`].
+    async fn start_locked(not_after: i64) -> Self {
         let (_, _, root, material) = identities();
         let signer = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(root.clone()));
-        signer
-            .unlock_from(&RecoveryUnlock(material.clone()))
-            .unwrap();
         let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
-        let (expired, _) = expired_identity(&pool, host, material.clone(), now()).await;
         let clock = Arc::new(crate::clock_health::ClockHealth::default());
         clock.start_monitor();
         wait_for_healthy_clock(&clock).await;
+        // `expired_identity` ends the leaf 60 s before the time it is given.
+        let (expired, _) = expired_identity(&pool, host, material.clone(), not_after + 60).await;
         Self {
             material,
             root,
@@ -508,9 +521,17 @@ impl Recovering {
             host,
             expired,
             https: https_certificate(),
-            source: signer,
+            source: signer.clone(),
+            signer,
             clock,
         }
+    }
+
+    /// Unlock the CA, so the server can sign recovered leaves.
+    fn unlock(&self) {
+        self.signer
+            .unlock_from(&RecoveryUnlock(self.material.clone()))
+            .unwrap();
     }
 
     /// Start the server serving leg-B `leaf`, listeners on loopback as with no
@@ -648,6 +669,91 @@ async fn the_servers_own_device_recovers_through_the_web_port_after_a_long_outag
         .admitted(server.app, &recovering.https.certificate)
         .await
         .expect("the server's own device links again after the outage");
+}
+
+/// Wait up to `within` until `/remote/agent` reports device `host` linked
+/// (`online`) or not.
+async fn until_online(hosts: &RemoteHosts, host: Uuid, online: bool, within: Duration, what: &str) {
+    tokio::time::timeout(within, async {
+        while hosts.online(host).await != online {
+            // sleep: poll the server's real link state while the infraternal agent works.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// A laptop asleep past its leaf's expiry, with only the web port to reach
+/// (Q15, #1053): the real infraternal agent link loop links over
+/// `/remote/agent`, the leaf expires by the device's clock and the server
+/// ends the link, and the loop's next HTTPS attempt recovers the certificate
+/// through the same web port and links again, with no direct endpoint.
+///
+/// The CA stays locked while the device is linked, so the server cannot renew
+/// the leaf live; that stands in for a device that was asleep when renewal was
+/// due. It is unlocked once the link has ended, so only recovery can help.
+#[tokio::test]
+async fn the_running_web_port_link_recovers_a_leaf_that_expired_and_links_again() {
+    /// How long the device's first leaf lives: long enough to link once.
+    const LIFETIME: i64 = 10;
+    let recovering = Recovering::start_locked(now() + LIFETIME).await;
+    let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
+    let server = recovering.serve(&leaf).await;
+    let mut device = recovering.device(server.app, Arc::default());
+    assert!(device.endpoint.is_none());
+    device.execution_uid = nix::unistd::Uid::effective().as_raw();
+    let state = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+        .join(format!("{:08x}", rand::random::<u32>()));
+    let state = infraternal_agent::sessions::state(Some(state)).unwrap();
+    let folder = state.clone();
+    let published = Arc::new(RecoveryPublisher::default());
+    let publisher: Arc<dyn infraternal_agent::remote_renewal::CertificatePublisher> =
+        published.clone();
+    let client = tokio::spawn(async move {
+        infraternal_agent::remote_client::run_with_publisher(&device, Some(state), publisher).await
+    });
+    let host = recovering.host;
+    until_online(
+        &server.hosts,
+        host,
+        true,
+        Duration::from_secs(20),
+        "the device links over /remote/agent",
+    )
+    .await;
+    until_online(
+        &server.hosts,
+        host,
+        false,
+        Duration::from_secs(u64::try_from(LIFETIME).unwrap() + 20),
+        "the server ends the link once the leaf expires",
+    )
+    .await;
+    assert!(
+        published.0.lock().unwrap().is_none(),
+        "nothing renewed the leaf while the CA was locked"
+    );
+    recovering.unlock();
+    until_online(
+        &server.hosts,
+        host,
+        true,
+        Duration::from_secs(30),
+        "the running link loop recovers through the web port and links again",
+    )
+    .await;
+    assert!(!client.is_finished(), "the link loop keeps running");
+    let recovered = published
+        .0
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("recovery published the new leaf");
+    assert!(recovered.not_after() > recovering.expired.certificate.not_after());
+    client.abort();
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 /// The case J1163 could not close: the server sits behind a TLS-terminating
