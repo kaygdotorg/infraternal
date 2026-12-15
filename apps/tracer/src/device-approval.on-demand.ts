@@ -61,8 +61,9 @@ export type Approved =
   /**
    * A device, by name: a phone or tablet from its review, or a device whose join link this page approved (D533).
    * `rejoined`: the link brought back a device the server already had, so the screen says it is back (#801 L1 slice c).
+   * `serverAgentSkipped`: the owner asked for the infraternal-agent-on-your-server mark but the server did not write it (#901).
    */
-  | { kind: "join_machine"; device: string; rejoined?: boolean; back?: () => void };
+  | { kind: "join_machine"; device: string; rejoined?: boolean; serverAgentSkipped?: boolean; back?: () => void };
 
 /** What the page does once the person has decided, or left without deciding. */
 export interface ApprovalHooks {
@@ -84,6 +85,8 @@ export interface ApprovalHooks {
    * (`listed`) offer it anyway.
    */
   errorsGoBack?: boolean;
+  /** Force own_device for setup's last step; a normal owner join approval uses the visible choice instead (#901). */
+  ownDevice?: boolean;
 }
 
 /** The way back an error screen offers: the Inbox's screens and callers that ask for it get one. */
@@ -326,6 +329,7 @@ export function mountDeviceApprovalSuccess(host: HTMLElement, approved: Approved
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <h1 id="device-approval-title">Device approved</h1>
       <p class="auth-lede device-approval-title"></p>
+      ${phone && approved.serverAgentSkipped ? `<p class="device-approval-note" id="device-approval-server-agent-skipped">This device was added, but not as the infraternal agent on your server. Remove it and add it again to make it the infraternal agent on your server.</p>` : ""}
       ${approved.back ? BACK : ""}
     </section>
   </section>`;
@@ -664,7 +668,7 @@ async function openLinkReview(
     return false;
   }
   if (operation === "add" || operation === "replace") {
-    renderLinkApproval(host, { engine, code, fields, secret: kept, operation, request: facts, life }, hooks);
+    renderLinkApproval(host, { engine, code, fields, secret: kept, operation, request: facts, life, owner: review.owner === true }, hooks);
     return true;
   }
   kept.fill(0);
@@ -696,6 +700,8 @@ interface LinkApproval {
   request: Pick<JoinRequestHandle, "name" | "mode" | "uid">;
   /** The link's bounded life: its end aborts whatever runs, wipes the copy and says the request ended. */
   life: LinkLife;
+  /** Only the server owner sees the choice to mark this new device as the infraternal agent on your server (#901). */
+  owner: boolean;
 }
 
 /**
@@ -705,6 +711,7 @@ interface LinkApproval {
  * answer went out ends on a sentence. The name is the device's own claim, so it is only ever set as text.
  */
 function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: ApprovalHooks): void {
+  const chooseOwnDevice = approval.owner && approval.operation === "add" && hooks.ownDevice !== true;
   host.innerHTML = `<section class="auth-screen" aria-label="Add device approval">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
@@ -712,6 +719,7 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
       <p class="auth-lede" id="device-approval-lede"></p>
       <div class="device-approval-kv" id="device-approval-facts"></div>
       <p class="device-approval-note">${JOIN_NOT_EXPECTED}</p>
+      ${chooseOwnDevice ? `<label class="auth-check" id="device-approval-own-device-row"><input id="device-approval-own-device" type="checkbox" /><span>This is the infraternal agent on your server</span></label>` : ""}
       ${ACTION_BLOCK}
       ${BACK}
     </section>
@@ -725,6 +733,8 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
   const facts = createKeyValueList("Device to approve");
   facts.set([{ key: "Runs as", value: runsAs(approval.request) }]);
   host.querySelector<HTMLElement>("#device-approval-facts")!.append(facts.root);
+  const ownDeviceInput = host.querySelector<HTMLInputElement>("#device-approval-own-device");
+  if (ownDeviceInput) springCheckbox(ownDeviceInput);
 
   const button = host.querySelector<HTMLButtonElement>("#device-approval-approve")!;
   const error = host.querySelector<HTMLElement>("#device-approval-error")!;
@@ -770,11 +780,13 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
     approving = true;
     button.disabled = true;
     back.disabled = true;
+    if (ownDeviceInput) ownDeviceInput.disabled = true;
     error.textContent = "";
     status.textContent = "Waiting for you to authenticate…";
     const waiting: Loading = loading(button.querySelector<HTMLElement>(".busy-count")!, 400);
     void (async () => {
       try {
+        const ownDevice = hooks.ownDevice === true || ownDeviceInput?.checked === true;
         const result = await approveJoinLink(approval.engine, linkTransport(post, isGone), {
           code: approval.code,
           // The screen's own copy: the loop reads it only at its synchronous signing calls and never keeps it across an
@@ -786,11 +798,12 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
           onSent: () => { status.textContent = `Waiting for ${name}…`; },
           signal: stop.signal,
           deadline: approval.life.deadline,
+          ...(ownDevice ? { ownDevice: true } : {}),
         });
         // Ended under the approval (deadline, pagehide, Escape): the screen already said so; nothing more to draw.
         if (gone) return;
         if (result.done) {
-          const approved: Approved = { kind: "join_machine", device: name, ...(result.rejoined ? { rejoined: true } : {}) };
+          const approved: Approved = { kind: "join_machine", device: name, ...(result.rejoined ? { rejoined: true } : {}), ...(result.serverAgentSkipped ? { serverAgentSkipped: true } : {}) };
           dispose();
           hooks.onApproved(approved);
           if (hooks.showSuccess) hooks.showSuccess(approved); else mountDeviceApprovalSuccess(host, approved);
@@ -818,6 +831,7 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
         approving = false;
         button.disabled = false;
         back.disabled = false;
+        if (ownDeviceInput) ownDeviceInput.disabled = false;
         status.textContent = "";
         error.textContent = safeAuthMessage(failure);
       } finally {

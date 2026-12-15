@@ -264,3 +264,13 @@ test("an Approve tap past the join link's deadline sends nothing, and one that o
     Date.now = realNow;
   }
 });
+
+
+test("a host review carries the owner choice flag only when the server says the session is the owner", async () => {
+  server({ ...join, link: null, owner: true });
+  expect((await inspectDeviceApproval(CODE, "join_machine")).owner).toBe(true);
+  server({ ...join, link: null, owner: false });
+  expect((await inspectDeviceApproval(CODE, "join_machine")).owner).toBeUndefined();
+  server({ ...join, link: null, owner: "yes" });
+  await expect(inspectDeviceApproval(CODE, "join_machine")).rejects.toBeInstanceOf(AuthError);
+});

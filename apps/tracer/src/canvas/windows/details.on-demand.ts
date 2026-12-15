@@ -256,7 +256,8 @@ export function createDetails(cx: Ctx, source: DetailsSource): DetailsModule {
       let stop = (): void => {};
       let repaint = (): void => {};
       const trigger = rec.card.pill;
-      const popover = openDetailsPopover(cx.stage, trigger, { windowId: rec.model.id, ...(trigger.dataset.contextAction === "host" ? { window: rec.card.root } : {}), read: () => withAccess(rec, source.facts(rec)!, () => repaint()), ...(rec.model.hostId && cx.adapters.hostRemoval?.label() ? { action: { label: cx.adapters.hostRemoval.label()!, hint: REMOVAL_EFFECT, subject: rec.model.host, status: () => hostStatus(cx, rec.model.hostId!), runConfirmed: async () => (await cx.adapters.hostRemoval?.remove(rec.model.hostId!, rec.model.host, null, undefined, true)) ?? { state: "refused", message: "Removing devices is not available right now." } } } : {}) }, how, () => {
+      const serverAgent = Boolean(rec.model.hostId && cx.adapters.sessions.hosts().some((h) => h.id === rec.model.hostId && h.serverAgent));
+      const popover = openDetailsPopover(cx.stage, trigger, { windowId: rec.model.id, ...(trigger.dataset.contextAction === "host" ? { window: rec.card.root } : {}), read: () => withAccess(rec, source.facts(rec)!, () => repaint()), ...(rec.model.hostId && !serverAgent && cx.adapters.hostRemoval?.label() ? { action: { label: cx.adapters.hostRemoval.label()!, hint: REMOVAL_EFFECT, subject: rec.model.host, status: () => hostStatus(cx, rec.model.hostId!), runConfirmed: async () => (await cx.adapters.hostRemoval?.remove(rec.model.hostId!, rec.model.host, null, undefined, true)) ?? { state: "refused", message: "Removing devices is not available right now." } } } : {}) }, how, () => {
         stop();
         if (open === popover) open = undefined;
       });

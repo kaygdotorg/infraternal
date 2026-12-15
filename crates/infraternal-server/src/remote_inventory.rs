@@ -21,7 +21,8 @@ pub(crate) fn host_display_name(
         .unwrap_or_else(|| fallback_machine_name(os, &id.simple().to_string()))
 }
 
-/// Public host facts, enrollment timestamps and an optional server-owned cleanup status, read together.
+/// Public host facts, enrollment timestamps, server-agent marker and an optional server-owned
+/// cleanup status, read together.
 type AdmittedHostRow = (
     [u8; 16],
     String,
@@ -31,6 +32,7 @@ type AdmittedHostRow = (
     Option<String>,
     i64,
     Option<i64>,
+    bool,
 );
 
 #[cfg(test)]
@@ -70,7 +72,7 @@ impl Source {
             // binary UUID so every admitted row has a canonical cursor.
             let after = cursor.as_ref().map(<[u8; 16]>::as_slice);
             let rows = sqlx::query(
-                "SELECT h.id,COALESCE(b.address,''),COALESCE(b.os,h.reported_os,h.device_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END,h.created_at,(SELECT MAX(s.last_seen) FROM terminal_sessions s WHERE s.remote_host_id=h.id) FROM remote_hosts h LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.owner_id=? AND h.revoked_at IS NULL AND typeof(h.id)='blob' AND length(h.id)=16 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129")
+                "SELECT h.id,COALESCE(b.address,''),COALESCE(b.os,h.reported_os,h.device_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END,h.created_at,(SELECT MAX(s.last_seen) FROM terminal_sessions s WHERE s.remote_host_id=h.id),COALESCE(h.id=(SELECT server_agent_host_id FROM server_settings WHERE id=1),0) FROM remote_hosts h LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.owner_id=? AND h.revoked_at IS NULL AND typeof(h.id)='blob' AND length(h.id)=16 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129")
                 .bind(account).bind(after).bind(after).fetch_all(&self.pool).await
                 .map_err(|error| tracing::warn!(%error, "host inventory query failed"))?;
             let remaining = 128 - decoded.len();
@@ -357,7 +359,9 @@ impl Inventory for Source {
             let mut last = None;
             let mut hosts = Vec::with_capacity(rows.len());
             let mut bytes = 1024;
-            for (id, address, os, hostname, mode, cleanup, created_at, last_seen) in rows {
+            for (id, address, os, hostname, mode, cleanup, created_at, last_seen, server_agent) in
+                rows
+            {
                 let id = Uuid::from_bytes(id);
                 let user = address.split_once('@').map(|(user, _)| user);
                 let name = host_display_name(id, &address, hostname.as_deref(), os.as_deref());
@@ -374,6 +378,9 @@ impl Inventory for Source {
                     value["device"] = true.into();
                 } else if mode == "rootless" || mode == "rootful" {
                     value["mode"] = mode.into();
+                }
+                if server_agent {
+                    value["server_agent"] = true.into();
                 }
                 if created_at > 0 {
                     value["added_at"] = created_at.into();
@@ -914,5 +921,57 @@ mod cleanup_status_tests {
             .unwrap(),
             0
         );
+    }
+
+    /// Inventory marks only the host recorded in `server_settings.server_agent_host_id` with
+    /// `server_agent: true` (#901).
+    #[tokio::test]
+    async fn server_agent_flag_is_emitted_only_for_the_marked_host() {
+        let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+        let other = Uuid::from_u128(99);
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootless',1002,100)")
+            .bind(other.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO remote_certificates(fingerprint,host_id,issuer_fingerprint,public_key,not_before,not_after,execution_uid) VALUES(?1,?2,?3,?4,100,604900,(SELECT execution_uid FROM remote_hosts WHERE id=?2))")
+            .bind([12u8; 32].as_slice())
+            .bind(other.as_bytes().as_slice())
+            .bind([13u8; 32].as_slice())
+            .bind([14u8; 32].as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let source = Source {
+            pool: pool.clone(),
+            hosts: RemoteHosts::default(),
+            push: None,
+            #[cfg(feature = "mesh")]
+            mesh: None,
+        };
+
+        let before = source.list("owner", None).await.unwrap();
+        let before_hosts = before["hosts"].as_array().unwrap();
+        assert_eq!(before_hosts.len(), 2);
+        assert!(before_hosts.iter().all(|h| h.get("server_agent").is_none()));
+
+        sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+            .bind(host.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let after = source.list("owner", None).await.unwrap();
+        let after_hosts = after["hosts"].as_array().unwrap();
+        assert_eq!(after_hosts.len(), 2);
+        let marked = after_hosts
+            .iter()
+            .find(|h| h["id"] == host.to_string())
+            .unwrap();
+        let unmarked = after_hosts
+            .iter()
+            .find(|h| h["id"] == other.to_string())
+            .unwrap();
+        assert_eq!(marked["server_agent"], true);
+        assert!(unmarked.get("server_agent").is_none());
     }
 }

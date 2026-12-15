@@ -94,7 +94,7 @@ const PEOPLE_ERROR_MESSAGES = {
 /** Carries safe guidance, HTTP status, and a deadline or People code when available. */
 export class AuthError extends Error {
   /** Capture the safe error details supplied by the auth adapter. */
-  constructor(message: string, readonly status?: number, readonly retryAt?: number, readonly code?: keyof typeof PEOPLE_ERROR_MESSAGES) {
+  constructor(message: string, readonly status?: number, readonly retryAt?: number, readonly code?: keyof typeof PEOPLE_ERROR_MESSAGES | "server_agent") {
     super(message);
     this.name = "AuthError";
   }
@@ -226,6 +226,8 @@ export interface JoinApprovalReview {
    * closed"). Never set for `device`.
    */
   link?: JoinLinkFields | null;
+  /** True only when the signed-in approver is the server owner: only they see the infraternal-agent-on-your-server choice (#901). */
+  owner?: true;
 }
 
 /**
@@ -294,7 +296,7 @@ export async function inspectDeviceApproval(code: string, expected: "join_machin
 /** The implementation of the two overloads above: one inspection, checked against the kind the link expects. */
 export async function inspectDeviceApproval(code: string, expected: ApprovalReview["kind"] = "sign_in", listed = false): Promise<ApprovalReview> {
   if (!isApprovalName(code, listed)) throw invalidDeviceApprovalLink(expected);
-  let review: { kind?: unknown; device?: unknown; scopes?: unknown; lifetime_seconds?: unknown; hostname?: unknown; mode?: unknown; key_fingerprint?: unknown; account?: unknown; link?: unknown };
+  let review: { kind?: unknown; device?: unknown; scopes?: unknown; lifetime_seconds?: unknown; hostname?: unknown; mode?: unknown; key_fingerprint?: unknown; account?: unknown; link?: unknown; owner?: unknown };
   try {
     review = await post("device-inspect", approvalName(code, listed));
   } catch (error: unknown) {
@@ -306,13 +308,14 @@ export async function inspectDeviceApproval(code: string, expected: ApprovalRevi
       && (review.mode === "system" || review.mode === "user" || review.mode === "device")
       && (!listed || review.mode === "device")
       && typeof review.key_fingerprint === "string"
-      && FINGERPRINT.test(review.key_fingerprint)) {
+      && FINGERPRINT.test(review.key_fingerprint)
+      && (review.owner === undefined || typeof review.owner === "boolean")) {
       const facts = { kind: "join_machine", hostname: review.hostname, mode: review.mode, keyFingerprint: review.key_fingerprint } as const;
       if (facts.mode !== "device") {
         // A host is approved only through its join link, so its review carries the link's start fields or says it
         // has none. Fields that are present but malformed are no review at all.
         const link = joinLinkFields(review.link);
-        if (link !== undefined) return { ...facts, link };
+        if (link !== undefined) return { ...facts, ...(review.owner === true ? { owner: true as const } : {}), link };
       } else if (isShownName(review.account)) {
         // A phone brings nothing to check who it is (Q-U5DEV (b), contracts/join-link.md §10): its review is its name
         // and the account it joins, and a review without the account is no review.
@@ -404,7 +407,7 @@ export const JOIN_NO_SIGNER = "This passkey can't approve devices. Use the passk
  * @throws {AuthError} with {@link JOIN_NO_SIGNER} when the passkey tapped has no signer wrap or gave no output, or the
  *   approval errors of {@link approveDeviceApproval}.
  */
-export async function approveJoinLinkTap(code: string, signal: AbortSignal | undefined, deadline: number): Promise<Uint8Array> {
+export async function approveJoinLinkTap(code: string, signal: AbortSignal | undefined, deadline: number, ownDevice = false): Promise<Uint8Array> {
   if (!isApprovalName(code, false)) throw invalidDeviceApprovalLink("join_machine");
   let prf: Uint8Array | undefined;
   let seed: Uint8Array | undefined;
@@ -449,6 +452,7 @@ export async function approveJoinLinkTap(code: string, signal: AbortSignal | und
       ...approvalName(code, false),
       ceremony: requiredString(start.ceremony, "approval ceremony"),
       proof: credentialProof(assertion),
+      ...(ownDevice ? { own_device: true } : {}),
     }, {}, signal);
     const opened = seed;
     seed = undefined;
@@ -1870,6 +1874,13 @@ const NO_REDIRECT_ACTIONS: ReadonlySet<string> = new Set([
   "device-inspect", "device-approve-start", "device-approve-finish", "link-propose", "link-status", "roster", "wraps",
 ]);
 
+/**
+ * The server's plain reason when someone tries to remove or forget the infraternal agent on your server (#901). A
+ * removal approval that was already open when the device was marked answers its passkey tap with this, not a sign-in
+ * error; the device list's removal steps say the same sentence.
+ */
+export const SERVER_AGENT_REMOVAL = "This is the infraternal agent on your server, so it can't be removed.";
+
 /** Sends a same-origin JSON POST to `/auth/<action>`, reusing an early startup fetch when available. */
 export async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}, signal?: AbortSignal): Promise<Result> {
   let response: Response;
@@ -1894,6 +1905,10 @@ export async function post<Result = unknown>(action: string, body: unknown, head
         const code = answer.code as keyof typeof PEOPLE_ERROR_MESSAGES;
         throw new AuthError(PEOPLE_ERROR_MESSAGES[code], response.status, undefined, code);
       }
+    }
+    if (action === "action-approve-finish" && response.status === 409) {
+      const answer = await response.json().catch(() => undefined) as { code?: unknown } | undefined;
+      if (answer?.code === "server_agent") throw new AuthError(SERVER_AGENT_REMOVAL, 409, undefined, "server_agent");
     }
     const message = response.status >= 500 ? "Server error while completing sign-in. Wait a moment and try again."
       : response.status === 429 ? "Too many attempts. Wait a minute and try again."

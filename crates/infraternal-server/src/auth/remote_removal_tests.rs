@@ -34,6 +34,23 @@ async fn live(f: &Fixture, host: Uuid) -> bool {
         .unwrap()
 }
 
+/// Record `host` as the infraternal agent on your server for a test.
+async fn mark_server_agent(f: &Fixture, host: Uuid) {
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+        .bind(host.as_bytes().as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+}
+
+/// Read the host currently recorded as the infraternal agent on your server.
+async fn server_agent_mark(f: &Fixture) -> Option<Vec<u8>> {
+    sqlx::query_scalar("SELECT server_agent_host_id FROM server_settings WHERE id=1")
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap()
+}
+
 /// Offline removal survives a service restart and a second request until the host confirms it.
 #[tokio::test]
 async fn reviewed_removal_revokes_offline_host_and_cannot_replay() {
@@ -846,7 +863,7 @@ async fn waiting_reports_beyond_the_shown_ones_are_counted() {
 async fn joined_mac(f: &Fixture, key: &[u8], now: i64) -> (Uuid, [u8; 32]) {
     sqlx::query("UPDATE sessions SET fresh=?,expires=? WHERE token_hash=?")
         .bind(now)
-        .bind(now + 3600)
+        .bind(NOW + 3600)
         .bind(hash(&f.session))
         .execute(&f.auth.pool)
         .await
@@ -2859,4 +2876,367 @@ async fn browser_host_wait_denies_closure_with_ready_timeout_and_update() {
             permits_before
         );
     }
+}
+
+/// The host recorded in `server_settings.server_agent_host_id` cannot be removed or forgotten
+/// through review, browser approval, API-key review, or an already-opened review (#901). Every
+/// refusal has its own protected-host error, and the browser routes answer 409 with the plain
+/// reason.
+#[tokio::test]
+async fn server_agent_host_removal_is_refused() {
+    use infraternal_plugin_api::authority::Surface;
+
+    let f = fixture().await;
+    let server_agent = owned_host(&f).await;
+    let other = owned_host(&f).await;
+    let service = removal(&f);
+    mark_server_agent(&f, server_agent).await;
+
+    assert!(matches!(
+        service.start(&f.session, server_agent, true, NOW).await,
+        Err(crate::auth::Error::ServerAgentProtected)
+    ));
+    assert!(matches!(
+        service.review_with_key(&f.user, server_agent).await,
+        Err(crate::auth::Error::ServerAgentProtected)
+    ));
+    assert!(matches!(
+        service
+            .request_browser_removal(&f.session, server_agent, None, Surface::Web, None, NOW)
+            .await,
+        Err(crate::auth::Error::ServerAgentProtected)
+    ));
+
+    // A review opened before the host became the server agent is still refused on apply.
+    let started = service.start(&f.session, other, true, NOW).await.unwrap();
+    let review = str_field(&started, "review");
+    mark_server_agent(&f, other).await;
+    assert!(matches!(
+        service.finish_host(&f.session, other, review, NOW).await,
+        Err(crate::auth::Error::ServerAgentProtected)
+    ));
+    assert!(live(&f, other).await);
+
+    // Forget follows the same rule on every entry point for an eligible host.
+    let forgotten = forget_fixture(&f, true).await;
+    mark_server_agent(&f, forgotten).await;
+    assert!(matches!(
+        service.review_forget_with_key(&f.user, forgotten).await,
+        Err(crate::auth::Error::ServerAgentProtected)
+    ));
+    let now = crate::runtime::unix_seconds().unwrap();
+    let key = "fixture-server-agent-key-never-print";
+    let key_hash = hash(key);
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'fixture-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(&key_hash)
+        .bind(&f.user)
+        .bind(now)
+        .bind(now + 3600)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .forget_with_key(&key_hash, &f.user, forgotten, 0, now)
+            .await,
+        Err(crate::auth::Error::ServerAgentProtected)
+    ));
+    // Forget in the browser needs a fresh admin window. The calls above at NOW raised the
+    // session clock floor to NOW, so the session must also outlive NOW, or the session read
+    // refuses before the protected-host check is reached.
+    sqlx::query("UPDATE sessions SET fresh=?,expires=? WHERE token_hash=?")
+        .bind(now)
+        .bind(NOW + 3600)
+        .bind(hash(&f.session))
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.forget_browser(&f.session, forgotten, now).await,
+        Err(crate::auth::Error::ServerAgentProtected)
+    ));
+
+    // The browser routes answer 409 with the plain reason and a stable code, never 401/403/404.
+    // The server records one agent host, so marking `forgotten` above moved the mark off
+    // `other`; put it back for the removal routes.
+    mark_server_agent(&f, other).await;
+    let app = crate::remote_removal_http::router(f.auth.clone(), removal(&f));
+    let (status, body) = removal_json(
+        &app,
+        &f.session,
+        "/remote/hosts/remove/start",
+        json!({"host_id": other, "uninstall": true}),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        json!({
+            "error": "This is the infraternal agent on your server, so it can't be removed.",
+            "code": "server_agent",
+        })
+    );
+    let (status, body) = removal_json(
+        &app,
+        &f.session,
+        "/remote/revocations",
+        json!({"host_id": other}),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(
+        body["error"],
+        "This is the infraternal agent on your server, so it can't be removed."
+    );
+
+    mark_server_agent(&f, forgotten).await;
+    let response = forget_response(&f, forgotten).await;
+    assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "error": "This is the infraternal agent on your server, so it can't be removed.",
+            "code": "server_agent",
+        })
+    );
+
+    // Moving the mark back lets the other host be reviewed for removal again.
+    mark_server_agent(&f, server_agent).await;
+    service.start(&f.session, other, true, NOW).await.unwrap();
+}
+
+/// A locally retired server agent is unmarked in the same revocation transaction, so its
+/// pending cleanup can be forgotten instead of trapping the dead row (#901).
+#[tokio::test]
+async fn retired_server_agent_is_unmarked_and_can_be_forgotten() {
+    use infraternal_plugin_remote::local_retirement::{Request, transcript};
+    use openssl::{pkey::PKey, sign::Signer};
+
+    let f = fixture().await;
+    let now = crate::runtime::unix_seconds().unwrap();
+    let signing = PKey::generate_ed25519().unwrap();
+    let (host, fingerprint) = joined_mac(&f, &signing.raw_public_key().unwrap(), now).await;
+    mark_server_agent(&f, host).await;
+    let mut request = Request {
+        host_id: host,
+        fingerprint,
+        signed_at: now,
+        signature: Vec::new(),
+        unfinished: false,
+    };
+    request.signature = Signer::new_without_digest(&signing)
+        .unwrap()
+        .sign_oneshot_to_vec(&transcript(&request))
+        .unwrap();
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+    store.retire_from_installation(&request, now).await.unwrap();
+    assert_eq!(server_agent_mark(&f).await, None);
+    let result = removal(&f)
+        .forget_browser(&f.session, host, now)
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "forgotten");
+    assert!(!live(&f, host).await);
+}
+
+/// A cleanup receipt clears the server agent mark in the same transaction as the confirmation.
+#[tokio::test]
+async fn cleanup_confirmation_clears_server_agent_mark() {
+    let f = fixture().await;
+    let host = forget_fixture(&f, true).await;
+    mark_server_agent(&f, host).await;
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store
+        .confirm_removal_cleanup(host, Uuid::parse_str(&f.user).unwrap(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(server_agent_mark(&f).await, None);
+}
+
+/// A non-owner and a second user's `hosts:write` key get no `server_agent` code for the marked
+/// host: they see the same refusal as for any host that is not theirs (#901, Q10).
+#[tokio::test]
+async fn non_owner_gets_no_server_agent_reason() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    mark_server_agent(&f, host).await;
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('second','second',0,'unused','second','Second')")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let session = crate::auth::random_capability();
+    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?, 'second', 'browser', ?, ?, 1)")
+        .bind(hash(&session))
+        .bind(NOW + 3600)
+        .bind(NOW)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let service = removal(&f);
+    assert!(matches!(
+        service.start(&session, host, true, NOW).await,
+        Err(crate::auth::Error::Denied)
+    ));
+    assert!(matches!(
+        service.review_with_key("second", host).await,
+        Err(crate::auth::Error::Denied)
+    ));
+    assert!(matches!(
+        service.review_forget_with_key("second", host).await,
+        Err(crate::auth::Error::Invalid)
+    ));
+    assert!(matches!(
+        service.forget_browser(&session, host, NOW).await,
+        Err(crate::auth::Error::Invalid)
+    ));
+    let app = crate::remote_removal_http::router(f.auth.clone(), removal(&f));
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/remote/hosts/remove/start")
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .header("cookie", format!("__Host-infraternal={session}"))
+                .body(Body::from(
+                    json!({"host_id": host, "uninstall": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(!String::from_utf8_lossy(&bytes).contains("server_agent"));
+
+    let now = crate::runtime::unix_seconds().unwrap();
+    let key = "fixture-second-user-key-never-print";
+    let key_hash = hash(key);
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'fixture-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(&key_hash)
+        .bind("second")
+        .bind(now)
+        .bind(now + 3600)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let state = crate::websocket::WebSocketState::new(
+        f.auth.clone(),
+        f.auth.pool.clone(),
+        crate::embedded::EmbeddedAgent::from_test_socket(socket),
+    )
+    .await
+    .unwrap()
+    // The removal actions only exist with the remote plugin's descriptors; without them
+    // /v1/actions answers 404 before any handler runs and the API half proves nothing.
+    .with_plugin_descriptors(infraternal_agent::plugins::descriptors());
+    let api = crate::api_actions::router(
+        f.auth.pool.clone(),
+        removal(&f),
+        state,
+        crate::api_actions::ActionGuard::new(f.auth.clone(), f.auth.pool.clone()),
+    );
+    for action in ["remote.host.remove", "remote.host.forget"] {
+        let request = Request::post(format!("/v1/actions/{action}"))
+            .header("Authorization", format!("Bearer {key}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                json!({"host_id": host, "dry_run": true}).to_string(),
+            ))
+            .unwrap();
+        let response = api.clone().oneshot(request).await.unwrap();
+        assert_ne!(response.status(), StatusCode::CONFLICT, "{action}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("server_agent"),
+            "{action} leaked the protected-host reason"
+        );
+    }
+}
+
+/// The removal grant itself refuses a marked host even when checked directly, so the guard is
+/// not only hidden behind an earlier dry-run check (#901).
+#[tokio::test]
+async fn owns_host_grant_refuses_marked_host() {
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    let service = removal(&f);
+    mark_server_agent(&f, host).await;
+    assert!(!service.holds_host_grant_for_test(&f.user, host).await);
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=NULL WHERE id=1")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(service.holds_host_grant_for_test(&f.user, host).await);
+}
+
+/// Startup bootstrap retirement clears the server agent mark in the same transaction (#901).
+#[tokio::test]
+async fn bootstrap_retirement_clears_server_agent_mark() {
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    mark_server_agent(&f, host).await;
+    sqlx::query("INSERT INTO remote_bootstrap_retirement_intents(host_id) VALUES(?)")
+        .bind(host.as_bytes().as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.retire_unfinished_bootstraps().await.unwrap();
+    assert_eq!(server_agent_mark(&f).await, None);
+}
+
+/// Device retirement clears the server agent mark in the same transaction (#901).
+#[tokio::test]
+async fn device_retirement_clears_server_agent_mark() {
+    let f = fixture().await;
+    let host = Uuid::new_v4();
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname) VALUES(?,?,'device',NULL,1,1,'phone')")
+        .bind(host.as_bytes().as_slice())
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    mark_server_agent(&f, host).await;
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    let tx = f.auth.pool.begin().await.unwrap();
+    store.commit_device_retirement(tx, host, NOW).await.unwrap();
+    assert_eq!(server_agent_mark(&f).await, None);
+}
+
+/// A foreign or duplicate cleanup receipt changes nothing, including the server agent mark (#901).
+#[tokio::test]
+async fn foreign_or_duplicate_cleanup_receipt_keeps_server_agent_mark() {
+    let f = fixture().await;
+    let host = forget_fixture(&f, true).await;
+    mark_server_agent(&f, host).await;
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store
+        .confirm_removal_cleanup(host, Uuid::new_v4(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(server_agent_mark(&f).await, Some(host.as_bytes().to_vec()));
+    let owner = Uuid::parse_str(&f.user).unwrap();
+    store
+        .confirm_removal_cleanup(host, owner, None, None)
+        .await
+        .unwrap();
+    assert_eq!(server_agent_mark(&f).await, None);
+    mark_server_agent(&f, host).await;
+    store
+        .confirm_removal_cleanup(host, owner, None, None)
+        .await
+        .unwrap();
+    assert_eq!(server_agent_mark(&f).await, Some(host.as_bytes().to_vec()));
 }

@@ -257,6 +257,11 @@ pub enum Error {
     /// Ownership is permanent and cannot be changed through People.
     #[error("cannot change the owner")]
     PeopleOwnerProtected,
+    /// The host is recorded as the agent running on the server itself and may not be removed or
+    /// forgotten (#901, Q10). The plain reason lets HTTP, API and CLI adapters answer 409 with
+    /// the same sentence instead of a bare authorization failure.
+    #[error("This is the infraternal agent on your server, so it can't be removed.")]
+    ServerAgentProtected,
     /// A completed CA copy must remain available after a People role change.
     #[error("last administrator who can unlock the server")]
     PeopleLastCaAdmin,
@@ -528,6 +533,10 @@ pub struct Auth {
     /// request at the first moment a full table could evict its relay (#801).
     #[cfg(all(test, feature = "remote"))]
     link_refuse_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
+    /// Where a committed join link stops before its approval write, so a test can read the
+    /// approver's status while the server agent mark's outcome is still unknown (#901).
+    #[cfg(all(test, feature = "remote"))]
+    link_approve_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
     #[cfg(test)]
     authority_reads: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     /// How many times a session read took the writer (a slide or the
@@ -815,6 +824,8 @@ impl Auth {
             link_bind_pause: Arc::default(),
             #[cfg(all(test, feature = "remote"))]
             link_refuse_pause: Arc::default(),
+            #[cfg(all(test, feature = "remote"))]
+            link_approve_pause: Arc::default(),
             #[cfg(test)]
             authority_reads: Arc::default(),
             #[cfg(test)]

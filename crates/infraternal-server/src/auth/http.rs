@@ -406,6 +406,10 @@ struct ApproveJoin {
     request: Option<String>,
     ceremony: String,
     proof: Value,
+    /// Mark the approved host as the infraternal agent on this server. Only the server owner may set this
+    /// (#901).
+    #[serde(default)]
+    own_device: bool,
 }
 /// The one way a body names its request: a code or a list entry, never both or neither.
 fn approval_target<'a>(
@@ -846,6 +850,12 @@ async fn respond(
         Err(Error::PeopleOwnerProtected) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"cannot change the owner","code":"people_owner_protected"})),
+        )
+            .into_response(),
+        // 409 with its own sentence: the host is the infraternal agent on your server (#901, Q10).
+        Err(Error::ServerAgentProtected) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":Error::ServerAgentProtected.to_string(),"code":"server_agent"})),
         )
             .into_response(),
         Err(Error::Conflict) => {
@@ -1682,7 +1692,10 @@ async fn execute(
                 target,
                 &b.ceremony,
                 b.proof,
-                join_signing(state),
+                super::devices::ApproveTap {
+                    signing: join_signing(state),
+                    own_device: b.own_device,
+                },
                 now,
             )
             .await?;

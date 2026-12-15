@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode, header},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::post,
 };
 use serde::Deserialize;
@@ -15,11 +15,26 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
+/// Shared state for the bounded removal and report handlers.
 #[derive(Clone)]
 struct Api {
     auth: Auth,
     removal: Removal,
     admission: Arc<Semaphore>,
+}
+/// A handler failure carried as a response so a protected-host refusal can add its plain reason.
+struct Refusal(Response);
+impl From<StatusCode> for Refusal {
+    /// Keep the bare status for every other refusal.
+    fn from(status: StatusCode) -> Self {
+        Self(status.into_response())
+    }
+}
+impl IntoResponse for Refusal {
+    /// Pass the already-built response through to axum.
+    fn into_response(self) -> Response {
+        self.0
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,12 +106,12 @@ async fn body(
     api: &Api,
     incoming: axum::extract::Request,
     fresh: bool,
-) -> Result<(String, i64, Vec<u8>, tokio::sync::OwnedSemaphorePermit), StatusCode> {
+) -> Result<(String, i64, Vec<u8>, tokio::sync::OwnedSemaphorePermit), Refusal> {
     let (parts, body) = incoming.into_parts();
     let (token, now) = authority(api, &parts.headers)?;
     let session = api.auth.session(token, now).await.map_err(|error| {
         if matches!(error, crate::auth::Error::Denied) {
-            StatusCode::UNAUTHORIZED
+            Refusal::from(StatusCode::UNAUTHORIZED)
         } else {
             failure(&error)
         }
@@ -110,19 +125,19 @@ async fn body(
         .admission
         .clone()
         .try_acquire_owned()
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        .map_err(|_| Refusal::from(StatusCode::TOO_MANY_REQUESTS))?;
     let bytes = axum::body::to_bytes(body, 32768)
         .await
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        .map_err(|_| Refusal::from(StatusCode::PAYLOAD_TOO_LARGE))?;
     Ok((token.to_owned(), now, bytes.to_vec(), permit))
 }
 /// Let the signed-in owner review the removal before the exact action tap.
 async fn start(
     State(api): State<Api>,
     incoming: axum::extract::Request,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, Refusal> {
     let (token, now, bytes, _permit) = body(&api, incoming, false).await?;
-    let input = decode_start(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let input = decode_start(&bytes).map_err(|_| Refusal::from(StatusCode::BAD_REQUEST))?;
     api.removal
         .start(&token, input.host_id, input.uninstall, now)
         .await
@@ -133,10 +148,10 @@ async fn start(
 async fn finish(
     State(api): State<Api>,
     incoming: axum::extract::Request,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<impl IntoResponse, Refusal> {
     let (surface, address) = requester(&incoming);
     let (token, now, bytes, _permit) = body(&api, incoming, false).await?;
-    let input = decode_finish(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let input = decode_finish(&bytes).map_err(|_| Refusal::from(StatusCode::BAD_REQUEST))?;
     api.removal
         .request_browser_removal(
             &token,
@@ -155,10 +170,10 @@ async fn finish(
 async fn revoke(
     State(api): State<Api>,
     incoming: axum::extract::Request,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<impl IntoResponse, Refusal> {
     let (surface, address) = requester(&incoming);
     let (token, now, bytes, _permit) = body(&api, incoming, false).await?;
-    let input: Forget = decode(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let input: Forget = decode(&bytes).map_err(|_| Refusal::from(StatusCode::BAD_REQUEST))?;
     api.removal
         .request_browser_removal(&token, input.host_id, None, surface, address, now)
         .await
@@ -190,14 +205,25 @@ fn requester(
 }
 
 /// Preserve safe failure categories without returning database diagnostics or proof contents.
-fn failure(error: &crate::auth::Error) -> StatusCode {
+fn failure(error: &crate::auth::Error) -> Refusal {
     match error {
-        crate::auth::Error::Denied | crate::auth::Error::Webauthn => StatusCode::FORBIDDEN,
+        crate::auth::Error::Denied | crate::auth::Error::Webauthn => StatusCode::FORBIDDEN.into(),
         // The one answer for a closed admin window (#563): the page renews with a passkey tap.
-        crate::auth::Error::FreshRequired => StatusCode::PRECONDITION_REQUIRED,
-        crate::auth::Error::Throttled => StatusCode::TOO_MANY_REQUESTS,
-        crate::auth::Error::Invalid | crate::auth::Error::Json => StatusCode::BAD_REQUEST,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
+        crate::auth::Error::FreshRequired => StatusCode::PRECONDITION_REQUIRED.into(),
+        crate::auth::Error::Throttled => StatusCode::TOO_MANY_REQUESTS.into(),
+        crate::auth::Error::Invalid | crate::auth::Error::Json => StatusCode::BAD_REQUEST.into(),
+        // 409 with the plain reason: the host is the infraternal agent on your server (#901, Q10).
+        crate::auth::Error::ServerAgentProtected => Refusal(
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": error.to_string(),
+                    "code": "server_agent",
+                })),
+            )
+                .into_response(),
+        ),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into(),
     }
 }
 
@@ -205,9 +231,9 @@ fn failure(error: &crate::auth::Error) -> StatusCode {
 async fn reauth_start(
     State(api): State<Api>,
     incoming: axum::extract::Request,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, Refusal> {
     let (token, now, bytes, _permit) = body(&api, incoming, false).await?;
-    let input: Forget = decode(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let input: Forget = decode(&bytes).map_err(|_| Refusal::from(StatusCode::BAD_REQUEST))?;
     api.removal
         .reauth_start(&token, input.host_id, now)
         .await
@@ -228,9 +254,9 @@ struct ReauthFinish {
 async fn reauth_finish(
     State(api): State<Api>,
     incoming: axum::extract::Request,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, Refusal> {
     let (token, now, bytes, _permit) = body(&api, incoming, false).await?;
-    let input: ReauthFinish = decode(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let input: ReauthFinish = decode(&bytes).map_err(|_| Refusal::from(StatusCode::BAD_REQUEST))?;
     api.removal
         .reauth_finish(&token, input.host_id, &input.ceremony, input.proof, now)
         .await
@@ -243,10 +269,11 @@ async fn reauth_finish(
 async fn access_reports(
     State(api): State<Api>,
     incoming: axum::extract::Request,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, Refusal> {
     let (token, now, bytes, _permit) = body(&api, incoming, false).await?;
     // The request says nothing; an empty object is the only body.
-    let _: serde_json::Map<String, Value> = decode(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let _: serde_json::Map<String, Value> =
+        decode(&bytes).map_err(|_| Refusal::from(StatusCode::BAD_REQUEST))?;
     api.removal
         .access_reports(&token, now)
         .await
@@ -266,16 +293,16 @@ struct Dismiss {
 async fn dismiss_access_report(
     State(api): State<Api>,
     incoming: axum::extract::Request,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, Refusal> {
     let (token, now, bytes, _permit) = body(&api, incoming, false).await?;
-    let input: Dismiss = decode(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let input: Dismiss = decode(&bytes).map_err(|_| Refusal::from(StatusCode::BAD_REQUEST))?;
     match api
         .removal
         .dismiss_access_report(&token, input.host_id, input.person_id, now)
         .await
     {
         Ok(true) => Ok(Json(serde_json::json!({"dismissed": true}))),
-        Ok(false) => Err(StatusCode::NOT_FOUND),
+        Ok(false) => Err(Refusal::from(StatusCode::NOT_FOUND)),
         Err(error) => Err(failure(&error)),
     }
 }
@@ -292,34 +319,35 @@ struct Forget {
 async fn forget(
     State(api): State<Api>,
     incoming: axum::extract::Request,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, Refusal> {
     let (token, now, bytes, _permit) = body(&api, incoming, true).await?;
-    let input: Forget = decode(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let input: Forget = decode(&bytes).map_err(|_| Refusal::from(StatusCode::BAD_REQUEST))?;
     api.removal
         .forget_browser(&token, input.host_id, now)
         .await
         .map(Json)
         .map_err(|error| match error {
-            crate::auth::Error::FreshRequired => StatusCode::PRECONDITION_REQUIRED,
-            _ => StatusCode::FORBIDDEN,
+            crate::auth::Error::FreshRequired => StatusCode::PRECONDITION_REQUIRED.into(),
+            crate::auth::Error::ServerAgentProtected => failure(&error),
+            _ => StatusCode::FORBIDDEN.into(),
         })
 }
 
 /// Describe the removal action to a signed-in account.
-async fn actions(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Value>, StatusCode> {
+async fn actions(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Value>, Refusal> {
     let (token, now) = authority(&api, &headers)?;
     let session = api
         .auth
         .session(token, now)
         .await
-        .map_err(|_| StatusCode::FORBIDDEN)?;
+        .map_err(|_| Refusal::from(StatusCode::FORBIDDEN))?;
     let owner: bool = sqlx::query_scalar("SELECT removed_at IS NULL FROM users WHERE id=?")
         .bind(&session.user_id)
         .fetch_one(api.removal.pool())
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        .map_err(|_| Refusal::from(StatusCode::SERVICE_UNAVAILABLE))?;
     if !owner {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(StatusCode::FORBIDDEN.into());
     }
     Ok(Json(
         serde_json::json!({"id":infraternal_plugin_remote::REMOVE.id,"label":infraternal_plugin_remote::REMOVE.summary,"instructions":infraternal_plugin_remote::REMOVE.instructions}),

@@ -103,6 +103,8 @@ export interface HostEntry {
    * for a terminal. The service keeps such entries out of {@link SessionService.hosts}; only {@link SessionService.devices} lists them.
    */
   device?: true;
+  /** The host the server recorded as the agent running on the server itself (#901, Q10). */
+  serverAgent?: true;
   /**
    * What this browser last learned about opening a private terminal on the host (#893, D422, D491): `not-yet` when it
    * can't serve private terminals yet (the server's own device always), `unverified` when this browser can't open

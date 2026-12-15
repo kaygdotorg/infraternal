@@ -107,6 +107,7 @@ async function mountAddHosts(context: ViewContext, services: AddHostServices): P
       host: host.name, hostId,
       onComplete: () => { services.setupPendingHostIds.delete(hostId); },
       remove() {
+        if (services.sessions.hosts().some((entry) => entry.id === hostId && entry.serverAgent)) return undefined;
         const label = services.removal?.label();
         return label ? { label, run: (anchor) => { services.removal?.remove(hostId, host.name, anchor); } } : undefined;
       },

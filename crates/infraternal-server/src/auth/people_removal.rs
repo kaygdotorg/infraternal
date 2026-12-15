@@ -221,11 +221,13 @@ async fn retire_host(
         .bind(host)
         .execute(&mut **tx)
         .await?;
+    let host_uuid = Uuid::from_slice(host).map_err(|_| Error::Invalid)?;
     let device = sqlx::query(
         "UPDATE remote_hosts SET revoked_at=MAX(created_at,?,unixepoch()) WHERE id=? AND mode='device'",
     )
     .bind(now).bind(host).execute(&mut **tx).await?.rows_affected() > 0;
     if device {
+        crate::enrollment::authority::clear_server_agent_mark(tx, host_uuid).await?;
         return Ok(true);
     }
 
@@ -239,6 +241,7 @@ async fn retire_host(
     .await?
     .rows_affected();
     if inserted == 1 {
+        crate::enrollment::authority::clear_server_agent_mark(tx, host_uuid).await?;
         return Ok(false);
     }
 
@@ -262,6 +265,7 @@ async fn retire_host(
             .bind(host)
             .execute(&mut **tx)
             .await?;
+        crate::enrollment::authority::clear_server_agent_mark(tx, host_uuid).await?;
     }
     Ok(retired)
 }

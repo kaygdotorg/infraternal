@@ -46,7 +46,7 @@ export function hostEntries(cx: Ctx): PaletteEntry[] {
   for (const host of hosts) {
     const info = details.get(host.id);
     if (host.state) {
-      const canForget = removal?.label() && removal.forget;
+      const canForget = !host.serverAgent && removal?.label() && removal.forget;
       const baseHint = host.state === "pending" ? "removal pending, access revoked" : canForget ? "unreachable" : "removed, unreachable, cleanup stopped";
       const hint = info?.duplicated && info.detail ? `${baseHint}, ${info.detail}` : baseHint;
       out.push({
@@ -59,7 +59,7 @@ export function hostEntries(cx: Ctx): PaletteEntry[] {
       });
       continue;
     }
-    if (host.id !== "embedded" && removal?.label()) {
+    if (host.id !== "embedded" && !host.serverAgent && removal?.label()) {
       const hint = info?.detail || "revoke access, uninstall";
       out.push({
         group: "Devices",

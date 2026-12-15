@@ -35,4 +35,19 @@ describe("host palette words", () => {
   test("no row's group or hint says host", () => {
     for (const r of rows(REMOVE_DEVICE_LABEL)) expect(`${r.group} ${r.hint ?? ""}`).not.toMatch(/\bhosts?\b/i);
   });
+
+  test("the host marked serverAgent gets no Remove device or Forget row (#901)", () => {
+    const serverHost: HostEntry = { id: "srv1", name: "atlas", mode: "rootful", online: true, serverAgent: true };
+    const entries = hostPaletteEntries({
+      sessions: { hosts: () => [serverHost, box], devices: () => [] },
+      removal: { label: () => REMOVE_DEVICE_LABEL, remove: () => {}, forget: () => {} },
+      openShell: () => {},
+      openAccess: { canManage: () => true, open: () => {} },
+    });
+    const labels = entries.map((r) => r.label);
+    expect(labels).toContain("Open shell on atlas");
+    expect(labels).not.toContain("Remove device: atlas");
+    expect(labels).not.toContain("Forget atlas");
+    expect(labels).toContain("Remove device: box");
+  });
 });

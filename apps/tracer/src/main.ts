@@ -768,11 +768,12 @@ async function showOwnDeviceStep(displayName: string, instant: boolean, notice?:
             onCancel: () => again(),
             onLinkEnded: () => again("expired"),
             errorsGoBack: true,
+            ownDevice: true,
             showSuccess: (approved) => {
               if (!current()) return;
               // A device that was already enrolled and came back ("rejoined", #801 slice c) is a success too, with the
               // approval screen's own words for it.
-              if (approved.kind === "join_machine") step.mountOwnDeviceAdded(app, approved.device, welcome, approved.rejoined === true);
+              if (approved.kind === "join_machine") step.mountOwnDeviceAdded(app, approved.device, welcome, approved.rejoined === true, approved.serverAgentSkipped === true);
               else welcome(true);
             },
           }, false, taken);

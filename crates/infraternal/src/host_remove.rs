@@ -38,17 +38,32 @@ impl Step {
         }
     }
 }
+/// Why a removal request stopped, carrying a plain server sentence when one was supplied.
+enum RequestFailure {
+    /// The request was refused without a user-facing reason.
+    Denied,
+    /// The server returned a plain reason that the person should read.
+    Refused(String),
+}
+impl From<io::Error> for RequestFailure {
+    /// Treat transport and input failures as the generic refusal.
+    fn from(_: io::Error) -> Self {
+        Self::Denied
+    }
+}
 /// Session cookies and reviews enter only through bounded private stdin.
 pub(crate) fn run(server: &str, host: Uuid, step: Step, machine: bool) -> ExitCode {
-    let operation = || -> io::Result<Value> {
+    let operation = || -> std::result::Result<Value, RequestFailure> {
         let mut bytes = Vec::new();
         io::stdin().take(32769).read_to_end(&mut bytes)?;
         if bytes.len() > 32768 {
-            return Err(denied());
+            return Err(RequestFailure::Denied);
         }
-        let input: Input = serde_json::from_slice(&bytes).map_err(|_| denied())?;
+        let input: Input = serde_json::from_slice(&bytes).map_err(|_| RequestFailure::Denied)?;
         let body = match step {
-            Step::Finish => json!({"host_id":host,"review":input.review.ok_or_else(denied)?}),
+            Step::Finish => {
+                json!({"host_id":host,"review":input.review.ok_or(RequestFailure::Denied)?})
+            }
             Step::Start => json!({"host_id":host,"uninstall":true}),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -60,7 +75,7 @@ pub(crate) fn run(server: &str, host: Uuid, step: Step, machine: bool) -> ExitCo
                 request(server, &input.session, step.path(), body),
             )
             .await
-            .map_err(|_| denied())?
+            .map_err(|_| RequestFailure::Denied)?
         })
     };
     match operation() {
@@ -91,7 +106,14 @@ pub(crate) fn run(server: &str, host: Uuid, step: Step, machine: bool) -> ExitCo
             let result = command_result(value, step == Step::Finish, machine);
             emit(result, machine, Exit::Ok)
         }
-        Err(_) => super::output::refuse(
+        Err(RequestFailure::Refused(message)) => super::output::refuse(
+            machine,
+            infraternal_plugin_remote::REMOVE.id,
+            &message,
+            "",
+            Exit::NotAllowed,
+        ),
+        Err(RequestFailure::Denied) => super::output::refuse(
             machine,
             infraternal_plugin_remote::REMOVE.id,
             "Host removal was refused.",
@@ -149,14 +171,29 @@ fn command_result(value: Value, finish: bool, machine: bool) -> CommandResult<Va
     result
 }
 
-fn denied() -> io::Error {
-    io::ErrorKind::PermissionDenied.into()
+/// Read a 409 response as the plain sentence the CLI shows. Other statuses and malformed
+/// bodies return `None`, keeping the generic refusal.
+fn conflict_failure(status: hyper::StatusCode, bytes: &[u8]) -> Option<RequestFailure> {
+    if status != hyper::StatusCode::CONFLICT {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let message = value["error"]
+        .as_str()
+        .filter(|text| !text.is_empty() && text.len() <= 256)?;
+    Some(RequestFailure::Refused(message.to_owned()))
 }
+
 /// Post `body` to `path` on `server` over verified TLS with the session cookie,
 /// and read a bounded JSON answer or a typed approval challenge.
-async fn request(server: &str, cookie: &str, path: &str, body: Value) -> io::Result<Value> {
+async fn request(
+    server: &str,
+    cookie: &str,
+    path: &str,
+    body: Value,
+) -> std::result::Result<Value, RequestFailure> {
     use http_body_util::BodyExt;
-    let url = url::Url::parse(server).map_err(|_| denied())?;
+    let url = url::Url::parse(server).map_err(|_| RequestFailure::Denied)?;
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
@@ -164,20 +201,23 @@ async fn request(server: &str, cookie: &str, path: &str, body: Value) -> io::Res
         || url.fragment().is_some()
         || url.path() != "/"
     {
-        return Err(denied());
+        return Err(RequestFailure::Denied);
     }
-    let name = url.host_str().ok_or_else(denied)?;
-    let connector = crate::remote::outbound_tls_connector(None).map_err(|_| denied())?;
-    let socket =
-        tokio::net::TcpStream::connect((name, url.port_or_known_default().ok_or_else(denied)?))
-            .await?;
+    let name = url.host_str().ok_or(RequestFailure::Denied)?;
+    let connector =
+        crate::remote::outbound_tls_connector(None).map_err(|_| RequestFailure::Denied)?;
+    let socket = tokio::net::TcpStream::connect((
+        name,
+        url.port_or_known_default().ok_or(RequestFailure::Denied)?,
+    ))
+    .await?;
     let stream = crate::remote::connect_public_https(&connector, name, socket)
         .await
-        .map_err(|_| denied())?;
+        .map_err(|_| RequestFailure::Denied)?;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
             .await
-            .map_err(|_| denied())?;
+            .map_err(|_| RequestFailure::Denied)?;
     let task = Connection(tokio::spawn(async move {
         let _ = connection.await;
     }));
@@ -193,28 +233,34 @@ async fn request(server: &str, cookie: &str, path: &str, body: Value) -> io::Res
         .header("cookie", cookie)
         .header("content-type", "application/json")
         .body(http_body_util::Full::new(bytes::Bytes::from(
-            serde_json::to_vec(&body).map_err(|_| denied())?,
+            serde_json::to_vec(&body).map_err(|_| RequestFailure::Denied)?,
         )))
-        .map_err(|_| denied())?;
-    let response = sender.send_request(request).await.map_err(|_| denied())?;
+        .map_err(|_| RequestFailure::Denied)?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| RequestFailure::Denied)?;
     let status = response.status();
+    let bytes = http_body_util::Limited::new(response.into_body(), 32768)
+        .collect()
+        .await
+        .map_err(|_| RequestFailure::Denied)?
+        .to_bytes();
+    drop(task);
+    if let Some(failure) = conflict_failure(status, &bytes) {
+        return Err(failure);
+    }
     if !matches!(
         status,
         hyper::StatusCode::OK | hyper::StatusCode::PRECONDITION_REQUIRED
     ) {
-        return Err(denied());
+        return Err(RequestFailure::Denied);
     }
-    let bytes = http_body_util::Limited::new(response.into_body(), 32768)
-        .collect()
-        .await
-        .map_err(|_| denied())?
-        .to_bytes();
-    drop(task);
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| denied())?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| RequestFailure::Denied)?;
     if status == hyper::StatusCode::PRECONDITION_REQUIRED
         && (value["type"] != "challenge" || value["action_id"] != "remote.host.remove")
     {
-        return Err(denied());
+        return Err(RequestFailure::Denied);
     }
     Ok(value)
 }
@@ -284,5 +330,25 @@ mod tests {
         assert_eq!(human.state, crate::cli::output::CommandState::Ready);
         let machine = super::command_result(value, true, true);
         assert_eq!(machine.data["left"], serde_json::json!(["infraternal0"]));
+    }
+    /// A 409 reply carries the server's plain protected-host sentence into the CLI failure.
+    #[test]
+    fn conflict_status_returns_the_server_agent_sentence() {
+        let body = br#"{"error":"This is the infraternal agent on your server, so it can't be removed.","code":"server_agent"}"#;
+        match super::conflict_failure(hyper::StatusCode::CONFLICT, body) {
+            Some(super::RequestFailure::Refused(message)) => assert_eq!(
+                message,
+                "This is the infraternal agent on your server, so it can't be removed."
+            ),
+            _ => panic!("the CLI did not keep the server's 409 sentence"),
+        }
+        assert!(
+            super::conflict_failure(hyper::StatusCode::FORBIDDEN, body).is_none(),
+            "only a 409 carries the protected-host reason"
+        );
+        assert!(
+            super::conflict_failure(hyper::StatusCode::CONFLICT, b"not json").is_none(),
+            "a malformed 409 body falls back to the generic refusal"
+        );
     }
 }

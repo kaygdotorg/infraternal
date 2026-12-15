@@ -30,10 +30,12 @@ function page(value: Record<string, unknown>): { hosts: AdmittedHost[]; next: st
     if (r.state !== undefined && r.state !== "pending" && r.state !== "retired-unreachable") return;
     if (r.direct !== undefined && r.direct !== false) return;
     if (r.device !== undefined && r.device !== true) return;
+    if (r.server_agent !== undefined && r.server_agent !== true) return;
     const osPlatform = typeof r.os === "string" ? hostPlatformFromOs(r.os) : undefined;
     const rawOs = typeof r.os === "string" ? r.os.trim() : "";
     hosts.push({
       ...(r.device === true ? { device: true as const } : {}),
+      ...(r.server_agent === true ? { serverAgent: true as const } : {}),
       ...(r.state ? { state: r.state as "pending" | "retired-unreachable" } : {}),
       ...(r.direct === false ? { direct: false as const } : {}),
       ...(r.mode === "rootless" || r.mode === "rootful" ? { mode: r.mode } : {}),
@@ -52,7 +54,7 @@ function page(value: Record<string, unknown>): { hosts: AdmittedHost[]; next: st
 }
 /** One list at a time; invalidations and welcomes fence in-flight pages before replacing anything. */
 export function syncAdmittedHosts(connection: Transport, sink: { replaceHosts(hosts: AdmittedHost[]): void }): () => void {
-  let disposed = false, running = false, version = 0;
+  let disposed = false, running = false, version = 0, loaded = false;
   let offEvents: (() => void) | undefined;
   const refresh = (): void => {
     version++;
@@ -80,6 +82,7 @@ export function syncAdmittedHosts(connection: Transport, sink: { replaceHosts(ho
       // before its artwork arrives is the machine glyph and takes the real path in place (host-icons.ts).
       void ensureHostMarks(hosts.map((host) => host.os));
       sink.replaceHosts(hosts);
+      loaded = true;
       // Older servers refuse the read; subscribing only after success avoids closing their socket.
       if (!offEvents) offEvents = connection.subscribe({ topic: "remote.hosts" }, (event) => {
         if (event.type === "changed") refresh();
@@ -87,7 +90,11 @@ export function syncAdmittedHosts(connection: Transport, sink: { replaceHosts(ho
       }, refresh);
     } catch (error: unknown) {
       // A refused action withdraws authority; a network failure keeps the last complete snapshot for reconnect.
-      if (!disposed && started === version && error instanceof ActionRefused) sink.replaceHosts([]);
+      // A failed first load still finishes loading with no mark, so the built-in route opens.
+      if (!disposed && started === version && (error instanceof ActionRefused || !loaded)) {
+        loaded = true;
+        sink.replaceHosts([]);
+      }
     }
     finally { running = false; if (!disposed && started !== version) void load(); }
   };

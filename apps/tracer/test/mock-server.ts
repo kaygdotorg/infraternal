@@ -390,7 +390,7 @@ let caAnswers = caLocked;
 /** Gives one admitted host the exact keys a real server sends, whatever subset the caller wrote. */
 function realHostRow(row: unknown): unknown {
   const r = row as Record<string, unknown>;
-  return { id: r.id, name: r.name, online: r.online ?? false, user: r.user ?? null, os: r.os ?? null, address: r.address ?? null, ...(r.state ? { state: r.state } : {}) };
+  return { id: r.id, name: r.name, online: r.online ?? false, user: r.user ?? null, os: r.os ?? null, address: r.address ?? null, ...(r.state ? { state: r.state } : {}), ...(r.server_agent !== undefined ? { server_agent: r.server_agent } : {}) };
 }
 /** The list as a real server answers it. */
 const hostListReply = (): { hosts: unknown[]; next: null } => ({ hosts: (remoteHosts ?? appwinHosts()).map(realHostRow), next: null });

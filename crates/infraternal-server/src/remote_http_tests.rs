@@ -791,8 +791,32 @@ async fn device_code_machine_join_returns_the_same_key_bound_receipt_on_retry() 
             "key_fingerprint": key_fingerprint,
             // This host sent no join link, so no person can approve it (D498 §7).
             "link": null,
+            // The signed-in person is the server owner, who alone may mark the infraternal
+            // agent on your server (#901).
+            "owner": true,
         })
     );
+    // An admin who is not the owner reads the same review with `owner: false`.
+    sqlx::query("UPDATE users SET owner=0, admin=1 WHERE id='owner'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let inspected = request(
+        &app,
+        "/auth/device-inspect",
+        json!({"code":approval["user_code"]}),
+        Some(&token),
+        "https://auth.example.test",
+    )
+    .await;
+    assert_eq!(inspected.status(), StatusCode::OK);
+    let inspected: Value =
+        serde_json::from_slice(&inspected.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(inspected["owner"], false);
+    sqlx::query("UPDATE users SET owner=1 WHERE id='owner'")
+        .execute(&pool)
+        .await
+        .unwrap();
     // The bound passkey ceremony itself is covered by the auth tests; this
     // test is about what redemption does after an approval.
     auth.approve_without_passkey_for_tests(&token, approval["user_code"].as_str().unwrap(), now)

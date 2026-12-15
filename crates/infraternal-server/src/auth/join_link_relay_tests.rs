@@ -20,6 +20,7 @@ fn relay(offer: &Arc<HostOffer>, approver: &str, poll_hash: &str, expires: i64) 
         session_hash: "session".to_owned(),
         credential: "passkey".to_owned(),
         via: "link",
+        own_device: false,
         poll_hash: poll_hash.to_owned(),
         offer: Arc::clone(offer),
         expires,
@@ -28,6 +29,7 @@ fn relay(offer: &Arc<HostOffer>, approver: &str, poll_hash: &str, expires: i64) 
         stage: Stage::Approved,
         released: false,
         rejoined: false,
+        server_agent_marked: None,
         outcomes: Vec::new(),
     }
 }

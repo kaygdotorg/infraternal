@@ -41,7 +41,6 @@ import type { ScreenCache } from "./screen-cache.on-demand";
 import { previewOwnDevice } from "../../mock-private-path.preview";
 import { reportShellExit } from "./exit-report";
 import { ConnectWatchdog } from "./connect-watchdog";
-import type { OwnDeviceChoice } from "./own-device-choice";
 
 /** The product's sessions service: terminal windows bound to real sessions, plus the host list the palette and sidebar read. */
 export interface LiveSessionsOptions {
@@ -68,11 +67,6 @@ export interface LiveSessionsOptions {
   isEndingSession?: (sessionId: string) => boolean;
   /** Reads saved retirement before an asynchronously loaded stream attaches. */
   getEndedSession?: (host: string, sessionId: string) => { status?: number } | undefined;
-  /**
-   * Where the person's pick of the device the server runs on is kept (`own-device-choice.ts`). Without it nothing is
-   * ever picked, and the server's name only reaches the built-in row.
-   */
-  ownDeviceChoice?: OwnDeviceChoice;
 }
 
 /** The live sessions service: the {@link SessionService} plus what the canvas needs to feed it hosts and devices. */
@@ -88,13 +82,10 @@ export interface LiveSessions extends SessionService {
   devices(): HostEntry[];
   /** Replaces remote admission while keeping locally enrolled hosts whose setup has not finished; returns removed identities. */
   replaceHosts(hosts: (HostEntry & { address?: string })[], keepWhileSettingUp?: readonly string[]): string[];
-  /** The installation ID of the device the person chose as the server's computer, or `undefined` (§7.4). */
+  /** The installation ID of the host the server recorded as the infraternal agent on your server, or `undefined` (#901). */
   ownDevice(): string | undefined;
-  /**
-   * Choose the listed device `id` as the server's computer, or clear the choice with `undefined`. An ID this page
-   * doesn't list, or a device that was retired, is refused and changes nothing; returns whether the choice changed.
-   */
-  chooseOwnDevice(id: string | undefined): boolean;
+  /** Whether the first authoritative `remote.host.list` page has been applied. */
+  hostsLoaded(): boolean;
   dispose(): void;
 }
 
@@ -640,25 +631,18 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
   }
 
   /**
-   * The server's own computer once it is linked as an ordinary device (D512, #901 G3): the device the person chose for
-   * it (§7.4), found by its installation ID alone. Its infraternal agent opens terminals like any other device, so it
-   * takes the place of the built-in row that can't. A name never finds it: any device can call itself like the server,
-   * and a rename changes nothing (#901 G3). Nothing chosen, or the chosen device not listed: there is none.
+   * The infraternal agent on your server, marked by the server as `serverAgent` in `remote.host.list` (#901 Q10): found by its
+   * installation ID alone. Its infraternal agent opens terminals like any other device, so it takes the place of the
+   * built-in row that can't. A name never finds it: any device can call itself like the server, and a rename changes
+   * nothing. No host marked, or the marked host not listed: there is none.
    *
-   * Only a device the Console would list counts: a pending one (still being set up) can't open terminals yet, and the
-   * Console leaves it out (`consoleHosts`), so hiding the built-in row for it would leave the server with no row at all
-   * (#901 G3). The choice is kept meanwhile; the device takes over once it is active.
+   * Only a device the Console would list counts: a pending or retired one can't open terminals yet, and the Console
+   * leaves it out (`consoleHosts`), so hiding the built-in row for it would leave the server with no row at all. The
+   * marked device takes over once it is active.
    */
-  const linkedOwnDevice = (): (HostEntry & { address?: string }) | undefined => {
-    const chosen = options.ownDeviceChoice?.get();
-    const entry = chosen ? remotes.get(chosen) : undefined;
-    return entry && !entry.state && !entry.device ? entry : undefined;
-  };
-  /** Drop the choice when its device left (removed, or retired and unreachable): the built-in row comes back. */
-  const dropOwnDeviceUnless = (kept: (id: string) => boolean): void => {
-    const chosen = options.ownDeviceChoice?.get();
-    if (chosen && !kept(chosen)) options.ownDeviceChoice?.set(undefined);
-  };
+  const linkedOwnDevice = (): (HostEntry & { address?: string }) | undefined =>
+    [...remotes.values()].find((entry) => entry.serverAgent && !entry.state && !entry.device);
+  let loaded = false;
 
   return {
     bind(model, env): SessionBinding {
@@ -707,28 +691,16 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       for (const entry of entries) remotes.set(entry.id, { ...entry });
       for (const [id, entry] of retained) remotes.set(id, entry);
       for (const id of wasOffline) if (remotes.has(id) && remotes.get(id)?.online !== false) deviceBack(id);
-      // This list is the server's whole inventory: a chosen device missing from it was removed.
-      dropOwnDeviceUnless((id) => remotes.has(id) && remotes.get(id)?.state !== "retired-unreachable");
+      loaded = true;
       for (const listener of listeners) listener();
       return removed;
     },
     forgetHost(id) {
       remotes.delete(id);
-      dropOwnDeviceUnless((chosen) => chosen !== id);
       for (const listener of listeners) listener();
     },
-    ownDevice: () => options.ownDeviceChoice?.get(),
-    chooseOwnDevice(id) {
-      const choice = options.ownDeviceChoice;
-      if (!choice || choice.get() === id) return false;
-      if (id !== undefined) {
-        const entry = remotes.get(id);
-        if (!entry || entry.device || entry.state === "retired-unreachable") return false;
-      }
-      choice.set(id);
-      for (const listener of listeners) listener();
-      return true;
-    },
+    ownDevice: () => linkedOwnDevice()?.id,
+    hostsLoaded: () => loaded,
     devices(): HostEntry[] { return [...deviceHosts.values()]; },
     hosts(): HostEntry[] {
       // The server's own device can't serve private terminals yet (plan r2 §3): its terminals always wait "not yet",

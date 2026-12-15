@@ -19,7 +19,6 @@ import { suffixRoute } from "../route";
 import { consoleTarget, isConsoleHostId, newTerminalItem, newTerminalTarget, terminalIdentity, terminalRoute, terminalTarget } from "./console-targets";
 import { consoleHosts, mountTerminal, type TerminalServices } from "./console-terminal";
 import { registerDesktopWindows } from "./desktop-windows";
-import { mountOwnDeviceChooser, ownDeviceTarget, type OwnDeviceServices } from "./own-device-chooser";
 import type { HostSetupHandoffs } from "./add-host.on-demand";
 
 /** Signed-in services shared with the existing product, scoped to the account. */
@@ -29,8 +28,8 @@ export interface ConsoleServices extends TerminalServices {
   readonly setupHandoffs?: HostSetupHandoffs;
   /** The account manages hosts, so a rootless host is offered "Allow full access" (#824). Absent: never offered. */
   readonly canManageHosts?: () => boolean;
-  /** Which device is the server's computer (§7.4). Absent: the Console offers no choice. */
-  readonly ownDevice?: OwnDeviceServices;
+  /** Read-only lookup for the server-recorded infraternal agent on your server (#901). */
+  readonly ownDevice?: { readonly get: () => string | undefined; readonly ready?: () => boolean };
 }
 
 /** Registers the inventory, existing sessions, and the pending window used while a host opens a new shell. */
@@ -57,15 +56,6 @@ export function registerConsole(registry: WindowRegistry, services: ConsoleServi
     persist: false,
     mount: (context) => mountTerminalWindow(context, services),
   });
-  const own = services.ownDevice;
-  if (own) {
-    registry.register({
-      ...ownDeviceTarget,
-      title: "Where your server runs", icon: ICONS.link,
-      persist: false,
-      mount: (context) => mountOwnDeviceChooser(context, services, own),
-    });
-  }
   if (services.appWindows) registerDesktopWindows(registry, services.sessions, services.appWindows);
   const canManageHosts = services.canManageHosts;
   if (canManageHosts) registerHostAccess(registry, { sessions: services.sessions, canManageHosts });
@@ -102,7 +92,7 @@ interface ConsoleRow {
 }
 
 /** Shows every admitted terminal host, with its real sessions and only the actions it supports. */
-function mountInventory(context: ViewContext, { sessions, inventory, authority, canManageHosts, ownDevice }: ConsoleServices): MountedView {
+function mountInventory(context: ViewContext, { sessions, inventory, authority, canManageHosts }: ConsoleServices): MountedView {
   const notice = document.createElement("p");
   notice.setAttribute("role", "status");
   let rows = new Map<string, ConsoleRow>();
@@ -140,12 +130,6 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority, 
       if (canManageHosts && canRaise(host, canManageHosts())) {
         add({ item: { id: `access:${host.id}`, title: "Allow full access", icon: ICON_KEY }, run: () => context.open(hostAccessTarget(host.id), "beside") });
       }
-      // The server's computer: the built-in row offers to pick its device, and the picked device offers another (§7.4).
-      if (ownDevice && host.id === "embedded") {
-        add({ item: { id: "own-device:choose", title: "Choose its device", detail: "If it's set up as a device, terminals open there", icon: ICONS.link }, run: () => context.open(ownDeviceTarget, "beside") });
-      } else if (ownDevice && host.id === ownDevice.get()) {
-        add({ item: { id: "own-device:change", title: "Choose another device", detail: `Opening ${ownDevice.name} opens this device`, icon: ICONS.link }, run: () => context.open(ownDeviceTarget, "beside") });
-      }
       for (const session of records) {
         const target = terminalTarget(host.id, session.id);
         add({
@@ -156,7 +140,10 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority, 
           ],
         });
       }
-      return { id: host.id, heading: note === "offline" ? `${label} (offline)` : label, items };
+      const heading = note === "offline"
+        ? (host.serverAgent ? `${label} (the infraternal agent on your server, offline)` : `${label} (offline)`)
+        : (host.serverAgent ? `${label} (the infraternal agent on your server)` : label);
+      return { id: host.id, heading, items };
     });
     rows = next;
     notice.hidden = hosts.length > 0;
@@ -182,10 +169,11 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
   let attachment: ReturnType<typeof mountTerminal>;
   const setup = mountSetupStatus(context, services.setupHandoffs);
   /**
-   * The device this window opens on. The built-in row's route (`embedded`, a window or link from before the server's
-   * computer was chosen as a device, §7.4) goes to the chosen device's ID while there is a choice: its row has then
-   * taken the built-in one's place. Read again at every try, so a choice cleared meanwhile falls back to the built-in
-   * row, and the window never binds to the built-in row while a choice waits for its device to be listed (#901 G3).
+   * The device this window opens on. The built-in row's route (`embedded`, a window or link saved before the server
+   * marked its infraternal agent on your server, #901 Q10) goes to the server-recorded `serverAgent` host's ID while there is
+   * one: that host's row has then taken the built-in one's place. Read again at every try, so a moved or cleared mark
+   * falls back to the built-in row, and the window never binds to the built-in row while the first host list is still
+   * loading.
    *
    * An existing window's address keeps the built-in route: the shell remounts a window whose target changes, so
    * rewriting it would bind the terminal twice. A reload and a split resolve it again the same way, and a new terminal's
@@ -195,6 +183,10 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
   /** A direct link may arrive before the live host list. Mount when its host becomes known. */
   const connect = (): void => {
     if (context.signal.aborted || attachment) return;
+    if (routed === "embedded" && services.ownDevice?.ready?.() === false) {
+      context.body.textContent = "Waiting for devices…";
+      return;
+    }
     const hostId = resolveHost();
     const host = services.sessions.hosts().find((entry) => entry.id === hostId && !entry.state && !entry.device);
     if (!host) {

@@ -530,7 +530,10 @@ async fn a_join_is_refused_while_host_connections_are_locked_and_approves_after(
                 target,
                 str_field(&start, "ceremony"),
                 proof,
-                JoinSigning::Locked,
+                crate::auth::devices::ApproveTap {
+                    signing: JoinSigning::Locked,
+                    own_device: false,
+                },
                 NOW,
             )
             .await,
@@ -557,7 +560,10 @@ async fn a_join_is_refused_while_host_connections_are_locked_and_approves_after(
             target,
             str_field(&start, "ceremony"),
             proof,
-            JoinSigning::Available,
+            crate::auth::devices::ApproveTap {
+                signing: JoinSigning::Available,
+                own_device: false,
+            },
             NOW,
         )
         .await
@@ -568,4 +574,81 @@ async fn a_join_is_refused_while_host_connections_are_locked_and_approves_after(
             .await
             .unwrap()
     );
+}
+
+/// `own_device` is only for an owner's host join; a phone join and a CLI sign-in refuse it as
+/// invalid without approving the request (#901).
+#[tokio::test]
+async fn own_device_is_refused_on_phone_and_sign_in_approvals() {
+    use crate::auth::devices::JoinSigning;
+
+    let mut f = fixture().await;
+    let waiting = phone(&f).await;
+    f.auth
+        .device_inspect(&f.session, waiting.code.as_str(), NOW)
+        .await
+        .unwrap();
+    let start = f
+        .auth
+        .device_approve_start(&f.session, waiting.code.as_str(), NOW)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    assert!(matches!(
+        f.auth
+            .device_approve_finish_with(
+                &f.session,
+                waiting.code.as_str(),
+                str_field(&start, "ceremony"),
+                proof,
+                crate::auth::devices::ApproveTap {
+                    signing: JoinSigning::Available,
+                    own_device: true,
+                },
+                NOW,
+            )
+            .await,
+        Err(Error::Invalid)
+    ));
+    assert!(
+        !f.auth
+            .device_join_approved(&waiting.poll, NOW)
+            .await
+            .unwrap()
+    );
+    assert_eq!(audit(&f.auth).await, Vec::new());
+
+    let sign_in = f
+        .auth
+        .device_start("cli", vec!["status:read".into()], TEST_SOURCE, NOW)
+        .await
+        .unwrap();
+    let code = str_field(&sign_in, "user_code").to_owned();
+    f.auth
+        .device_inspect(&f.session, code.as_str(), NOW)
+        .await
+        .unwrap();
+    let start = f
+        .auth
+        .device_approve_start(&f.session, code.as_str(), NOW)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    assert!(matches!(
+        f.auth
+            .device_approve_finish_with(
+                &f.session,
+                code.as_str(),
+                str_field(&start, "ceremony"),
+                proof,
+                crate::auth::devices::ApproveTap {
+                    signing: JoinSigning::Available,
+                    own_device: true,
+                },
+                NOW,
+            )
+            .await,
+        Err(Error::Invalid)
+    ));
+    assert_eq!(audit(&f.auth).await, Vec::new());
 }

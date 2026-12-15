@@ -309,6 +309,8 @@ pub(super) struct Relay {
     credential: String,
     /// How the approver reached the request, for the audit record.
     via: &'static str,
+    /// Whether the owner asked to record this committed host as the infraternal agent on this server (#901).
+    own_device: bool,
     /// The request's poll-token hash: the host's wake key.
     poll_hash: String,
     /// The host's offer with its full identity key, as the server stored them. The keeper
@@ -332,6 +334,10 @@ pub(super) struct Relay {
     /// commit for a host with a row frees its place, a key replacement too, but a key
     /// replacement is no re-join.
     rejoined: bool,
+    /// For an approval that asked for the server agent mark, whether the mark was written with
+    /// the commit (#901). `None` means the approval did not ask, or its outcome is not recorded
+    /// yet; while it is not, the approver's status does not show the commit ([`status`]).
+    server_agent_marked: Option<bool>,
     /// What the keeper made of each answer, by number, once a proof for it was ordered. Every
     /// decided answer keeps its own, not only the latest, so a retried proof for any older
     /// answer still reads what became of it (`stale`), never another answer's outcome
@@ -439,7 +445,8 @@ impl LinkRelays {
             return Err(Error::Denied);
         }
         let value = status(relay);
-        if matches!(relay.stage, Stage::Redeemed(_)) {
+        // A redeemed relay whose mark outcome is not recorded yet has not told its outcome.
+        if matches!(relay.stage, Stage::Redeemed(_)) && commit_settled(relay) {
             self.0.remove(code_hash);
         }
         Ok(value)
@@ -545,10 +552,26 @@ fn record_outcome(relay: &mut Relay, seq: u32, reply: LinkSubjectReply) {
     relay.outcomes.push((seq, reply));
 }
 
+/// Whether the approver may see this relay's commit. An approval that asked for the server
+/// agent mark shows its commit only together with the mark's outcome, so a status never says
+/// `committed` without `server_agent_marked` and the page never mistakes a missing field for a
+/// written mark (#901).
+fn commit_settled(relay: &Relay) -> bool {
+    !relay.own_device || relay.server_agent_marked.is_some()
+}
+
 /// The status the approver reads.
 fn status(relay: &Relay) -> Value {
+    let committed = matches!(relay.stage, Stage::Committed(_) | Stage::Redeemed(_));
+    // Between the keeper's commit and the approval write the mark's outcome is unknown: the
+    // approver keeps reading `waiting_host` until both are recorded.
+    let word = if committed && !commit_settled(relay) {
+        Stage::WaitingHost.word()
+    } else {
+        relay.stage.word()
+    };
     let mut value = json!({
-        "state": relay.stage.word(),
+        "state": word,
         "resigns_left": (1 + MAX_RESIGNS).saturating_sub(relay.sent).min(MAX_RESIGNS),
     });
     // A §9 re-join (an `AddMachine` for a host the server already has a row for) is a device
@@ -556,6 +579,11 @@ fn status(relay: &Relay) -> Value {
     // relay that ended later says `ended` and nothing more.
     if relay.rejoined && matches!(relay.stage, Stage::Committed(_)) {
         value["rejoined"] = json!(true);
+    }
+    if let Some(marked) = relay.server_agent_marked
+        && committed
+    {
+        value["server_agent_marked"] = json!(marked);
     }
     if let Stage::Ended(reason) = relay.stage {
         value["reason"] = json!(reason);
@@ -634,16 +662,21 @@ impl Auth {
 
     /// Bind a tapped person to a host join request instead of approving it (§7 "Downgrade is
     /// closed"). The passkey ceremony was verified for this session and this request; the
-    /// person may now send answers for it. Refuses a request without join-link fields.
+    /// person may now send answers for it. Refuses a request without join-link fields. When the
+    /// tap's `own_device` is set, refuses any approver who is not the server owner (#901).
     pub(super) async fn link_bind(
         &self,
         session_token: &str,
         user: &str,
         code_hash: &str,
-        credential: &str,
-        via: &'static str,
+        tap: LinkTap<'_>,
         now: i64,
     ) -> Result<()> {
+        let LinkTap {
+            credential,
+            via,
+            own_device,
+        } = tap;
         let mut tx = self.pool.begin().await?;
         super::require_live_session_tx(&mut tx, &hash(session_token), user, now).await?;
         let row = sqlx::query(
@@ -679,6 +712,9 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
+        if own_device && !is_server_owner(&mut tx, user).await? {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         #[cfg(test)]
         test_pause(&self.link_bind_pause).await;
@@ -696,8 +732,10 @@ impl Auth {
                 relay.session_hash = session_hash;
                 credential.clone_into(&mut relay.credential);
                 relay.via = via;
+                relay.own_device = own_device;
                 Ok(())
             } else if relay.session_hash == session_hash {
+                relay.own_device = own_device;
                 Ok(())
             } else {
                 Err(Error::Denied)
@@ -717,6 +755,7 @@ impl Auth {
                 session_hash: hash(session_token),
                 credential: credential.to_owned(),
                 via,
+                own_device,
                 poll_hash: row.get("token_hash"),
                 offer,
                 expires: row.get("expires"),
@@ -730,6 +769,7 @@ impl Auth {
                 // Over for its approver from the start, so it holds none of their places.
                 released: refused,
                 rejoined: false,
+                server_agent_marked: None,
                 outcomes: Vec::new(),
             },
         )
@@ -782,8 +822,14 @@ impl Auth {
     #[cfg(test)]
     pub(super) async fn link_approve_for_test(&self, code: &str, now: i64) -> Result<()> {
         let code_hash = hash(code);
-        let grant = LinkGrant::of(self.link_relays.lock().await.0.get(&code_hash).unwrap());
-        self.link_approve(&code_hash, &grant, now).await
+        let (grant, host) = {
+            let relays = self.link_relays.lock().await;
+            let relay = relays.0.get(&code_hash).unwrap();
+            (LinkGrant::of(relay), relay.offer.installation_id.0)
+        };
+        self.link_approve(&code_hash, &grant, host, true, now)
+            .await
+            .map(|_| ())
     }
 
     /// Drop the relay of the request `code`, as a full table's eviction does, so a test can
@@ -1298,16 +1344,27 @@ impl Auth {
         record_outcome(relay, seq, reply);
         let grant = (reply == LinkSubjectReply::Committed).then(|| LinkGrant::of(relay));
         drop(relays);
+        let asked_mark = grant.as_ref().is_some_and(|grant| grant.own_device);
+        #[cfg(test)]
+        test_pause(&self.link_approve_pause).await;
         // The roster took the change whatever happens to the request row, so both sides are
         // woken before an approval that failed is reported.
         let approved = match grant {
-            Some(grant) => self.link_approve(&code_hash, &grant, now).await,
-            None => Ok(()),
+            Some(grant) => self.link_approve(&code_hash, &grant, host, adds, now).await,
+            None => Ok(None),
         };
+        // An approval that asked for the mark always records its outcome, `false` for a key
+        // replacement, a skipped row or a failed write, so the held commit shows ([`status`]).
+        if asked_mark {
+            let mut relays = self.link_relays.lock().await;
+            if let Some(relay) = relays.0.get_mut(&code_hash) {
+                relay.server_agent_marked = Some(matches!(approved, Ok(Some(true))));
+            }
+        }
         self.join_approval_changes.publish(&poll_hash, None);
         self.join_approval_changes
             .publish(&approver_key(&code_hash), None);
-        approved.map(|()| reply)
+        approved.map(|_| reply)
     }
 
     /// The outcome of the answer numbered `seq` whose change another proof already took to the
@@ -1363,7 +1420,14 @@ impl Auth {
     /// A row that is gone (pruned, removed with its person, or already approved) or refused for
     /// good ([`Self::link_refuse`]) is an error, [`Error::Denied`]: the host can never redeem it,
     /// and the caller must not report success.
-    async fn link_approve(&self, code_hash: &str, grant: &LinkGrant, now: i64) -> Result<()> {
+    async fn link_approve(
+        &self,
+        code_hash: &str,
+        grant: &LinkGrant,
+        host: [u8; 16],
+        adds: bool,
+        now: i64,
+    ) -> Result<Option<bool>> {
         let mut tx = self.pool.begin().await?;
         let Some(row) = sqlx::query(
             "UPDATE approvals SET user_id=?,approved_session_hash=? \
@@ -1393,9 +1457,50 @@ impl Auth {
             now,
         )
         .await?;
+        // The mark never lands on a host row that is revoked, someone else's, or waiting for its
+        // removal cleanup to be confirmed: each would trap the mark on a host on its way out.
+        let marked = if grant.own_device && adds {
+            let changed = sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1 AND NOT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND (revoked_at IS NOT NULL OR owner_id!=?)) AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup WHERE host_id=? AND confirmed=0)")
+                .bind(host.as_slice())
+                .bind(host.as_slice())
+                .bind(&grant.approver)
+                .bind(host.as_slice())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            Some(changed == 1)
+        } else if grant.own_device {
+            // A key replacement keeps the installation ID, so the mark stays where it was. The
+            // approver hears whether it already names this host, read in this transaction: setup
+            // retries ask again for the device it already marked, and must not be told to remove
+            // a device that can't be removed.
+            Some(
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT COALESCE(server_agent_host_id=?,0) FROM server_settings WHERE id=1",
+                )
+                .bind(host.as_slice())
+                .fetch_one(&mut *tx)
+                .await?,
+            )
+        } else {
+            None
+        };
         self.commit_device_inbox(tx, false, Some(row.get("token_hash")))
-            .await
+            .await?;
+        Ok(marked)
     }
+}
+
+/// The verified tap that binds a person to a host join request ([`Auth::link_bind`]): the
+/// passkey that tapped and how the approver reached the request, for the audit record, and
+/// whether the owner asked to record the host as the infraternal agent on this server (#901).
+pub(super) struct LinkTap<'a> {
+    /// The passkey credential that tapped.
+    pub(super) credential: &'a str,
+    /// How the approver reached the request.
+    pub(super) via: &'static str,
+    /// Whether the owner asked for the server agent mark on commit.
+    pub(super) own_device: bool,
 }
 
 /// What [`Auth::link_approve`] needs from a relay, copied out so the relay lock is not held
@@ -1405,6 +1510,7 @@ struct LinkGrant {
     session_hash: String,
     credential: String,
     via: &'static str,
+    own_device: bool,
 }
 
 impl LinkGrant {
@@ -1415,8 +1521,19 @@ impl LinkGrant {
             session_hash: relay.session_hash.clone(),
             credential: relay.credential.clone(),
             via: relay.via,
+            own_device: relay.own_device,
         }
     }
+}
+
+/// Whether `user` is the live server owner (`users.owner = 1`).
+async fn is_server_owner(conn: &mut sqlx::SqliteConnection, user: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
+    )
+    .bind(user)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// A host's proof whose answer is reserved for ordering ([`Auth::link_order_proof`]).

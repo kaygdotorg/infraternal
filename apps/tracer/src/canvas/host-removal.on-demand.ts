@@ -8,7 +8,7 @@
  */
 import { ICON_INFO } from "../../../../packages/ui/src/icons";
 import { mountConfirmTip } from "../../../../packages/ui/src/tooltip";
-import { ActionApprovalCancelled, finishActionApproval, readHostApprovalReceipt, recoveryAuth as auth, refuseActionApproval, reviewActionApproval, startActionApproval, type AuthStart } from "../auth";
+import { ActionApprovalCancelled, finishActionApproval, readHostApprovalReceipt, recoveryAuth as auth, refuseActionApproval, reviewActionApproval, SERVER_AGENT_REMOVAL, startActionApproval, type AuthStart } from "../auth";
 import { confirmHostForget, confirmHostRemoval, REMOVE_DEVICE_LABEL } from "./host-removal-confirm";
 import type { CoreScreen } from "../core-screen";
 import type { RemovalOutcome } from "./context";
@@ -34,10 +34,15 @@ async function post<T>(path: string, body: unknown, failure = "Couldn't remove t
       && challenge.challenge?.kind === "passkey" && challenge.challenge.purpose === "approve_action"
       && /^[A-Za-z0-9_-]{43}$/.test(challenge.request_id)) return challenge as T;
   }
-  if (!response.ok) throw new RemovalError(response.status === 401 ? "Your session has ended. Sign in again, then try again."
-    : response.status === 403 ? "Your account doesn't have permission for this device. Refresh the device list and try again."
-    : response.status === 429 ? "Too many device removals are running at once. Wait a moment, then try again."
-    : response.status >= 500 ? "Server error while updating this device. Wait a moment and try again." : failure, response.status);
+  if (!response.ok) {
+    const serverAgent = response.status === 409
+      && await response.json().then((body: unknown) => typeof body === "object" && body !== null && (body as { code?: unknown }).code === "server_agent", () => false);
+    throw new RemovalError(serverAgent ? SERVER_AGENT_REMOVAL
+      : response.status === 401 ? "Your session has ended. Sign in again, then try again."
+      : response.status === 403 ? "Your account doesn't have permission for this device. Refresh the device list and try again."
+      : response.status === 429 ? "Too many device removals are running at once. Wait a moment, then try again."
+      : response.status >= 500 ? "Server error while updating this device. Wait a moment and try again." : failure, response.status);
+  }
   return await response.json() as T;
 }
 

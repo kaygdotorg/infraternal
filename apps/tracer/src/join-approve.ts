@@ -49,9 +49,10 @@ export type JoinApproveResult =
   /**
    * The device's change committed and this tab's roster shows it. `rejoined` is set when an add brought back a
    * device the server already had a row for (its commit carried `"rejoined": true`): the screen then says it is back
-   * rather than new.
+   * rather than new. `serverAgentSkipped` is set when the owner asked for the device to be the infraternal agent on your server
+   * but the server's commit guard did not write the mark (#901).
    */
-  | { done: true; operation: ApprovedOperation; rejoined?: true }
+  | { done: true; operation: ApprovedOperation; rejoined?: true; serverAgentSkipped?: true }
   /** It didn't, and why. */
   | { done: false; reason: JoinApproveFailure };
 
@@ -105,6 +106,8 @@ export interface LinkStatus {
   reason?: string;
   /** On `committed` only: the change brought back a device the server already had a row for (join-link-wire §5, §9). */
   rejoined?: true;
+  /** On `committed` only, when the owner asked for it: whether the server wrote the infraternal-agent-on-your-server mark (#901). */
+  server_agent_marked?: boolean;
 }
 
 /** The server calls the loop makes: `link-propose` and a `link-status` long poll. Each answer is unread JSON. */
@@ -128,17 +131,20 @@ const STATES: ReadonlySet<string> = new Set(["approved", "waiting_host", "stale"
  */
 export function readStatus(value: unknown): LinkStatus | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const { state, resigns_left: resignsLeft, reason, rejoined } = value as Record<string, unknown>;
+  const { state, resigns_left: resignsLeft, reason, rejoined, server_agent_marked: serverAgentMarked } = value as Record<string, unknown>;
   if (typeof state !== "string" || !STATES.has(state)) return undefined;
   if (resignsLeft !== undefined && !(Number.isInteger(resignsLeft) && (resignsLeft as number) >= 0)) return undefined;
   if (reason !== undefined && typeof reason !== "string") return undefined;
   if (rejoined !== undefined && typeof rejoined !== "boolean") return undefined;
   if (rejoined === true && state !== "committed") return undefined;
+  if (serverAgentMarked !== undefined && typeof serverAgentMarked !== "boolean") return undefined;
+  if (serverAgentMarked !== undefined && state !== "committed") return undefined;
   return {
     state: state as LinkStatus["state"],
     ...(resignsLeft === undefined ? {} : { resigns_left: resignsLeft as number }),
     ...(reason === undefined ? {} : { reason }),
     ...(rejoined === true ? { rejoined: true as const } : {}),
+    ...(serverAgentMarked === undefined ? {} : { server_agent_marked: serverAgentMarked }),
   };
 }
 
@@ -166,6 +172,8 @@ export interface JoinApproveRequest {
    * every send, so a timer that never ran (a frozen page, a sleeping phone) can't stretch it (#801).
    */
   deadline: number;
+  /** Record the committed host as the infraternal agent on your server (setup step or the owner's join approval choice, #901). */
+  ownDevice?: boolean;
 }
 
 /** The request's deadline passed at a use of the secret: the loop stops as if the request ended. */
@@ -288,7 +296,7 @@ export async function approveJoinLink(engine: JoinEngine, transport: LinkTranspo
   if ((request.operation as string) !== "add" && (request.operation as string) !== "replace") return { done: false, reason: "anchor-refused" };
   try {
     stillLive(request);
-    signer = await untilAborted(engine.unlock(request.code, request.signal, request.deadline), request.signal, (late) => late.free());
+    signer = await untilAborted(engine.unlock(request.code, request.signal, request.deadline, request.ownDevice), request.signal, (late) => late.free());
     let resigns = 0;
     let status = readStatus(await answerOnce(engine, signer, request, transport));
     request.onSent?.();
@@ -308,9 +316,15 @@ export async function approveJoinLink(engine: JoinEngine, transport: LinkTranspo
           stillLive(request);
           // A commit for a device the server already had a row for (§9) says so with `rejoined`; the success view then
           // says the device is back. Its absence (a fresh device) is the ordinary success (#801 L1 slice c r3c).
-          return status.rejoined === true
-            ? { done: true, operation: request.operation, rejoined: true }
-            : { done: true, operation: request.operation };
+          // Asked for the mark, anything but an explicit `true` means it was not written: the server
+          // always reports the outcome with the commit, so a missing field is never read as a written mark (#901).
+          const skipped = request.ownDevice === true && status.server_agent_marked !== true;
+          return {
+            done: true,
+            operation: request.operation,
+            ...(status.rejoined === true ? { rejoined: true as const } : {}),
+            ...(skipped ? { serverAgentSkipped: true as const } : {}),
+          };
         }
         case "stale":
           if (resigns >= MAX_RESIGNS || status.resigns_left === 0) return { done: false, reason: "kept-changing" };
