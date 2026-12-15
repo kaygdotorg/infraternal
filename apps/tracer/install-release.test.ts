@@ -437,23 +437,21 @@ test("web install wizard query parsing validates https origins and defaults safe
     platform: "linux",
     channel: "stable",
     server: "",
-    root: false,
   });
-  // An old `name=` parameter is ignored: hosts join under the hostname they report (D339, #799).
+  // The old `name=` and `root=` parameters are ignored: devices join under the name they report (D339, #799)
+  // and joining has no root choice.
   expect(parseInstallWizardQuery("?mode=join&platform=macos&channel=edge&server=https%3A%2F%2Fssh.example.test&name=studio-mac&root=1")).toEqual({
     mode: "join",
     platform: "macos",
     channel: "edge",
     server: "https://ssh.example.test",
-    root: true,
   });
-  // Passing a valid https server without explicit mode defaults to join; root stays off by default.
+  // Passing a valid https server without explicit mode defaults to join.
   expect(parseInstallWizardQuery("?server=https%3A%2F%2Fssh.example.test")).toEqual({
     mode: "join",
     platform: "linux",
     channel: "stable",
     server: "https://ssh.example.test",
-    root: false,
   });
 });
 
@@ -461,29 +459,28 @@ test("web install wizard query parsing validates https origins and defaults safe
 const WIZARD_COMMANDS: readonly WizardCommandCase[] = [
   {
     label: "Wizard server (stable)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "stable", server: "", root: false }),
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "stable", server: "" }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: [],
   },
   {
     label: "Wizard server (edge)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "edge", server: "", root: false }),
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "edge", server: "" }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--channel", "edge"],
   },
   {
     label: "Wizard join macOS (stable)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "stable", server: "https://ssh.example.test", root: false }),
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "stable", server: "https://ssh.example.test" }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--join", "https://ssh.example.test"],
   },
   {
-    // A Mac joined as root opens no shells (D354), so the wizard never passes --root for one, even when set (#799).
-    label: "Wizard join macOS (edge, root ignored)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "edge", server: "https://ssh.example.test", root: true }),
+    label: "Wizard join macOS (edge)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "edge", server: "https://ssh.example.test" }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--channel", "edge", "--join", "https://ssh.example.test"],
@@ -532,13 +529,12 @@ test("the Linux join block matches the guide and downloads, chmods, and runs up 
     platform: "linux",
     channel: "stable",
     server: "https://infra.example.org",
-    root: false,
   });
   const guide = readFileSync(join(import.meta.dirname, "../../docs/user/30-hosts/10-joining.md"), "utf8");
   const section = guide.slice(guide.indexOf("## Running `infraternal up`"));
   const block = /```sh\n([\s\S]*?)\n```/.exec(section)?.[1];
   expect(block).toBeDefined();
-  expect(stable).toBe(block);
+  expect(stable).toBe(block!);
   expect(stable).not.toMatch(/\bsudo\b|--join|--root|--channel/);
   expect(stable).toContain("chmod +x infraternal");
   expect(stable).toContain("x86_64) file=infraternal-x86_64-musl");
@@ -549,7 +545,6 @@ test("the Linux join block matches the guide and downloads, chmods, and runs up 
     platform: "linux",
     channel: "edge",
     server: "https://kay's.example.test",
-    root: false,
   });
   expect(edge).toContain("/releases/channels/edge.json");
   expect(edge).toContain(`./infraternal up 'https://kay'\\''s.example.test'`);
@@ -635,7 +630,6 @@ test("unquoted --proto-redir =https fails under zsh EQUALS expansion (J1499 regr
     platform: "macos",
     channel: "stable",
     server: "https://ssh.example.test",
-    root: false,
   });
   const broken = valid.replace("'=" + "https'", "=https");
   const result = runUnderShellWithCurlStub("zsh", broken);

@@ -36,8 +36,6 @@ export interface InstallWizardState {
   channel: ReleaseChannel;
   /** Public HTTPS origin of the user's infraternal server when `mode === "join"`. */
   server: string;
-  /** When true, passes `--root` to install a system service instead of a rootless user agent; never for a Mac (D354). */
-  root: boolean;
 }
 
 /** The public origin for installation scripts, trust anchors and signed release files (D401). */
@@ -173,8 +171,8 @@ export function normalizeServerOrigin(raw: string): string | undefined {
 /**
  * Parses initial `/install/` web wizard state from a URL query string.
  * Supports `?mode=join|server`, `?platform=linux|macos`, `?channel=stable|edge`,
- * `?server=https://...`, and `?root=1`. There is no name parameter: a host always joins under the
- * hostname it reports (D339), so the wizard offers no override.
+ * and `?server=https://...`. Other parameters, including the old `name=` and `root=`, are ignored:
+ * a device always joins under the name it reports (D339), and joining never takes root options.
  */
 export function parseInstallWizardQuery(search: string): InstallWizardState {
   const params = new URLSearchParams(search);
@@ -183,8 +181,7 @@ export function parseInstallWizardQuery(search: string): InstallWizardState {
   const rawMode = params.get("mode");
   const mode: InstallMode = rawMode === "join" || (rawMode !== "server" && server !== "") ? "join" : "server";
   const platform: InstallPlatform = params.get("platform") === "macos" ? "macos" : "linux";
-  const root = params.get("root") === "1" || params.get("root") === "true";
-  return { mode, platform, channel, server, root };
+  return { mode, platform, channel, server };
 }
 
 /**
@@ -242,9 +239,6 @@ export function buildInstallCommand(siteOrigin: string, state: InstallWizardStat
     args.push("--join", shellQuoteArg(server));
     // No --name: every Mac joins under the device name it reports (D339, #716), and the installer
     // refuses options it does not know (#799).
-    // A Mac joined as root runs no person logins (D354: no systemd to prove a revoked login is gone), so the wizard,
-    // whose job is a Mac you can open shells on, never asks for root on a Mac (#799). `up --system` stays for a
-    // headless, mesh-only Mac (docs: Joining a device).
   }
   const base = `curl -qfsSL --proto-redir '=https' ${cleanOrigin}/install`;
   return args.length ? `${base} | sh -s -- ${args.join(" ")}` : `${base} | sh`;

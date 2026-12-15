@@ -2,13 +2,12 @@
 /**
  * Browser entrypoint for `/install/` (`/docs/install-links.js`, lazy-imported by `doc.js` only on the install page).
  *
- * Mounts the web install wizard (Mode, Platform, Channel, Server, and Root for Linux only) using shared `packages/ui`
- * components (`createCapsuleTabs`, `createSettingRow`, `.ui-row-card`), keeps the zsh-safe `curl | sh` command
- * updated live, and resolves the signed channel pointer against the embedded `release/allowed_signers` trust
- * anchors before populating any download link. Refuses unverified releases and never falls back from stable to edge.
+ * Mounts the web install wizard (Mode, Platform, Channel, Server) using shared `packages/ui`
+ * components (`createCapsuleTabs`, `.ui-row-card`), keeps the zsh-safe command updated live, and
+ * resolves the signed channel pointer against the embedded `release/allowed_signers` trust anchors
+ * before populating any download link. Refuses unverified releases and never falls back from stable to edge.
  */
 import { createCapsuleTabs } from "../../packages/ui/src/capsule-tabs";
-import { createSettingRow } from "../../packages/ui/src/setting-row";
 import {
   buildInstallCommand,
   DEFAULT_SITE_ORIGIN,
@@ -180,23 +179,12 @@ export async function enhanceInstallPage(
     joinCard.dataset.installJoinFields = "";
 
     const platformWrap = document.createElement("div");
-    // Filled in below. Joining has no root choice: up asks for sudo itself (D532), and a Mac joined as root opens
-    // no shells (D354).
-    let rootRowEl: HTMLElement | undefined;
     const syncVisibility = (): void => {
       const joining = state.mode === "join";
       platformWrap.hidden = !joining;
       // `.ui-row-card` sets its own display, so the `hidden` attribute alone left the join fields showing in
       // Install server mode.
       joinCard.style.display = joining ? "" : "none";
-      // Detach the row rather than hide it: a hidden last child would still be the card's `:last-child`, so the
-      // visible Server row would keep its divider and lose its rounded hover corners.
-      if (rootRowEl) {
-        // Joining runs `up` as the person, which asks for sudo itself (D532), and a Mac joined as root opens no
-        // shells (D354), so a join has no root choice. The row belongs to the server install only.
-        if (joining) rootRowEl.remove();
-        else if (!rootRowEl.isConnected) joinCard.append(rootRowEl);
-      }
     };
 
     const modeTabs = createCapsuleTabs(
@@ -252,21 +240,7 @@ export async function enhanceInstallPage(
         updateCommand();
       },
     );
-    const rootRow = createSettingRow({
-      id: "install-root",
-      title: "Install as root",
-      explain: "Install a system service instead of a rootless user agent.",
-      spec: { kind: "switch", default: false },
-      value: state.root,
-      onSave: (value) => {
-        state.root = Boolean(value);
-        updateCommand();
-      },
-    });
-    rootRow.root.classList.add("ui-list-tint");
-
-    // No Host name row: every host joins under the hostname it reports (D339, #799).
-    rootRowEl = rootRow.root;
+    // No device name row: every device joins under the name it reports (D339, #799).
     joinCard.append(serverRow);
     wizardEl.replaceChildren(tabRow, joinCard);
     syncVisibility();
