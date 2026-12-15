@@ -593,3 +593,40 @@ test("the Quick Terminal's sheet follows a swipe from the right edge", async ({ 
   await expect.poll(async () => Math.round((await card.boundingBox())!.x)).toBe(8);
   await context.close();
 });
+
+for (const width of [320, 390, 430]) {
+  test(`every palette row shows its whole name and description, one layout to a group, on a phone at ${width} (#1092)`, async ({ browser }) => {
+    const context = await browser.newContext({ hasTouch: true, isMobile: browser.browserType().name() === "chromium" });
+    const page = await context.newPage();
+    await open(page, width, "#/mesh");
+    await page.locator(".sh-search-button").click();
+    // The first open of a fresh page waits for the search index, about 5 s on a shared build host, so this waits as long as a page load.
+    await expect(page.locator("#palette .result").first()).toBeVisible({ timeout: 15_000 });
+    await page.locator("#palette").evaluate((palette) => Promise.all(palette.getAnimations().map((motion) => motion.finished)));
+    await page.screenshot({ path: tracerEvidencePath(`p1092-palette-${width}.png`) });
+    // TASTE "Option rows: name left, description right, subtitle when narrow": a description that does not fit beside its name
+    // goes under it, for every row of that list, and no text ends in an ellipsis. Rows with a text match lay out their own way.
+    const faults = await page.locator("#palette-results").evaluate((list) => {
+      const out: string[] = [];
+      const modes = new Map<string, Set<string>>();
+      let group = "";
+      for (const node of list.children) {
+        if (node.classList.contains("group-label")) { group = node.textContent ?? ""; continue; }
+        if (!node.matches(".result:not(.has-snippet)")) continue;
+        const label = node.querySelector<HTMLElement>(":scope > .result-label");
+        const hint = node.querySelector<HTMLElement>(":scope > .result-hint");
+        if (!label || !hint?.textContent) continue;
+        const name = `${group}: ${label.textContent}`;
+        if (label.scrollWidth > label.clientWidth + 1) out.push(`${name}: the name is cut (${label.scrollWidth} > ${label.clientWidth})`);
+        if (hint.scrollWidth > hint.clientWidth + 1) out.push(`${name}: "${hint.textContent}" is cut (${hint.scrollWidth} > ${hint.clientWidth})`);
+        if (node.classList.contains("has-detail")) continue;
+        const under = hint.getBoundingClientRect().top >= label.getBoundingClientRect().bottom - 1;
+        modes.set(group, (modes.get(group) ?? new Set()).add(under ? "under" : "beside"));
+      }
+      for (const [name, seen] of modes) if (seen.size > 1) out.push(`${name}: rows mix descriptions beside and under their names`);
+      return out;
+    });
+    expect(faults).toEqual([]);
+    await context.close();
+  });
+}

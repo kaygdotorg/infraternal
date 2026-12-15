@@ -37,6 +37,7 @@ import type { InputModifierState, InputModifiers, TerminalClient } from "./termi
 import type { ITheme } from "../vendor/ghostty-web";
 import { recoveryUiEnabled } from "./recovery-ui";
 import { titled } from "./palette-entry";
+import { fitPalette } from "./palette-fit";
 import { snippetParts } from "./snippet-parts";
 
 /** True only in preview builds (see build.ts): there a palette row without a title is an error, in production it is repaired. */
@@ -684,6 +685,20 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   /** The heading above each listed row, by its index in `visibleEntries`. */
   let rowHeadings: HTMLDivElement[] = [];
   const rowCache = new WeakMap<PaletteEntry, HTMLButtonElement>();
+  /** A row that keeps its name and description on one line, which is every row but a text match and a row with its own detail line. */
+  const oneLine = (entry: PaletteEntry): boolean => !entry.snippet && !entry.detail;
+  // Which groups put each description under its name (palette-fit.ts, #1092). The rows of a group take the answer as they are
+  // painted, and the rows on screen take a new answer when the palette's width or font changes it.
+  /** The font the rows were last fitted in; a preview of another one fits them again (syncFontPreview). */
+  let fittedFont = committedFont;
+  /** Marks each listed row with its group's answer; only a row whose answer changed is written. */
+  const markStacked = (): void => {
+    visibleEntries.forEach((entry, index) => {
+      const row = visibleOptions[index];
+      if (row && oneLine(entry) && row.hasAttribute("data-stacked") !== paletteFit.stacked(entry.group)) row.toggleAttribute("data-stacked");
+    });
+  };
+  const paletteFit = fitPalette(paletteResults, markStacked);
 
   /**
    * Keeps the screen in step with the selected palette row: a font row previews its font, any
@@ -693,7 +708,10 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
    */
   const syncFontPreview = (): void => {
     const entry = palette.hidden ? undefined : visibleEntries[selected];
-    showFont(entry?.previewFont ?? committedFont);
+    const font = entry?.previewFont ?? committedFont;
+    showFont(font);
+    // A previewed font has other widths, so the rows decide again whether their descriptions fit beside their names.
+    if (!palette.hidden && font !== fittedFont) { fittedFont = font; paletteFit.refit(); }
   };
 
   const keepPaletteOptionVisible = (option: HTMLButtonElement, index: number): void => {
@@ -857,6 +875,9 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       visibleOptions.push(result);
       paletteResults.append(result);
     });
+    // The rows are in the list now, so the fitter can read a row's fonts the first time; then each row takes its group's answer.
+    paletteFit.decide(visibleEntries.filter(oneLine).map((entry) => ({ group: entry.group, label: titled(entry, false).label, hint: entry.hint })));
+    markStacked();
     const selectedOption = visibleOptions[selected];
     if (selectedOption) {
       if (paletteInput.getAttribute("aria-activedescendant") !== selectedOption.id) {
@@ -1947,6 +1968,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       paletteIndex?.dispose();
       toast.dispose();
       overlayWatch.disconnect();
+      paletteFit.dispose();
       cancelRecovery?.removeEventListener("click", cancelClick);
       branch.dispose();
       shortcuts.dispose();
