@@ -9,7 +9,7 @@ Set up an Infraternal server on a Linux x86-64 computer, claim it, and add your 
 You need a Linux x86-64 computer with systemd and an account that can use `sudo`. On Debian or Ubuntu, install the tools the installer and device enrollment need:
 
 ```sh
-sudo apt-get install curl openssh-client nftables
+sudo apt-get update && sudo apt-get install curl openssh-client nftables
 ```
 
 `openssh-client` provides `ssh-keygen`, which checks the release signature. `nftables` provides `nft`, which device enrollment needs for the mesh firewall. If `sudo` is not installed yet, install it as root too.
@@ -34,14 +34,15 @@ You need a domain name for the server, a TLS certificate for that name, and a pl
 
 ### Forward port 443 with systemd
 
-When port 443 is dedicated to Infraternal, this `systemd` socket and service pair (used in our release VM test) forwards TCP port 443 straight to `127.0.0.1:7443` without decrypting it. The unit name `infraternal-edge-standin` marks it as your own stand-in unit. `ListenStream=443` listens on both IPv4 and IPv6 (use `ListenStream=0.0.0.0:443` if IPv6 is disabled on the server):
+When port 443 is dedicated to Infraternal, this `systemd` socket and service pair (used in our release VM test) forwards TCP port 443 straight to `127.0.0.1:7443` without decrypting it. The unit name `infraternal-edge-standin` marks it as your own stand-in unit. `ListenStream=0.0.0.0:443` is the line our test ran and listens on IPv4 only. To accept IPv6 as well, use `ListenStream=443` instead, which listens on both; we have not tested that form. Keep the product name in lower case out of both files, including comments: `infraternal up` reads unit files for it and would treat the stand-in as part of an install.
 
 ```sh
 sudo tee /etc/systemd/system/infraternal-edge-standin.socket >/dev/null <<'EOF'
 [Unit]
-Description=Stand-in TCP port 443 pass-through for Infraternal
+# Do not add the product name in lower case anywhere in this file: device setup reads unit files for it.
+Description=Stand-in TCP port 443 pass-through
 [Socket]
-ListenStream=443
+ListenStream=0.0.0.0:443
 [Install]
 WantedBy=sockets.target
 EOF
@@ -50,7 +51,8 @@ EOF
 ```sh
 sudo tee /etc/systemd/system/infraternal-edge-standin.service >/dev/null <<'EOF'
 [Unit]
-Description=Stand-in TCP port 443 pass-through for Infraternal
+# Do not add the product name in lower case anywhere in this file: device setup reads unit files for it.
+Description=Stand-in TCP port 443 pass-through
 [Service]
 ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:7443
 DynamicUser=yes
@@ -69,7 +71,7 @@ When the built-in edge ships, remove this stand-in with `sudo systemctl disable 
 
 ### Share port 443 with nginx (not tested by us)
 
-If port 443 is already shared with other HTTPS sites, route raw TCP by server name (SNI) without decrypting. This nginx `stream` example is not tested by us. Move your existing HTTPS sites in `http {}` to a local port such as `listen 127.0.0.1:8443 ssl;` so nginx does not bind port 443 twice, install the stream module on Debian or Ubuntu with `sudo apt install libnginx-mod-stream`, and put `stream {}` at the top level of `/etc/nginx/nginx.conf` (not inside `http {}`, `conf.d/`, or `sites-enabled/`):
+If port 443 is already shared with other HTTPS sites, route raw TCP by server name (SNI) without decrypting. This nginx `stream` example is not tested by us. Move your existing HTTPS sites in `http {}` to a local port such as `listen 127.0.0.1:8443 ssl;` so nginx does not bind port 443 twice, install the stream module on Debian or Ubuntu with `sudo apt install libnginx-mod-stream`, and put `stream {}` at the top level of `/etc/nginx/nginx.conf` (not inside `http {}`, `conf.d/`, or `sites-enabled/`). After the move, your other HTTPS sites also see every client as `127.0.0.1`, which affects their logs and any address-based `allow`, `deny` or rate limits:
 
 ```nginx
 stream {
@@ -109,7 +111,7 @@ sudo /opt/infraternal/infraternal server init --system \
 
 Confirm when asked, then `server init` installs and starts the server service. Before it finishes, it sets up the server as a device too and asks you to finish your account first.
 
-From another computer (not the server itself, where local traffic uses loopback and bypasses the firewall), check that port 443 answers with your server's own certificate:
+From another computer (not the server itself, where local traffic uses loopback and bypasses the firewall), check that port 443 answers with your server's own certificate. Replace `infra.example.org` with your server's domain name:
 
 ```sh
 curl -sSv -o /dev/null https://infra.example.org/ 2>&1 | grep -E 'subject:|issuer:'
