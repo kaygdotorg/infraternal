@@ -216,7 +216,7 @@ test("the install guide gives the shipped install commands, and the README links
   const root = resolve(USER_DOCS_DIR, "../..");
   const shellBlocks = [...guide!.text.matchAll(/```sh\n([\s\S]*?)\n```/g)].map((match) => match[1]!);
   const installCommand = installCommandFor(DEFAULT_SITE_ORIGIN, "stable");
-  expect(shellBlocks.filter((block) => block === installCommand), "step 1 and the second device run the installer").toHaveLength(2);
+  expect(shellBlocks.filter((block) => block === installCommand), "step 1 runs the installer").toHaveLength(1);
 
   const initBlock = shellBlocks.find((block) => /\bserver init\s+--system\b/.test(block));
   expect(initBlock, "the server init block").toBeDefined();
@@ -275,8 +275,14 @@ test("the install guide gives the shipped install commands, and the README links
   const installDir = /dir="\$\{dir:-([^}]+)\}"/.exec(installer);
   expect(installDir, "the installer's default folder").not.toBeNull();
   expect(binary, "the server binary is in the installer's folder").toBe(`${installDir![1]}/infraternal`);
-  expect(shellBlocks, "the second device runs the installed program with up").toContain(`${binary} ${upName} ${upUrl}`);
-  expect(guide!.text).toContain(`\`infraternal ${upName} ${upUrl}\``);
+  // The second device runs the same installer in join mode, which runs `up` with the server's origin as the
+  // person (install.sh join path). Running the server's /opt copy there would fail on arm64 and print the
+  // server init line on a device (JDOCS review P2-1).
+  const joinCommand = `${installCommand} -s -- --join ${upUrl}`;
+  expect(shellBlocks.filter((block) => block === joinCommand), "step 6 runs the installer in join mode").toHaveLength(1);
+  expect(installer, "the installer's join mode runs up with the server origin").toContain(`"$release_dir/infraternal" ${upName} "$server"`);
+  expect(shellBlocks.filter((block) => block === "sudo apt-get update && sudo apt-get install curl openssh-client nftables"), "both devices get the prerequisites").toHaveLength(2);
+  expect(guide!.text, "Macs are not offered in this release (D544)").toContain("Macs can join from the next release.");
 
   const readme = await readFile(resolve(root, "README.md"), "utf8");
   expect(readme).toContain("(docs/user/10-start/10-install.md)");

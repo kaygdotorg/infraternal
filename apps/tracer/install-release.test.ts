@@ -540,25 +540,26 @@ test("every web install wizard command parses and runs cleanly under zsh, bash, 
   }
 });
 
-test("the Linux join line matches the guide and pipes to install.sh --join (D532)", () => {
+test("the Linux join line in the guide is the installer's join mode, and the wizard keeps its join one-liners (D532)", () => {
+  // The joining guide gives the same line as step 6 of the install guide: the stable installer in join mode,
+  // with no channel option (JDOCS review P2-1, P3-6).
+  const guide = readFileSync(join(import.meta.dirname, "../../docs/user/30-hosts/10-joining.md"), "utf8");
+  const section = guide.slice(guide.indexOf("## Running `infraternal up`"));
+  const block = /```sh\n([\s\S]*?)\n```/.exec(section)?.[1];
+  expect(block).toBe(`${installCommandFor(DEFAULT_SITE_ORIGIN, "stable")} -s -- --join https://infra.example.org`);
+  expect(guide).toContain("sudo apt-get update && sudo apt-get install curl openssh-client nftables");
+  expect(guide).not.toContain("--channel");
+  expect(guide).toContain("Macs can join from the next release");
   const edge = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
     mode: "join",
     platform: "linux",
     channel: "edge",
     server: "https://infra.example.org",
   });
-  const guide = readFileSync(join(import.meta.dirname, "../../docs/user/30-hosts/10-joining.md"), "utf8");
-  const section = guide.slice(guide.indexOf("## Running `infraternal up`"));
-  const block = /```sh\n([\s\S]*?)\n```/.exec(section)?.[1];
-  expect(block).toBeDefined();
-  expect(edge).toBe(block!);
   expect(edge).toBe(
     "curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install | sh -s -- --channel edge --join 'https://infra.example.org'",
   );
   expect(edge).not.toMatch(/\bsudo\b|--root/);
-  expect(guide).toContain("sudo apt install curl openssh-client");
-  expect(guide).toContain("drop `--channel edge`");
-  expect(guide).not.toContain("--channel stable");
   // The same kind of one-liner as the Mac join, using the wizard's channel value.
   const mac = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
     mode: "join",

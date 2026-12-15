@@ -143,22 +143,22 @@ Press Enter. It shows a one-time join link and QR code. Open the link in the bro
 
 ## 6. Add a second device
 
-On the second Linux device, run the download command from step 1:
+On the second Linux device, install the same tools first on Debian or Ubuntu:
 
 ```sh
-curl -fsSL https://infraternal.com/install.sh | sh
+sudo apt-get update && sudo apt-get install curl openssh-client nftables
 ```
 
-Then run the program it installed, as your normal user, without `sudo`:
+Then, as your normal user and without `sudo`, run the installer in join mode with your server's address:
 
 ```sh
-/opt/infraternal/infraternal up https://<domain>
+curl -fsSL https://infraternal.com/install.sh | sh -s -- --join https://<domain>
 ```
 
-If `infraternal` is already on your `PATH`, `infraternal up https://<domain>` works too. The command asks for `sudo` itself when it needs it. It prints its own one-time join link and QR code. Open that link in your signed-in browser and approve it with your passkey. `infraternal up` then installs and starts the infraternal agent on that device and reports its status.
+The installer checks the signed release, then runs `infraternal up` as you. It asks for `sudo` itself when it needs it. It prints its own one-time join link and QR code. Open that link in your signed-in browser and approve it with your passkey. `infraternal up` then installs and starts the infraternal agent on that device and reports its status.
 
-On macOS, follow the Mac steps in [Joining a device](/docs/hosts/joining/).
+Macs can join from the next release.
 
 ---
 
-Behind this page: D291, D477, D532, D537, #1053, #1055 and #1057.
+Behind this page: D291, D477, D532, D537, D544, #1053, #1055 and #1057.

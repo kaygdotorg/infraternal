@@ -1,22 +1,23 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Role: user guide for joining a Linux device or Mac with `infraternal up` (passkey approval, installed files and services, Linux firewall unit). Published at /docs/hosts/joining/. -->
+<!-- Role: user guide for joining a Linux device with `infraternal up` (passkey approval, installed files and services, Linux firewall unit), and how Macs will join from the next release (D544). Published at /docs/hosts/joining/. -->
 # Joining a device
 
-Run `infraternal up` on a Linux device or Mac to add it to your server with a single passkey approval in your browser.
+Run `infraternal up` on a Linux device to add it to your server with a single passkey approval in your browser.
 
 > [!NOTE] What works today
-> **Works:** joining Linux devices (systemd) and Macs (user mode by default, or `--system` root mode) with `infraternal up`.
+> **Works:** joining Linux devices (systemd) with `infraternal up`.
+> **Next release:** joining Macs. The macOS sections below describe how that will work.
 > **Planned:** joining Windows devices as a Windows service.
 
 ## Running `infraternal up`
 
-On a Linux device, run this as your account with your server's HTTPS origin (with no path, query or fragment). It verifies the signed release and asks for `sudo` once. On a minimal Debian without `curl` or `ssh-keygen`, install them first: `sudo apt install curl openssh-client`. This command uses the edge channel the site serves today; drop `--channel edge` once a stable release is published.
+On a Linux device, run this as your account with your server's HTTPS origin (with no path, query or fragment). It verifies the signed release, runs `infraternal up` as you and asks for `sudo` once. On Debian or Ubuntu, install the tools it needs first: `sudo apt-get update && sudo apt-get install curl openssh-client nftables`.
 
 ```sh
-curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install | sh -s -- --channel edge --join 'https://infra.example.org'
+curl -fsSL https://infraternal.com/install.sh | sh -s -- --join https://infra.example.org
 ```
 
-On a Mac, run `infraternal up https://infra.example.org` as your regular macOS account, without `sudo`; see [What gets installed on macOS](#what-gets-installed-on-macos).
+Macs can join from the next release; see [What gets installed on macOS](#what-gets-installed-on-macos) for how it will work.
 
 The command writes directly to your controlling terminal (never from a terminal relayed through the server) and prints:
 
@@ -51,6 +52,8 @@ On Linux, `infraternal up` requires `systemd` (with `systemctl` at a root-owned 
 - **Optional administrator allow rules:** you can pass `--host-firewall-allow INTERFACE,SOURCE,tcp|udp,PORT` (repeatable, `*` for any). `infraternal up` also records your current SSH port automatically. These saved rules only take effect if a server policy (which uses a default-drop input chain) is later installed on the same device.
 
 ## What gets installed on macOS
+
+Macs can join from the next release. This section describes how joining a Mac will work.
 
 ### User mode (default)
 
@@ -134,4 +137,4 @@ then **Forget**.
 
 ---
 
-Behind this page: D203 C2, D311, D384, D386, D395, #146, #263, #338, #483 and #580.
+Behind this page: D544, D203 C2, D311, D384, D386, D395, #146, #263, #338, #483 and #580.
