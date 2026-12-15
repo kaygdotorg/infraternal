@@ -778,6 +778,13 @@ fn commit_publishes_the_cli_link() {
     assert_eq!(fixture.send("commit", NEW), Ran::Answered(Verdict::Done));
     assert_eq!(std::fs::read(&paths.path_link).unwrap(), IMAGE_BYTES);
     assert_eq!(mode(&paths.active()), 0o755);
+    let inode = std::fs::symlink_metadata(paths.active()).unwrap().ino();
+    assert_eq!(fixture.send("commit", NEW), Ran::Answered(Verdict::Done));
+    assert_eq!(
+        std::fs::symlink_metadata(paths.active()).unwrap().ino(),
+        inode,
+        "a conforming identical CLI copy was changed"
+    );
 }
 
 /// How a seeding test's source folder carries its web build.
