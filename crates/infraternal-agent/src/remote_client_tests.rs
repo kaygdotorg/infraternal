@@ -3,6 +3,7 @@
 use super::*;
 use crate::remote_tls::tests::{leaf, root};
 use infraternal_protocol::Frame;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 /// Reserve both fixture transports before publishing their common address.
 /// The protocols allocate ports independently, so either reservation can collide.
@@ -35,66 +36,149 @@ impl Drop for StateDirectory {
     }
 }
 
-/// A previously enrolled infraternal agent exits its retry loop on a final
-/// response from the authenticated server over either direct carrier.
-#[tokio::test]
-async fn retirement_ends_the_remote_supervisor() {
+/// How long [`retirement_ends_the_remote_supervisor`] waits for the loop to end: a guard
+/// against a hang only, never a speed limit (#1052).
+///
+/// On a loaded build host one attempt can fail before the retirement reaches it: its QUIC
+/// handshake, its TLS fallback and the server's greeting each have their own 5 s bound, and the
+/// supervisor then retries after a backoff. The fixture below answers every attempt, so a slow
+/// attempt costs time but never the proof. A loop that ignores the retirement still never ends,
+/// and this guard turns that into a failure.
+const RETIREMENT_HANG: Duration = Duration::from_secs(300);
+
+/// The final answer the fixture server gives every attempt.
+fn retirement_close() -> Frame<'static> {
+    Frame::Close {
+        code: infraternal_protocol::CLOSE_INSTALL_RETIRED,
+        reason: "This installation was retired.",
+    }
+}
+
+/// What the fixture server saw across every attempt: answered greetings, and first frames that
+/// were not a greeting (each of those is a failure, reported when the test ends).
+#[derive(Default)]
+struct Answered {
+    retirements: Cell<usize>,
+    not_greetings: Cell<usize>,
+}
+
+/// Answer one connection attempt's greeting on `channel` with the retirement, counted in `answered`.
+///
+/// An attempt the client abandons (a handshake it gave up on, a stream it dropped) ends here
+/// without an answer: the supervisor retries, and the next attempt gets one. The channel stays
+/// open afterwards, so the client reads the frame before any close.
+async fn answer_with_retirement(channel: &impl Channel, answered: &Answered) {
     use crate::transport::Transmit;
 
+    let mut receive = Receive::default();
+    let Ok(first) = receive.next(channel).await else {
+        return;
+    };
+    if !matches!(first.frame, Frame::Hello { .. }) {
+        // Never answered, so the loop cannot end on this attempt; the count fails the test.
+        answered.not_greetings.set(answered.not_greetings.get() + 1);
+        return;
+    }
+    if Transmit::default()
+        .send(channel, 0, &retirement_close())
+        .await
+        .is_ok()
+    {
+        answered.retirements.set(answered.retirements.get() + 1);
+    }
+    // Keep the channel alive until the client consumes this frame and ends the test.
+    std::future::pending::<()>().await;
+}
+
+/// A previously enrolled infraternal agent exits its retry loop on a final
+/// response from the authenticated server over either direct carrier.
+///
+/// For `quic = true` only the QUIC endpoint answers: the TCP listener is held but never
+/// accepted, so a TLS fallback cannot complete and the retirement can only arrive over QUIC.
+/// For `quic = false` the UDP socket is closed and only TCP answers. Each carrier serves every
+/// attempt the supervisor makes, and the test waits for the loop to end, not for a time (#1052).
+#[tokio::test]
+async fn retirement_ends_the_remote_supervisor() {
     let ca = root();
     let server_identity = leaf(&ca, true);
     let node = leaf(&ca, false);
     let roots = std::slice::from_ref(&ca.certificate);
-    let close = Frame::Close {
-        code: infraternal_protocol::CLOSE_INSTALL_RETIRED,
-        reason: "This installation was retired.",
-    };
+    // Attempts are served on this thread (`spawn_local`), so the channels need not be `Send`.
+    let local = tokio::task::LocalSet::new();
     for quic in [true, false] {
         let state = StateDirectory::new();
         let (listener, udp) = reserve_transport_pair().await;
         let identity = supervisor_identity(&ca, &node, listener.local_addr().unwrap());
+        let answered = Rc::new(Answered::default());
         let server = async {
+            // Dropping the set when the test moves on ends every attempt still held open.
+            let mut attempts = tokio::task::JoinSet::new();
             if quic {
                 let endpoint = quinn::Endpoint::new(
                     quinn::EndpointConfig::default(),
                     Some(remote_quic::server_config(&server_identity, roots).unwrap()),
                     udp.into_std().unwrap(),
-                    std::sync::Arc::new(quinn::TokioRuntime),
+                    Arc::new(quinn::TokioRuntime),
                 )
                 .unwrap();
-                let connection = endpoint.accept().await.unwrap().await.unwrap();
-                let (send, receive) = connection.accept_bi().await.unwrap();
-                let channel = NativeChannel::control(send, receive).unwrap();
-                assert!(matches!(
-                    Receive::default().next(&channel).await.unwrap().frame,
-                    Frame::Hello { .. }
-                ));
-                Transmit::default().send(&channel, 0, &close).await.unwrap();
-                // Keep the endpoint alive until the client consumes this frame.
-                std::future::pending::<()>().await;
+                while let Some(incoming) = endpoint.accept().await {
+                    let answered = answered.clone();
+                    attempts.spawn_local(async move {
+                        let Ok(connection) = incoming.await else {
+                            return;
+                        };
+                        let Ok((send, receive)) = connection.accept_bi().await else {
+                            return;
+                        };
+                        let Ok(channel) = NativeChannel::control(send, receive) else {
+                            return;
+                        };
+                        // `connection` lives as long as this task, so the client reads the answer
+                        // before the connection closes.
+                        answer_with_retirement(&channel, &answered).await;
+                    });
+                }
             } else {
                 drop(udp);
                 let tls = remote_tls::server_config(&server_identity, roots).unwrap();
-                let (socket, _) = listener.accept().await.unwrap();
-                let connection = remote_tls::accept(socket, &tls).await.unwrap();
-                let channel = connection.channel;
-                assert!(matches!(
-                    Receive::default().next(&channel).await.unwrap().frame,
-                    Frame::Hello { .. }
-                ));
-                Transmit::default().send(&channel, 0, &close).await.unwrap();
-                std::future::pending::<()>().await;
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let (tls, answered) = (tls.clone(), answered.clone());
+                    attempts.spawn_local(async move {
+                        let Ok(connection) = remote_tls::accept(socket, &tls).await else {
+                            return;
+                        };
+                        answer_with_retirement(&connection.channel, &answered).await;
+                    });
+                }
             }
         };
-        let result = tokio::time::timeout(Duration::from_secs(8), async {
-            tokio::select! {
-                result = run(&identity, Some(state.0.clone())) => result,
-                () = server => panic!("fixture stopped before the infraternal agent returned"),
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the retirement must end the service loop, quic={quic}"));
+        let result = local
+            .run_until(tokio::time::timeout(RETIREMENT_HANG, async {
+                tokio::select! {
+                    result = run(&identity, Some(state.0.clone())) => result,
+                    () = server => panic!("fixture stopped before the infraternal agent returned"),
+                }
+            }))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the retirement must end the service loop, quic={quic}: retirements sent {}, \
+                     first frames that were not a greeting {}",
+                    answered.retirements.get(),
+                    answered.not_greetings.get()
+                )
+            });
         assert!(is_retired(&result.unwrap_err()));
+        assert!(
+            answered.retirements.get() >= 1,
+            "the loop ended only after the fixture sent the retirement, quic={quic}"
+        );
+        assert_eq!(
+            answered.not_greetings.get(),
+            0,
+            "every attempt must greet first, quic={quic}"
+        );
     }
 }
 
