@@ -691,8 +691,9 @@ test("a failed rollback keeps the marked staging with old, and the next run rest
         [": between-switch-renames", ": between-switch-renames\n  mv() { return 1; }"],
       ]);
       release.files = await release.make("1.4.1", "stable");
-      const failed = await run(stuck, ["--dir", target], release.origin);
-      expect(failed.code).not.toBe(0);
+      const failed = await run(stuck, ["--root-install", "0", "0", "0", "0", "", "stable", target, release.origin], release.origin);
+      expect(failed.code).toBe(3);
+      expect(failed.stderr).not.toContain("Could not install into");
       const stages = (await readdir(opt)).filter((name) => name.startsWith(".infraternal.stage."));
       expect(stages.length).toBe(1);
       const kept = join(opt, stages[0]!);

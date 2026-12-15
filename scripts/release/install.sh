@@ -703,7 +703,7 @@ listens on another port"
       for c_created in $created_parents; do rmdir -- "$c_created" 2>/dev/null || :; done
     fi
     [ "$locked" = 0 ] || rmdir -- "$lock" 2>/dev/null || :
-    if [ "$c_unresolved" = 1 ]; then exit 1; fi
+    if [ "$c_unresolved" = 1 ]; then exit "$fail_status"; fi
   }
   trap cleanup 0
   trap 'exit 129' HUP
