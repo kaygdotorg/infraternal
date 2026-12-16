@@ -7,7 +7,7 @@
  */
 import { expect, test } from "bun:test";
 import { AuthError } from "./auth";
-import { MAX_RESIGNS, anchorRefusedText, approveJoinLink, commandAddress, linkTransport, readStatus, untilAborted, type ApprovedOperation, type LinkTransport } from "./join-approve";
+import { MAX_RESIGNS, anchorRefusedText, approveJoinLink, commandAddress, linkTransport, readStatus, untilAborted, type ApprovedOperation, type JoinApproveResult, type LinkTransport } from "./join-approve";
 import { JoinEngineError, headWithin, pagesBefore, rosterReadFailure, unlockInOrder, type JoinAnswer, type JoinEngine, type JoinRoster, type JoinSigner } from "./join-engine";
 
 /** The request's user code. */
@@ -193,16 +193,7 @@ test("readStatus keeps exactly the shape of a relay state", () => {
   }
 });
 
-test("a skipped infraternal-agent-on-your-server mark is reported on the successful join result", async () => {
-  const w = world({ proposes: [{ state: "waiting_host" }], statuses: [{ state: "committed", server_agent_marked: false }] });
-  const result = await approveJoinLink(w.engine, w.transport, {
-    code: CODE, secret: new Uint8Array(SECRET), fields: FIELDS, operation: "add", origin: "https://infra.example",
-    onSent: () => {}, signal: new AbortController().signal, deadline: Date.now() + 60_000, ownDevice: true,
-  });
-  expect(result).toEqual({ done: true, operation: "add", serverAgentSkipped: true });
-});
-
-test("asked for the mark, a commit without server_agent_marked is reported as skipped, not as marked", async () => {
+test("asked for the infraternal agent on your server, a commit without the written mark is a refusal, never success (#1106)", async () => {
   const run = (status: object, ownDevice: boolean) => {
     const w = world({ proposes: [{ state: "waiting_host" }], statuses: [status] });
     return approveJoinLink(w.engine, w.transport, {
@@ -210,9 +201,20 @@ test("asked for the mark, a commit without server_agent_marked is reported as sk
       onSent: () => {}, signal: new AbortController().signal, deadline: Date.now() + 60_000, ownDevice,
     });
   };
-  expect(await run({ state: "committed" }, true)).toEqual({ done: true, operation: "add", serverAgentSkipped: true });
+  const refused: JoinApproveResult = { done: false, reason: "server-agent-unmarked" };
+  expect(await run({ state: "committed" }, true)).toEqual(refused);
+  expect(await run({ state: "committed", server_agent_marked: false }, true)).toEqual(refused);
   expect(await run({ state: "committed", server_agent_marked: true }, true)).toEqual({ done: true, operation: "add" });
   expect(await run({ state: "committed" }, false)).toEqual({ done: true, operation: "add" });
+});
+
+test("the server's refusal of the infraternal agent on your server ends the approval with its own reason (#1106)", async () => {
+  const w = world({ proposes: [{ state: "waiting_host" }], statuses: [{ state: "ended", reason: "server_agent_unmarked" }] });
+  const result = await approveJoinLink(w.engine, w.transport, {
+    code: CODE, secret: new Uint8Array(SECRET), fields: FIELDS, operation: "add", origin: "https://infra.example",
+    onSent: () => {}, signal: new AbortController().signal, deadline: Date.now() + 60_000, ownDevice: true,
+  });
+  expect(result).toEqual({ done: false, reason: "server-agent-unmarked" });
 });
 
 test("a moved roster is answered again on a newer verified head, at most MAX_RESIGNS times", async () => {
