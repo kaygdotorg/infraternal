@@ -2055,7 +2055,9 @@ impl Store {
             .map_err(|_| "Mesh identity invalid.")?;
         let global = crate::candidates::valid_global(reported.global.as_slice())
             .map(|address| address.to_string());
-        let relay = reported.relay_reflexive.map(|address| address.to_string());
+        // Only what could be published is stored, so a report of garbage changes no revision.
+        let relay = crate::candidates::valid_relay_reflexive(reported.relay_reflexive)
+            .map(|address| address.to_string());
         let id = i64::try_from(node.0).map_err(|_| "Mesh identity invalid.")?;
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool)
             .await
@@ -3240,9 +3242,10 @@ fn stored_candidates(
         guess,
         reflexive,
         lan: stored_addresses(row, "lan_endpoints")?,
-        global: address("global_endpoint")?,
-        // Checked on every load, so a node whose control or reflexive IP moved stops publishing it (#1085).
-        relay_reflexive: crate::candidates::valid_relay_reflexive(
+        // Both are vouched for on every load, so a node whose control or reflexive address
+        // moved stops publishing them at once (#1085).
+        global: crate::candidates::vouched_global(address("global_endpoint")?, guess, reflexive),
+        relay_reflexive: crate::candidates::vouched_relay_reflexive(
             address("relay_reflexive_endpoint")?,
             guess,
             reflexive,
@@ -3518,9 +3521,10 @@ mod candidate_tests {
         );
     }
 
-    /// #1085: a node's global IPv6 address reaches only peers that reported one too, ahead of every IPv4
-    /// mapping; a unique local address is not global. A relay-reflexive address is published only while its IP
-    /// is one the server saw for the node, and becomes publishable once the server sees that IP.
+    /// #1085: a node's global IPv6 address is published only once the server saw the node from the same /64, and
+    /// then reaches only peers whose own one is published, ahead of every IPv4 mapping; a unique local address is
+    /// not global. A relay-reflexive address is published only while its IP is one the server saw for the node,
+    /// and becomes publishable once the server sees that IP. Reports that could never be published are not stored.
     #[tokio::test]
     async fn global_ipv6_and_relay_reflexive_pass_the_coordinator_checks() {
         let (store, [_, a, b, c]) = mesh().await;
@@ -3535,23 +3539,42 @@ mod candidate_tests {
             !store.record_candidates(a, Some(&a_report)).await.unwrap(),
             "the same report writes nothing"
         );
-        let b_report = report(Some("[2001:db8:21::8]:10254"), None);
+        let b_report = report(Some("[2001:db8:22::8]:10254"), None);
         assert!(store.record_candidates(b, Some(&b_report)).await.unwrap());
         let c_report = report(None, Some("198.51.100.99:41000"));
         assert!(store.record_candidates(c, Some(&c_report)).await.unwrap());
 
         assert_eq!(
             tries(&store.config(b).await.unwrap(), a),
+            [at("198.51.100.21:41000"), at("198.51.100.21:10254")],
+            "nothing vouches for a global address the server only heard of from the node"
+        );
+        assert!(
+            store
+                .record_reflexive(&[
+                    seen(a, "[2001:db8:21::1]:30254", true),
+                    seen(b, "[2001:db8:22::1]:30254", true),
+                ])
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            tries(&store.config(b).await.unwrap(), a),
             [
                 at("[2001:db8:21::7]:10254"),
+                at("[2001:db8:21::1]:30254"),
                 at("198.51.100.21:41000"),
                 at("198.51.100.21:10254")
             ]
         );
         assert_eq!(
             tries(&store.config(c).await.unwrap(), a),
-            [at("198.51.100.21:41000"), at("198.51.100.21:10254")],
-            "a node without IPv6 never gets an IPv6 address"
+            [
+                at("[2001:db8:21::1]:30254"),
+                at("198.51.100.21:41000"),
+                at("198.51.100.21:10254")
+            ],
+            "a node without a global address never gets one"
         );
         assert_eq!(
             tries(&store.config(a).await.unwrap(), c),
@@ -3578,9 +3601,28 @@ mod candidate_tests {
         assert!(store.record_candidates(b, Some(&ula)).await.unwrap());
         assert_eq!(
             tries(&store.config(a).await.unwrap(), b),
-            [at("198.51.100.21:10254")],
+            [at("[2001:db8:22::1]:30254"), at("198.51.100.21:10254")],
             "a unique local address is not a global one"
         );
+        assert!(
+            store
+                .record_candidates(c, Some(&report(None, None)))
+                .await
+                .unwrap()
+        );
+        for garbage in [
+            "10.0.0.5:41000",
+            "198.51.100.99:0",
+            "[2001:db8:21::9]:41000",
+        ] {
+            assert!(
+                !store
+                    .record_candidates(c, Some(&report(Some("[fd00::9]:10254"), Some(garbage))))
+                    .await
+                    .unwrap(),
+                "{garbage}: nothing publishable, nothing stored"
+            );
+        }
     }
 
     /// An unproven observation of an address the coordinator published itself (the server's device may hold it

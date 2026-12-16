@@ -24,12 +24,14 @@
 //!   which opens stateful IPv6 firewalls the same way it opens an IPv4 NAT. A peer gets it only when
 //!   it has one of its own, because a node without IPv6 would spend a whole [`STEP`] on an address
 //!   it cannot send to. Temporary (privacy) addresses are never offered: they rotate, and they
-//!   exist so that remote sites cannot follow a host.
+//!   exist so that remote sites cannot follow a host. The node names the address itself, so the
+//!   coordinator publishes it only while the server saw the node from the same `/64`
+//!   ([`vouched_global`]); a node the server knows over IPv4 only keeps to its IPv4 candidates.
 //! - **Relay-reflexive**: the public address and port the node's home relay sees its mesh packets
 //!   come from (D196: "each node learns its public address from the server and relays"). The node
-//!   asks the relay itself and reports the answer; the coordinator keeps it only when its IP is one
-//!   the server saw for that node ([`valid_relay_reflexive`]), so a member cannot aim its peers at
-//!   a third party. It helps a node the server's mesh device has not observed yet.
+//!   asks the relay itself and reports the answer; the coordinator publishes it only when its IP is
+//!   one the server saw for that node ([`vouched_relay_reflexive`]), so a member cannot aim its
+//!   peers at a third party. It helps a node the server's mesh device has not observed yet.
 //!
 //! The coordinator puts them in the order LAN, global IPv6, server-reflexive, relay-reflexive,
 //! guess ([`order`]); a node that accepts the list
@@ -59,17 +61,19 @@ pub struct NodeCandidates {
     pub reflexive: Option<SocketAddr>,
     /// The node's own private addresses with its listen port, at most [`MAX_LAN`].
     pub lan: Vec<SocketAddr>,
-    /// The node's stable global IPv6 address with its listen port ([`valid_global`]), offered
-    /// only to peers that have one too (#1085).
+    /// The node's stable global IPv6 address with its listen port, published only while the
+    /// server saw the node from the same `/64` ([`vouched_global`]) and offered only to peers that
+    /// have one too (#1085).
     pub global: Option<SocketAddr>,
     /// The public address and port the node's relay saw its mesh packets come from, kept only
-    /// when its IP matches one the server saw for the node ([`valid_relay_reflexive`], #1085).
+    /// when its IP matches one the server saw for the node ([`vouched_relay_reflexive`], #1085).
     pub relay_reflexive: Option<SocketAddr>,
 }
 
 /// What a node said about its own candidates when the coordinator asked (#515, #1085), before the
 /// coordinator's checks: [`valid_lan`], [`valid_global`] and [`valid_relay_reflexive`] decide
-/// what of it is kept and published.
+/// what of it is stored, and [`vouched_global`] and [`vouched_relay_reflexive`] what of that is
+/// published.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reported {
     /// The node's private default-route addresses, at most [`MAX_LAN`] on the wire.
@@ -294,10 +298,10 @@ const fn global_ipv6(ip: std::net::Ipv6Addr, documentation: bool) -> bool {
 /// Keep the one global IPv6 candidate a node may publish: the first reported address that is
 /// sendable and [`is_global_ipv6`]. An IPv4-mapped address is IPv4 and does not count.
 ///
-/// The coordinator applies this to what a node reports (#1085), so a node can offer its peers at
-/// most one public IPv6 address and never an IPv4 one under this name. Like the server-reflexive
-/// address it is a public coordinate, so the Access policy filter for private scopes does not
-/// apply to it.
+/// The coordinator applies this to what a node reports (#1085), before it stores it, so a node
+/// can offer its peers at most one public IPv6 address and never an IPv4 one under this name.
+/// Like the server-reflexive address it is a public coordinate, so the Access policy filter for
+/// private scopes does not apply to it. Whether it is published is up to [`vouched_global`].
 #[must_use]
 pub fn valid_global(reported: &[SocketAddr]) -> Option<SocketAddr> {
     reported.iter().find_map(|address| {
@@ -307,27 +311,68 @@ pub fn valid_global(reported: &[SocketAddr]) -> Option<SocketAddr> {
     })
 }
 
-/// Keep a relay-reflexive address a node reported (#1085) only when the server can vouch for its
-/// IP: a sendable, public IPv4 address whose IP equals the node's control connection source
-/// (`guess`) or the address the server's mesh device saw (`reflexive`).
+/// Publish a stored global IPv6 candidate only while the server can vouch for it (#1085): the
+/// node's control connection source (`guess`) or the address the server's mesh device saw
+/// (`reflexive`) is an IPv6 address in the same `/64`.
+///
+/// A node names its global address itself, and every IPv6 peer sends handshakes there first, so
+/// without this check a member could aim the whole mesh at any IPv6 host on the internet. A
+/// `/64` is one link's prefix: a node the server saw from inside it owns an address there, and
+/// the addresses it could name are its neighbours' at most. A node the server only knows over
+/// IPv4 publishes no global address; proving it holds one would take a probe of its own, which
+/// is later work. The coordinator checks on every load, so a node whose IPv6 prefix moved stops
+/// publishing the old address at once.
+#[must_use]
+pub fn vouched_global(
+    global: Option<SocketAddr>,
+    guess: Option<SocketAddr>,
+    reflexive: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    let address = global?;
+    let IpAddr::V6(ip) = address.ip() else {
+        return None;
+    };
+    let same_link = |known: Option<SocketAddr>| {
+        known.is_some_and(|known| {
+            matches!(known.ip().to_canonical(),
+                IpAddr::V6(known) if known.segments()[..4] == ip.segments()[..4])
+        })
+    };
+    (same_link(guess) || same_link(reflexive)).then_some(address)
+}
+
+/// Keep a relay-reflexive address a node reported (#1085) only when it could be one: a
+/// sendable, public IPv4 address. The coordinator applies this before it stores the address, so
+/// a node reporting garbage changes nothing and republishes nothing; whether a kept address is
+/// published is up to [`vouched_relay_reflexive`].
+#[must_use]
+pub fn valid_relay_reflexive(reported: Option<SocketAddr>) -> Option<SocketAddr> {
+    crate::policy::discovery::usable_address(reported?)
+        .ok()
+        .filter(|address| address.is_ipv4() && !is_private_scope(address.ip()))
+}
+
+/// Publish a stored relay-reflexive address only while the server can vouch for its IP: it
+/// equals the node's control connection source (`guess`) or the address the server's mesh device
+/// saw (`reflexive`).
 ///
 /// The node learns it by asking its relay, which today always runs on the server's machine
 /// (D402 Q4 slice 1), so an honest answer carries the same public IP the server already sees and
 /// only the port is new. Without this check a member could make every peer send handshakes to any
 /// host on the internet. A relay on another machine behind a NAT that maps per destination IP
-/// would be refused here; that needs the relay itself to report, which is later work.
+/// would be refused here; that needs the relay itself to report, which is later work. The
+/// coordinator checks on every load, so a node whose public IP moved stops publishing it.
 #[must_use]
-pub fn valid_relay_reflexive(
-    reported: Option<SocketAddr>,
+pub fn vouched_relay_reflexive(
+    relay_reflexive: Option<SocketAddr>,
     guess: Option<SocketAddr>,
     reflexive: Option<SocketAddr>,
 ) -> Option<SocketAddr> {
-    let address = crate::policy::discovery::usable_address(reported?).ok()?;
+    let address = relay_reflexive?;
     let vouched = |known: Option<SocketAddr>| {
-        known.is_some_and(|known| known.ip().to_canonical() == address.ip())
+        known.is_some_and(|known| known.ip().to_canonical() == address.ip().to_canonical())
     };
-    (address.is_ipv4() && !is_private_scope(address.ip()) && (vouched(guess) || vouched(reflexive)))
-        .then_some(address)
+    (vouched(guess) || vouched(reflexive)).then_some(address)
 }
 
 /// `/proc/net/if_inet6` flags that make an address unfit to publish: temporary (privacy, `0x01`),
@@ -791,14 +836,69 @@ mod tests {
         );
     }
 
-    /// #1085: a relay-reflexive address is kept only when its IP is one the server saw for the
-    /// node, so a member cannot aim its peers at a third party; private and IPv6 answers are
-    /// refused.
+    /// #1085: a global IPv6 candidate is published only while the server saw the node from the
+    /// same `/64`, on its control connection or its mesh packets; a node known over IPv4 only,
+    /// or from another prefix, publishes none, so it cannot aim its peers at a third party.
+    #[test]
+    fn global_ipv6_is_published_only_from_a_prefix_the_server_saw() {
+        let global = Some(at("[2001:db8:21:7::9]:10254"));
+        let check = |guess: Option<&str>, reflexive: Option<&str>| {
+            vouched_global(global, guess.map(at), reflexive.map(at))
+        };
+        assert_eq!(check(Some("[2001:db8:21:7::2]:51000"), None), global);
+        assert_eq!(
+            check(
+                Some("198.51.100.21:10254"),
+                Some("[2001:db8:21:7:ffff::1]:3000")
+            ),
+            global
+        );
+        assert_eq!(check(Some("198.51.100.21:10254"), None), None, "IPv4 only");
+        assert_eq!(
+            check(Some("[2001:db8:21:8::9]:10254"), None),
+            None,
+            "another /64"
+        );
+        assert_eq!(
+            check(Some("[2001:db8:22:7::9]:10254"), None),
+            None,
+            "another site"
+        );
+        assert_eq!(check(Some("[::ffff:198.51.100.21]:10254"), None), None);
+        assert_eq!(check(None, None), None);
+        assert_eq!(
+            vouched_global(None, Some(at("[2001:db8:21:7::2]:51000")), None),
+            None
+        );
+    }
+
+    /// #1085: only a sendable, public IPv4 relay-reflexive address is worth storing; private,
+    /// IPv6 and port-zero answers are dropped before they reach the store.
+    #[test]
+    fn a_relay_reflexive_report_must_be_public_ipv4() {
+        let check = |reported: &str| valid_relay_reflexive(Some(at(reported)));
+        assert_eq!(
+            check("198.51.100.21:41000"),
+            Some(at("198.51.100.21:41000"))
+        );
+        assert_eq!(
+            check("[::ffff:198.51.100.21]:41000"),
+            Some(at("198.51.100.21:41000"))
+        );
+        assert_eq!(check("198.51.100.21:0"), None);
+        assert_eq!(check("10.0.0.5:41000"), None, "private is never public");
+        assert_eq!(check("127.0.0.1:41000"), None);
+        assert_eq!(check("[2001:db8::5]:41000"), None);
+        assert_eq!(valid_relay_reflexive(None), None);
+    }
+
+    /// #1085: a relay-reflexive address is published only when its IP is one the server saw for
+    /// the node, so a member cannot aim its peers at a third party.
     #[test]
     fn relay_reflexive_must_match_an_ip_the_server_saw() {
         let guess = Some(at("198.51.100.21:10254"));
         let reflexive = Some(at("198.51.100.23:30254"));
-        let check = |reported: &str| valid_relay_reflexive(Some(at(reported)), guess, reflexive);
+        let check = |reported: &str| vouched_relay_reflexive(Some(at(reported)), guess, reflexive);
         assert_eq!(
             check("198.51.100.21:41000"),
             Some(at("198.51.100.21:41000"))
@@ -807,28 +907,19 @@ mod tests {
             check("198.51.100.23:41000"),
             Some(at("198.51.100.23:41000"))
         );
-        assert_eq!(
-            check("[::ffff:198.51.100.21]:41000"),
-            Some(at("198.51.100.21:41000"))
-        );
         assert_eq!(check("203.0.113.9:41000"), None, "a third party");
-        assert_eq!(check("198.51.100.21:0"), None);
         assert_eq!(
-            valid_relay_reflexive(Some(at("10.0.0.5:41000")), Some(at("10.0.0.5:10254")), None),
-            None,
-            "a private address is never published as public"
-        );
-        assert_eq!(
-            valid_relay_reflexive(
-                Some(at("[2001:db8::5]:41000")),
-                Some(at("[2001:db8::5]:10254")),
+            vouched_relay_reflexive(
+                Some(at("198.51.100.21:41000")),
+                Some(at("[::ffff:198.51.100.21]:10254")),
                 None
             ),
-            None
+            Some(at("198.51.100.21:41000")),
+            "a control source seen on a dual-stack socket"
         );
-        assert_eq!(valid_relay_reflexive(None, guess, reflexive), None);
+        assert_eq!(vouched_relay_reflexive(None, guess, reflexive), None);
         assert_eq!(
-            valid_relay_reflexive(Some(at("198.51.100.21:41000")), None, None),
+            vouched_relay_reflexive(Some(at("198.51.100.21:41000")), None, None),
             None,
             "nothing vouches before the server has seen the node"
         );

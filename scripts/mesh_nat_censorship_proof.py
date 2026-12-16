@@ -214,6 +214,11 @@ class Scenario:
     a stable global address on the node, and a stateful firewall on its router
     that drops new inbound IPv6 (`render_ipv6_firewall`), the way home and
     mobile IPv6 is usually set up. Only sides with at most one router.
+
+    `control_ipv6` lists the IPv6 sides whose control connection reaches the
+    server over IPv6, so the server sees their /64 and vouches for their global
+    address (`candidates::vouched_global`); the others connect over IPv4 and
+    publish no global address.
     """
 
     name: str
@@ -232,6 +237,7 @@ class Scenario:
     jitter_ms: int = 2
     loss_percent: float = 0.0
     ipv6: tuple[str, ...] = ()
+    control_ipv6: tuple[str, ...] = ()
 
 
 HOME = Nat()
@@ -274,14 +280,21 @@ SCENARIOS = (
     Scenario("dpi-wireguard-handshake", "edges drop UDP payloads shaped like handshake types 1 and 2 (148 and 92 bytes)", dpi_handshakes=True),
     Scenario("mtu-576-icmp-blocked", "WAN MTU 576 and all ICMP dropped (PMTU black hole)", wan_mtu=576, block_icmp=True),
     Scenario(
+        "ipv6-both-control-over-ipv6",
+        "both nodes behind port-translating CGNAT for IPv4, both with global IPv6 behind stateful firewalls, "
+        "both reaching the server over IPv6: the pair goes direct over IPv6",
+        (CGNAT,), (CGNAT,), cgnat_tiers=(0,), delay_ms=30, jitter_ms=5, ipv6=("A", "B"), control_ipv6=("A", "B"),
+    ),
+    Scenario(
         "ipv6-both-behind-cgnat",
-        "both nodes behind port-translating CGNAT for IPv4, both with global IPv6 behind stateful firewalls",
+        "as ipv6-both-control-over-ipv6, but both reach the server over IPv4: nothing vouches for "
+        "their IPv6 addresses, so the pair must stay on IPv4",
         (CGNAT,), (CGNAT,), cgnat_tiers=(0,), delay_ms=30, jitter_ms=5, ipv6=("A", "B"),
     ),
     Scenario(
         "ipv6-one-side-behind-cgnat",
-        "as ipv6-both-behind-cgnat, but only A has IPv6: the pair must stay on IPv4",
-        (CGNAT,), (CGNAT,), cgnat_tiers=(0,), delay_ms=30, jitter_ms=5, ipv6=("A",),
+        "as ipv6-both-control-over-ipv6, but only A has IPv6: the pair must stay on IPv4",
+        (CGNAT,), (CGNAT,), cgnat_tiers=(0,), delay_ms=30, jitter_ms=5, ipv6=("A",), control_ipv6=("A",),
     ),
     Scenario(
         "mapping-expiry-10s",
@@ -1171,8 +1184,13 @@ def run_product_profile(scenario: Scenario, binary: str, coordinator_path: str, 
         topology.configure({"A": ports["A"], "B": ports["B"]})
         probes = [node.call("mesh.identity", {"candidates": True}) for node in nodes]
         row["candidate_probes"] = probes
-        # What the coordinator sees on each control connection: the outermost public address.
-        guesses = [f"{topology.public_address[side]}:{ports[side]}" for side in members]
+        # What the coordinator sees on each control connection: the outermost public address,
+        # or the node's own global IPv6 address when it reaches the server over IPv6 (#1085).
+        guesses = [
+            f"[{topology.ipv6_address[side]}]:{ports[side]}" if side in scenario.control_ipv6
+            else f"{topology.public_address[side]}:{ports[side]}"
+            for side in members
+        ]
         coordinator = CoordinatorFixture(coordinator_path)
         observer = Observer(coordinator, nodes, members)
         warm = observer.request({"mode": "deny", "identities": identities, "endpoints": guesses, "probes": probes})
@@ -2639,21 +2657,27 @@ def print_node_logs(rows: list[dict[str, object]]) -> None:
             print(f"--- harness traceback\n{row['harness_trace']}", file=sys.stderr, end="")
 
 
+# The path family each IPv6 product profile must go direct over (#1085). Only a pair whose nodes
+# both reach the server over IPv6 has its global addresses vouched for, so only that one uses IPv6.
+IPV6_PATH_FAMILY = {
+    "ipv6-both-control-over-ipv6": "ipv6",
+    "ipv6-both-behind-cgnat": "ipv4",
+    "ipv6-one-side-behind-cgnat": "ipv4",
+}
+
+
 def candidate_failures(rows: list[dict[str, object]]) -> list[str]:
     """The #1085 rows that did not do what they prove, each named with why; printed too.
 
-    - With global IPv6 on both sides the pair must go direct over IPv6.
-    - With IPv6 on one side only it must still go direct, over IPv4.
+    - Each IPv6 profile must go direct over the family in `IPV6_PATH_FAMILY`.
     - A relayed pair's nodes must each report a relay-reflexive address on their own public IP.
     """
     failures = []
     for row in rows:
         scenario = row.get("scenario")
-        if row.get("coordinator_model") == "product" and scenario == "ipv6-both-behind-cgnat":
-            if not row.get("direct") or row.get("path_family") != "ipv6":
-                failures.append(f"{scenario}: direct={row.get('direct')} family={row.get('path_family')}")
-        if row.get("coordinator_model") == "product" and scenario == "ipv6-one-side-behind-cgnat":
-            if not row.get("direct") or row.get("path_family") != "ipv4":
+        family = IPV6_PATH_FAMILY.get(str(scenario))
+        if row.get("coordinator_model") == "product" and family is not None:
+            if not row.get("direct") or row.get("path_family") != family:
                 failures.append(f"{scenario}: direct={row.get('direct')} family={row.get('path_family')}")
         if "relay_reflexive" in row:
             seen = row["relay_reflexive"]

@@ -221,14 +221,25 @@ class Ipv6AndRelayReflexive(unittest.TestCase):
     """#1085: global IPv6 behind stateful firewalls, and the relay's view of each node."""
 
     def test_ipv6_profiles_cover_both_sides_and_one_side(self):
-        """One profile gives both nodes IPv6, one only A; both sit behind carrier NAT for IPv4."""
+        """Two profiles give both nodes IPv6 (control over IPv6 or IPv4), one only A; all sit
+        behind carrier NAT for IPv4, and each has the path family it must go direct over."""
+        vouched = proof.scenario_named("ipv6-both-control-over-ipv6")
         both = proof.scenario_named("ipv6-both-behind-cgnat")
         one = proof.scenario_named("ipv6-one-side-behind-cgnat")
+        self.assertEqual(vouched.ipv6, ("A", "B"))
+        self.assertEqual(vouched.control_ipv6, ("A", "B"))
         self.assertEqual(both.ipv6, ("A", "B"))
+        self.assertEqual(both.control_ipv6, ())
         self.assertEqual(one.ipv6, ("A",))
-        for scenario in (both, one):
+        self.assertEqual(one.control_ipv6, ("A",))
+        for scenario in (vouched, both, one):
             self.assertEqual(scenario.side_a, (proof.CGNAT,))
             self.assertEqual(scenario.side_b, (proof.CGNAT,))
+            self.assertTrue(set(scenario.control_ipv6) <= set(scenario.ipv6))
+        self.assertEqual(
+            proof.IPV6_PATH_FAMILY,
+            {vouched.name: "ipv6", both.name: "ipv4", one.name: "ipv4"},
+        )
 
     def test_the_ipv6_firewall_lets_out_everything_and_in_only_replies(self):
         """New inbound IPv6 is dropped; replies, LAN traffic and ICMPv6 pass."""
@@ -254,9 +265,11 @@ class Ipv6AndRelayReflexive(unittest.TestCase):
         """IPv6 rows must take the right family; relay rows must report their own public IP."""
         quiet = contextlib.redirect_stdout(io.StringIO())
         good = [
-            {"coordinator_model": "product", "scenario": "ipv6-both-behind-cgnat",
+            {"coordinator_model": "product", "scenario": "ipv6-both-control-over-ipv6",
              "direct": True, "path_family": "ipv6"},
             {"coordinator_model": "product", "scenario": "ipv6-one-side-behind-cgnat",
+             "direct": True, "path_family": "ipv4"},
+            {"coordinator_model": "product", "scenario": "ipv6-both-behind-cgnat",
              "direct": True, "path_family": "ipv4"},
             {"coordinator_model": "relay", "scenario": "symmetric-both",
              "relay_reflexive": ["198.51.100.21:41000", "198.51.100.22:52000"],
@@ -268,9 +281,10 @@ class Ipv6AndRelayReflexive(unittest.TestCase):
             {**good[0], "path_family": "ipv4"},
             {**good[1], "path_family": "ipv6"},
             {**good[0], "direct": False},
-            {**good[2], "relay_reflexive": ["198.51.100.21:41000", None]},
-            {**good[2], "relay_reflexive": ["198.51.100.99:41000", "198.51.100.22:52000"]},
-            {**good[2], "relay_reflexive": ["198.51.100.21:41000"]},
+            {**good[2], "path_family": "ipv6"},
+            {**good[3], "relay_reflexive": ["198.51.100.21:41000", None]},
+            {**good[3], "relay_reflexive": ["198.51.100.99:41000", "198.51.100.22:52000"]},
+            {**good[3], "relay_reflexive": ["198.51.100.21:41000"]},
         ]
         with contextlib.redirect_stdout(io.StringIO()):
             for row in bad:

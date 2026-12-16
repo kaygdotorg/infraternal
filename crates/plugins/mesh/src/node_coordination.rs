@@ -431,9 +431,9 @@ pub fn parse_ipv6_state(reply: &[u8]) -> Option<bool> {
 
 /// Reads the candidate fields of a `mesh.identity` reply to a `{"candidates":true}` probe; the identity fields
 /// it also carries are read elsewhere. The store keeps at most two private, sendable LAN addresses
-/// ([`crate::candidates::valid_lan`]), one global IPv6 address ([`crate::candidates::valid_global`]) and a
-/// relay-reflexive address the server can vouch for ([`crate::candidates::valid_relay_reflexive`]) of what this
-/// returns.
+/// ([`crate::candidates::valid_lan`]), one global IPv6 address ([`crate::candidates::valid_global`]) and one
+/// public IPv4 relay-reflexive address ([`crate::candidates::valid_relay_reflexive`]) of what this returns, and
+/// publishes the last two only while the server can vouch for them (`crate::candidates::vouched_*`).
 #[must_use]
 pub fn parse_candidates(reply: &[u8]) -> Option<crate::candidates::Reported> {
     /// The fields this probe adds to the identity reply.

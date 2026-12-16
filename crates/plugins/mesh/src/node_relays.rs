@@ -542,7 +542,7 @@ struct State {
 /// ([`observe_reflexive`]), with the authenticated probe from the mesh port itself (seam C,
 /// D313 Q1), so the answer is the mapping peers must aim at. The node reports it in its
 /// candidate reply, and the coordinator publishes it only while the server can vouch for its IP
-/// (`candidates::valid_relay_reflexive`).
+/// (`candidates::vouched_relay_reflexive`).
 ///
 /// A failed observation clears the address rather than keeping an old one: after a network
 /// change the old mapping is gone, and an address nobody saw lately must not be published. A
