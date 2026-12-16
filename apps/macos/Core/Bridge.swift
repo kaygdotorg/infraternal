@@ -89,7 +89,7 @@ final class BridgeRun: @unchecked Sendable {
     }
 
     /// Runs `command` to completion and returns its exit status and whole output.
-    /// For commands that print one result, such as `uninstall --json`.
+    /// For commands that print one result, such as `uninstall --agent --json`.
     static func capture(command: URL, arguments: [String]) async throws -> (status: Int32, output: Data) {
         try await Task.detached {
             let process = Process()

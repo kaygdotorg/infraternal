@@ -33,7 +33,7 @@ const enabled = process.env.USER_MODE_HOST_E2E === "1";
 const phone = process.env.ADDHOST_807_VIEWPORT === "phone";
 /** The account's real home: a user-mode install writes its launcher and unit here, as on a person's machine. */
 const home = homedir();
-/** The launcher a user-mode install leaves; `finally` runs its `uninstall --yes` so the next run starts clean. */
+/** The launcher a user-mode install leaves; `finally` runs its `uninstall --agent --yes` so the next run starts clean. */
 const launcher = join(home, ".local/bin/infraternal");
 /** The user service a user-mode install creates; the spec refuses to start if one already exists. */
 const unitFile = join(home, ".config/systemd/user/infraternal-agent.service");
@@ -203,7 +203,7 @@ test(`a key used once, Start fresh, Ready and the sidebar after a server restart
     writeFileSync(join(evidence, "flow.log"), log.join("\n") + "\n");
     try {
       // The install is removed even when the flow failed part-way: a later run must start clean.
-      if (existsSync(launcher)) spawnSync(launcher, ["uninstall", "--yes"], { encoding: "utf8", timeout: 120_000, env: { ...process.env, PATH: `${join(home, ".local/bin")}:/usr/bin:/bin` } });
+      if (existsSync(launcher)) spawnSync(launcher, ["uninstall", "--agent", "--yes"], { encoding: "utf8", timeout: 120_000, env: { ...process.env, PATH: `${join(home, ".local/bin")}:/usr/bin:/bin` } });
       userctl("unset-environment", "INFRATERNAL_TEST_TRUST_ANCHOR");
       await context.close();
     } finally { host.stop(); await server.dispose(); }

@@ -369,7 +369,7 @@ test("a user-mode host installs, survives a restart, moves to the system service
       while (existsSync(hold)) await new Promise((resolve) => setTimeout(resolve, 2_000)); // sleep: hand-check window, ended by removing the file
     }
 
-    const removal = account.cli("uninstall", "--yes");
+    const removal = account.cli("uninstall", "--agent", "--yes");
     record.uninstall = removal.json ?? removal.text;
     expect(removal.status, removal.text).toBe(0);
     expect(account.exists(account.unitFile)).toBe(false);
@@ -377,7 +377,7 @@ test("a user-mode host installs, survives a restart, moves to the system service
   } finally {
     // A run cut off after Add host must not leave its user service behind for the next run on this account. The VM
     // is deleted after the run, so only this machine's account needs it.
-    if (!vm && account.exists(account.unitFile) && account.exists(account.launcher)) account.run([account.launcher, "uninstall", "--yes"]);
+    if (!vm && account.exists(account.unitFile) && account.exists(account.launcher)) account.run([account.launcher, "uninstall", "--agent", "--yes"]);
     if (!vm) account.userctl("unset-environment", "INFRATERNAL_TEST_TRUST_ANCHOR");
     // The run's sign-in key goes with the run: a key for a server that is gone would make the next run's `status`
     // try to reach it.

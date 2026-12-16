@@ -29,7 +29,7 @@ and rollback as `infraternal up`
 | Administrator approval | when `join` or `repair` prints `helper_needed`, after its checks: root reads the bundled command as the person, checks its signature, runs `__mesh-helper-install` |
 | Status | `__app status` every 5 seconds while the window can be seen |
 | Repair | `__app repair` |
-| Uninstall | `uninstall --yes --json` |
+| Uninstall | `uninstall --agent --yes --json` |
 
 "Connected" needs a peer handshake in the last three minutes. A server link alone
 shows "Signed in · no peer path yet", as on the iPhone.

@@ -80,7 +80,7 @@ case $operation in
         echo 'Fixture service stopped for Remove and Forget'
         ;;
     uninstall)
-        if "$installed" uninstall; then exit 0; fi
+        if "$installed" uninstall --agent; then exit 0; fi
         # Older Mac releases expose removal through their install receipt.
         [[ $(uname -s) == Darwin && -f "$home/.user-owner" ]]
         IFS= read -r host_id < "$home/.user-owner"

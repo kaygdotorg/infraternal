@@ -35,7 +35,7 @@ async function removeOffline(
       push?.();
     }
     return { state: "pending", host_id: id, host_cleanup: hostCleanup, up_install: upInstall,
-      message: hostCleanup === "refused" ? `Access revoked for ${name}. The host replied but could not uninstall infraternal. Run the uninstall command on ${name}.` : upInstall ? "Access revoked for mbp. Already uninstalled infraternal? Choose Forget. If it's still installed, run infraternal uninstall on mbp." : "offline-worker: revoked, cleanup pending.",
+      message: hostCleanup === "refused" ? `Access revoked for ${name}. The host replied but could not uninstall infraternal. Run the uninstall command on ${name}.` : upInstall ? "Access revoked for mbp. Already uninstalled infraternal? Choose Forget. If it's still installed, run infraternal uninstall --agent on mbp." : "offline-worker: revoked, cleanup pending.",
       manual: upInstall ? null : manual };
   });
   await page.routeWebSocket(/\/v1\/ws(?:\?|$)/, socket => {
@@ -174,7 +174,7 @@ for (const width of [1440, 393]) {
     test("offline up install offers Forget in plain words", async ({ page }) => {
       await removeOffline(page, "pending", false, false, true);
       const toast = page.locator(".ui-toast").filter({ hasText: "Access revoked for mbp." });
-      await expect(toast.locator(".ui-toast-message")).toHaveText("Access revoked for mbp. Already uninstalled infraternal? Choose Forget. If it's still installed, run infraternal uninstall on mbp.");
+      await expect(toast.locator(".ui-toast-message")).toHaveText("Access revoked for mbp. Already uninstalled infraternal? Choose Forget. If it's still installed, run infraternal uninstall --agent on mbp.");
       await expect(toast).toHaveAttribute("data-icon", "true");
       await expect(toast.getByRole("button", { name: "Copy command" })).toHaveCount(0);
       await page.screenshot({ animations: "disabled", path: tracerEvidencePath("pending-up", `${width}.png`) });
