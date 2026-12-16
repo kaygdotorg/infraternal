@@ -2513,11 +2513,12 @@ async fn a_failed_mark_write_after_the_commit_adds_nothing() {
     );
 }
 
-/// The write applies the mark's rules again inside its own transaction: a removal cleanup
-/// recorded for the host after the check but before the write refuses the approval, and the
-/// row stays unapproved with the mark unset (#1106).
+/// The write applies the mark's rules again inside its own transaction: a revoked row for the
+/// host recorded after the check but before the write refuses the approval, and the row stays
+/// unapproved with the mark unset (#1106). A new host has no row at the check, so only the
+/// write can see this one.
 #[tokio::test]
-async fn a_cleanup_recorded_before_the_write_refuses_the_mark() {
+async fn a_host_revoked_before_the_write_refuses_the_mark() {
     let (mut f, approver) = keeper_fixture().await;
     let host = Host::new("srv-01");
     let (poll, code) = own_device_add(&mut f, &approver, &host).await;
@@ -2526,7 +2527,15 @@ async fn a_cleanup_recorded_before_the_write_refuses_the_mark() {
     let signature = subject_sig(&host, &approver);
     let (proved, ()) = tokio::join!(f.auth.link_subject(&poll, 1, &signature, NOW), async {
         pause.verified.notified().await;
-        pending_cleanup(&f, &host).await;
+        sqlx::query(
+            "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,revoked_at) \
+             VALUES(?,?,'rootless',1000,1,2)",
+        )
+        .bind(host.id.as_bytes().as_slice())
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
         pause.resume.notify_one();
     });
     assert_eq!(proved.unwrap(), LinkSubjectReply::Refused);
