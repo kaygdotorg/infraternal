@@ -17,7 +17,7 @@
     "y": 0,
     "right": 0,
     "bottom": 0,
-    "pad": "56px 16px 124px"
+    "pad": "60px 16px 66px"
    },
    "card": {
     "x": 16,
@@ -80,7 +80,7 @@
    "content": {
     "x": 0,
     "right": 0,
-    "pad": "56px 16px 124px"
+    "pad": "60px 16px 66px"
    },
    "card": {
     "x": 16,
@@ -134,7 +134,7 @@
     "y": 0,
     "right": 0,
     "bottom": 0,
-    "pad": "56px 16px 140px"
+    "pad": "60px 16px 76px"
    },
    "card": {
     "x": 16,
@@ -197,7 +197,7 @@
    "content": {
     "x": 0,
     "right": 0,
-    "pad": "56px 16px 140px"
+    "pad": "60px 16px 76px"
    },
    "card": {
     "x": 16,
@@ -334,7 +334,7 @@
     "y": 0,
     "right": 0,
     "bottom": 0,
-    "pad": "94px 16px 16px"
+    "pad": "98px 16px 16px"
    },
    "card": {
     "x": 16,
@@ -457,7 +457,7 @@
    "content": {
     "x": 0,
     "right": 0,
-    "pad": "94px 16px 16px"
+    "pad": "98px 16px 16px"
    },
    "card": {
     "x": 16,
@@ -571,7 +571,7 @@
     "y": 0,
     "right": 0,
     "bottom": 0,
-    "pad": "94px 16px 16px"
+    "pad": "98px 16px 16px"
    },
    "card": {
     "x": 16,
@@ -694,7 +694,7 @@
    "content": {
     "x": 0,
     "right": 0,
-    "pad": "94px 16px 16px"
+    "pad": "98px 16px 16px"
    },
    "card": {
     "x": 16,

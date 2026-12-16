@@ -303,8 +303,9 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
   }
 
   /** Adds one navigable palette result, using stable content identity for all three placements. */
-  const entry = (label: string, icon: string, target: WindowTarget, hint: string): PaletteEntry => ({
-    group: "Settings", glyph: "", icon, label, hint, action: `shell:settings:${target.kind}:${target.ref}`,
+  /** A Settings row of the palette; `search` holds the words that find it beyond its name and hint (never shown). */
+  const entry = (label: string, icon: string, target: WindowTarget, hint: string, search?: string): PaletteEntry => ({
+    group: "Settings", glyph: "", icon, label, hint, ...(search ? { search } : {}), action: `shell:settings:${target.kind}:${target.ref}`,
     open: (where) => deps.open(target, where),
   });
   const stopProvider = deps.core.addPaletteProvider(() => {
@@ -321,7 +322,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         const [page, group, id] = row.action.slice("canvas:settings:".length).split(".");
         if (!id) return [];
         const spot = live.find((item) => item.comp.id === page && item.group.id === group);
-        return spot ? [entry(row.label, row.icon, targetFor(spot, id), row.hint)] : [];
+        return spot ? [entry(row.label, row.icon, targetFor(spot, id), row.hint, row.search)] : [];
       }),
       entry("This device", ICONS.terminal, { section: "settings", kind: "device", ref: "" }, "Home Screen"),
       ...(deps.extraPages ?? []).map((page) => entry(page.title, page.icon, page.target, "Settings")),

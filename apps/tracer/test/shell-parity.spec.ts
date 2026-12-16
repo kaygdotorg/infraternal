@@ -37,6 +37,10 @@ async function settle(page: Page, hash: string): Promise<void> {
   await expect(page.locator(".sh-root .sh-column > .ui-window:visible").first()).toBeVisible({ timeout: 15_000 });
   if (hash.startsWith("#/mesh")) await expect(page.locator(".sh-root .ui-grouped-row:visible, .sh-root .ui-kv-row:visible").first()).toBeVisible();
   if (hash === "#/settings/themes") await expect(page.locator(".sh-root .ui-theme").first()).toBeVisible();
+  // The Console list is drawn once from the devices and again, a moment later, with their sessions: its section is replaced
+  // then, and a node read across that moment is gone (getComputedStyle of a detached node is ""). The session row is the
+  // second drawing's, so nothing is read before the list is whole.
+  if (hash === "#/console") await expect(page.locator(".sh-content:visible .ui-grouped-row", { hasText: "shell" }).first()).toBeVisible();
   await page.evaluate(() => document.fonts.ready.then(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))));
 }
 
@@ -171,8 +175,17 @@ for (const width of [1100, 1440]) {
       await expect.poll(async () => (await topBand(page)).h1, hash).not.toBe("");
       expect.soft((await topBand(page)).place, hash).toBe("");
     }
+    // The Console list is read, so it has its heading (d834325d2a: "there is no console heading here?"); a terminal is worked
+    // in and has none (D424).
     await open(page, width, "#/console");
-    expect((await topBand(page)).h1).toBe("");
+    await expect.poll(async () => (await topBand(page)).h1).toBe("Console");
+    await page.locator(".sh-content:visible .ui-grouped-row", { hasText: "shell" }).first().click();
+    const terminal = page.locator(".ui-window:visible:has(.terminal-host)").first();
+    await expect(terminal).toBeVisible();
+    expect(await terminal.evaluate((card) => {
+      const heading = card.querySelector<HTMLElement>(".sh-h1");
+      return heading && heading.getBoundingClientRect().height > 2 && Number(getComputedStyle(heading).opacity) > 0.9 ? heading.textContent : "";
+    })).toBe("");
   });
 }
 
@@ -289,6 +302,9 @@ test("the browser's bars have the page's colour", async ({ page }) => {
 
 test("a maximised window covers the app and Escape brings it back", async ({ page }) => {
   await open(page, 1440, "#/mesh");
+  // The only window has no Maximise (09c2fe33b2), so a node opens a second one beside the list first.
+  await page.locator(".ui-grouped-row").first().click();
+  await expect(page.locator(".sh-column > .ui-window:visible")).toHaveCount(2);
   await page.locator(".sh-column > .ui-window:visible").first().getByRole("button", { name: "Maximise" }).click();
   // The pointer's maximise glides; the window is measured at its rest.
   await expect.poll(() => page.locator(".ui-window[data-maximised]").boundingBox()).toEqual({ x: 0, y: 0, width: 1440, height: 900 });
@@ -378,7 +394,14 @@ for (const width of [390, 1440]) {
     const pill = page.locator(".ui-window-pill:visible").first();
     const label = await pill.getAttribute("aria-label");
     const words = (await topBand(page)).pill;
-    for (const [top, want] of [[120, "Appearance"], [400, "Colour"], [99_999, ""]] as const) {
+    // The page's heading stands in the pill from the first scroll until the first section's heading reaches the header. Since
+    // 190e7e21ff that section (Presets) leads the page, about 98 px down, so the page's heading is read half way to it, not at 120.
+    const firstSection = await body.evaluate((el) => {
+      const group = el.querySelector<HTMLElement>(".ui-kv-group, .ui-ts-title");
+      return group ? group.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop : 0;
+    });
+    expect(firstSection).toBeGreaterThan(40);
+    for (const [top, want] of [[Math.round(firstSection / 2), "Appearance"], [400, "Colour"], [99_999, ""]] as const) {
       await scrollTo(top);
       await expect.poll(async () => (await topBand(page)).place, String(top)).toContain(want);
       // The words are on screen once: the heading they came from is not drawn, but stays in the page.
@@ -395,10 +418,9 @@ for (const width of [390, 1440]) {
     await pill.click();
     await expect(page.getByRole("menuitem").first()).toBeVisible();
     await page.keyboard.press("Escape");
-    // The header hands its wheel on to the page.
-    const gone = await body.evaluate((el) => Number.parseFloat(getComputedStyle(el).getPropertyValue("--ui-edge-top")) - Number.parseFloat(getComputedStyle(el).getPropertyValue("--ui-edge-top-run")));
+    // The header hands its wheel on to the page. (The band's covered part no longer ends at the header: since #839 the whole band is
+    // its ramp and ends 8 px under the pill's words, which shell-edge-band.spec.ts holds.)
     const header = (await page.locator(".ui-window-head:visible").first().boundingBox())!;
-    expect(Math.abs((await body.boundingBox())!.y + gone - header.y - header.height)).toBeLessThanOrEqual(1);
     // Owner, 2026-12-04: no fade over the content, only the blur.
     await expect(body).toHaveCSS("mask-image", "none");
     await scrollTo(400);
@@ -571,3 +593,40 @@ test("the Quick Terminal's sheet follows a swipe from the right edge", async ({ 
   await expect.poll(async () => Math.round((await card.boundingBox())!.x)).toBe(8);
   await context.close();
 });
+
+for (const width of [320, 390, 430]) {
+  test(`every palette row shows its whole name and description, one layout to a group, on a phone at ${width} (#1092)`, async ({ browser }) => {
+    const context = await browser.newContext({ hasTouch: true, isMobile: browser.browserType().name() === "chromium" });
+    const page = await context.newPage();
+    await open(page, width, "#/mesh");
+    await page.locator(".sh-search-button").click();
+    // The first open of a fresh page waits for the search index, about 5 s on a shared build host, so this waits as long as a page load.
+    await expect(page.locator("#palette .result").first()).toBeVisible({ timeout: 15_000 });
+    await page.locator("#palette").evaluate((palette) => Promise.all(palette.getAnimations().map((motion) => motion.finished)));
+    await page.screenshot({ path: tracerEvidencePath(`p1092-palette-${width}.png`) });
+    // TASTE "Option rows: name left, description right, subtitle when narrow": a description that does not fit beside its name
+    // goes under it, for every row of that list, and no text ends in an ellipsis. Rows with a text match lay out their own way.
+    const faults = await page.locator("#palette-results").evaluate((list) => {
+      const out: string[] = [];
+      const modes = new Map<string, Set<string>>();
+      let group = "";
+      for (const node of list.children) {
+        if (node.classList.contains("group-label")) { group = node.textContent ?? ""; continue; }
+        if (!node.matches(".result:not(.has-snippet)")) continue;
+        const label = node.querySelector<HTMLElement>(":scope > .result-label");
+        const hint = node.querySelector<HTMLElement>(":scope > .result-hint");
+        if (!label || !hint?.textContent) continue;
+        const name = `${group}: ${label.textContent}`;
+        if (label.scrollWidth > label.clientWidth + 1) out.push(`${name}: the name is cut (${label.scrollWidth} > ${label.clientWidth})`);
+        if (hint.scrollWidth > hint.clientWidth + 1) out.push(`${name}: "${hint.textContent}" is cut (${hint.scrollWidth} > ${hint.clientWidth})`);
+        if (node.classList.contains("has-detail")) continue;
+        const under = hint.getBoundingClientRect().top >= label.getBoundingClientRect().bottom - 1;
+        modes.set(group, (modes.get(group) ?? new Set()).add(under ? "under" : "beside"));
+      }
+      for (const [name, seen] of modes) if (seen.size > 1) out.push(`${name}: rows mix descriptions beside and under their names`);
+      return out;
+    });
+    expect(faults).toEqual([]);
+    await context.close();
+  });
+}

@@ -36,7 +36,7 @@ export function canvasEntries(cx: Ctx): PaletteEntry[] {
       // name, what it does and its technical names), each opening its own window.
       const rows = outline.rows();
       out.push({ group: "Settings", glyph: "⚙", icon: viewIcon("settings"), label: "Settings", hint: `view, ${rows.slice(0, 4).map((r) => r.title.toLowerCase()).join(", ")}`, action: `canvas:settings:${rows[0]?.id ?? "appearance"}` });
-      for (const e of outline.entries()) out.push({ group: "Settings", glyph: "⚙", icon: e.icon, label: e.label, hint: e.hint, action: e.action });
+      for (const e of outline.entries()) out.push({ group: "Settings", glyph: "⚙", icon: e.icon, label: e.label, hint: e.hint, ...(e.search ? { search: e.search } : {}), action: e.action });
     }
     if (cx.sharing) out.push({ group: "Canvas", glyph: "⇪", icon: ICONS.next, label: "Share layout…", hint: "send views to a person or a group", action: "canvas:share" });
     if (views.get(state.currentView)?.view.team) out.push({ group: "Canvas", glyph: "⇪", icon: ICONS.unlock, label: "Unlink team layout to edit", hint: "keep your own copy", action: "canvas:unlink" });

@@ -20,7 +20,17 @@ import type { SettingValue } from "../../../../../packages/ui/src/setting-value"
 
 export interface OutlineGroup { id: string; title: string; windowId: string }
 export interface OutlineRow { id: string; title: string; /** Inner SVG on the 24 grid. */ icon: string; groups: OutlineGroup[] }
-export interface OutlineEntry { label: string; hint: string; icon: string; /** A `canvas:settings:<target>` action. */ action: string }
+/** One palette row of Settings: a group or a single setting, what it shows, and where choosing it goes. */
+export interface OutlineEntry {
+  label: string;
+  /** What the row shows beside or under its name: where the setting lives and its value. Kept short, since it is on screen. */
+  hint: string;
+  icon: string;
+  /** A `canvas:settings:<target>` action. */
+  action: string;
+  /** The words that find the row, never shown: its hint, what the setting does and its technical names (#1092). */
+  search?: string;
+}
 
 export interface SettingsOutline {
   /** The rows the viewer may see, top to bottom. */

@@ -98,17 +98,16 @@ while True:
 PY
 }
 
-# Runs the Settings browser specs (apps/tracer/test/settings-*.spec.ts) against a production build in desktop Chromium and the
-# phone-sized contexts those specs open. They are part of both gates so a Settings design change cannot leave them stale again
-# (#691: 18 of 44 cases had rotted outside the gate).
-#
-# The suite needs one worker per test double (they share its owner state, #377), and one worker ran its 34 cases in 9.3 min,
-# the scripts lane's longest row (#798). So it runs as VERIFY_SETTINGS_SHARDS Playwright shards side by side (default 3,
-# 1 gives the old single run). Each shard is a separate Playwright process with its own test double, ports, web build
-# (TRACER_DIST) and evidence folder, so shards share nothing. Each shard's output is printed whole when all have ended.
-ts_verify_settings_browser() {
+# Runs tracer browser specs as Playwright shards side by side against a production build: `ts_verify_browser_shards NAME
+# SHARDS SPEC...`. The suites need one worker per test double (they share its owner state, #377), so a long suite is split
+# into SHARDS Playwright processes instead of more workers. Each shard has its own test double, ports, web build
+# (TRACER_DIST) and evidence folder, so shards share nothing. Each shard's output is printed whole, under NAME, when all have
+# ended. The evidence of a failed run (traces, screenshots) is kept and named; it is deleted after a pass.
+ts_verify_browser_shards() {
+    local name="$1" shards="$2"
+    shift 2
     local repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-    local shards="${VERIFY_SETTINGS_SHARDS:-3}" shard port scratch status=0 pids=() ports=()
+    local shard port scratch status=0 pids=() ports=()
     scratch="$(mktemp -d)" || return 1
     (cd -- "$repo_dir/apps/tracer" && bun install --frozen-lockfile && bun x playwright install --only-shell chromium) || {
         rm -rf -- "$scratch"
@@ -125,17 +124,16 @@ ts_verify_settings_browser() {
         (
             cd -- "$repo_dir/apps/tracer" &&
                 TRACER_TEST_PORT="$port" INFRATERNAL_EVIDENCE_DIR="$scratch/$shard/evidence" TRACER_DIST="$scratch/$shard/dist" \
-                    bun x playwright test --fully-parallel --shard="$shard/$shards" test/settings-
+                    bun x playwright test --fully-parallel --shard="$shard/$shards" "$@"
         ) >"$scratch/$shard/log" 2>&1 &
         pids+=("$!")
     done
     for ((shard = 1; shard <= shards; shard++)); do
         wait "${pids[shard - 1]}" || status=1
-        printf -- '--- Settings browser shard %s/%s ---\n' "$shard" "$shards"
+        printf -- '--- %s shard %s/%s ---\n' "$name" "$shard" "$shards"
         cat -- "$scratch/$shard/log"
     done
-    # Keep the evidence of a failed run (traces, screenshots) and say where it is; delete it after a pass.
-    if [[ "$status" -eq 0 ]]; then rm -rf -- "$scratch"; else printf 'Settings browser evidence kept in %s\n' "$scratch" >&2; fi
+    if [[ "$status" -eq 0 ]]; then rm -rf -- "$scratch"; else printf '%s evidence kept in %s\n' "$name" "$scratch" >&2; fi
     return "$status"
 }
 
@@ -160,6 +158,22 @@ ts_verify_core_screen_browser() {
     ) || status=1
     if [[ "$status" -eq 0 ]]; then rm -rf -- "$scratch"; else printf 'Core screen browser evidence kept in %s\n' "$scratch" >&2; fi
     return "$status"
+}
+
+# Runs the Settings browser specs (apps/tracer/test/settings-*.spec.ts) against a production build in desktop Chromium and the
+# phone-sized contexts those specs open. They are part of both gates so a Settings design change cannot leave them stale again
+# (#691: 18 of 44 cases had rotted outside the gate). One worker ran its 34 cases in 9.3 min, the scripts lane's longest row
+# (#798), so it runs as VERIFY_SETTINGS_SHARDS shards (default 3, 1 gives the old single run).
+ts_verify_settings_browser() {
+    ts_verify_browser_shards "Settings browser" "${VERIFY_SETTINGS_SHARDS:-3}" test/settings-
+}
+
+# Runs the shell parity spec (apps/tracer/test/shell-parity.spec.ts): the app shell against the approved mockup's measures, the
+# fit and reach audit at every width from 320 to 2560, the D432 heading hand-off, the window keys, and the phone palette's rows
+# (#1092). Only the nightly whole suite ran it before #1092, so 8 cases sat red on dev unseen. Its 72 cases take about 22 min on
+# one worker, so it runs as VERIFY_SHELL_PARITY_SHARDS shards (default 4). It sits beside the core screen spec's row (#1089).
+ts_verify_shell_parity_browser() {
+    ts_verify_browser_shards "Shell parity browser" "${VERIFY_SHELL_PARITY_SHARDS:-4}" test/shell-parity.spec.ts
 }
 
 # Run the shared UI unit suite as its own row in both the iterate and fast gates.
@@ -233,6 +247,9 @@ ts_verify_fast() {
 
     printf '\n==> Core screen browser spec (production build, Chromium)\n'
     ts_verify_core_screen_browser || return $?
+
+    printf '\n==> Shell parity browser spec (production build, Chromium)\n'
+    ts_verify_shell_parity_browser || return $?
 
     # The Rust/TS differential test runs the Rust stream oracle. Build it first, so
     # the test measures decoding and never times out on a cold compile.
