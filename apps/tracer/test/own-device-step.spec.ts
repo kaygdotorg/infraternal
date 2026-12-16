@@ -158,11 +158,19 @@ const settle = (page: Page) => page.evaluate(() => new Promise((done) => request
 const field = (page: Page) => page.getByLabel("Join link");
 /** The step's "Add it" button. */
 const addIt = (page: Page) => page.getByRole("button", { name: "Add it" });
-/** The space between the bottom of `above` and the top of the step's note, in CSS pixels. */
+/**
+ * The space between the bottom of `above` and the top of the step's note, in CSS pixels. The card rises in
+ * (`auth-card-in`, 240 ms from scale 0.99 and 0.5rem lower), so this waits for every animation in the card to end, then
+ * reads both boxes in one evaluation, from the same frame.
+ */
 const noteGap = async (page: Page, above: string): Promise<number> => {
-  const top = (await page.locator("#own-device-note").boundingBox())!.y;
-  const box = (await page.locator(above).boundingBox())!;
-  return top - (box.y + box.height);
+  const card = page.locator(".auth-card");
+  await card.evaluate((element) => Promise.all(element.getAnimations({ subtree: true }).map((animation) => animation.finished.catch(() => undefined))));
+  return await card.evaluate((element, selector) => {
+    const note = element.querySelector("#own-device-note")!.getBoundingClientRect();
+    const box = element.querySelector(selector)!.getBoundingClientRect();
+    return note.top - box.bottom;
+  }, above);
 };
 
 test("the step asks the server nothing and takes only an exact join link for this page", async ({ page }) => {
