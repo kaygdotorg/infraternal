@@ -422,11 +422,18 @@ class Binary:
             except subprocess.TimeoutExpired:
                 # Still running: the error keeps its type (callers match on it), and its
                 # traceback carries what the agent logged so far (#1094).
+                error.add_note(f'client cursors: {self.describe()}')
                 error.add_note(f'infraternal agent still running; its stderr so far:\n{self.stderr.text()}')
                 raise error
             # The daemon emits only static protocol/IO errors; shell output
             # travels exclusively over the fixture socket and is never logged.
             raise AssertionError(f'daemon exit {self.child.returncode}: {self.stderr.text(settle=1)}') from error
+
+    def describe(self):
+        """This client's cursors in one line, for a failure note: where its stream stood (#1094)."""
+        return (f'stream={self.stream} out={self.out} entered={self.entered} acked={self.acked} '
+                f'data={len(self.data)} credit_available={self.credit_available} '
+                f'credit_pending={self.credit_pending} events={len(self.events)}')
 
     def read_without_inventory(self):
         """Read the next reply while validating censuses within one socket budget."""

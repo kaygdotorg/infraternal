@@ -394,6 +394,54 @@ struct Link {
     tunnel: BrowserPeer,
     /// Leg-A bytes from the device not yet decoded into whole frames.
     pending: Vec<u8>,
+    /// What crossed this link, printed when it ends (see [`LinkStats`]).
+    stats: LinkStats,
+}
+
+/// Counters of one link, printed to the test's captured output when the link or its bridge
+/// ends. A stalled oracle then shows which side went quiet: the device (no datagrams back),
+/// the tunnel (datagrams but no terminal frames) or this side (#1094).
+struct LinkStats {
+    /// When the link came up.
+    since: tokio::time::Instant,
+    /// Datagrams this side sent the device on the link.
+    to_device: u64,
+    /// Datagrams the device sent on the link.
+    from_device: u64,
+    /// When the device last sent a datagram on the link.
+    last_from_device: Option<tokio::time::Instant>,
+    /// Terminal frames handed to the oracle.
+    to_oracle: u64,
+    /// Frames the device sent on the tunnel's control stream, which the oracle never sees.
+    control: u64,
+}
+
+impl LinkStats {
+    /// Fresh counters for a link that just came up.
+    fn new() -> Self {
+        Self {
+            since: tokio::time::Instant::now(),
+            to_device: 0,
+            from_device: 0,
+            last_from_device: None,
+            to_oracle: 0,
+            control: 0,
+        }
+    }
+
+    /// One line for the test's captured output.
+    fn summary(&self) -> String {
+        let age = self.since.elapsed().as_millis();
+        let quiet = self.last_from_device.map_or_else(
+            || "never".to_owned(),
+            |at| format!("{} ms ago", at.elapsed().as_millis()),
+        );
+        format!(
+            "up {age} ms, {} datagrams to the device, {} from it (last {quiet}), {} terminal \
+             frames to the oracle, {} control frames",
+            self.to_device, self.from_device, self.to_oracle, self.control
+        )
+    }
 }
 
 /// A link whose shell this side opened for `terminal.open`, before a stream attaches to it.
@@ -421,6 +469,40 @@ struct Bridge {
     links: HashMap<u32, Link>,
     /// Shells opened by `terminal.open` and not yet attached, by session.
     opened: HashMap<Uuid, Opened>,
+    /// Oracle frames dropped because their stream had no link, by stream (#1094).
+    unlinked: HashMap<u32, u64>,
+    /// Device datagrams for a link this side does not know (#1094).
+    stray: u64,
+}
+
+impl Drop for Bridge {
+    /// Say what every link carried when the bridge ends, so a stalled oracle's output shows
+    /// where the bytes stopped (#1094).
+    fn drop(&mut self) {
+        for (stream, link) in &self.links {
+            eprintln!(
+                "fd-browser-peer: at bridge end, link {} of oracle stream {stream}: {}",
+                link.number,
+                link.stats.summary()
+            );
+        }
+        for (session, opened) in &self.opened {
+            eprintln!(
+                "fd-browser-peer: at bridge end, unattached link {} of session {session}: {}",
+                opened.link.number,
+                opened.link.stats.summary()
+            );
+        }
+        for (stream, dropped) in &self.unlinked {
+            eprintln!("fd-browser-peer: {dropped} oracle frames on stream {stream} had no link");
+        }
+        if self.stray > 0 {
+            eprintln!(
+                "fd-browser-peer: {} device datagrams named no known link",
+                self.stray
+            );
+        }
+    }
 }
 
 impl Bridge {
@@ -446,6 +528,8 @@ impl Bridge {
             identity: None,
             links: HashMap::new(),
             opened: HashMap::new(),
+            unlinked: HashMap::new(),
+            stray: 0,
         }
     }
 
@@ -512,6 +596,14 @@ impl Bridge {
         // A frame for a stream with no link (its attach was refused) is dropped, as the device
         // drops frames for a stream that already ended.
         let Some(link) = self.links.get_mut(&raw.stream) else {
+            let dropped = self.unlinked.entry(raw.stream).or_default();
+            *dropped += 1;
+            if *dropped == 1 {
+                eprintln!(
+                    "fd-browser-peer: oracle stream {} has no link; dropping its frames",
+                    raw.stream
+                );
+            }
             return Ok(());
         };
         let wire = restream(&raw.wire, TUNNEL_STREAM)?;
@@ -533,6 +625,7 @@ impl Bridge {
             ));
         }
         let number = link.number;
+        link.stats.to_device += u64::try_from(datagrams.len()).unwrap_or(u64::MAX);
         for (index, datagram) in datagrams.iter().enumerate() {
             if paces_before(index) {
                 // The tunnel has no flow control and the device drops a link whose queue
@@ -570,7 +663,9 @@ impl Bridge {
         };
         keys().insert(ids, Arc::clone(&key));
         let grant = self.grant(&key, session, false, self.person, None, None);
+        let started = tokio::time::Instant::now();
         let (ok, answer) = self.call("browser_peer.open", &grant).await?;
+        timed("browser_peer.open to attach", ok, started);
         if !ok {
             // The oracle attached a session the device will not reach (it ended, or never
             // existed): leave the stream without a link, so its frames are dropped.
@@ -578,6 +673,8 @@ impl Bridge {
         }
         if let Some(link) = self.connect(&key, session, &answer).await? {
             self.links.insert(stream, link);
+        } else {
+            eprintln!("fd-browser-peer: the attach answer for stream {stream} named no link");
         }
         Ok(())
     }
@@ -727,6 +824,7 @@ impl Bridge {
             session,
             tunnel,
             pending: Vec::new(),
+            stats: LinkStats::new(),
         };
         for event in link
             .tunnel
@@ -890,10 +988,14 @@ impl Bridge {
                     return Ok(());
                 }
                 if let Some(mut opened) = self.opened.remove(&session) {
+                    opened.link.stats.from_device += 1;
+                    opened.link.stats.last_from_device = Some(tokio::time::Instant::now());
                     let frames = self.open_datagram(&mut opened.link, bytes).await;
                     self.opened.insert(session, opened);
                     frames?;
                 }
+            } else {
+                self.stray += 1;
             }
             return Ok(());
         };
@@ -901,16 +1003,36 @@ impl Bridge {
             // The device ended the link. A Close on the stream usually said why first; a link
             // the device dropped (a full datagram queue) says nothing on the stream, and the
             // oracle would only wait. Name it in the test's captured output (#1094).
-            eprintln!("fd-browser-peer: the device ended link {number} of oracle stream {stream}");
-            self.links.remove(&stream);
+            if let Some(link) = self.links.remove(&stream) {
+                eprintln!(
+                    "fd-browser-peer: the device ended link {number} of oracle stream {stream}: {}",
+                    link.stats.summary()
+                );
+            }
             return Ok(());
         }
         let Some(mut link) = self.links.remove(&stream) else {
             return Ok(());
         };
+        link.stats.from_device += 1;
+        link.stats.last_from_device = Some(tokio::time::Instant::now());
         let frames = self.open_datagram(&mut link, bytes).await;
+        let frames = match frames {
+            Ok(frames) => frames,
+            Err(error) => {
+                self.links.insert(stream, link);
+                return Err(error);
+            }
+        };
+        for frame in &frames {
+            if frame.stream == 0 {
+                link.stats.control += 1;
+            } else {
+                link.stats.to_oracle += 1;
+            }
+        }
         self.links.insert(stream, link);
-        for frame in frames? {
+        for frame in frames {
             if frame.stream != 0 {
                 self.plain_out
                     .write_all(&restream(&frame.wire, stream)?)
