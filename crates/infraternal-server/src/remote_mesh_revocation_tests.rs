@@ -20,7 +20,7 @@ impl NodeChannel for PeerChannel {
     fn observed_ip(&self) -> std::net::IpAddr {
         std::net::Ipv4Addr::UNSPECIFIED.into()
     }
-    fn is_server(&self) -> bool {
+    fn is_relay_host(&self) -> bool {
         false
     }
     fn changes(&self) -> tokio::sync::watch::Receiver<()> {

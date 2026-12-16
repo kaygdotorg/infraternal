@@ -83,7 +83,7 @@ impl NodeChannel for DeviceChannel {
     }
 
     /// A phone cannot serve the server's relay or listener roles.
-    fn is_server(&self) -> bool {
+    fn is_relay_host(&self) -> bool {
         false
     }
 

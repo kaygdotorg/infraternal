@@ -296,7 +296,7 @@ pub(crate) async fn push(
     if pushed.unsupported || pushed.dns_retry.is_some() {
         return;
     }
-    let mut list = if channel.is_server() {
+    let mut list = if channel.is_relay_host() {
         let Some(source) = serve_source() else {
             return;
         };
@@ -335,7 +335,7 @@ pub(crate) async fn push(
         return;
     };
     let mut result = channel.call(ACTION, input).await;
-    if !channel.is_server()
+    if !channel.is_relay_host()
         && list.relays.iter().any(|relay| relay.websocket)
         && result
             .as_ref()
@@ -397,7 +397,7 @@ pub(crate) async fn push(
         // lost channel is tried again on the next wake-up. The server's own node runs this
         // same binary, so it is never written off.
         Err(error) if error == infraternal_plugin_api::node_channel::CALL_REFUSED => {
-            pushed.unsupported = !channel.is_server();
+            pushed.unsupported = !channel.is_relay_host();
         }
         Err(_) => {}
     }
@@ -788,7 +788,7 @@ mod push_tests {
         fn observed_ip(&self) -> std::net::IpAddr {
             std::net::Ipv4Addr::LOCALHOST.into()
         }
-        fn is_server(&self) -> bool {
+        fn is_relay_host(&self) -> bool {
             self.server
         }
         fn changes(&self) -> tokio::sync::watch::Receiver<()> {

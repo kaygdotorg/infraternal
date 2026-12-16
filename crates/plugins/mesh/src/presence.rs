@@ -611,7 +611,7 @@ mod tests {
         fn observed_ip(&self) -> std::net::IpAddr {
             std::net::Ipv4Addr::LOCALHOST.into()
         }
-        fn is_server(&self) -> bool {
+        fn is_relay_host(&self) -> bool {
             true
         }
         fn changes(&self) -> tokio::sync::watch::Receiver<()> {

@@ -392,7 +392,7 @@ async fn push_credential_proxy(
     use infraternal_plugin_secrets::proxy_policy::{
         ASSIGNMENT_ACTION, Assignment, AssignmentChunk, MAX_PROXY_GRANTS,
     };
-    if channel.is_server() {
+    if channel.is_relay_host() {
         return true;
     }
     let sent = &mut delivery.sent;
@@ -581,7 +581,7 @@ pub async fn run(
     let crate::relay_list::Following {
         updates: mut serve_updates,
         set: mut serve_set,
-    } = if channel.is_server() {
+    } = if channel.is_relay_host() {
         crate::relay_list::follow_serve_source()
     } else {
         crate::relay_list::Following {
@@ -624,7 +624,7 @@ pub async fn run(
                     dns_names = identity.dns_names;
                 }
                 current_identity = Some(identity.clone());
-                transport_port = if !channel.is_server() && channel.supports_server_paths() {
+                transport_port = if !channel.is_relay_host() && channel.supports_server_paths() {
                     // Status is extensible; keep the strict identity response
                     // unchanged for older coordinators. The control channel
                     // authenticates these public local socket coordinates.
@@ -652,7 +652,7 @@ pub async fn run(
                             channel.id(),
                             identity.public_key,
                             endpoint,
-                            channel.is_server(),
+                            channel.is_relay_host(),
                             reported.as_deref(),
                             key_rotation,
                             authority_epoch_supported,
@@ -753,7 +753,7 @@ pub async fn run(
                 let candidates = snapshot.candidates_of(config.node);
                 ingress_worker.observe(crate::ingress_check::Facts {
                     node: config.node,
-                    server: channel.is_server(),
+                    server: channel.is_relay_host(),
                     publish: assigned,
                     mesh_port: identity.port,
                     public_ip: candidates.primary().map(|address| address.ip()),
@@ -791,7 +791,7 @@ pub async fn run(
                     || authority_changed
             });
             if changed || (dns_pending && config_retry.is_none()) {
-                if !channel.is_server()
+                if !channel.is_relay_host()
                     && let Some(port) = transport_port.filter(|port| *port != 0)
                 {
                     let address = std::net::SocketAddr::new(config.addresses.ipv4.into(), port);
@@ -964,7 +964,9 @@ pub async fn run(
                 {
                     publish_sent = Some(assignment);
                 }
-                Err(infraternal_plugin_api::node_channel::CALL_REFUSED) if !channel.is_server() => {
+                Err(infraternal_plugin_api::node_channel::CALL_REFUSED)
+                    if !channel.is_relay_host() =>
+                {
                     publish_unsupported = true;
                 }
                 _ => publish_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY),
@@ -996,7 +998,7 @@ pub async fn run(
             // Local off and membership removal own listener teardown too.
             listener = None;
             peer_route = None;
-        } else if channel.is_server()
+        } else if channel.is_relay_host()
             && let Some(snapshot) = &installed
             && let Some(node) = binding
             && let Ok(config) = snapshot.config(node)
@@ -1006,7 +1008,7 @@ pub async fn run(
         }
         // Presence polls the server's own node only while it holds a delivered configuration (#562).
         // Other nodes' workers never speak for the server.
-        if channel.is_server() {
+        if channel.is_relay_host() {
             service.set_server_configured(installed.is_some());
         }
         // The relay list follows a delivered configuration, so a node learns its relays from
@@ -1017,7 +1019,7 @@ pub async fn run(
                 updates.borrow_and_update();
             }
             crate::relay_list::push(&store, &service, channel.as_ref(), &mut relays).await;
-        } else if channel.is_server() && binding.is_none() {
+        } else if channel.is_relay_host() && binding.is_none() {
             // The server's node left the mesh: its relay is gone for everyone.
             service.set_server_relay(None);
         }
@@ -1398,7 +1400,7 @@ mod tests {
         fn observed_ip(&self) -> std::net::IpAddr {
             std::net::Ipv4Addr::new(192, 0, 2, 1).into()
         }
-        fn is_server(&self) -> bool {
+        fn is_relay_host(&self) -> bool {
             self.server
         }
         fn supports_server_paths(&self) -> bool {

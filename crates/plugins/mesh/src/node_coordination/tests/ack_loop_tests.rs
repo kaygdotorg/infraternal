@@ -49,8 +49,8 @@ impl NodeChannel for StuckFinish {
         self.inner.observed_ip()
     }
     /// Identify the embedded server worker when present.
-    fn is_server(&self) -> bool {
-        self.inner.is_server()
+    fn is_relay_host(&self) -> bool {
+        self.inner.is_relay_host()
     }
     /// Share the wrapped node's channel notices.
     fn changes(&self) -> tokio::sync::watch::Receiver<()> {
@@ -580,7 +580,7 @@ impl NodeChannel for OtherPeer {
         self.0.observed_ip()
     }
     /// This peer has no server-side presence tracker to create an unrelated wakeup.
-    fn is_server(&self) -> bool {
+    fn is_relay_host(&self) -> bool {
         false
     }
     /// Reuse the authenticated channel notice stream.

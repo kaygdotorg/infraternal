@@ -1267,7 +1267,7 @@ async fn atomic_journal_recovery_completes_the_pending_cleanup_retry() {
             std::net::Ipv4Addr::LOCALHOST.into()
         }
         /// This fixture models the server's own embedded node.
-        fn is_server(&self) -> bool {
+        fn is_relay_host(&self) -> bool {
             true
         }
         /// Offer the same watch contract without injecting a source event.

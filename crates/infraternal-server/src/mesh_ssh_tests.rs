@@ -95,7 +95,7 @@ impl infraternal_plugin_api::node_channel::NodeChannel for RestartableNode {
         "127.0.0.1".parse().unwrap()
     }
 
-    fn is_server(&self) -> bool {
+    fn is_relay_host(&self) -> bool {
         self.server
     }
 

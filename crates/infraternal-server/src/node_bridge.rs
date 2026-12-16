@@ -26,7 +26,7 @@ impl NodeChannel for NodeBridge {
     fn observed_ip(&self) -> IpAddr {
         self.ip
     }
-    fn is_server(&self) -> bool {
+    fn is_relay_host(&self) -> bool {
         self.server
     }
     fn supports_server_paths(&self) -> bool {

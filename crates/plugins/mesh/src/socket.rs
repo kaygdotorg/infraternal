@@ -124,7 +124,7 @@ impl Plugin for MeshPlugin {
         let service = self.mesh.clone();
         let store = service.dataplane();
         let work = self.mesh_work.clone();
-        let is_server = channel.is_server();
+        let is_server = channel.is_relay_host();
         let wakes = self.wakes.clone().run(store.clone(), channel.clone());
         let presence = crate::presence::run(service.clone(), channel.clone());
         let coordination = crate::node_coordination::run(store, service, channel, work);

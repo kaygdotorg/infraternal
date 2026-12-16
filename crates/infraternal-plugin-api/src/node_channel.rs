@@ -10,7 +10,11 @@ pub const CALL_REFUSED: &str = "Node action refused.";
 pub trait NodeChannel: Send + Sync {
     fn id(&self) -> &str;
     fn observed_ip(&self) -> IpAddr;
-    fn is_server(&self) -> bool;
+    /// Whether this is the server process's own embedded channel, the one that hosts the relay
+    /// role (D402 Q4). Renamed from `is_server` (#1116): it never says which node is the mesh's
+    /// server node. That is the server computer's own infraternal agent, which the coordinator
+    /// picks from the server agent mark (#901), and it arrives on an ordinary remote channel.
+    fn is_relay_host(&self) -> bool;
     /// Whether this peer accepts additive applied server-path metadata.
     /// Legacy peers keep the original configuration contract.
     fn supports_server_paths(&self) -> bool {

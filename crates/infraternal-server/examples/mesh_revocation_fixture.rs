@@ -27,7 +27,7 @@ impl NodeChannel for Channel {
     fn observed_ip(&self) -> std::net::IpAddr {
         self.ip
     }
-    fn is_server(&self) -> bool {
+    fn is_relay_host(&self) -> bool {
         false
     }
     fn changes(&self) -> tokio::sync::watch::Receiver<()> {
