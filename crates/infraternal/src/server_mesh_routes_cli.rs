@@ -121,6 +121,110 @@ pub(crate) fn run(
     }
 }
 
+/// `infraternal server mesh status`: which device is the server's own (#1116), read from the
+/// running server's mesh coordinator over its private control socket, as root or the server's
+/// account. The server's mesh node is that device; until the owner adds the server's computer as
+/// a device, the command says the mesh is waiting for it and exits 0 (it is a state, not a fault).
+pub(crate) fn status(data: &Path, json_output: bool) -> ExitCode {
+    const COMMAND: &str = "server mesh status";
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return refuse(
+            COMMAND,
+            json_output,
+            "The command could not start its async runtime.",
+            "Free some memory or threads on this device, then run it again.",
+            Exit::Failed,
+        );
+    };
+    let answer = crate::block_on(&runtime, async {
+        call(
+            data,
+            infraternal_plugin_mesh::api::SERVER_DEVICE_ACTION,
+            &json!({}),
+        )
+        .await
+    });
+    match answer {
+        Ok(device) => {
+            let (message, body) = status_lines(&device);
+            emit(
+                CommandResult::new(
+                    COMMAND,
+                    CommandState::Running,
+                    message,
+                    json!({"running": true, "server_device": device}),
+                )
+                .with_body(body),
+                json_output,
+                Exit::Ok,
+            )
+        }
+        Err(error) => {
+            let (message, next, exit) = status_failure(error, data);
+            refuse(COMMAND, json_output, &message, next, exit)
+        }
+    }
+}
+
+/// The headline and body for the server device state the coordinator gave.
+fn status_lines(device: &Value) -> (String, String) {
+    match (device["state"].as_str(), device["name"].as_str()) {
+        (Some("added"), Some(name)) => (
+            format!("The server's own device is {name}."),
+            format!(
+                "Device: {name}\nFingerprint: {}",
+                device["public_key_fingerprint"].as_str().unwrap_or("")
+            ),
+        ),
+        _ => (
+            "Waiting for the server's own device.".to_owned(),
+            "No device gets a mesh configuration until you add this computer as a device and \
+             approve it as the server's own."
+                .to_owned(),
+        ),
+    }
+}
+
+/// What `server mesh status` says when the running server did not answer: the sentence, the
+/// next step and the exit code (D303). It names the folder it checked (#794).
+fn status_failure(error: CallError, data: &Path) -> (String, &'static str, Exit) {
+    let shown = data.display();
+    match error {
+        CallError::NotRunning => (
+            format!("No infraternal server is running with its data in {shown}."),
+            "Run this on the server's computer, or pass --data with the running server's data folder.",
+            Exit::NotFound,
+        ),
+        CallError::NotAllowed => (
+            format!("This account may not ask the server with its data in {shown}."),
+            "Run it as root on the server's computer, for example with sudo.",
+            Exit::NotAllowed,
+        ),
+        CallError::Refused(reason) if reason == "mesh unavailable" => (
+            "Mesh is unavailable on this server.".to_owned(),
+            "Check the server's log, then run this again.",
+            Exit::Unreachable,
+        ),
+        CallError::Closed | CallError::Refused(_) => (
+            format!(
+                "The infraternal server with its data in {shown} did not say which device is its own."
+            ),
+            "A server older than this command cannot answer it; check its version with infraternal --version.",
+            Exit::Unreachable,
+        ),
+        CallError::Challenge(_) | CallError::Broken => (
+            format!(
+                "The infraternal server with its data in {shown} gave an answer this command cannot read."
+            ),
+            "Check the server's log, then run this again.",
+            Exit::Failed,
+        ),
+    }
+}
+
 /// A command's printable answer: the sentence, the aligned lines, and the envelope's data.
 type Answer = Result<(String, String, Value), (String, &'static str, Exit)>;
 
@@ -459,6 +563,56 @@ fn from_publish_node_call(
             _ => (format!("The server refused: {reason}."), HELP, Exit::Failed),
         },
         other => from_call(other),
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    //! Pin `server mesh status` wording (#1116, #794).
+
+    use super::*;
+
+    /// The added state names the device; anything else is the waiting state.
+    #[test]
+    fn status_names_the_servers_device_or_says_it_waits() {
+        let (message, body) = status_lines(&json!({
+            "state": "added", "name": "monitor01", "public_key_fingerprint": "SHA256:x"
+        }));
+        assert_eq!(message, "The server's own device is monitor01.");
+        assert!(body.contains("Fingerprint: SHA256:x"), "{body}");
+        let (message, body) = status_lines(&json!({"state": "waiting"}));
+        assert_eq!(message, "Waiting for the server's own device.");
+        assert!(!format!("{message}{body}").contains("host"), "{body}");
+    }
+
+    /// A failure names the folder it checked and says what is wrong in words, never an error kind.
+    #[test]
+    fn status_without_a_server_says_why_in_words() {
+        let data = Path::new("/srv/infraternal");
+        let (message, next, exit) = status_failure(CallError::NotRunning, data);
+        assert_eq!(
+            message,
+            "No infraternal server is running with its data in /srv/infraternal."
+        );
+        assert!(
+            next.starts_with("Run this on the server's computer"),
+            "{next}"
+        );
+        assert_eq!(exit, Exit::NotFound);
+        assert_eq!(
+            status_failure(CallError::NotAllowed, data).2,
+            Exit::NotAllowed
+        );
+        for error in [
+            CallError::NotRunning,
+            CallError::NotAllowed,
+            CallError::Closed,
+            CallError::Refused("not an update action".into()),
+            CallError::Broken,
+        ] {
+            let (message, ..) = status_failure(error, data);
+            assert!(!message.contains("Error"), "{message}");
+        }
     }
 }
 

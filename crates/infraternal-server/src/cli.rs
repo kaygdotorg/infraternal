@@ -249,29 +249,45 @@ fn server_mesh_routes_actions() -> [ActionDefinition; 3] {
     ]
 }
 
-/// Define the command that reads the running server's public Mesh fingerprint.
+/// Define the command that says which device is the server's own (#1116).
 #[cfg(all(feature = "cli-plugin", feature = "remote"))]
 fn server_mesh_status_action() -> ActionDefinition {
+    let device = JsonSchema::object(
+        [
+            (
+                "state".to_owned(),
+                JsonSchema::string(
+                    "added once the server's own device is in the mesh, else waiting.",
+                ),
+            ),
+            (
+                "name".to_owned(),
+                JsonSchema::string("The server's own device's mesh name, when added."),
+            ),
+            (
+                "public_key_fingerprint".to_owned(),
+                JsonSchema::string("SHA-256 fingerprint of that device's public Mesh key."),
+            ),
+        ],
+        ["state".to_owned()],
+    );
     let data = JsonSchema::object(
         [
             (
                 "running".to_owned(),
                 JsonSchema::boolean("The running server answered its private control socket."),
             ),
-            (
-                "public_key_fingerprint".to_owned(),
-                JsonSchema::string("SHA-256 fingerprint of the server's public Mesh key."),
-            ),
+            ("server_device".to_owned(), device),
         ],
-        ["running".to_owned(), "public_key_fingerprint".to_owned()],
+        ["running".to_owned(), "server_device".to_owned()],
     );
     ActionDefinition::new(
         ["server", "mesh", "status"],
-        "Show the running server's Mesh public-key fingerprint.",
-        "Use this command on the server host, as the account that runs the server, to verify Mesh identity continuity.",
+        "Show which device is the server's own in the mesh.",
+        "Use this command on the server's computer, as root or the account that runs the server, to see whether the mesh has its server device yet.",
         [
             "Pass the server's private data directory with --data.",
-            "The command checks the live server control socket and prints only the public-key fingerprint.",
+            "The mesh runs through the infraternal agent installed on the server's computer, added as a device and approved as the server's own; until then the command says it is waiting.",
         ],
         JsonSchema::empty_object(),
         JsonSchema::command_result_with(data),
@@ -285,7 +301,7 @@ fn server_mesh_status_action() -> ActionDefinition {
     .with_cli_handler(CliHandler::ServerMeshStatus)
     .with_example(
         "server mesh status --data /var/lib/infraternal --json",
-        "Read the running server's public Mesh fingerprint.",
+        "Show the server's own device, or that the mesh waits for it.",
     )
 }
 

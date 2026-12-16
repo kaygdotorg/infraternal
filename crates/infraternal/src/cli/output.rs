@@ -1967,7 +1967,11 @@ mod tests {
             }),
             "server mesh status" => json!({
                 "running": true,
-                "public_key_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                "server_device": {
+                    "state": "added",
+                    "name": "monitor01",
+                    "public_key_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                }
             }),
             "status" => json!({
                 "role": "node",

@@ -4440,13 +4440,13 @@ fn run_operator_action(action: &ActionDefinition, matches: &ArgMatches, json: bo
             );
             return roster_regenesis_cli::run(&data, step, json);
         }
-        #[cfg(all(feature = "plugin-server", feature = "remote"))]
+        #[cfg(feature = "release")]
         if action.cli_handler == CliHandler::ServerMeshStatus {
             let data = server_data_directory(
                 matches.get_one::<String>("data").map(String::as_str),
                 infraternal_status::Roots::detect,
             );
-            return restart::mesh_status(&data, json);
+            return server_mesh_routes_cli::status(&data, json);
         }
         if action.cli_handler == CliHandler::RemoveHost {
             let host = matches

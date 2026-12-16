@@ -800,6 +800,10 @@ pub struct MeshService {
     deadline_diagnostics: StorageDiagnostics,
 }
 
+/// The local control action that reads which device is the server's own (#1116); see
+/// [`MeshService::server_device_status`].
+pub const SERVER_DEVICE_ACTION: &str = "mesh.server_device";
+
 impl MeshService {
     /// Bind the API to the server's migrated SQLite pool.
     #[must_use]
@@ -884,6 +888,37 @@ impl MeshService {
             self.invalidate_dataplane().await;
         }
         Ok(value)
+    }
+
+    /// Which device is the server's own, for `infraternal server mesh status` on the server
+    /// computer (#1116), read from the coordinator's store under every
+    /// [`infraternal_plugin_api::marked_server_device_sql!`] condition: `{"state":"added",
+    /// "name", "public_key_fingerprint"}` once that device's node is in the mesh, or
+    /// `{"state":"waiting"}` until then. Read-only, local callers only ([`SERVER_DEVICE_ACTION`]).
+    /// # Errors
+    /// Storage failures, sanitized.
+    pub async fn server_device_status(&self) -> Result<Value, MeshApiError> {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let node: Option<(String, Vec<u8>)> = sqlx::query_as(concat!(
+            "SELECT name,public_key FROM mesh_nodes WHERE unhex(dataplane_host,'-')=",
+            infraternal_plugin_api::marked_server_device_sql!()
+        ))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sql_error)?;
+        Ok(node.map_or_else(
+            || serde_json::json!({"state":"waiting"}),
+            |(name, key)| {
+                let fingerprint = base64::engine::general_purpose::STANDARD_NO_PAD
+                    .encode(sha2::Sha256::digest(&key));
+                serde_json::json!({
+                    "state": "added",
+                    "name": name,
+                    "public_key_fingerprint": format!("SHA256:{fingerprint}"),
+                })
+            },
+        ))
     }
 
     /// Run a publish node assignment action for the caller `host` admits, from any surface

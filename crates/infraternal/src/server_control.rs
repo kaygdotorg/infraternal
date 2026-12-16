@@ -103,15 +103,6 @@ pub(crate) fn peer_uid_is_server(me: u32, peer: u32, owner: Option<u32>) -> bool
     peer == me || (me == 0 && owner == Some(peer))
 }
 
-/// The account a client should expect the server of a data folder to run as: the client
-/// itself, or, for root, the folder's owner (when it can be read). `server mesh status` uses
-/// it, which builds only with the restart control.
-#[cfg(any(feature = "remote", test))]
-#[must_use]
-pub(crate) fn server_account(me: u32, owner: Option<u32>) -> u32 {
-    if me == 0 { owner.unwrap_or(0) } else { me }
-}
-
 /// The uid that owns the data folder `data`, without following a link; `None` when it
 /// cannot be read.
 pub(crate) fn data_owner(data: &Path) -> Option<u32> {
@@ -294,7 +285,7 @@ pub(crate) async fn serve_database(socket: Socket, data: &Path) -> io::Result<()
 mod tests {
     //! The peer-UID rules on their own, with every uid passed as a value, so they run as an
     //! ordinary account. The socket round trips are proved in the restart and move tests.
-    use super::{peer_uid_admitted, peer_uid_is_server, server_account};
+    use super::{peer_uid_admitted, peer_uid_is_server};
 
     /// Unprivileged system server account in these tests.
     const SERVER: u32 = 60_600;
@@ -322,13 +313,5 @@ mod tests {
         // An ordinary account never trusts a process of another account, even the owner.
         assert!(!peer_uid_is_server(1000, SERVER, Some(SERVER)));
         assert!(!peer_uid_is_server(SERVER, 0, Some(0)));
-    }
-
-    /// Root expects the folder's owner; everyone else expects themselves.
-    #[test]
-    fn peer_uid_expected_server_account() {
-        assert_eq!(server_account(0, Some(SERVER)), SERVER);
-        assert_eq!(server_account(0, None), 0);
-        assert_eq!(server_account(1000, Some(SERVER)), 1000);
     }
 }

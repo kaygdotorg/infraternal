@@ -132,15 +132,17 @@ async fn channel_reply(
 }
 
 /// Local mesh actions for subnet routes (D197 M3) and Publish role assignments (#640). The
-/// Publish actions are the ones every other surface runs, through the same check (D410).
+/// Publish actions are the ones every other surface runs, through the same check (D410). The
+/// last reads which device is the server's own (#1116), for `server mesh status`.
 #[cfg(feature = "mesh")]
-pub const MESH_ACTIONS: [&str; 6] = [
+pub const MESH_ACTIONS: [&str; 7] = [
     infraternal_plugin_mesh::publish_node_api::LIST,
     infraternal_plugin_mesh::publish_node_api::MARK,
     infraternal_plugin_mesh::publish_node_api::UNMARK,
     infraternal_plugin_mesh::route_api::LIST,
     infraternal_plugin_mesh::route_api::APPROVE,
     infraternal_plugin_mesh::route_api::REVOKE,
+    infraternal_plugin_mesh::api::SERVER_DEVICE_ACTION,
 ];
 
 /// What each served data folder registered. A production process serves one folder, so each list
@@ -295,7 +297,10 @@ async fn mesh_reply(stream: &UnixStream, data: &Path, action: &str, input: &Valu
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
         .unwrap_or(0);
     let execute = async {
-        if infraternal_plugin_mesh::descriptor::PUBLISH_ACTIONS
+        if action == infraternal_plugin_mesh::api::SERVER_DEVICE_ACTION {
+            // Read-only: which device is the server's own, for root or the server's account.
+            service.server_device_status().await
+        } else if infraternal_plugin_mesh::descriptor::PUBLISH_ACTIONS
             .iter()
             .any(|publish| publish.id == action)
         {

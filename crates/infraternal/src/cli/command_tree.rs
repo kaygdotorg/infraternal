@@ -1210,7 +1210,7 @@ mod backmerge_tests {
         );
     }
 
-    /// The server exposes its active Mesh identity through an owner-only status command.
+    /// The server says which device is its own in the mesh through an owner-only status command.
     #[cfg(all(feature = "plugin-server", feature = "remote"))]
     #[test]
     fn server_mesh_status_is_a_read_only_local_command() {

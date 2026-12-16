@@ -1,15 +1,10 @@
 //! Implements local-owner restart requests and same-PID exec without transporting the CA over a named socket [168][217], #154.
 
-use crate::cli::output::{CommandResult, CommandState, Exit, emit};
-use base64::Engine as _;
+use crate::cli::output::Exit;
 use std::{
     ffi::CString,
-    fs::OpenOptions,
     io::{self, Read, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
-    },
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -31,8 +26,6 @@ pub(crate) struct Options {
 }
 
 const MAX_PATH: usize = 4096;
-/// Caps the public Mesh state document read for a server fingerprint.
-const MAX_PUBLIC_STATE_BYTES: u64 = 16 * 1024;
 
 /// The private control endpoint: its socket, server data root, and reload signal.
 pub(crate) struct Control {
@@ -366,188 +359,6 @@ pub(crate) fn query_ca_status(data: &Path) -> io::Result<infraternal_server::ca_
     let mut payload = vec![0; length];
     socket.read_exact(&mut payload)?;
     serde_json::from_slice(&payload).map_err(io::Error::other)
-}
-
-/// Prove the server process is answering and print its active public Mesh fingerprint.
-///
-/// The private control socket confirms that a server is running. The data file is only
-/// used to read the public key that the active build loads; when both supported state roots are
-/// present, their identities must agree before the command reports success.
-pub(crate) fn mesh_status(data: &Path, json: bool) -> std::process::ExitCode {
-    match query_mesh_fingerprint(data) {
-        Ok(fingerprint) => emit(
-            CommandResult::new(
-                "server mesh status",
-                CommandState::Running,
-                "The running server's Mesh identity is available.",
-                serde_json::json!({
-                    "running": true,
-                    "public_key_fingerprint": fingerprint,
-                }),
-            )
-            .with_body(format!("Fingerprint: {fingerprint}")),
-            json,
-            Exit::Ok,
-        ),
-        Err(error) => {
-            let (message, details, next, exit) = mesh_status_failure(error.kind(), data);
-            emit(
-                CommandResult::new(
-                    "server mesh status",
-                    CommandState::Failed,
-                    message,
-                    serde_json::json!({"running": false, "public_key_fingerprint": ""}),
-                )
-                .with_details(details)
-                .with_next_step(next),
-                json,
-                exit,
-            )
-        }
-    }
-}
-
-/// What `server mesh status` says when it cannot prove a running server: the headline, the
-/// cause in words, the next step and the exit code (D303). It names the folder it checked,
-/// never an error kind (#794). A missing socket is not found (4); a socket nobody answers
-/// on is unreachable (5), as for the other commands that ask a running server.
-fn mesh_status_failure(kind: io::ErrorKind, data: &Path) -> (String, String, &'static str, Exit) {
-    let shown = data.display();
-    match kind {
-        io::ErrorKind::NotFound => (
-            format!("No infraternal server is running with its data in {shown}."),
-            "Its control socket is missing.".to_owned(),
-            "Run this on the server machine, or pass --data with the running server's data folder.",
-            Exit::NotFound,
-        ),
-        io::ErrorKind::ConnectionRefused => (
-            format!("The infraternal server with its data in {shown} is not answering."),
-            "Its control socket exists, but nobody answers on it: the server is stopped or starting."
-                .to_owned(),
-            "Check the server's service and log, then run this again.",
-            Exit::Unreachable,
-        ),
-        io::ErrorKind::PermissionDenied => (
-            format!("This account may not read the server's data in {shown}."),
-            "Only root or the account the server runs as may ask it.".to_owned(),
-            "Run it as root on the server machine, for example with sudo.",
-            Exit::NotAllowed,
-        ),
-        _ => (
-            "The running server's Mesh identity could not be verified.".to_owned(),
-            "Its saved Mesh key is unreadable or its copies disagree.".to_owned(),
-            "Check the server's log, then run this again.",
-            Exit::Failed,
-        ),
-    }
-}
-
-/// Read the one public Mesh key that belongs to the responding server process.
-/// # Errors
-/// Refuses a stopped server, unsafe state path, conflicting copies, or malformed public identity.
-fn query_mesh_fingerprint(data: &Path) -> io::Result<String> {
-    use infraternal_server::system_scope::unprivileged_system;
-    // This server-account request must succeed before a state file can be described as running.
-    let _server_status = query_ca_status(data)?;
-    let me = nix::unistd::Uid::effective().as_raw();
-    let uid = crate::server_control::server_account(me, crate::server_control::data_owner(data));
-    let durable = data.join("mesh");
-    // Only a server that runs as this account, other than the unprivileged system server,
-    // has a legacy runtime copy this account can name (plan r4 G5, D436, #892). Root's
-    // `/run/infraternal` is not another account's server's, and the unprivileged system
-    // server keeps no runtime copy. Naming the durable folder twice reads it once.
-    let own_runtime = uid == me && !unprivileged_system(uid, data);
-    let runtime = if own_runtime {
-        infraternal_agent::sessions::state_path(None)
-    } else {
-        Ok(durable.clone())
-    };
-    let key = select_server_mesh_key(&durable, runtime, uid)?;
-    let fingerprint = openssl::sha::sha256(&key);
-    Ok(format!(
-        "SHA256:{}",
-        base64::engine::general_purpose::STANDARD_NO_PAD.encode(fingerprint)
-    ))
-}
-
-/// Choose one public Mesh key only after resolving both supported state locations.
-/// # Errors
-/// Refuses an unresolved runtime path, unsafe or malformed state, or conflicting identities.
-fn select_server_mesh_key(
-    durable_directory: &Path,
-    runtime_path: io::Result<PathBuf>,
-    uid: u32,
-) -> io::Result<[u8; 32]> {
-    let durable = public_mesh_key(durable_directory, uid)?;
-    // Reporting a durable key alone could misidentify a live server when its runtime path failed
-    // to resolve, so preserve that error instead of treating it as an absent runtime copy.
-    let runtime_path = runtime_path?;
-    let runtime = if runtime_path == durable_directory {
-        None
-    } else {
-        public_mesh_key(&runtime_path, uid)?
-    };
-    match (durable, runtime) {
-        (Some(durable), Some(runtime)) if durable == runtime => Ok(durable),
-        (Some(_), Some(_)) => Err(io::ErrorKind::InvalidData.into()),
-        (Some(key), None) | (None, Some(key)) => Ok(key),
-        (None, None) => Err(io::ErrorKind::NotFound.into()),
-    }
-}
-
-/// Read one private-directory public state document without following or accepting linked files.
-/// # Errors
-/// Refuses unsafe ownership, modes, links, an oversized document, or an invalid public key.
-fn public_mesh_key(directory: &Path, uid: u32) -> io::Result<Option<[u8; 32]>> {
-    let directory_metadata = match std::fs::symlink_metadata(directory) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if !directory_metadata.is_dir()
-        || directory_metadata.uid() != uid
-        || directory_metadata.mode() & 0o7777 != 0o700
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-
-    let path = directory.join("mesh-public.json");
-    let mut options = OpenOptions::new();
-    let flags = nix::fcntl::OFlag::O_NOFOLLOW
-        | nix::fcntl::OFlag::O_CLOEXEC
-        | nix::fcntl::OFlag::O_NONBLOCK;
-    options.read(true).custom_flags(flags.bits());
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.uid() != uid
-        || metadata.nlink() != 1
-        || metadata.mode() & 0o7777 != 0o600
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    let max_public_state_bytes =
-        usize::try_from(MAX_PUBLIC_STATE_BYTES).map_err(|_| io::ErrorKind::InvalidData)?;
-    let mut bytes = Vec::with_capacity(max_public_state_bytes);
-    file.take(MAX_PUBLIC_STATE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_public_state_bytes {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let state: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    let local_key = state
-        .get("config")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|config| config.get("local_key"))
-        .filter(|local_key| !local_key.is_null())
-        .ok_or(io::ErrorKind::NotFound)?;
-    serde_json::from_value(local_key.clone())
-        .map(Some)
-        .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 /// The image a reload (SIGHUP, or a restart request without a binary) starts: this server's
