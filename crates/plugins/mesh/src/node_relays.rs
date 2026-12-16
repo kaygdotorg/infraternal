@@ -548,6 +548,12 @@ struct State {
 /// change the old mapping is gone, and an address nobody saw lately must not be published. A
 /// relay that goes down keeps it, because the relay coming back up asks again, and clearing on
 /// every short drop would republish the mesh twice for nothing.
+///
+/// Observations run concurrently (one per relay connection that comes up) and take up to two
+/// seconds, so they can finish out of order. Each gets a number when it starts ([`Self::begin`]);
+/// a result older than the one the state holds is dropped, and a failure clears the address only
+/// when it comes from the relay that produced it. So a slow failure from a relay that flapped, or
+/// from a backup relay that cannot probe, never wipes a fresher good answer.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RelayReflexive {
@@ -555,16 +561,34 @@ struct RelayReflexive {
     address: Option<SocketAddr>,
     /// The address changed since the coordinator was last told (`mesh.changed`).
     changed: bool,
+    /// How many observations were started; the last one started has this number.
+    started: u64,
+    /// The number of the observation whose result the state holds, 0 before any.
+    applied: u64,
+    /// The relay whose answer `address` is, `None` while there is no address.
+    producer: Option<usize>,
 }
 
 #[cfg(target_os = "linux")]
 impl RelayReflexive {
-    /// Take one observation's result; a change is remembered for [`Self::take_change`].
+    /// Number a new observation; pass the number to [`Self::observed`] with its result.
+    fn begin(&mut self) -> u64 {
+        self.started += 1;
+        self.started
+    }
+
+    /// Take the result of observation `attempt` through relay `relay`; a change is remembered for
+    /// [`Self::take_change`].
     ///
-    /// A carrier that cannot probe (the HTTPS standby, a relay without IPv4: `Unsupported`) or a
-    /// slot that closed meanwhile (`NotConnected`) says nothing about the mapping, so it leaves
-    /// another carrier's answer alone. Only a probe that went out and failed clears it.
-    fn observed(&mut self, result: &io::Result<SocketAddr>) {
+    /// A result older than the one held is dropped. A carrier that cannot probe (the HTTPS
+    /// standby, a relay without IPv4: `Unsupported`) or a slot that closed meanwhile
+    /// (`NotConnected`) says nothing about the mapping, so it leaves the answer alone. A probe
+    /// that went out and failed clears the answer only when `relay` produced it: another relay
+    /// failing says nothing about this one's path.
+    fn observed(&mut self, attempt: u64, relay: usize, result: &io::Result<SocketAddr>) {
+        if attempt <= self.applied {
+            return;
+        }
         let address = match result {
             Ok(address) => Some(*address),
             Err(error)
@@ -575,13 +599,18 @@ impl RelayReflexive {
             {
                 return;
             }
+            Err(_) if self.producer != Some(relay) => return,
             Err(_) => None,
         };
+        self.applied = attempt;
+        self.producer = address.map(|_| relay);
         self.set(address);
     }
 
     /// Forget the address, as when the mesh stops; a change is remembered as with a failure.
+    /// Observations already running are dropped by the paths generation, not here.
     fn clear(&mut self) {
+        self.producer = None;
         self.set(None);
     }
 
@@ -602,7 +631,7 @@ impl RelayReflexive {
 /// Ask relay `relay` of `paths` once which public address it sees for this node's mesh port, and
 /// record the answer in `state` unless the paths it came from were replaced meanwhile (#1085).
 ///
-/// It sends at most four probes (`PROBE_WAITS`, under two seconds) and sets no timer of its own
+/// It sends at most three probes (`PROBE_WAITS`, under two seconds) and sets no timer of its own
 /// (D81): a relay connection coming up is the only trigger, and a network change brings the
 /// connection down and up again.
 #[cfg(target_os = "linux")]
@@ -612,6 +641,7 @@ async fn observe_reflexive(
     state: Arc<Mutex<State>>,
     relay: usize,
     generation: u64,
+    attempt: u64,
 ) {
     let result = paths.observe(observer.as_ref(), relay).await;
     if let Err(error) = &result {
@@ -623,7 +653,7 @@ async fn observe_reflexive(
         .as_ref()
         .is_some_and(|current| current.generation == generation)
     {
-        state.reflexive.observed(&result);
+        state.reflexive.observed(attempt, relay, &result);
     }
 }
 
@@ -2398,18 +2428,23 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
         while let Some(event) = queue.recv().await {
             #[cfg(target_os = "linux")]
             if let (Event::RelayUp { relay }, Some(observer)) = (event, observer.as_ref()) {
-                let running = lock(&events_state)
-                    .paths
-                    .as_ref()
-                    .filter(|paths| paths.generation == generation)
-                    .map(|paths| paths.running.clone());
-                if let Some(running) = running {
+                let started = {
+                    let mut state = lock(&events_state);
+                    let running = state
+                        .paths
+                        .as_ref()
+                        .filter(|paths| paths.generation == generation)
+                        .map(|paths| paths.running.clone());
+                    running.map(|running| (running, state.reflexive.begin()))
+                };
+                if let Some((running, attempt)) = started {
                     spawn(observe_reflexive(
                         running,
                         observer.clone(),
                         events_state.clone(),
                         relay,
                         generation,
+                        attempt,
                     ));
                 }
             }
@@ -3095,16 +3130,20 @@ mod tests {
     #[test]
     fn mesh_down_forgets_the_relay_observation() {
         let manager = bare_manager();
-        lock(&manager.state)
-            .reflexive
-            .observed(&Ok("198.51.100.21:41000".parse().unwrap()));
+        {
+            let mut state = lock(&manager.state);
+            let attempt = state.reflexive.begin();
+            state
+                .reflexive
+                .observed(attempt, 0, &Ok("198.51.100.21:41000".parse().unwrap()));
+        }
         assert!(manager.take_reflexive_change());
         assert_eq!(
-            manager.relay_reflexive(),
+            lock(&manager.state).reflexive.address,
             Some("198.51.100.21:41000".parse().unwrap())
         );
         manager.mesh_down();
-        assert_eq!(manager.relay_reflexive(), None);
+        assert_eq!(lock(&manager.state).reflexive.address, None);
         assert!(manager.take_reflexive_change());
         assert!(!manager.take_reflexive_change());
     }
@@ -4094,13 +4133,24 @@ mod tests {
     }
 }
 
-/// Mesh-down path cleanup is tested without starting a `WireGuard` device or relay socket.
 /// #1085: the relay's view of this node's public address, as the candidate reply reports it.
 #[cfg(all(test, target_os = "linux"))]
 mod relay_reflexive_tests {
     #![allow(clippy::unwrap_used)]
     use super::RelayReflexive;
     use std::io;
+    use std::net::SocketAddr;
+
+    /// Start an observation through `relay` and give it `result` at once.
+    fn answer(reflexive: &mut RelayReflexive, relay: usize, result: &io::Result<SocketAddr>) {
+        let attempt = reflexive.begin();
+        reflexive.observed(attempt, relay, result);
+    }
+
+    /// A timed-out probe, the failure that clears an answer.
+    fn timed_out() -> io::Result<SocketAddr> {
+        Err(io::ErrorKind::TimedOut.into())
+    }
 
     /// A new answer is reported once, the same answer again is not news, and a failed answer
     /// clears the address (a stale mapping must not be published) and is news too. A carrier that
@@ -4110,25 +4160,25 @@ mod relay_reflexive_tests {
         let mut reflexive = RelayReflexive::default();
         assert!(!reflexive.take_change(), "nothing seen yet");
         let first = "198.51.100.21:41000".parse().unwrap();
-        reflexive.observed(&Ok(first));
+        answer(&mut reflexive, 0, &Ok(first));
         assert_eq!(reflexive.address, Some(first));
         assert!(reflexive.take_change());
         assert!(!reflexive.take_change(), "a change is reported once");
-        reflexive.observed(&Ok(first));
+        answer(&mut reflexive, 0, &Ok(first));
         assert!(!reflexive.take_change(), "the same answer is not news");
         let moved = "198.51.100.21:41007".parse().unwrap();
-        reflexive.observed(&Ok(moved));
+        answer(&mut reflexive, 0, &Ok(moved));
         assert_eq!(reflexive.address, Some(moved));
         assert!(reflexive.take_change());
-        reflexive.observed(&Err(io::ErrorKind::TimedOut.into()));
+        answer(&mut reflexive, 0, &timed_out());
         assert_eq!(reflexive.address, None);
         assert!(reflexive.take_change());
-        reflexive.observed(&Err(io::ErrorKind::TimedOut.into()));
+        answer(&mut reflexive, 0, &timed_out());
         assert!(!reflexive.take_change(), "a second failure is not news");
-        reflexive.observed(&Ok(first));
+        answer(&mut reflexive, 0, &Ok(first));
         assert!(reflexive.take_change());
         for silent in [io::ErrorKind::Unsupported, io::ErrorKind::NotConnected] {
-            reflexive.observed(&Err(silent.into()));
+            answer(&mut reflexive, 0, &Err(silent.into()));
             assert_eq!(
                 reflexive.address,
                 Some(first),
@@ -4137,10 +4187,37 @@ mod relay_reflexive_tests {
             assert!(!reflexive.take_change());
         }
     }
+
+    /// Observations that finish out of order: a slow failure started before a fresh answer, or
+    /// a failure through another relay, leaves the answer; a newer failure through the relay
+    /// that produced it clears it, and a slow answer started before that is dropped.
+    #[test]
+    fn an_older_or_unrelated_failure_never_clears_a_fresh_answer() {
+        let mut reflexive = RelayReflexive::default();
+        let fresh = "198.51.100.21:41007".parse().unwrap();
+        let slow = reflexive.begin();
+        answer(&mut reflexive, 0, &Ok(fresh));
+        reflexive.observed(slow, 0, &timed_out());
+        assert_eq!(reflexive.address, Some(fresh), "the relay flapped");
+        answer(&mut reflexive, 1, &timed_out());
+        assert_eq!(reflexive.address, Some(fresh), "a backup relay failed");
+        assert!(reflexive.take_change());
+        assert!(!reflexive.take_change());
+        let late = reflexive.begin();
+        answer(&mut reflexive, 0, &timed_out());
+        assert_eq!(reflexive.address, None, "its own relay failed later");
+        reflexive.observed(late, 1, &Ok("198.51.100.21:41000".parse().unwrap()));
+        assert_eq!(reflexive.address, None, "an answer older than the failure");
+        answer(&mut reflexive, 1, &Ok(fresh));
+        assert_eq!(reflexive.address, Some(fresh));
+        answer(&mut reflexive, 0, &timed_out());
+        assert_eq!(reflexive.address, Some(fresh), "relay 1 produced it now");
+    }
 }
 
 /// Tests that drive the whole node plugin with a relay manager attached: `mesh.down` clearing
-/// relay pairs, and relay observations raising `mesh.changed` through `take_events`.
+/// relay pairs, and relay observations raising `mesh.changed` through `take_events`. They start
+/// no `WireGuard` device or relay socket.
 #[cfg(test)]
 mod mesh_down_review_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -4162,9 +4239,11 @@ mod mesh_down_review_tests {
         ));
         let observe = |plugin: &crate::node_actions::MeshNodePlugin, address: &str| {
             let manager = plugin.relays.as_ref().expect("relay manager");
-            lock(&manager.state)
+            let mut state = lock(&manager.state);
+            let attempt = state.reflexive.begin();
+            state
                 .reflexive
-                .observed(&Ok(address.parse().expect("address fixture")));
+                .observed(attempt, 0, &Ok(address.parse().expect("address fixture")));
         };
         assert!(plugin.take_events().is_empty(), "nothing happened yet");
         observe(&plugin, "198.51.100.21:41000");
