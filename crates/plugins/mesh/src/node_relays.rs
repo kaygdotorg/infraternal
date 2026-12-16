@@ -2320,6 +2320,10 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
             if !state.matches_start(generation, &relays) {
                 return;
             }
+            // No relay is left to refresh or withdraw the relay's answer, so stop reporting it
+            // (#1085); a mapping nobody sees any more must not stay in the candidate list.
+            #[cfg(target_os = "linux")]
+            state.reflexive.clear();
             state.paths.take()
         };
         if let Some(old) = old {
@@ -3155,6 +3159,33 @@ mod tests {
         assert_eq!(lock(&manager.state).reflexive.address, None);
         assert!(manager.take_reflexive_change());
         assert!(!manager.take_reflexive_change());
+    }
+
+    /// #1085: emptying the relay list while the mesh stays up forgets the relay's answer and
+    /// tells the coordinator, since no relay is left to refresh it.
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[tokio::test]
+    async fn an_empty_relay_list_forgets_the_relay_observation() {
+        let manager = bare_manager();
+        {
+            let mut state = lock(&manager.state);
+            let attempt = state.reflexive.begin();
+            state
+                .reflexive
+                .observed(attempt, 0, &Ok("198.51.100.21:41000".parse().unwrap()));
+            assert!(state.reflexive.take_change());
+            state.paths_generation = 7;
+        }
+        let credentials: CredentialSource = Arc::new(|| Err(io::ErrorKind::NotFound.into()));
+        let start = PathsStart {
+            relays: Vec::new(),
+            generation: 7,
+            identity: PathsIdentity::Leaf(credentials),
+            reidentify: false,
+        };
+        run_paths(manager.owner.clone(), manager.state.clone(), start).await;
+        assert_eq!(lock(&manager.state).reflexive.address, None);
+        assert!(manager.take_reflexive_change());
     }
 
     /// #1085: a candidate reply that carries the relay's answer takes its change mark, so the
