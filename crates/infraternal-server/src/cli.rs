@@ -537,7 +537,7 @@ fn server_uninstall_action() -> ActionDefinition {
         destructive: true,
         dry_run_first: true,
         notes: vec![
-            "Without --dry-run, it stops and disables the server's units and removes the server's host firewall role, which can open input when no agent policy remains."
+            "Without --dry-run, it stops and disables the server's units and removes the server's host firewall role, which can open input when no infraternal agent policy remains."
                 .to_owned(),
         ],
     })
