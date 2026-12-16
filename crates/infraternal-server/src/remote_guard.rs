@@ -437,7 +437,7 @@ impl Revocations {
 
     /// Test hook: hold at `pause`, if a test armed it, until it is released.
     #[cfg(test)]
-    async fn hold_at(pause: &Mutex<Option<Arc<PublicationPause>>>) {
+    pub(crate) async fn hold_at(pause: &Mutex<Option<Arc<PublicationPause>>>) {
         let pause = pause.lock().unwrap().take();
         if let Some(pause) = pause {
             pause.committed.notify_one();
