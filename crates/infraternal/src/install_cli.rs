@@ -41,8 +41,11 @@
 //! root-owned link to the copy is left alone; a relative link, or one another account owns, is
 //! replaced when it points at one of our releases and refused otherwise.
 //!
-//! Nothing here is journaled: `server uninstall` does not exist on dev yet, and removing the copy
-//! and the link with it is follow-up work (#1064).
+//! `server uninstall` takes the command away again ([`plan_removal`], [`remove`], #1064) once
+//! init's record says init published it: the copy and `infraternal.previous` only while each is
+//! still a regular file root alone can change (a copy a later server update published belongs to
+//! the same install), the link only while it still names the copy exactly (D395), and the
+//! copy's folder only when nothing else is left in it.
 
 use super::InstallError;
 use crate::up::pinned::{self, Folder};
@@ -411,6 +414,215 @@ pub(crate) fn plan(binary: &Path) -> String {
         active_path().display(),
         binary.display()
     )
+}
+
+/// What `server uninstall` found of the system command, before it changes anything (#1064).
+///
+/// The folders are held open from the walk that checked them, and each copy is named by the
+/// inode it had then, so [`remove`] never takes away a file put there after the check.
+pub(crate) struct Removal {
+    /// The folder holding the copy, when it exists.
+    lib: Option<Folder>,
+    /// The folder holding the link on `PATH`, when it exists.
+    bin: Option<Folder>,
+    /// The copies to remove, [`ACTIVE_NAME`] and `infraternal.previous`, each with the device
+    /// and inode it was checked as.
+    images: Vec<(&'static str, libc::dev_t, libc::ino_t)>,
+    /// Whether `/usr/local/bin/infraternal` is a link to exactly the copy.
+    link: bool,
+    /// One sentence for each thing found that stays, and why.
+    pub(crate) kept: Vec<String>,
+}
+
+impl Removal {
+    /// One line per thing [`remove`] would take away, for the dry run and the review.
+    pub(crate) fn planned(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.link {
+            lines.push(format!("the link {SYSTEM_PATH_LINK}"));
+        }
+        for (name, ..) in &self.images {
+            lines.push(CliPaths::system().lib_dir.join(name).display().to_string());
+        }
+        if self.lib.is_some() {
+            lines.push(format!(
+                "{}, if nothing else is left in it",
+                CliPaths::system().lib_dir.display()
+            ));
+        }
+        lines
+    }
+}
+
+/// Look at the system command under `layout` for `server uninstall`, changing nothing
+/// (#1064). A copy is removed only while it is a regular file root alone can change, and the
+/// link only while it names the copy exactly; anything else is kept and named in
+/// [`Removal::kept`].
+///
+/// # Errors
+/// [`InstallError::Hardened`] when a folder on the way is a link, another account's, or
+/// writable by group or others: removing through it could take away someone else's file, so
+/// uninstall stops before changing anything.
+pub(crate) fn plan_removal(layout: &Layout<'_>) -> Result<Removal, InstallError> {
+    let stop = |what: &str, error: &io::Error| {
+        InstallError::Hardened(match pinned::untrusted_path(error) {
+            Some(path) => format!(
+                "{} is a link, or an account other than root can change it, so server \
+                 uninstall won't remove the `infraternal` command through it; nothing was \
+                 changed.",
+                path.display()
+            ),
+            None => format!(
+                "could not {what}: {error}; server uninstall stopped before changing anything."
+            ),
+        })
+    };
+    let root =
+        pinned::open_root(layout.root, layout.owner).map_err(|error| stop("open /", &error))?;
+    let lib = pinned::walk(&root, LIB, layout.owner)
+        .map_err(|error| stop("open /usr/local/lib/infraternal", &error))?;
+    let bin = pinned::walk(&root, BIN, layout.owner)
+        .map_err(|error| stop("open /usr/local/bin", &error))?;
+    let failed = |what: &str, error: &io::Error| stop(&format!("inspect {what}"), error);
+    let mut images = Vec::new();
+    let mut kept = Vec::new();
+    if let Some(lib) = &lib {
+        for name in [ACTIVE_NAME, cli_link::PREVIOUS_NAME] {
+            let shown = CliPaths::system().lib_dir.join(name);
+            let Some(stat) = pinned::stat_at(lib, name)
+                .map_err(|error| failed(&shown.display().to_string(), &error))?
+            else {
+                continue;
+            };
+            if pinned::is(&stat, libc::S_IFREG)
+                && stat.st_uid == layout.owner
+                && stat.st_mode & 0o022 == 0
+            {
+                images.push((name, stat.st_dev, stat.st_ino));
+            } else {
+                kept.push(format!(
+                    "{} stays: it is not a file only root can change, so it isn't the copy \
+                     server init made",
+                    shown.display()
+                ));
+            }
+        }
+    }
+    let mut link = false;
+    if let Some(bin) = &bin
+        && let Some(stat) =
+            pinned::stat_at(bin, LINK_NAME).map_err(|error| failed(SYSTEM_PATH_LINK, &error))?
+    {
+        let exact = pinned::is(&stat, libc::S_IFLNK)
+            && readlinkat(&bin.fd, LINK_NAME)
+                .is_ok_and(|target| target.as_os_str() == active_path().as_os_str());
+        if exact {
+            link = true;
+        } else {
+            kept.push(format!(
+                "{SYSTEM_PATH_LINK} stays: it is not a link to {}, so it isn't the command \
+                 server init made",
+                active_path().display()
+            ));
+        }
+    }
+    Ok(Removal {
+        lib,
+        bin,
+        images,
+        link,
+        kept,
+    })
+}
+
+/// Take away what [`plan_removal`] found under `layout`: the link while it still names the copy
+/// exactly (D395), checked again and removed through the held folder, each copy while it is
+/// still the inode that was checked, then the copy's folder when it is empty. A link already
+/// gone is left gone, never reported as changed. Returns one line per thing removed, and adds to
+/// `removal.kept` what changed since the check and so stays.
+///
+/// # Errors
+/// A removal failed; the text names it. What was removed before it stays removed, and a rerun
+/// finishes the rest.
+pub(crate) fn remove(
+    layout: &Layout<'_>,
+    removal: &mut Removal,
+) -> Result<Vec<String>, InstallError> {
+    let failed = |what: String, error: &dyn std::fmt::Display| {
+        InstallError::Hardened(format!(
+            "could not remove {what}: {error}; server uninstall stopped, and running it again \
+             finishes the rest."
+        ))
+    };
+    let mut removed = Vec::new();
+    if removal.link
+        && let Some(bin) = &removal.bin
+    {
+        // Checked again through the held folder, never by path: still a link, still naming
+        // the copy exactly (D395). A link already gone is gone, not changed.
+        let now = pinned::stat_at(bin, LINK_NAME)
+            .map_err(|error| failed(SYSTEM_PATH_LINK.to_owned(), &error))?;
+        match now {
+            None => {}
+            Some(stat)
+                if pinned::is(&stat, libc::S_IFLNK)
+                    && readlinkat(&bin.fd, LINK_NAME)
+                        .is_ok_and(|target| target.as_os_str() == active_path().as_os_str()) =>
+            {
+                rustix::fs::unlinkat(&bin.fd, LINK_NAME, rustix::fs::AtFlags::empty())
+                    .map_err(|error| failed(SYSTEM_PATH_LINK.to_owned(), &error))?;
+                rustix::fs::fsync(&bin.fd)
+                    .map_err(|error| failed(SYSTEM_PATH_LINK.to_owned(), &error))?;
+                removed.push(format!("the link {SYSTEM_PATH_LINK}"));
+            }
+            Some(_) => removal.kept.push(format!(
+                "{SYSTEM_PATH_LINK} stays: it changed after it was checked"
+            )),
+        }
+    }
+    let Some(lib) = &removal.lib else {
+        return Ok(removed);
+    };
+    for &(name, device, inode) in &removal.images {
+        let shown = CliPaths::system().lib_dir.join(name).display().to_string();
+        let now = pinned::stat_at(lib, name).map_err(|error| failed(shown.clone(), &error))?;
+        let same = now.is_some_and(|stat| (stat.st_dev, stat.st_ino) == (device, inode));
+        if !same {
+            removal
+                .kept
+                .push(format!("{shown} stays: it changed after it was checked"));
+            continue;
+        }
+        rustix::fs::unlinkat(&lib.fd, name, rustix::fs::AtFlags::empty())
+            .map_err(|error| failed(shown.clone(), &error))?;
+        removed.push(shown);
+    }
+    rustix::fs::fsync(&lib.fd).map_err(|error| failed(lib.path.display().to_string(), &error))?;
+    let shown = CliPaths::system().lib_dir.display().to_string();
+    let root = pinned::open_root(layout.root, layout.owner)
+        .map_err(|error| failed(shown.clone(), &error))?;
+    let Some(parent) = pinned::walk(&root, "usr/local/lib", layout.owner)
+        .map_err(|error| failed(shown.clone(), &error))?
+    else {
+        return Ok(removed);
+    };
+    let held = fstat(&lib.fd).map_err(|error| failed(shown.clone(), &error))?;
+    let here =
+        pinned::stat_at(&parent, "infraternal").map_err(|error| failed(shown.clone(), &error))?;
+    if here.is_none_or(|stat| (stat.st_dev, stat.st_ino) != (held.st_dev, held.st_ino)) {
+        return Ok(removed);
+    }
+    match rustix::fs::unlinkat(&parent.fd, "infraternal", rustix::fs::AtFlags::REMOVEDIR) {
+        Ok(()) => {
+            rustix::fs::fsync(&parent.fd).map_err(|error| failed(shown.clone(), &error))?;
+            removed.push(shown);
+        }
+        Err(rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST) => removal
+            .kept
+            .push(format!("{shown} stays: other files are still in it")),
+        Err(error) => return Err(failed(shown, &error)),
+    }
+    Ok(removed)
 }
 
 /// Init's publish against scratch layouts: kept, replaced and refused images, untrusted

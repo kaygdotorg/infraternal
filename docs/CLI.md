@@ -60,7 +60,7 @@ flags and wording. This is the map:
 | `mesh status`, `mesh up`, `mesh down` | this host's Mesh node |
 | `mesh peers`, `mesh routes` | this host's mesh peers and routes (Linux only for now; a Mac has `mesh status`, `mesh up` and `mesh down`) |
 | `publish`, `unpublish` | expose a local service through the node proxy |
-| `server` and `server init`, `setup-token`, `channel`, `release`, `update`, `restart`, `mesh`, `roster` | run and manage the server |
+| `server` and `server init`, `uninstall`, `setup-token`, `channel`, `release`, `update`, `restart`, `mesh`, `roster` | run and manage the server |
 
 ## Command shape
 
@@ -279,6 +279,35 @@ sudo infraternal server init --system \
 proxy in front ends TLS) and a `--listen` address outside loopback are not
 install shapes for this release: every service ends its own TLS, and the
 server never binds port 443 itself.
+
+**Removing the server.** `sudo infraternal server uninstall` takes away what
+`server init --system` made, as init recorded it in
+`/var/lib/infraternal/server-install.json` (#1064):
+
+- the unit files that are still the files init wrote: regular files only root
+  can change, starting with init's line (a hand-written file, a masked unit or
+  any other link at one of those names stays). Triggers (`.path`, `.socket`)
+  stop before their services;
+- the server's host firewall role, the same way `--host-firewall-off` clears
+  it, so the shared table and its loader go only when no infraternal agent
+  policy remains;
+- the `infraternal` command's copy in `/usr/local/lib/infraternal` and its
+  `infraternal.previous`, while each is still a file only root can change (a
+  copy a server update published since is the server's too and goes), the
+  `/usr/local/bin/infraternal` link only while it still names that copy, and
+  the folder when nothing else is left in it. When the infraternal agent is
+  installed on the same device (`up --system`), or the host firewall unit still
+  runs that copy at boot for its policy, the copy and the link stay, the result
+  says why, and the record then names only them: run `server uninstall` again
+  after removing the infraternal agent to remove them.
+
+Each file is checked again just before it goes and stays if it changed. If a
+step fails, the record stays and running the command again finishes the rest.
+Anything else it finds there stays, and the result names it and says why. The
+server's data, root's releases and the two accounts stay too; remove them by
+hand when you no longer need them. Run it with `--dry-run` first. At a terminal
+it asks you to type `Remove`; in a script pass `--yes`. Without a record it
+changes nothing.
 
 **Rolling back an update.** On this server only root rolls back an update
 that was already accepted:

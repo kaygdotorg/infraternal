@@ -179,6 +179,7 @@ range as `infraternal-proxy`, and refuses an ID another account already uses.
 | `server/` | `infraternal-server`, 0700 | The database, keys, CA (`server/ca`), sessions and update state. The server's only writable folder. |
 | `releases/` | root, 0755 | One folder per installed release (`<version>/`, folders 0755 and files 0644, with `web/` unpacked by root), the `current` link, `installed.json` (root 0644: current, previous, trial and channel), `result.json` (root 0644) and `.lock` (root 0600). |
 | `tls/` | root:`infraternal-server`, 0750 | Copies of the HTTPS certificate and key, owned by `infraternal-server`, mode 0400. |
+| `server-install.json` | root, 0600 | What `server init` made: the unit files it wrote, whether it set up the server's firewall role, and whether it published the `infraternal` command. Only `server uninstall` reads it (#1064). |
 
 ### Units
 

@@ -2007,6 +2007,11 @@ mod tests {
                 "features": [{"name": "mesh", "state": "disabled"}]
             }),
             "server setup-token" => json!({"token": "synthetic-test-value"}),
+            "server uninstall" => json!({
+                "dry_run": true,
+                "removed": ["/etc/systemd/system/infraternal-server.service"],
+                "kept": ["/usr/local/bin/infraternal stays: it is not a link to the copy"]
+            }),
             "publish" => json!({
                 "message": "1 published service.",
                 "services": [{
