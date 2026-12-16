@@ -4139,10 +4139,47 @@ mod relay_reflexive_tests {
     }
 }
 
+/// Tests that drive the whole node plugin with a relay manager attached: `mesh.down` clearing
+/// relay pairs, and relay observations raising `mesh.changed` through `take_events`.
 #[cfg(test)]
 mod mesh_down_review_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
+
+    /// #1085: a relay observation alone raises `mesh.changed`, once; when another change is
+    /// pending too, one event takes both marks, so the observation does not raise a second one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_relay_observation_raises_mesh_changed_once() {
+        use infraternal_plugin_api::AgentPlugin;
+
+        let changed = || vec![("mesh.changed", b"{}".to_vec())];
+        let mut plugin =
+            crate::node_actions::MeshNodePlugin::from_node(crate::node::Node::default());
+        plugin.relays = Some(RelayManager::new(
+            plugin.owner.clone(),
+            &RelayList::default(),
+        ));
+        let observe = |plugin: &crate::node_actions::MeshNodePlugin, address: &str| {
+            let manager = plugin.relays.as_ref().expect("relay manager");
+            lock(&manager.state)
+                .reflexive
+                .observed(&Ok(address.parse().expect("address fixture")));
+        };
+        assert!(plugin.take_events().is_empty(), "nothing happened yet");
+        observe(&plugin, "198.51.100.21:41000");
+        assert_eq!(plugin.take_events(), changed());
+        assert!(plugin.take_events().is_empty(), "reported once");
+        observe(&plugin, "198.51.100.21:41007");
+        plugin
+            .changed
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(plugin.take_events(), changed());
+        assert!(
+            plugin.take_events().is_empty(),
+            "the relay mark was taken with the other one"
+        );
+    }
 
     /// The `mesh.down` action clears relay pairs along with the node's mesh interface.
     #[test]
