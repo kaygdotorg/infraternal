@@ -1,0 +1,637 @@
+//! Routes a TCP connection on port 443 to a local service by the name in its `ClientHello`, and passes its bytes
+//! through without decrypting them (#1124, D551 E1 and E2; D537, D477).
+//!
+//! # What happens to one connection
+//!
+//! 1. **Admit.** [`Router::admit`] takes a peeking slot before any byte is read: one from a process-wide pool of
+//!    [`Limits::peeking`] slots, and one of [`Limits::peeking_per_source`] for the client's address (its IPv4
+//!    address, or its IPv6 /64). A full pool refuses at once. The per-source cap comes first in spirit (ENGINEERING
+//!    P1): one network cannot take every slot, and the global pool is the backstop.
+//! 2. **Peek.** [`Admission::open`] reads the client's first bytes into a pooled buffer and asks
+//!    [`client_hello::peek`] for the hello, reading more while it says [`Peek::NeedMore`]. The whole read runs under
+//!    one deadline ([`Limits::peek_deadline`]), so a client that drips bytes cannot keep its slot.
+//! 3. **Pick.** The [`Routes`] table answers, in this order: a hello whose only offered protocol is `acme-tls/1` goes
+//!    to the server's certificate challenge responder (D551 E2); a known name goes to its service; anything else
+//!    (no name, an unknown name) takes the table's [`Fallback`].
+//! 4. **Connect and replay.** The edge connects to the chosen local address and writes the bytes it already read,
+//!    straight from the buffer it read them into (no copy of the hello), then returns the buffer and the slot.
+//! 5. **Splice.** [`Handoff::splice`] copies both directions until both are done. An end of stream on one side is
+//!    passed on as a write shutdown to the other, and the other direction keeps flowing (half-close).
+//!
+//! Every refusal is logged once, where it is decided, with the rule that refused it and at most the requested name
+//! (which the parser has already checked is a plain DNS host name). No client address and no other client bytes are
+//! logged.
+//!
+//! # Not yet
+//!
+//! This router is not started by `server init` or by the server's default startup; later slices wire it in. It
+//! passes bytes through, so the service sees the edge's loopback address, not the client's. Handing the accepted
+//! socket itself to the local service (so the service sees the real client address, D436) is the planned path for
+//! the server and the relay; passing bytes through stays for a service that cannot take a socket. Certificates are
+//! not obtained here: the ACME library is still the owner's choice (#1124, E4).
+
+use super::client_hello::{self, ClientHello, MAX_PEEK, Malformed, Peek, Scratch};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
+
+/// How long a new connection has to deliver its whole `ClientHello`, counted from when the edge starts reading.
+///
+/// A real client sends its hello in its first flight, right after the TCP handshake, so it normally arrives within
+/// one round trip. Five seconds still covers a lost first segment and a lost retry (TCP's first retransmission waits
+/// 1 s and the second 2 s more, RFC 6298) on a slow mobile link. It is also the longest a client that sends nothing,
+/// or drips one byte at a time, can hold a peeking slot: the deadline is for the whole read, not per read.
+pub const PEEK_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How long the edge waits to connect to a local service and replay the hello's bytes into it.
+///
+/// The service runs on the same computer, so a connect normally takes microseconds. A service that has not accepted
+/// in two seconds is stuck or overloaded, and the client is better served by a closed connection it can retry than
+/// by a slot the edge holds for it.
+pub const CONNECT_DEADLINE: Duration = Duration::from_secs(2);
+
+/// How many connections may be in the peek stage at once, from all clients together.
+///
+/// Each peeking connection holds one pooled buffer pair (2 x [`MAX_PEEK`], about 32 KiB), so this caps the edge's
+/// peek memory at about 8 MiB. A connection leaves the peek stage within [`PEEK_DEADLINE`] plus
+/// [`CONNECT_DEADLINE`], so the pool turns over at least 36 times a minute even when every slot is held as long as
+/// possible.
+pub const MAX_PEEKING: usize = 256;
+
+/// How many of the [`MAX_PEEKING`] slots one client network (an IPv4 address or an IPv6 /64) may hold at once.
+///
+/// A browser opens a handful of parallel connections to one name; 16 leaves room for several browsers behind one
+/// home router, while one network can never hold more than a sixteenth of the pool.
+pub const MAX_PEEKING_PER_SOURCE: usize = 16;
+
+/// The ALPN protocol of the ACME TLS-ALPN-01 challenge (RFC 8737). The certificate authority offers it alone.
+pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
+
+/// The bounds a [`Router`] enforces. [`Limits::default`] gives the shipped values; tests shrink them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Connections in the peek stage at once, from all clients ([`MAX_PEEKING`]). At least 1.
+    pub peeking: usize,
+    /// Connections in the peek stage at once from one client network ([`MAX_PEEKING_PER_SOURCE`]). At least 1.
+    pub peeking_per_source: usize,
+    /// The deadline for the whole `ClientHello` ([`PEEK_DEADLINE`]).
+    pub peek_deadline: Duration,
+    /// The deadline for connecting to the service and replaying the hello ([`CONNECT_DEADLINE`]).
+    pub connect_deadline: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            peeking: MAX_PEEKING,
+            peeking_per_source: MAX_PEEKING_PER_SOURCE,
+            peek_deadline: PEEK_DEADLINE,
+            connect_deadline: CONNECT_DEADLINE,
+        }
+    }
+}
+
+/// What the edge does with a connection that names no known site: no name at all (clients send none for an IP
+/// address) or a name that is not in the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fallback {
+    /// Close the connection. Right when nothing on this computer should answer for unknown names.
+    Refuse,
+    /// Pass it to this address, normally the server's own listener, so that a client that reaches the computer by
+    /// its IP address still gets the server's answer.
+    To(SocketAddr),
+}
+
+/// Which rule of the [`Routes`] table chose a destination. Logs and tests name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// The hello offered only `acme-tls/1`: the certificate challenge goes to the server.
+    Challenge,
+    /// The name matched a table entry.
+    Name,
+    /// No name, or an unknown one, and the fallback is an address.
+    Fallback,
+}
+
+/// A destination the [`Routes`] table chose for one connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    /// The rule that chose it.
+    pub rule: Rule,
+    /// The local address the connection is passed to.
+    pub to: SocketAddr,
+}
+
+/// Why a [`Routes`] table was not built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutesError {
+    /// A name is empty or has a byte other than an ASCII letter, a digit, `-` or `.`, so no `ClientHello` the edge
+    /// accepts could ever carry it.
+    BadName(String),
+    /// Two entries have the same name, compared without regard to letter case.
+    Duplicate(String),
+}
+
+impl std::fmt::Display for RoutesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadName(name) => write!(f, "edge route name {name:?} is not a DNS host name"),
+            Self::Duplicate(name) => write!(f, "edge route name {name:?} is listed twice"),
+        }
+    }
+}
+
+impl std::error::Error for RoutesError {}
+
+/// The edge's routing table. It is built once and never changes; a new table means a new [`Router`].
+#[derive(Debug, Clone)]
+pub struct Routes {
+    /// Exact names and their services, sorted by [`cmp_name`] so a lookup is a binary search with no allocation.
+    names: Box<[(Box<str>, SocketAddr)]>,
+    /// Where the certificate challenge (`acme-tls/1` alone) goes: the server's responder.
+    challenge: SocketAddr,
+    /// What happens to no name or an unknown name.
+    fallback: Fallback,
+}
+
+impl Routes {
+    /// Builds a table from exact names and their local addresses, the server's challenge address and the fallback.
+    ///
+    /// Names are matched exactly, ignoring ASCII letter case; there are no wildcards and no suffix matches, so a
+    /// name routes only where it is listed.
+    ///
+    /// # Errors
+    ///
+    /// [`RoutesError::BadName`] for a name no client could send, [`RoutesError::Duplicate`] for a name listed twice.
+    pub fn new<N: Into<Box<str>>>(
+        names: impl IntoIterator<Item = (N, SocketAddr)>,
+        challenge: SocketAddr,
+        fallback: Fallback,
+    ) -> Result<Self, RoutesError> {
+        let mut names: Vec<(Box<str>, SocketAddr)> = names
+            .into_iter()
+            .map(|(name, to)| (name.into(), to))
+            .collect();
+        if let Some((name, _)) = names.iter().find(|(name, _)| !is_route_name(name)) {
+            return Err(RoutesError::BadName(name.to_string()));
+        }
+        names.sort_by(|a, b| cmp_name(&a.0, &b.0));
+        for pair in names.windows(2) {
+            if let [(first, _), (second, _)] = pair
+                && cmp_name(first, second) == Ordering::Equal
+            {
+                // The sort is stable, so `second` is the later entry as the operator wrote it.
+                return Err(RoutesError::Duplicate(second.to_string()));
+            }
+        }
+        Ok(Self {
+            names: names.into_boxed_slice(),
+            challenge,
+            fallback,
+        })
+    }
+
+    /// Picks the destination for a parsed hello, or `None` when the fallback refuses it.
+    ///
+    /// The challenge rule comes first: the certificate authority sends the name being validated, which is usually a
+    /// listed name, and that connection must still reach the server's responder, not the name's service.
+    #[must_use]
+    pub fn pick(&self, hello: &ClientHello<'_>) -> Option<Route> {
+        if hello.alpn.is_only(ACME_TLS_ALPN) {
+            return Some(Route {
+                rule: Rule::Challenge,
+                to: self.challenge,
+            });
+        }
+        if let Some(name) = hello.server_name
+            && let Ok(found) = self
+                .names
+                .binary_search_by(|(entry, _)| cmp_name(entry, name))
+            && let Some(&(_, to)) = self.names.get(found)
+        {
+            return Some(Route {
+                rule: Rule::Name,
+                to,
+            });
+        }
+        let Fallback::To(to) = self.fallback else {
+            return None;
+        };
+        Some(Route {
+            rule: Rule::Fallback,
+            to,
+        })
+    }
+}
+
+/// Orders two names as if both were lower case, without building a lower-case copy.
+fn cmp_name(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
+/// Whether a configured name could ever match: non-empty, and only the bytes the `ClientHello` reader accepts in a
+/// host name.
+fn is_route_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+}
+
+/// Why the edge closed a connection instead of passing it on. Each refusal is logged once where it is decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// Every peeking slot was taken ([`Limits::peeking`]).
+    Busy,
+    /// The client's network already held its share of peeking slots ([`Limits::peeking_per_source`]).
+    SourceBusy,
+    /// The whole `ClientHello` did not arrive within [`Limits::peek_deadline`].
+    Deadline,
+    /// The client ended its stream before its `ClientHello` was complete.
+    Closed,
+    /// Reading from the client failed (for example a reset).
+    ReadFailed,
+    /// The stream does not start with TLS.
+    NotTls,
+    /// The stream starts like TLS but its `ClientHello` breaks a rule.
+    Malformed(Malformed),
+    /// No name or an unknown name, and the fallback refuses.
+    NoRoute,
+    /// The local service did not take the connection and its replayed bytes within [`Limits::connect_deadline`].
+    ServiceUnreachable,
+}
+
+impl Refused {
+    /// A short, stable reason for logs.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Busy => "every peeking slot is taken",
+            Self::SourceBusy => "this network holds its share of peeking slots",
+            Self::Deadline => "client hello deadline passed",
+            Self::Closed => "client closed before its hello was complete",
+            Self::ReadFailed => "reading the client hello failed",
+            Self::NotTls => "not tls",
+            Self::Malformed(reason) => reason.as_str(),
+            Self::NoRoute => "no route for this name",
+            Self::ServiceUnreachable => "local service unreachable",
+        }
+    }
+}
+
+/// Logs one refusal. `name` is the requested name when there was one; it has passed the `ClientHello` reader's host
+/// name check, so it holds only letters, digits, `-` and `.`.
+fn log_refusal(refused: Refused, name: Option<&str>) {
+    tracing::info!(
+        reason = refused.as_str(),
+        name = name.unwrap_or("-"),
+        "edge refused a connection"
+    );
+}
+
+/// The client network a peeking slot is counted against: an IPv4 address, or the /64 of an IPv6 address (one
+/// subscriber usually holds a whole /64). An IPv4 address mapped into IPv6 counts as the IPv4 address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Source {
+    /// An IPv4 address.
+    V4(u32),
+    /// The top 64 bits of an IPv6 address.
+    V6(u64),
+}
+
+impl Source {
+    /// The network `ip` is counted in.
+    fn of(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::V4(u32::from(v4)),
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
+                || Self::V6(u64::try_from(u128::from(v6) >> 64).unwrap_or(u64::MAX)),
+                |v4| Self::V4(u32::from(v4)),
+            ),
+        }
+    }
+}
+
+/// The two buffers one peeking connection needs: what it read from the client, and the parser's reassembly room.
+struct Buffers {
+    /// The client's first bytes, up to [`MAX_PEEK`]. These exact bytes are replayed into the service.
+    input: Box<[u8]>,
+    /// The parser's room for a hello split over several records.
+    scratch: Scratch,
+}
+
+impl Buffers {
+    /// Allocates both buffers.
+    fn new() -> Self {
+        Self {
+            input: vec![0; MAX_PEEK].into_boxed_slice(),
+            scratch: Scratch::new(),
+        }
+    }
+}
+
+/// The edge's TCP side: admits connections, reads their `ClientHello`, picks a route and passes them on.
+///
+/// Share it as an `Arc<Router>`; [`Router::serve`] runs the accept loop, and [`Router::admit`] with
+/// [`Admission::open`] and [`Handoff::splice`] are the same steps for a caller that accepts its own sockets.
+pub struct Router {
+    /// The routing table.
+    routes: Routes,
+    /// The bounds.
+    limits: Limits,
+    /// The process-wide peeking slots.
+    peeking: Arc<Semaphore>,
+    /// Peeking slots held per client network. An entry exists only while its count is at least 1, so the map never
+    /// holds more than [`Limits::peeking`] entries, and it is allocated with that capacity up front.
+    sources: Mutex<HashMap<Source, usize>>,
+    /// Buffer pairs not in use. A pair is taken with a slot and returned when the slot is, so the pool never holds
+    /// more than [`Limits::peeking`] pairs; it grows only up to the most connections ever peeking at once.
+    pool: Mutex<Vec<Buffers>>,
+}
+
+impl Router {
+    /// Makes a router for `routes` under `limits`. Limits of 0 are raised to 1.
+    #[must_use]
+    pub fn new(routes: Routes, limits: Limits) -> Arc<Self> {
+        let limits = Limits {
+            peeking: limits.peeking.max(1),
+            peeking_per_source: limits.peeking_per_source.max(1),
+            ..limits
+        };
+        Arc::new(Self {
+            routes,
+            limits,
+            peeking: Arc::new(Semaphore::new(limits.peeking)),
+            sources: Mutex::new(HashMap::with_capacity(limits.peeking)),
+            pool: Mutex::new(Vec::with_capacity(limits.peeking)),
+        })
+    }
+
+    /// The routing table.
+    #[must_use]
+    pub fn routes(&self) -> &Routes {
+        &self.routes
+    }
+
+    /// Takes a peeking slot for a connection from `peer`, before reading anything from it.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::Busy`] when every slot is taken, [`Refused::SourceBusy`] when `peer`'s network holds its share.
+    /// Either way the refusal is logged and the caller just drops the socket.
+    pub fn admit(self: &Arc<Self>, peer: IpAddr) -> Result<Admission, Refused> {
+        let Ok(permit) = Arc::clone(&self.peeking).try_acquire_owned() else {
+            log_refusal(Refused::Busy, None);
+            return Err(Refused::Busy);
+        };
+        let source = Source::of(peer);
+        {
+            let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+            let held = sources.entry(source).or_insert(0);
+            if *held >= self.limits.peeking_per_source {
+                drop(sources);
+                log_refusal(Refused::SourceBusy, None);
+                return Err(Refused::SourceBusy);
+            }
+            *held = held.saturating_add(1);
+        }
+        Ok(Admission {
+            router: Arc::clone(self),
+            source,
+            _permit: permit,
+            buffers: None,
+        })
+    }
+
+    /// Accepts connections on `listener` until accepting fails for a reason other than one connection's own, and
+    /// passes each admitted connection on in its own task.
+    ///
+    /// # Errors
+    ///
+    /// The accept error that ended the loop (for example running out of file descriptors, which retrying at once
+    /// would only spin on). A connection that was reset or aborted before it was accepted is skipped.
+    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let Ok(admission) = self.admit(peer.ip()) else {
+                continue;
+            };
+            tokio::spawn(async move {
+                if let Ok(handoff) = admission.open(stream).await {
+                    // A reset or an error on either side just ends the connection; there is no one to tell.
+                    let _ = handoff.splice().await;
+                }
+            });
+        }
+    }
+
+    /// Takes a buffer pair from the pool, or allocates one when the pool is empty.
+    fn take_buffers(&self) -> Buffers {
+        self.pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(Buffers::new)
+    }
+
+    /// How many buffer pairs wait in the pool (tests check that pairs are reused, not reallocated).
+    #[cfg(test)]
+    pub(crate) fn pooled(&self) -> usize {
+        self.pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+/// A connection's peeking slot. Dropping it (or finishing [`Admission::open`]) gives the slot, the client network's
+/// count and the buffers back.
+pub struct Admission {
+    /// The router the slot belongs to.
+    router: Arc<Router>,
+    /// The client network the slot is counted against.
+    source: Source,
+    /// The process-wide slot, released on drop.
+    _permit: OwnedSemaphorePermit,
+    /// The buffer pair, while the connection is peeking.
+    buffers: Option<Buffers>,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        if let Some(buffers) = self.buffers.take() {
+            self.router
+                .pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(buffers);
+        }
+        let mut sources = self
+            .router
+            .sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = sources.get_mut(&self.source) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                sources.remove(&self.source);
+            }
+        }
+    }
+}
+
+impl Admission {
+    /// Reads `client`'s `ClientHello`, picks its route, connects to the service and replays the bytes read so far.
+    ///
+    /// The slot and the buffers are given back when this returns, whatever the answer.
+    ///
+    /// # Errors
+    ///
+    /// The [`Refused`] reason, already logged. The caller drops `client`, which closes it.
+    pub async fn open(mut self, mut client: TcpStream) -> Result<Handoff, Refused> {
+        let limits = self.router.limits;
+        // Without this, the client's later small writes could wait for an acknowledgement before being sent on.
+        let _ = client.set_nodelay(true);
+        let buffers = self.buffers.insert(self.router.take_buffers());
+        let Ok(answer) = timeout(
+            limits.peek_deadline,
+            read_hello(&mut client, buffers, &self.router.routes),
+        )
+        .await
+        else {
+            log_refusal(Refused::Deadline, None);
+            return Err(Refused::Deadline);
+        };
+        let (filled, route) = answer?;
+        let prefix = buffers.input.get(..filled).unwrap_or_default();
+        let Ok(Ok(target)) = timeout(
+            limits.connect_deadline,
+            connect_and_replay(route.to, prefix),
+        )
+        .await
+        else {
+            log_refusal(Refused::ServiceUnreachable, None);
+            return Err(Refused::ServiceUnreachable);
+        };
+        Ok(Handoff {
+            client,
+            target,
+            route,
+        })
+    }
+}
+
+/// Reads into `buffers.input` until the parser answers, and picks the route for a parsed hello. Returns how many
+/// bytes were read (all of them are replayed) and the route.
+async fn read_hello(
+    client: &mut TcpStream,
+    buffers: &mut Buffers,
+    routes: &Routes,
+) -> Result<(usize, Route), Refused> {
+    let mut filled = 0_usize;
+    loop {
+        let Some(room) = buffers
+            .input
+            .get_mut(filled..)
+            .filter(|room| !room.is_empty())
+        else {
+            // The parser never asks for more than `MAX_PEEK` bytes, which is the buffer's size.
+            log_refusal(Refused::Malformed(Malformed::TooLarge), None);
+            return Err(Refused::Malformed(Malformed::TooLarge));
+        };
+        let read = match client.read(room).await {
+            Ok(0) => {
+                log_refusal(Refused::Closed, None);
+                return Err(Refused::Closed);
+            }
+            Ok(read) => read,
+            Err(_) => {
+                log_refusal(Refused::ReadFailed, None);
+                return Err(Refused::ReadFailed);
+            }
+        };
+        filled = filled.saturating_add(read);
+        let input = buffers.input.get(..filled).unwrap_or_default();
+        let refused = match client_hello::peek(input, &mut buffers.scratch) {
+            Peek::NeedMore(_) => continue,
+            Peek::Parsed(hello) => {
+                if let Some(route) = routes.pick(&hello) {
+                    return Ok((filled, route));
+                }
+                log_refusal(Refused::NoRoute, hello.server_name);
+                return Err(Refused::NoRoute);
+            }
+            Peek::NotTls => Refused::NotTls,
+            Peek::Malformed(reason) => Refused::Malformed(reason),
+        };
+        log_refusal(refused, None);
+        return Err(refused);
+    }
+}
+
+/// Connects to the local service and writes the client's first bytes into it before anything else.
+async fn connect_and_replay(to: SocketAddr, prefix: &[u8]) -> io::Result<TcpStream> {
+    let mut target = TcpStream::connect(to).await?;
+    target.set_nodelay(true)?;
+    target.write_all(prefix).await?;
+    Ok(target)
+}
+
+/// A connection the edge passed on: the client's socket and the service's, with the hello already replayed.
+pub struct Handoff {
+    /// The client's connection.
+    client: TcpStream,
+    /// The connection to the local service.
+    target: TcpStream,
+    /// Where it went, and why.
+    route: Route,
+}
+
+impl Handoff {
+    /// Where the connection went, and which rule sent it there.
+    #[must_use]
+    pub fn route(&self) -> Route {
+        self.route
+    }
+
+    /// Copies bytes both ways until both directions have ended.
+    ///
+    /// When one side ends its stream, the other side's write half is shut down and the opposite direction keeps
+    /// flowing, so a client that half-closes after its request still gets the whole answer.
+    ///
+    /// # Errors
+    ///
+    /// The first read or write error on either side; both connections are closed when the handoff is dropped.
+    pub async fn splice(mut self) -> io::Result<(u64, u64)> {
+        tokio::io::copy_bidirectional(&mut self.client, &mut self.target).await
+    }
+}
+
+/// Routing, bounds and byte-exact pass-through over real loopback sockets, with the captured hellos.
+#[cfg(test)]
+#[path = "router_tests.rs"]
+mod tests;

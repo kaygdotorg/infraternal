@@ -1,0 +1,576 @@
+//! Tests of the edge's TCP router over real loopback sockets (#1124): each routing rule with hellos captured from real
+//! clients (`fuzz/corpus/edge_client_hello`), the refusals, the peek deadline, both peeking bounds, and byte-exact
+//! pass-through in both directions with half-close.
+//!
+//! The captured hellos all ask for `edge.example.com`. A hello for another name is the same capture with the name's
+//! bytes replaced by a name of the same length, so its framing stays valid; each test checks the parser reads the
+//! new name before it relies on it.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Compiles in one corpus file.
+macro_rules! corpus {
+    ($name:literal) => {
+        include_bytes!(concat!("../../../../fuzz/corpus/edge_client_hello/", $name)).as_slice()
+    };
+}
+
+/// A browser hello for `edge.example.com`, offering `h2` and `http/1.1`.
+const CHROMIUM: &[u8] = corpus!("chromium_h2_sni.bin");
+/// The certificate authority's challenge hello: `edge.example.com`, offering only `acme-tls/1`.
+const ACME: &[u8] = corpus!("openssl_acme_tls1.bin");
+/// A hello with no name at all.
+const NO_SNI: &[u8] = corpus!("openssl_no_sni.bin");
+/// A hello to an IP address, which carries no name.
+const IP_LITERAL: &[u8] = corpus!("curl_ip_literal.bin");
+/// The name every captured hello asks for.
+const CAPTURED_NAME: &[u8] = b"edge.example.com";
+/// How long a test waits for any one event before it fails. A deadlock guard, not a speed claim.
+const GUARD: Duration = Duration::from_secs(30);
+
+/// The captured `hello` with its name replaced by `name`, which must have the same length; the parser must read it.
+fn renamed(hello: &[u8], name: &str) -> Vec<u8> {
+    assert_eq!(
+        name.len(),
+        CAPTURED_NAME.len(),
+        "the new name keeps the length"
+    );
+    let at = hello
+        .windows(CAPTURED_NAME.len())
+        .position(|window| window == CAPTURED_NAME)
+        .expect("the capture holds the name");
+    let mut out = hello.to_vec();
+    out[at..at + name.len()].copy_from_slice(name.as_bytes());
+    let mut scratch = Scratch::new();
+    let Peek::Parsed(parsed) = client_hello::peek(&out, &mut scratch) else {
+        panic!("the renamed hello does not parse");
+    };
+    assert_eq!(parsed.server_name, Some(name));
+    out
+}
+
+/// A local service: a listener on a free loopback port.
+struct Service {
+    /// The listener.
+    listener: TcpListener,
+    /// Its address.
+    addr: SocketAddr,
+}
+
+impl Service {
+    /// Binds a fresh service.
+    async fn bind() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        Self { listener, addr }
+    }
+
+    /// Accepts the next connection.
+    async fn accept(&self) -> TcpStream {
+        timeout(GUARD, self.listener.accept())
+            .await
+            .expect("the service gets a connection")
+            .unwrap()
+            .0
+    }
+}
+
+/// Three services (two named sites and the server) and the table the tests share:
+/// `edge.example.com` to `a`, `Else.Example.com` to `b`, challenge and fallback to `server`.
+struct Sites {
+    /// The service for `edge.example.com`.
+    a: Service,
+    /// The service for `else.example.com`, listed with mixed case.
+    b: Service,
+    /// The server: the challenge responder and the fallback.
+    server: Service,
+}
+
+impl Sites {
+    /// Binds the three services.
+    async fn bind() -> Self {
+        Self {
+            a: Service::bind().await,
+            b: Service::bind().await,
+            server: Service::bind().await,
+        }
+    }
+
+    /// The shared table, with the given fallback.
+    fn routes(&self, fallback: Fallback) -> Routes {
+        Routes::new(
+            [
+                ("edge.example.com", self.a.addr),
+                ("Else.Example.com", self.b.addr),
+            ],
+            self.server.addr,
+            fallback,
+        )
+        .unwrap()
+    }
+}
+
+/// A connected client and the edge's accepted end of the same connection.
+async fn connection() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    (client, accepted)
+}
+
+/// Sends `hello` from a fresh client through `router` and returns the client and the edge's answer.
+async fn send(router: &Arc<Router>, hello: &[u8]) -> (TcpStream, Result<Handoff, Refused>) {
+    let (mut client, accepted) = connection().await;
+    client.write_all(hello).await.unwrap();
+    let admission = router.admit(Ipv4Addr::LOCALHOST.into()).unwrap();
+    let answer = timeout(GUARD, admission.open(accepted))
+        .await
+        .expect("the edge answers");
+    (client, answer)
+}
+
+/// Reads exactly `len` bytes.
+async fn read_exact(stream: &mut TcpStream, len: usize) -> Vec<u8> {
+    let mut out = vec![0; len];
+    timeout(GUARD, stream.read_exact(&mut out))
+        .await
+        .expect("the bytes arrive")
+        .unwrap();
+    out
+}
+
+/// Asserts the peer closed: the next read sees the end of the stream (or a reset).
+async fn assert_closed(stream: &mut TcpStream) {
+    let mut byte = [0_u8; 1];
+    let read = timeout(GUARD, stream.read(&mut byte))
+        .await
+        .expect("the edge closes the connection");
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "expected the edge to close, read {read:?}"
+    );
+}
+
+/// Asserts the edge sent `hello` to `service`: the service accepts a connection whose first bytes are the hello.
+async fn assert_arrives(service: &Service, hello: &[u8]) -> TcpStream {
+    let mut stream = service.accept().await;
+    assert_eq!(read_exact(&mut stream, hello.len()).await, hello);
+    stream
+}
+
+/// A listed name reaches its own service, and the service reads the hello first, byte for byte.
+#[tokio::test]
+async fn routes_by_exact_name() {
+    let sites = Sites::bind().await;
+    let router = Router::new(sites.routes(Fallback::Refuse), Limits::default());
+
+    let (_client, answer) = send(&router, CHROMIUM).await;
+    let handoff = answer.expect("edge.example.com is listed");
+    assert_eq!(
+        handoff.route(),
+        Route {
+            rule: Rule::Name,
+            to: sites.a.addr
+        }
+    );
+    assert_arrives(&sites.a, CHROMIUM).await;
+
+    let other = renamed(CHROMIUM, "else.example.com");
+    let (_client, answer) = send(&router, &other).await;
+    assert_eq!(
+        answer.expect("else.example.com is listed").route().to,
+        sites.b.addr
+    );
+    assert_arrives(&sites.b, &other).await;
+}
+
+/// Upper, lower and mixed case in the hello or the table all match the same entry.
+#[tokio::test]
+async fn names_compare_without_letter_case() {
+    let sites = Sites::bind().await;
+    let router = Router::new(sites.routes(Fallback::Refuse), Limits::default());
+    for (name, to) in [
+        ("EDGE.EXAMPLE.COM", sites.a.addr),
+        ("Edge.Example.Com", sites.a.addr),
+        ("else.example.com", sites.b.addr),
+        ("ELSE.example.COM", sites.b.addr),
+    ] {
+        let hello = renamed(CHROMIUM, name);
+        let (_client, answer) = send(&router, &hello).await;
+        let route = answer
+            .unwrap_or_else(|refused| panic!("{name}: {refused:?}"))
+            .route();
+        assert_eq!(
+            route,
+            Route {
+                rule: Rule::Name,
+                to
+            },
+            "{name}"
+        );
+    }
+}
+
+/// A hello offering only `acme-tls/1` goes to the server even when it names a listed site.
+#[tokio::test]
+async fn the_certificate_challenge_goes_to_the_server() {
+    let sites = Sites::bind().await;
+    // The challenge names a listed site; it must still reach the server, under either fallback.
+    for fallback in [Fallback::Refuse, Fallback::To(sites.b.addr)] {
+        let router = Router::new(sites.routes(fallback), Limits::default());
+        let (_client, answer) = send(&router, ACME).await;
+        let route = answer.expect("the challenge is routed").route();
+        assert_eq!(
+            route,
+            Route {
+                rule: Rule::Challenge,
+                to: sites.server.addr
+            }
+        );
+        assert_arrives(&sites.server, ACME).await;
+    }
+}
+
+/// No name, an IP address, an unknown name and a near miss all take the fallback: the server, or a refusal.
+#[tokio::test]
+async fn no_name_or_an_unknown_name_takes_the_fallback() {
+    let sites = Sites::bind().await;
+    let unknown = renamed(CHROMIUM, "else.example.org");
+    // Neither a suffix nor a prefix of a listed name matches it.
+    let near = renamed(CHROMIUM, "xedge.example.co");
+    let to_server = Router::new(
+        sites.routes(Fallback::To(sites.server.addr)),
+        Limits::default(),
+    );
+    for hello in [NO_SNI, IP_LITERAL, unknown.as_slice(), near.as_slice()] {
+        let (_client, answer) = send(&to_server, hello).await;
+        let route = answer.expect("the fallback is an address").route();
+        assert_eq!(
+            route,
+            Route {
+                rule: Rule::Fallback,
+                to: sites.server.addr
+            }
+        );
+        assert_arrives(&sites.server, hello).await;
+    }
+    let refusing = Router::new(sites.routes(Fallback::Refuse), Limits::default());
+    for hello in [NO_SNI, IP_LITERAL, unknown.as_slice(), near.as_slice()] {
+        let (mut client, answer) = send(&refusing, hello).await;
+        assert_eq!(answer.err(), Some(Refused::NoRoute));
+        assert_closed(&mut client).await;
+    }
+}
+
+/// Plain HTTP, a malformed hello, an early end of stream and a dead service are refused and closed.
+#[tokio::test]
+async fn refusals_close_the_connection() {
+    let sites = Sites::bind().await;
+    let router = Router::new(
+        sites.routes(Fallback::To(sites.server.addr)),
+        Limits::default(),
+    );
+
+    let (mut client, answer) =
+        send(&router, b"GET / HTTP/1.1\r\nHost: edge.example.com\r\n\r\n").await;
+    assert_eq!(answer.err(), Some(Refused::NotTls));
+    assert_closed(&mut client).await;
+
+    // A record header claiming more than a TLS record may hold.
+    let mut too_long = CHROMIUM.to_vec();
+    too_long[3..5].copy_from_slice(&0x4001_u16.to_be_bytes());
+    let (mut client, answer) = send(&router, &too_long).await;
+    assert_eq!(
+        answer.err(),
+        Some(Refused::Malformed(Malformed::RecordTooLong))
+    );
+    assert_closed(&mut client).await;
+
+    // Half a hello, then the end of the stream.
+    let (mut client, accepted) = connection().await;
+    client
+        .write_all(&CHROMIUM[..CHROMIUM.len() / 2])
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+    let admission = router.admit(Ipv4Addr::LOCALHOST.into()).unwrap();
+    let answer = timeout(GUARD, admission.open(accepted)).await.unwrap();
+    assert_eq!(answer.err(), Some(Refused::Closed));
+    assert_closed(&mut client).await;
+
+    // A listed name whose service is gone.
+    let gone = Service::bind().await;
+    let gone_addr = gone.addr;
+    drop(gone);
+    let dead = Router::new(
+        Routes::new(
+            [("edge.example.com", gone_addr)],
+            sites.server.addr,
+            Fallback::Refuse,
+        )
+        .unwrap(),
+        Limits::default(),
+    );
+    let (mut client, answer) = send(&dead, CHROMIUM).await;
+    assert_eq!(answer.err(), Some(Refused::ServiceUnreachable));
+    assert_closed(&mut client).await;
+}
+
+/// Half a hello and then silence is refused when the peek deadline passes, and the slot comes back.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_holds_back_its_hello_is_refused_at_the_deadline() {
+    let sites = Sites::bind().await;
+    let limits = Limits {
+        peek_deadline: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let router = Router::new(sites.routes(Fallback::To(sites.server.addr)), limits);
+    let (mut client, accepted) = connection().await;
+    // A real first half of a hello, and then nothing: the edge must not wait for the rest past its deadline.
+    client
+        .write_all(&CHROMIUM[..CHROMIUM.len() / 2])
+        .await
+        .unwrap();
+    let admission = router.admit(Ipv4Addr::LOCALHOST.into()).unwrap();
+    // The paused clock jumps to whichever timer is due first; the guard is due one second after the deadline.
+    let answer = timeout(
+        limits.peek_deadline + Duration::from_secs(1),
+        admission.open(accepted),
+    )
+    .await
+    .expect("the edge gives up at its deadline, before the guard");
+    assert_eq!(answer.err(), Some(Refused::Deadline));
+    // Closing is checked by the other refusal tests (a read here would race the paused clock).
+    // The slot came back with the refusal.
+    assert_eq!(router.peeking.available_permits(), limits.peeking);
+}
+
+/// The process-wide slot count refuses the next connection until a slot is given back.
+#[tokio::test]
+async fn the_peeking_slots_are_bounded() {
+    let sites = Sites::bind().await;
+    let limits = Limits {
+        peeking: 2,
+        peeking_per_source: 2,
+        ..Limits::default()
+    };
+    let router = Router::new(sites.routes(Fallback::Refuse), limits);
+    let first = router.admit(Ipv4Addr::new(192, 0, 2, 1).into()).unwrap();
+    let _second = router.admit(Ipv4Addr::new(192, 0, 2, 2).into()).unwrap();
+    assert_eq!(
+        router.admit(Ipv4Addr::new(192, 0, 2, 3).into()).err(),
+        Some(Refused::Busy)
+    );
+    drop(first);
+    let _third = router.admit(Ipv4Addr::new(192, 0, 2, 3).into()).unwrap();
+}
+
+/// One IPv4 address or IPv6 /64 holds at most its share, and a refusal for it gives its global slot back.
+#[tokio::test]
+async fn one_network_holds_only_its_share_of_slots() {
+    let sites = Sites::bind().await;
+    let limits = Limits {
+        peeking: 3,
+        peeking_per_source: 1,
+        ..Limits::default()
+    };
+    let router = Router::new(sites.routes(Fallback::Refuse), limits);
+    let v4: IpAddr = Ipv4Addr::new(192, 0, 2, 1).into();
+    let first = router.admit(v4).unwrap();
+    assert_eq!(router.admit(v4).err(), Some(Refused::SourceBusy));
+    // The same address written as IPv4 mapped into IPv6 is the same network.
+    let mapped: IpAddr = Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped().into();
+    assert_eq!(router.admit(mapped).err(), Some(Refused::SourceBusy));
+    // A source refusal gives its process-wide slot back: two more networks still fit beside the first.
+    let host: IpAddr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into();
+    let same_64: IpAddr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0xffff, 0, 0, 2).into();
+    let other_64: IpAddr = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1).into();
+    let _v6 = router.admit(host).unwrap();
+    assert_eq!(router.admit(same_64).err(), Some(Refused::SourceBusy));
+    let other = router.admit(other_64).unwrap();
+    assert_eq!(
+        router.admit(Ipv4Addr::new(192, 0, 2, 9).into()).err(),
+        Some(Refused::Busy)
+    );
+    // Releasing the network's slot lets it in again.
+    drop(first);
+    drop(other);
+    let _again = router.admit(v4).unwrap();
+}
+
+/// Large uploads and downloads arrive intact, the hello first, and a client half-close still gets the whole answer.
+#[tokio::test]
+async fn bytes_pass_through_intact_both_ways_with_half_close() {
+    let sites = Sites::bind().await;
+    let router = Router::new(sites.routes(Fallback::Refuse), Limits::default());
+    // A hello split over two writes, so the edge reads it in more than one piece.
+    let (mut client, accepted) = connection().await;
+    let (head, tail) = CHROMIUM.split_at(100);
+    client.write_all(head).await.unwrap();
+    let admission = router.admit(Ipv4Addr::LOCALHOST.into()).unwrap();
+    let opening = tokio::spawn(admission.open(accepted));
+    client.write_all(tail).await.unwrap();
+    let handoff = timeout(GUARD, opening).await.unwrap().unwrap().unwrap();
+    let splice = tokio::spawn(handoff.splice());
+
+    // Larger than any socket buffer, so the copy runs many rounds; every byte value appears.
+    let upload: Vec<u8> = (0..300_000_u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let download: Vec<u8> = (0..400_000_u32)
+        .map(|i| u8::try_from(i % 241).unwrap())
+        .collect();
+    let client_side = tokio::spawn({
+        let upload = upload.clone();
+        async move {
+            client.write_all(&upload).await.unwrap();
+            // Half-close: the client is done sending but still reads the whole answer.
+            client.shutdown().await.unwrap();
+            let mut answer = Vec::new();
+            timeout(GUARD, client.read_to_end(&mut answer))
+                .await
+                .unwrap()
+                .unwrap();
+            answer
+        }
+    });
+
+    let mut service = sites.a.accept().await;
+    let mut received = Vec::new();
+    timeout(GUARD, service.read_to_end(&mut received))
+        .await
+        .expect("the client's end of stream reaches the service")
+        .unwrap();
+    assert_eq!(received.len(), CHROMIUM.len() + upload.len());
+    assert!(
+        received.starts_with(CHROMIUM),
+        "the peeked hello arrives first, unchanged"
+    );
+    assert!(
+        received[CHROMIUM.len()..] == upload[..],
+        "the upload arrives intact"
+    );
+    // The service answers after the client's half-close, then closes its side.
+    service.write_all(&download).await.unwrap();
+    service.shutdown().await.unwrap();
+
+    let answer = timeout(GUARD, client_side).await.unwrap().unwrap();
+    assert!(answer == download, "the download arrives intact");
+    let (up, down) = timeout(GUARD, splice).await.unwrap().unwrap().unwrap();
+    // The splice counts what it copied after the replay: the hello's second piece was read by the peek.
+    assert_eq!(up, u64::try_from(upload.len()).unwrap());
+    assert_eq!(down, u64::try_from(download.len()).unwrap());
+}
+
+/// A second connection reuses the first one's buffers, and every slot and network count is given back.
+#[tokio::test]
+async fn buffers_are_reused_not_reallocated() {
+    let sites = Sites::bind().await;
+    let router = Router::new(sites.routes(Fallback::Refuse), Limits::default());
+    assert_eq!(router.pooled(), 0);
+    let (_client, answer) = send(&router, CHROMIUM).await;
+    let _handoff = answer.unwrap();
+    assert_eq!(
+        router.pooled(),
+        1,
+        "the pair goes back once the hello is replayed"
+    );
+    let (_client, answer) = send(&router, NO_SNI).await;
+    assert_eq!(answer.err(), Some(Refused::NoRoute));
+    assert_eq!(
+        router.pooled(),
+        1,
+        "the same pair served the second connection"
+    );
+    assert_eq!(router.peeking.available_permits(), router.limits.peeking);
+    assert_eq!(
+        router.sources.lock().unwrap().len(),
+        0,
+        "no network keeps a count"
+    );
+}
+
+/// The accept loop routes, splices and refuses like the step-by-step calls.
+#[tokio::test]
+async fn serve_routes_accepted_connections() {
+    let sites = Sites::bind().await;
+    let router = Router::new(sites.routes(Fallback::Refuse), Limits::default());
+    let edge = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let edge_addr = edge.local_addr().unwrap();
+    let serving = tokio::spawn(Arc::clone(&router).serve(edge));
+
+    let mut client = TcpStream::connect(edge_addr).await.unwrap();
+    client.write_all(ACME).await.unwrap();
+    let mut service = assert_arrives(&sites.server, ACME).await;
+    service.write_all(b"answer").await.unwrap();
+    assert_eq!(read_exact(&mut client, 6).await, b"answer");
+
+    let mut refused = TcpStream::connect(edge_addr).await.unwrap();
+    refused.write_all(NO_SNI).await.unwrap();
+    assert_closed(&mut refused).await;
+    serving.abort();
+}
+
+/// A table refuses a name no hello could carry and a name listed twice in any letter case.
+#[test]
+fn route_tables_refuse_names_no_client_could_send_and_duplicates() {
+    let to: SocketAddr = (Ipv4Addr::LOCALHOST, 1).into();
+    for bad in [
+        "",
+        "edge example.com",
+        "edge_example.com",
+        "édge.example.com",
+        "edge.example.com:443",
+    ] {
+        assert_eq!(
+            Routes::new([(bad, to)], to, Fallback::Refuse).err(),
+            Some(RoutesError::BadName(bad.to_owned())),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        Routes::new(
+            [
+                ("a.example.com", to),
+                ("b.example.com", to),
+                ("A.Example.com", to)
+            ],
+            to,
+            Fallback::Refuse
+        )
+        .err(),
+        Some(RoutesError::Duplicate("A.Example.com".to_owned())),
+    );
+    Routes::new(
+        [("a.example.com", to), ("b.example.com", to)],
+        to,
+        Fallback::Refuse,
+    )
+    .unwrap();
+}
+
+/// Each refusal logs a different reason.
+#[test]
+fn every_refusal_has_its_own_reason() {
+    let all = [
+        Refused::Busy,
+        Refused::SourceBusy,
+        Refused::Deadline,
+        Refused::Closed,
+        Refused::ReadFailed,
+        Refused::NotTls,
+        Refused::NoRoute,
+        Refused::ServiceUnreachable,
+    ];
+    let mut reasons: Vec<&str> = all.into_iter().map(Refused::as_str).collect();
+    reasons.push(Refused::Malformed(Malformed::TooLarge).as_str());
+    let count = reasons.len();
+    reasons.sort_unstable();
+    reasons.dedup();
+    assert_eq!(reasons.len(), count);
+}
