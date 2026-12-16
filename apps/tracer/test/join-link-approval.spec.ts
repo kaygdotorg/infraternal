@@ -1024,7 +1024,8 @@ for (const profile of [
 
 test("the infraternal-agent-on-your-server choice shows only to the owner on a new-device join and sends own_device: true", async ({ page }) => {
   await installEngine(page, { unlockPosts: true });
-  await mockServer(page, { review: { owner: true } });
+  // The server shows a commit the owner asked the mark for only with the mark written (#1106).
+  await mockServer(page, { review: { owner: true }, statuses: [{ state: "committed", server_agent_marked: true, resigns_left: 3 }] });
   await page.goto("about:blank");
   await page.goto(LINK);
   await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
@@ -1036,6 +1037,20 @@ test("the infraternal-agent-on-your-server choice shows only to the owner on a n
   await APPROVE(page).click();
   await expect(page.getByRole("heading", { name: "Device approved" })).toBeVisible();
   expect((await engineState(page)).ownDeviceFlags).toEqual([true]);
+});
+
+test("the owner's choice refused by the server shows that the device wasn't added (#1106)", async ({ page }) => {
+  await installEngine(page, { unlockPosts: true });
+  await mockServer(page, { review: { owner: true }, statuses: [{ state: "waiting_host", resigns_left: 3 }, { state: "ended", reason: "server_agent_unmarked", resigns_left: 3 }] });
+  await page.goto("about:blank");
+  await page.goto(LINK);
+  await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
+  await page.getByText("This is the infraternal agent on your server").click();
+  await APPROVE(page).click();
+  await expect(page.getByRole("alert")).toHaveText("build-01 wasn't added, because it couldn't be made the infraternal agent on your server. Run infraternal up again on the device to try again.");
+  await expect(page.getByRole("heading", { name: "Device approved" })).toHaveCount(0);
+  expect((await engineState(page)).ownDeviceFlags).toEqual([true]);
+  await page.screenshot({ path: tracerEvidencePath("L1106", "join-link-unmarked-desktop.png"), animations: "disabled" });
 });
 
 test("a non-owner and a key replacement offer no infraternal-agent-on-your-server choice", async ({ page }) => {
