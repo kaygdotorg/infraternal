@@ -25,6 +25,9 @@ async fn mesh_name(pool: &SqlitePool, host: &str) -> String {
         .unwrap()
 }
 
+/// A server database for the mesh name proofs: the server's own device marked and attached
+/// (#1116), an enrolled host, a host with a record name and two hosts that report the same
+/// name. Returns the pool, those four host ids and the mesh service.
 #[cfg(feature = "mesh")]
 async fn mesh_names_fixture() -> (
     SqlitePool,
@@ -51,8 +54,7 @@ async fn mesh_names_fixture() -> (
 
     let mesh = infraternal_plugin_mesh::api::MeshService::new(pool.clone());
     let store = mesh.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("serverbox"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("serverbox"))
         .await
         .unwrap();
     store
@@ -150,15 +152,14 @@ async fn late_hostname_inventory_renames_the_attached_mesh_node_and_notifies_vie
         .await
         .unwrap();
     let mesh = infraternal_plugin_mesh::api::MeshService::new(pool.clone());
-    mesh.dataplane()
-        .attach(
-            "server",
-            infraternal_plugin_mesh::policy::model::PublicKey([1; 32]),
-            None,
-            true,
-        )
-        .await
-        .unwrap();
+    crate::server_device::attach(
+        &mesh.dataplane(),
+        infraternal_plugin_mesh::policy::model::PublicKey([1; 32]),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     mesh.dataplane()
         .attach(
             &host.to_string(),
@@ -206,6 +207,8 @@ async fn late_hostname_inventory_renames_the_attached_mesh_node_and_notifies_vie
     assert!(update.revision > 0);
 }
 
+/// A reported hostname yields to a record name, two hosts reporting the same name get a suffix,
+/// and the server's own device keeps the name it reported (#1116).
 #[cfg(feature = "mesh")]
 #[tokio::test]
 async fn reported_names_yield_to_records_and_collision_suffixes_and_server_identity_hold() {
@@ -223,7 +226,10 @@ async fn reported_names_yield_to_records_and_collision_suffixes_and_server_ident
         mesh_name(&pool, &duplicate_b.to_string()).await,
         "duplicate01-2"
     );
-    assert_eq!(mesh_name(&pool, "server").await, "serverbox");
+    assert_eq!(
+        mesh_name(&pool, crate::server_device::SERVER_DEVICE).await,
+        "serverbox"
+    );
 }
 
 /// A hostname change publishes one mesh update. A report that shortens to the same name

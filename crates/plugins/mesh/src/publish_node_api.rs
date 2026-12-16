@@ -71,7 +71,9 @@ macro_rules! node_details_sql {
     ($suffix:literal) => {
         concat!(
             "SELECT n.id AS node_id,n.name,
-                CASE WHEN (n.dataplane_host='server' AND ?) OR b.linux_at_enrollment=1 THEN 'verified'
+                CASE WHEN (COALESCE(unhex(n.dataplane_host,'-')=",
+            infraternal_plugin_api::marked_server_device_sql!(),
+            ",0) AND ?) OR b.linux_at_enrollment=1 THEN 'verified'
                      WHEN h.reported_os='Linux' THEN 'reported'
                 END AS linux_source
             FROM mesh_nodes n

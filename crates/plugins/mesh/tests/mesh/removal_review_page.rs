@@ -6,7 +6,8 @@ use infraternal_plugin_mesh::{api::MeshService, policy::model::NodeId};
 use serde_json::json;
 use std::time::Instant;
 
-/// Use synthetic identities and closed starter access. No fixture starts nodes.
+/// Use synthetic identities and closed starter access, with node 1 the server's own device. No
+/// fixture starts nodes.
 async fn fixture(builders: usize, caches: usize) -> sqlx::SqlitePool {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -28,9 +29,10 @@ async fn fixture(builders: usize, caches: usize) -> sqlx::SqlitePool {
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
          INSERT INTO mesh_nodes(id,name,public_key,dataplane_host)
          SELECT i,printf('host-%02d',i),CAST(printf('%032d',i) AS BLOB),
-             CASE WHEN i=1 THEN 'server' ELSE printf('fixture-%02d',i) END FROM n",
+             CASE WHEN i=1 THEN ? ELSE printf('fixture-%02d',i) END FROM n",
     )
     .bind(i64::try_from(1 + builders + caches).unwrap())
+    .bind(crate::server_device::SERVER_DEVICE)
     .execute(&pool)
     .await
     .unwrap();
@@ -49,6 +51,11 @@ async fn fixture(builders: usize, caches: usize) -> sqlx::SqlitePool {
     .execute(&pool)
     .await
     .unwrap();
+    // Node 1 is the server's own device: the host the server agent mark names (#1116). Without
+    // it the mesh waits and a removal preview is dormant, with no pairs.
+    crate::server_device::mark_device(&pool, crate::server_device::SERVER_DEVICE)
+        .await
+        .unwrap();
     pool
 }
 

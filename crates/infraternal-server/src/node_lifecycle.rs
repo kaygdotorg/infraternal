@@ -102,6 +102,7 @@ async fn stop(nodes: &mut Nodes, id: &str) {
     }
 }
 
+/// Node channel lifecycle: a channel is attached and detached with its plugins.
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -172,7 +173,7 @@ mod tests {
         fn observed_ip(&self) -> std::net::IpAddr {
             std::net::Ipv4Addr::UNSPECIFIED.into()
         }
-        fn is_server(&self) -> bool {
+        fn is_relay_host(&self) -> bool {
             false
         }
         fn changes(&self) -> tokio::sync::watch::Receiver<()> {

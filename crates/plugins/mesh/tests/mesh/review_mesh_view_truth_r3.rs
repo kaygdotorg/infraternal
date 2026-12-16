@@ -118,8 +118,7 @@ async fn a_scoped_manager_cannot_rename_a_node_outside_their_scope_by_taking_its
     add_host(&pool, B, "root@10.69.69.6").await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     let (prod, _) = store
@@ -156,8 +155,7 @@ async fn a_global_manager_reads_the_servers_hostname_and_a_guess_is_no_oracle() 
     add_manager(&pool, "guest", None).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     let (a, _) = store
@@ -196,8 +194,7 @@ async fn a_node_moved_aside_by_a_person_is_audited_under_that_person() {
     add_manager(&pool, "guest", None).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     store

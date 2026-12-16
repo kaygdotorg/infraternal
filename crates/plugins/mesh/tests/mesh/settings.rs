@@ -156,7 +156,8 @@ async fn own_machines_starter_is_the_same_in_config_and_preview() {
         )
         .await
         .unwrap();
-    let server: i64 = sqlx::query_scalar("SELECT id FROM mesh_nodes WHERE dataplane_host='server'")
+    let server: i64 = sqlx::query_scalar("SELECT id FROM mesh_nodes WHERE dataplane_host=?")
+        .bind(crate::server_device::SERVER_DEVICE)
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -293,8 +294,7 @@ async fn fixture() -> (
     sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES('fixture-authority','owner','fixture',?,?,1)").bind(now+1000).bind(now-3601).execute(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
-    store
-        .attach("server", PublicKey([1; 32]), None, true)
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, None)
         .await
         .unwrap();
     add_owned_machine(&pool, 2).await;

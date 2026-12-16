@@ -11,8 +11,11 @@ pub(crate) struct NodeBridge {
     pub actor: EmbeddedAgent,
     #[cfg(feature = "remote")]
     pub authority: Option<crate::remote_guard::AuthorityGuard>,
+    /// Opens the server-path listener on this node's mesh address when the coordinator makes it
+    /// the server node: the server computer's own device, by the server agent mark (#1116). Held
+    /// weakly, because the host registry holds this channel.
     #[cfg(feature = "remote")]
-    pub listeners: Option<crate::remote_runtime::RemoteHosts>,
+    pub listeners: Option<crate::remote_runtime::WeakRemoteHosts>,
     #[cfg(feature = "remote")]
     pub peer_routes: Option<crate::remote_runtime::PeerRouting>,
     /// Roster synchronization at this Linux mesh channel's rotation boundary.
@@ -26,7 +29,7 @@ impl NodeChannel for NodeBridge {
     fn observed_ip(&self) -> IpAddr {
         self.ip
     }
-    fn is_server(&self) -> bool {
+    fn is_relay_host(&self) -> bool {
         self.server
     }
     fn supports_server_paths(&self) -> bool {
@@ -92,10 +95,21 @@ impl NodeChannel for NodeBridge {
     ) -> PluginOperation<'_, Option<Box<dyn infraternal_plugin_api::server_path::ListenerLease>>>
     {
         Box::pin(async move {
+            // The mesh plugin asks only on the server node's own channel and only for that node's
+            // mesh address (#1116); a bind elsewhere fails with the address not being local.
             #[cfg(feature = "remote")]
-            if self.server
-                && let Some(listeners) = &self.listeners
+            if let Some(listeners) = self
+                .listeners
+                .as_ref()
+                .and_then(crate::remote_runtime::WeakRemoteHosts::upgrade)
             {
+                // A revoked or replaced host opens nothing, as for every other call.
+                if let Some(authority) = &self.authority {
+                    authority
+                        .admit_operation()
+                        .await
+                        .map_err(|_| "Node authority ended.")?;
+                }
                 return listeners
                     .listen(address)
                     .await

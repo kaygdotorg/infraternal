@@ -21,8 +21,7 @@ async fn unbound_enrollment_public_key_is_not_host_authority() {
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')")
         .execute(&pool).await.unwrap();
     let store = Store::new(pool.clone());
-    store
-        .attach("server", PublicKey([1; 32]), None, true)
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, None)
         .await
         .unwrap();
     let (target, _) = store

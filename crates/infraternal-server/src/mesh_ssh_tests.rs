@@ -47,7 +47,6 @@ async fn fixture_with_ca(ca: Arc<dyn CaKeySource>) -> MeshSshPlugin {
 /// Test node whose process-owned host key can change while its channel remains alive.
 struct RestartableNode {
     id: String,
-    server: bool,
     host_key: std::sync::RwLock<PublicKey>,
     host_key_requests: std::sync::atomic::AtomicUsize,
     configurations: tokio::sync::Mutex<Vec<serde_json::Value>>,
@@ -58,10 +57,9 @@ struct RestartableNode {
 
 impl RestartableNode {
     /// Create a host channel whose process-owned key can be replaced after reconnect.
-    fn new(id: String, server: bool, host_key: PublicKey) -> Self {
+    fn new(id: String, host_key: PublicKey) -> Self {
         Self {
             id,
-            server,
             host_key: std::sync::RwLock::new(host_key),
             host_key_requests: std::sync::atomic::AtomicUsize::new(0),
             configurations: tokio::sync::Mutex::new(Vec::new()),
@@ -95,8 +93,8 @@ impl infraternal_plugin_api::node_channel::NodeChannel for RestartableNode {
         "127.0.0.1".parse().unwrap()
     }
 
-    fn is_server(&self) -> bool {
-        self.server
+    fn is_relay_host(&self) -> bool {
+        false
     }
 
     fn changes(&self) -> tokio::sync::watch::Receiver<()> {
@@ -147,18 +145,39 @@ fn host_key_fixture(subject: u8) -> PublicKey {
     PublicKey::from_openssh(&format!("ssh-ed25519 {body}")).unwrap()
 }
 
-/// The server's restarted embedded infraternal agent gets a certificate for its new process key.
+/// The owner's host for the server's own computer, carrying the server agent mark (#901): its
+/// infraternal agent is the mesh's server node and serves mesh SSH there (#1116).
+const SERVER_DEVICE: &str = "5e7e0000-0000-4000-8000-000000000001";
+
+/// Add [`SERVER_DEVICE`] as the owner's host and give it the server agent mark.
+async fn mark_server_device(pool: &sqlx::SqlitePool) {
+    let host = uuid::Uuid::parse_str(SERVER_DEVICE).unwrap();
+    sqlx::query("INSERT OR IGNORE INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'kayg','rootful',0,1)")
+        .bind(host.as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+        .bind(host.as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The server's own device gets a new certificate for its restarted infraternal agent's process
+/// key (#1116: that device, not the embedded child, serves mesh SSH on the server's computer).
 #[tokio::test]
-async fn embedded_agent_restart_recertifies_the_new_host_key() {
+async fn server_device_restart_recertifies_the_new_host_key() {
     let plugin = fixture_with_ca(Arc::new(crate::ca::tests::source(true))).await;
-    // The mesh snapshot needs its coordinator node; the server's own host has no person key.
+    mark_server_device(&plugin.pool).await;
+    // The mesh snapshot needs its coordinator node: the server's own device.
     let (coordinator, _) = plugin
         .store
         .attach_named(
-            "server",
+            SERVER_DEVICE,
             infraternal_plugin_mesh::policy::model::PublicKey([8; 32]),
             None,
-            true,
+            false,
             None,
         )
         .await
@@ -175,14 +194,13 @@ async fn embedded_agent_restart_recertifies_the_new_host_key() {
     ]);
     let old_host_key = host_key_fixture(17);
     sqlx::query("INSERT INTO mesh_ssh_hosts(host, enabled) VALUES (?, 1)")
-        .bind("server")
+        .bind(SERVER_DEVICE)
         .execute(&plugin.pool)
         .await
         .unwrap();
 
     let node = Arc::new(RestartableNode::new(
-        "server".to_owned(),
-        true,
+        SERVER_DEVICE.to_owned(),
         old_host_key.clone(),
     ));
     let task = tokio::spawn(plugin.node_connected(node.clone()).unwrap());
@@ -268,6 +286,20 @@ async fn only_the_owner_changes_settings() {
     assert!(changes.has_changed().unwrap());
     assert!(plugin.enabled("server").await);
     assert!(!plugin.enabled("00000000-0000-0000-0000-000000000001").await);
+}
+
+/// #1116: the mesh SSH switch set for `server` does not turn mesh SSH on for the server's own
+/// device: it never served anything on an unprivileged server, so carrying it over would open a
+/// listener nobody asked that device for. The device has its own switch like any device.
+#[tokio::test]
+async fn the_server_switch_does_not_reach_the_servers_own_device() {
+    let plugin = fixture().await;
+    mark_server_device(&plugin.pool).await;
+    sqlx::query("INSERT INTO mesh_ssh_hosts(host, enabled) VALUES ('server', 1)")
+        .execute(&plugin.pool)
+        .await
+        .unwrap();
+    assert!(!plugin.enabled(SERVER_DEVICE).await);
 }
 
 /// Read the selector's impact as the same browser session that will remove it.

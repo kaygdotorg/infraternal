@@ -80,6 +80,13 @@ mod starter_preview;
 #[cfg(feature = "server")]
 pub mod store;
 
+/// The server computer's own device for unit tests: a host the server agent mark names (#1116).
+#[cfg(all(test, feature = "server"))]
+#[path = "../fixtures/server_device.rs"]
+pub(crate) mod server_device_fixture;
+#[cfg(all(test, feature = "server"))]
+use crate::{policy as server_device_policy, store as server_device_store};
+
 #[cfg(all(feature = "agent", target_os = "linux"))]
 pub mod iptables;
 

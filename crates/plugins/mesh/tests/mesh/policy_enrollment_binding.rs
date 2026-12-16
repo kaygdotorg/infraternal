@@ -46,12 +46,13 @@ async fn enroll(
         .await
 }
 
+/// An explicit host binding keeps the node's identity, and only an authorized enrollment clears
+/// a recorded removal.
 #[tokio::test]
 async fn explicit_binding_preserves_identity_and_clears_removal_only_on_enrollment() {
     let (pool, service) = fixture().await;
     let store = Store::new(pool.clone());
-    store
-        .attach("server", PublicKey([1; 32]), None, true)
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, None)
         .await
         .unwrap();
     sqlx::query("INSERT INTO mesh_dataplane_removed(host) VALUES(?)")
@@ -200,8 +201,7 @@ async fn a_key_without_a_host_is_refused() {
 async fn a_row_without_a_host_never_becomes_a_peer() {
     let (pool, service) = fixture().await;
     let store = Store::new(pool.clone());
-    let (server, _) = store
-        .attach("server", PublicKey([1; 32]), None, true)
+    let (server, _) = crate::server_device::attach(&store, PublicKey([1; 32]), None, None)
         .await
         .unwrap();
     let (machine, _) = store

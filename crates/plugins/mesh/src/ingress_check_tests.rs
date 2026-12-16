@@ -106,7 +106,7 @@ impl NodeChannel for Fake {
     fn observed_ip(&self) -> IpAddr {
         std::net::Ipv4Addr::LOCALHOST.into()
     }
-    fn is_server(&self) -> bool {
+    fn is_relay_host(&self) -> bool {
         self.server
     }
     fn changes(&self) -> tokio::sync::watch::Receiver<()> {

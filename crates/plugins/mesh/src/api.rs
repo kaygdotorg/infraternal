@@ -385,13 +385,16 @@ async fn mesh_deletion_target(
     let id = node_id(node)?;
     let scopes = endpoint_scopes(tx, &Endpoint::Node(NodeId(node))).await?;
     authorize(tx, actor, MANAGE_NODES, &require_each_scope(&scopes)).await?;
-    let row: Option<(String, bool, Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT name,COALESCE(dataplane_host='server',0),public_key,
+    // The server node is the server's own device, by the server agent mark (#1116).
+    let row: Option<(String, bool, Vec<u8>, i64)> = sqlx::query_as(concat!(
+        "SELECT name,COALESCE(unhex(dataplane_host,'-')=",
+        infraternal_plugin_api::marked_server_device_sql!(),
+        ",0),public_key,
             (SELECT count(*) FROM mesh_grants
              WHERE (from_kind='node' AND from_value=CAST(mesh_nodes.id AS TEXT))
                 OR (to_kind='node' AND to_value=CAST(mesh_nodes.id AS TEXT)))
-         FROM mesh_nodes WHERE id=?",
-    )
+         FROM mesh_nodes WHERE id=?"
+    ))
     .bind(id)
     .fetch_optional(&mut **tx)
     .await
@@ -771,8 +774,12 @@ pub struct MeshService {
     updates: broadcast::Sender<MeshChange>,
     // Runtime liveness from the server's own device; never persisted (presence.rs, #236).
     presence: std::sync::Arc<crate::presence::Presence>,
-    // Whether the server's own node holds a delivered mesh configuration; presence polls only then (#562).
-    server_configured: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+    // The channel of the server node while it holds a delivered mesh configuration; presence polls
+    // that channel only then (#562). The server node is the server's own device (#1116).
+    server_configured: std::sync::Arc<tokio::sync::watch::Sender<Option<String>>>,
+    /// The address devices reach the server's computer at, as the server is configured to be
+    /// reached (its enrollment endpoint), when the server knows one (#1116).
+    server_address: std::sync::Arc<tokio::sync::watch::Sender<Option<std::net::IpAddr>>>,
     // Rotation drivers sleep until a deadline and wake only when a peer applies a view.
     rotation_updates: tokio::sync::watch::Sender<u64>,
     // The relay the server's own node serves, once it reported a bound port (D402 Q2, Q4).
@@ -792,6 +799,10 @@ pub struct MeshService {
     change_diagnostics: StorageDiagnostics,
     deadline_diagnostics: StorageDiagnostics,
 }
+
+/// The local control action that reads which device is the server's own (#1116); see
+/// [`MeshService::server_device_status`].
+pub const SERVER_DEVICE_ACTION: &str = "mesh.server_device";
 
 impl MeshService {
     /// Bind the API to the server's migrated SQLite pool.
@@ -831,7 +842,8 @@ impl MeshService {
             updates,
             ingress: crate::ingress_check::IngressChecks::default(),
             presence: std::sync::Arc::default(),
-            server_configured: std::sync::Arc::new(tokio::sync::watch::Sender::new(false)),
+            server_configured: std::sync::Arc::new(tokio::sync::watch::Sender::new(None)),
+            server_address: std::sync::Arc::new(tokio::sync::watch::Sender::new(None)),
             rotation_updates: tokio::sync::watch::Sender::new(0),
             server_relay: std::sync::Arc::new(tokio::sync::watch::Sender::new(None)),
             receipt_finalizer: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
@@ -876,6 +888,37 @@ impl MeshService {
             self.invalidate_dataplane().await;
         }
         Ok(value)
+    }
+
+    /// Which device is the server's own, for `infraternal server mesh status` on the server
+    /// computer (#1116), read from the coordinator's store under every
+    /// [`infraternal_plugin_api::marked_server_device_sql!`] condition: `{"state":"added",
+    /// "name", "public_key_fingerprint"}` once that device's node is in the mesh, or
+    /// `{"state":"waiting"}` until then. Read-only, local callers only ([`SERVER_DEVICE_ACTION`]).
+    /// # Errors
+    /// Storage failures, sanitized.
+    pub async fn server_device_status(&self) -> Result<Value, MeshApiError> {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let node: Option<(String, Vec<u8>)> = sqlx::query_as(concat!(
+            "SELECT name,public_key FROM mesh_nodes WHERE unhex(dataplane_host,'-')=",
+            infraternal_plugin_api::marked_server_device_sql!()
+        ))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sql_error)?;
+        Ok(node.map_or_else(
+            || serde_json::json!({"state":"waiting"}),
+            |(name, key)| {
+                let fingerprint = base64::engine::general_purpose::STANDARD_NO_PAD
+                    .encode(sha2::Sha256::digest(&key));
+                serde_json::json!({
+                    "state": "added",
+                    "name": name,
+                    "public_key_fingerprint": format!("SHA256:{fingerprint}"),
+                })
+            },
+        ))
     }
 
     /// Run a publish node assignment action for the caller `host` admits, from any surface
@@ -953,15 +996,45 @@ impl MeshService {
         self.presence.replace(live);
     }
 
-    /// Say whether the server's own node holds a delivered mesh configuration. The server's node worker
-    /// calls this whenever that changes, so presence polls only while the mesh has something to report (#562).
-    /// Watchers wake only on a change.
-    pub fn set_server_configured(&self, configured: bool) {
+    /// Say whether the node on `channel` is the server node and holds a delivered mesh configuration.
+    /// Every node worker calls this, so presence polls the server node's channel only while the mesh
+    /// has something to report (#562). The server node is the server computer's own device, by the
+    /// server agent mark (#1116); `false` clears the state only if `channel` held it, so a worker that
+    /// lost the role never clears the new server's. Watchers wake only on a change.
+    pub fn set_server_configured(&self, channel: &str, configured: bool) {
         self.server_configured.send_if_modified(|current| {
-            let changed = *current != configured;
-            *current = configured;
+            if configured {
+                if current.as_deref() == Some(channel) {
+                    return false;
+                }
+                *current = Some(channel.to_owned());
+                true
+            } else if current.as_deref() == Some(channel) {
+                *current = None;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Record the address devices reach the server's computer at (#1116): the server's configured
+    /// enrollment endpoint, which the relay host's channel carries. An unspecified address clears
+    /// it. The server node's worker falls back to it when the server's own device connects from
+    /// an address no other device can reach (see `node_coordination`).
+    pub fn set_server_address(&self, address: std::net::IpAddr) {
+        let address = (!address.is_unspecified()).then_some(address);
+        self.server_address.send_if_modified(|current| {
+            let changed = *current != address;
+            *current = address;
             changed
         });
+    }
+
+    /// The address devices reach the server's computer at, if the server has one configured.
+    #[must_use]
+    pub fn server_address(&self) -> Option<std::net::IpAddr> {
+        *self.server_address.borrow()
     }
 
     /// Record the relay the server's own node serves (`None` once it stopped), so every other
@@ -990,9 +1063,9 @@ impl MeshService {
         self.server_relay.subscribe()
     }
 
-    /// Watch whether the server's own node holds a mesh configuration (#562).
+    /// Watch which channel carries the server node while it holds a mesh configuration (#562, #1116).
     #[must_use]
-    pub fn subscribe_server_configured(&self) -> tokio::sync::watch::Receiver<bool> {
+    pub fn subscribe_server_configured(&self) -> tokio::sync::watch::Receiver<Option<String>> {
         self.server_configured.subscribe()
     }
 

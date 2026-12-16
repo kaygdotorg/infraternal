@@ -31,6 +31,14 @@ use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
 #[path = "../../fixtures/member_approval.rs"]
 mod member_approval;
 
+// The fixture reaches the store and policy types under these names, as in the library's unit tests.
+#[cfg(feature = "server")]
+use infraternal_plugin_mesh::{policy as server_device_policy, store as server_device_store};
+/// The server computer's own device: a host the server agent mark names (#1116).
+#[cfg(feature = "server")]
+#[path = "../../fixtures/server_device.rs"]
+mod server_device;
+
 /// Socket ownership for parallel DNS tests, for `dns` and `review_j354_dns`.
 #[cfg(all(feature = "agent", feature = "mesh-dns", target_os = "linux"))]
 #[path = "../support/dns.rs"]
@@ -138,6 +146,8 @@ mod review_route_scope;
 mod review_shutdown_budget;
 /// Abrupt-stop proofs for disabled intent, teardown and route retirement.
 mod review_shutdown_restart;
+/// The server node is the server's own device, by the server agent mark, on the real schema.
+mod server_device_mark;
 /// Owner authorization, preview revision and fresh-passkey checks on the real schema.
 mod settings;
 /// Original-service admission after mesh SSH destination-port translation.

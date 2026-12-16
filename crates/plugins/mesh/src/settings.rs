@@ -230,7 +230,7 @@ pub(crate) async fn machine_owners(
     let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT n.id,u.id FROM mesh_nodes n
          LEFT JOIN remote_hosts h ON h.id=unhex(n.dataplane_host,'-') AND h.revoked_at IS NULL
-         JOIN users u ON u.id=h.owner_id OR (n.dataplane_host='server' AND u.owner=1)
+         JOIN users u ON u.id=h.owner_id
          WHERE u.removed_at IS NULL",
     )
     .fetch_all(conn)

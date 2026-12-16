@@ -115,23 +115,32 @@ impl Plugin for MeshPlugin {
         &DESCRIPTOR
     }
     /// Runs for as long as an infraternal agent's channel is connected: serves
-    /// that node's mesh configuration. On the server's own channel it also
-    /// tracks who is online, and the two tasks end together.
+    /// that node's mesh configuration. While the channel carries the server node
+    /// (the server computer's own device, by the server agent mark, #1116) it
+    /// also tracks who is online; on every other channel that task only waits.
+    /// The tasks end together.
     fn node_connected(
         &self,
         channel: Arc<dyn infraternal_plugin_api::node_channel::NodeChannel>,
     ) -> Option<Operation<'static, ()>> {
         let service = self.mesh.clone();
+        // The relay host's channel carries the server's configured enrollment address. It is
+        // recorded here, before this returns, rather than in the relay host's worker: the runtime
+        // connects the relay host before any device channel, so a device's worker never finds
+        // the address missing because the relay host's worker had not run yet, and the server's
+        // own device never keeps an address only the server's computer can reach (#1116).
+        if channel.is_relay_host() {
+            service.set_server_address(channel.observed_ip());
+        }
         let store = service.dataplane();
         let work = self.mesh_work.clone();
-        let is_server = channel.is_server();
         let wakes = self.wakes.clone().run(store.clone(), channel.clone());
         let presence = crate::presence::run(service.clone(), channel.clone());
         let coordination = crate::node_coordination::run(store, service, channel, work);
         Some(Box::pin(async move {
             tokio::select! {
                 () = coordination => {}
-                () = presence, if is_server => {}
+                () = presence => {}
                 () = wakes => {}
             }
         }))

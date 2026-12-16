@@ -48,6 +48,22 @@ pub enum ExecutionMode {
     Remote,
 }
 
+/// Set once at start when the server says this infraternal agent is its embedded child
+/// (`agent --relay-only`, #1116); read when the mesh component is built.
+static RELAY_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make this process the server's embedded child, whose mesh component hosts the relay role
+/// only and never runs a mesh node (#1116). Call it before the agent serves.
+///
+/// The server computer's mesh node is its own installed infraternal agent (D436, D512, #901),
+/// which the coordinator picks from the server agent mark, so a second node on the same computer
+/// is never wanted. The server asks for this explicitly on every spawn rather than it following
+/// from the inherited-channel start-up (`agent --fd`), because that start-up is also how the mesh
+/// proofs run the devices they simulate, and those must be full mesh nodes.
+pub fn set_relay_only() {
+    RELAY_ONLY.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// Descriptors compiled into this infraternal agent binary, for server-side authorization.
 #[must_use]
 pub const fn descriptors() -> &'static [&'static PluginDescriptor] {
@@ -228,6 +244,15 @@ pub(crate) fn registry_at_with_mesh_state(
             infraternal_plugin_mesh::node_actions::MeshNodePlugin::new,
         );
         let plugin = plugin.with_relay_wakes(relay_wakes);
+        // The server process's embedded child hosts the relay role only and never runs a mesh
+        // node, whatever account the server runs as: the server computer's mesh node is its own
+        // installed infraternal agent (D436, D512, #901, #1116). The server says so on every
+        // spawn ([`set_relay_only`]).
+        let plugin = if RELAY_ONLY.load(std::sync::atomic::Ordering::Acquire) {
+            plugin.relay_only()
+        } else {
+            plugin
+        };
         #[cfg(feature = "remote")]
         let plugin = match network_changes {
             Some(changes) => plugin.with_network_changes(changes),

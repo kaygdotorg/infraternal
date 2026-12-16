@@ -457,6 +457,10 @@ pub struct Auth {
     session_extended_observer: Arc<std::sync::OnceLock<SessionObserver>>,
     /// Told after a move starts or ends, so the runtime can push the address to machines (D478).
     move_observer: Arc<std::sync::OnceLock<SessionObserver>>,
+    /// Told after an approval moved the server agent mark, so the mesh rereads its server node
+    /// at once (#1116).
+    #[cfg(feature = "remote")]
+    server_agent_observer: Arc<std::sync::OnceLock<SessionObserver>>,
     system_service: bool,
     /// The live server paths are shown only before initial enrollment.
     setup_data_dir: Option<Arc<str>>,
@@ -785,6 +789,8 @@ impl Auth {
             sign_out_observer: Arc::default(),
             session_extended_observer: Arc::default(),
             move_observer: Arc::default(),
+            #[cfg(feature = "remote")]
+            server_agent_observer: Arc::default(),
             system_service: false,
             setup_data_dir: None,
             admin_window,

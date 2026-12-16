@@ -36,6 +36,11 @@ pub(crate) struct Options {
     /// server passes it, because its child runs as the server's account (D422, D436, #892).
     #[arg(long, hide = true, requires = "fd")]
     pub(crate) refuse_own_account: bool,
+    /// Host the relay role only and never run a mesh node. The server passes it on every spawn
+    /// of its embedded child, whose computer's mesh node is its own installed infraternal agent
+    /// (#1116); the mesh proofs, which run the devices they simulate this way too, do not.
+    #[arg(long, hide = true, requires = "fd")]
+    pub(crate) relay_only: bool,
 }
 
 /// The reduced command line of the trusted inherited-fd child, including its private Mesh path.
@@ -116,6 +121,9 @@ pub(crate) fn run_if_requested() -> Option<ExitCode> {
     }
     if options.refuse_own_account {
         infraternal_agent::logins::refuse_own_account();
+    }
+    if options.relay_only {
+        infraternal_agent::plugins::set_relay_only();
     }
     // The relay socket is optional: a refused one leaves the relay off, never the agent.
     if let (Some(relay_fd), Some(relay_port)) = (options.relay_fd, options.relay_port) {

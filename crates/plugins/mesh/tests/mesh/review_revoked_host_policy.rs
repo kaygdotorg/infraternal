@@ -13,6 +13,7 @@ use infraternal_plugin_mesh::{
 use serde_json::json;
 use sqlx::sqlite::SqlitePoolOptions;
 
+/// A revoked host's node drops out of every compiled peer policy.
 #[tokio::test]
 async fn revoked_host_is_not_retained_in_compiled_peer_policy() {
     let pool = SqlitePoolOptions::new()
@@ -31,7 +32,7 @@ async fn revoked_host_is_not_retained_in_compiled_peer_policy() {
         .bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());
     let mesh = service.dataplane();
-    mesh.attach("server", PublicKey([1; 32]), None, true)
+    crate::server_device::attach(&mesh, PublicKey([1; 32]), None, None)
         .await
         .unwrap();
     let (target, _) = mesh

@@ -12,20 +12,203 @@ type ServerListener = Option<(
     Box<dyn infraternal_plugin_api::server_path::ListenerLease>,
 )>;
 
-/// Keep a working listener until its replacement is actually bound.
+/// Keep a working listener until its replacement is actually bound. Returns whether a listener
+/// is open on `address` now.
 async fn update_listener(
     channel: &dyn NodeChannel,
     address: std::net::IpAddr,
     listener: &mut ServerListener,
-) {
+) -> bool {
     if listener
         .as_ref()
-        .is_none_or(|(current, _)| *current != address)
-        && let Ok(Some(lease)) = channel.listen_server(address).await
+        .is_some_and(|(current, _)| *current == address)
     {
+        return true;
+    }
+    if let Ok(Some(lease)) = channel.listen_server(address).await {
         *listener = Some((address, lease));
+        return true;
+    }
+    false
+}
+
+/// Whether devices elsewhere could not reach `address`: unspecified, loopback, or private
+/// (IPv4 RFC 1918, IPv6 unique local). An IPv4 address a dual-stack listener reports in its
+/// IPv6 form (`::ffff:a.b.c.d`) is judged as that IPv4 address.
+fn unreachable_elsewhere(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_loopback() || v4.is_private(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => unreachable_elsewhere(v4.into()),
+            None => {
+                v6.is_unspecified() || v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+            }
+        },
     }
 }
+
+/// The endpoint a node is attached with: the address its channel was seen at, and its mesh port.
+///
+/// The server's own device usually runs on the server's computer and connects over loopback or a
+/// private address, which no other device can reach. For that device only, and only for such an
+/// address, the server's configured address ([`MeshService::server_address`], its enrollment
+/// endpoint) is used instead, as the embedded node used before #1116. Every other node keeps what
+/// it was seen at. An unspecified address with nothing configured gives no endpoint.
+async fn attach_endpoint(
+    store: &Store,
+    service: &MeshService,
+    host: &str,
+    observed: std::net::IpAddr,
+    port: u16,
+) -> Option<std::net::SocketAddr> {
+    let address = match service.server_address() {
+        Some(configured)
+            if unreachable_elsewhere(observed) && store.is_server_device(host).await =>
+        {
+            configured
+        }
+        _ => observed,
+    };
+    (!address.is_unspecified()).then(|| std::net::SocketAddr::new(address, port))
+}
+
+/// The first wait before a worker reads a mesh snapshot again after a failed read.
+const SNAPSHOT_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest wait between snapshot reads while they fail.
+const SNAPSHOT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A bounded backoff for a worker's failed snapshot read (#1116). Before it, a failed read left
+/// the node without a configuration until an unrelated revision. The wait doubles from
+/// [`SNAPSHOT_RETRY_FIRST`] up to [`SNAPSHOT_RETRY_MAX`]; the store's own storage diagnostics
+/// log the failure, so this logs nothing.
+#[derive(Default)]
+struct Backoff {
+    /// The current wait, while reads fail.
+    delay: Option<std::time::Duration>,
+    /// When the worker reads again.
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl Backoff {
+    /// A read failed: wait longer before the next one.
+    fn failed(&mut self) {
+        let delay = self.delay.map_or(SNAPSHOT_RETRY_FIRST, |delay| {
+            delay.saturating_mul(2).min(SNAPSHOT_RETRY_MAX)
+        });
+        self.delay = Some(delay);
+        self.deadline = Some(tokio::time::Instant::now() + delay);
+    }
+
+    /// A read succeeded, or another wake owns the next one: no timer.
+    fn stop(&mut self) {
+        self.delay = None;
+        self.deadline = None;
+    }
+}
+
+/// The first wait before the server node's worker tries its listener again.
+const LISTENER_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest wait between listener attempts.
+const LISTENER_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Retries the server node's device link listener on its mesh address while the role holds (#1116).
+///
+/// The role can arrive before the address is usable: the server's own device is told it is the
+/// server before its tunnel has the mesh address, or the port is briefly taken. Without a retry
+/// nothing would wake the worker again until an unrelated change, and devices could never move
+/// their links onto the mesh. The wait doubles from [`LISTENER_RETRY_FIRST`] up to
+/// [`LISTENER_RETRY_MAX`]. One warning is logged when attempts start failing and one line when
+/// the listener opens or the role ends, never one per attempt.
+#[derive(Default)]
+struct ListenerRetry {
+    /// The current wait, while attempts fail.
+    delay: Option<std::time::Duration>,
+    /// When the worker tries again.
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl ListenerRetry {
+    /// Record one attempt to open the listener on `address`.
+    fn attempted(&mut self, address: std::net::IpAddr, open: bool) {
+        if open {
+            if self.delay.take().is_some() {
+                tracing::info!(%address, "mesh: the server's device link listener is open");
+            }
+            self.deadline = None;
+            return;
+        }
+        let delay = match self.delay {
+            None => {
+                tracing::warn!(
+                    %address,
+                    "mesh: the server's device link listener could not open on its mesh address; \
+                     retrying"
+                );
+                LISTENER_RETRY_FIRST
+            }
+            Some(delay) => delay.saturating_mul(2).min(LISTENER_RETRY_MAX),
+        };
+        self.delay = Some(delay);
+        self.deadline = Some(tokio::time::Instant::now() + delay);
+    }
+
+    /// The role ended: stop retrying.
+    fn stop(&mut self) {
+        if self.delay.take().is_some() {
+            tracing::info!("mesh: no longer the server node; the listener retry stopped");
+        }
+        self.deadline = None;
+    }
+}
+/// Whether `config` names its own node as the mesh's server node: the server computer's own
+/// device, which the coordinator picks from the server agent mark (#901, #1116). It is the one
+/// test for the server node's duties, read from the configuration the node was given.
+fn serves_as_server(config: &crate::dataplane::Config) -> bool {
+    config.server == Some(config.node)
+}
+
+/// The worker of the relay host, the server process's embedded channel (#1116). It is never a mesh
+/// node: it is not probed, attached or configured. It only hands that channel the relay role
+/// (D402 Q4), as soon as the server has a serve source and whether or not any device is a mesh
+/// member yet, and again when the relay leaf rotates, the revoked hosts change, or the
+/// infraternal agent behind the channel restarts (its relay key lives in memory only). When the
+/// relay answers with a bound port, [`crate::relay_list::push`] publishes it to every other
+/// worker. Without a serve source nothing is sent and no relay runs.
+async fn relay_host(store: &Store, service: &MeshService, channel: &dyn NodeChannel) {
+    let mut notices = channel.changes();
+    let mut revisions = service.subscribe();
+    let mut agent_restarts = channel.agent_restarts();
+    let mut relays = crate::relay_list::Pushed::default();
+    // On a first run the server sets its serve source only once its CA exists, after this worker
+    // started: `serve_set` waits for that, then the worker follows the source's rotations.
+    let crate::relay_list::Following {
+        updates: mut serve_updates,
+        set: mut serve_set,
+    } = crate::relay_list::follow_serve_source();
+    loop {
+        if let Some(updates) = serve_updates.as_mut() {
+            updates.borrow_and_update();
+        }
+        crate::relay_list::push(store, service, channel, &mut relays).await;
+        tokio::select! {
+            result = notices.changed() => if result.is_err() { return; },
+            result = revisions.recv() => {
+                if matches!(result, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    return;
+                }
+            },
+            () = sleep_until_optional(relays.dns_retry) => { relays.dns_retry = None; },
+            () = watch_optional(serve_updates.as_mut()) => {},
+            () = watch_optional(serve_set.as_mut()) => {
+                serve_updates =
+                    crate::relay_list::serve_source().map(|source| source.changes.clone());
+                serve_set = None;
+            },
+            () = watch_optional(agent_restarts.as_mut()) => relays.reset(),
+        }
+    }
+}
+
 /// How long a worker waits before it probes again after its attach was refused for unknown rotation support while
 /// a rotation is open (J273 P3-2). Each probe is a few small calls on an authenticated channel.
 const UNKNOWN_SUPPORT_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -392,9 +575,6 @@ async fn push_credential_proxy(
     use infraternal_plugin_secrets::proxy_policy::{
         ASSIGNMENT_ACTION, Assignment, AssignmentChunk, MAX_PROXY_GRANTS,
     };
-    if channel.is_server() {
-        return true;
-    }
     let sent = &mut delivery.sent;
     let (node, version, assignment) = if let Some(node) = binding {
         let Some(version) = installed.map(Snapshot::proxy_revision) else {
@@ -532,12 +712,22 @@ async fn push_credential_proxy(
 /// One event-driven worker belongs to the generic plugin lifecycle; disabling
 /// aborts and joins it. A disconnect never deletes durable mesh membership.
 // Keep acknowledged-version recovery and source invalidation in one event loop.
+///
+/// The relay host (the server process's embedded channel) is never a mesh node (#1116): it is not
+/// probed, attached or configured. Every other channel is an ordinary node. The one whose node the
+/// loaded mesh names as its server (the server computer's own device, by the server agent mark)
+/// takes the server node's duties while that holds: the server-path listener on its mesh address,
+/// presence polling and the ingress `server` fact ([`serves_as_server`]).
 pub async fn run(
     store: Store,
     service: MeshService,
     channel: Arc<dyn NodeChannel>,
     work: Arc<tokio::sync::Semaphore>,
 ) {
+    if channel.is_relay_host() {
+        relay_host(&store, &service, channel.as_ref()).await;
+        return;
+    }
     #[cfg(feature = "credential-proxy")]
     let mut proxy_updates = Some(infraternal_plugin_secrets::proxy_policy::coordinator_updates());
     #[cfg(not(feature = "credential-proxy"))]
@@ -581,18 +771,17 @@ pub async fn run(
     let crate::relay_list::Following {
         updates: mut serve_updates,
         set: mut serve_set,
-    } = if channel.is_server() {
-        crate::relay_list::follow_serve_source()
-    } else {
-        crate::relay_list::Following {
-            updates: None,
-            set: None,
-        }
+    } = crate::relay_list::Following {
+        updates: None,
+        set: None,
     };
     // A restarted infraternal agent has lost its relay role (its key lives in memory only):
     // send the list again.
     let mut agent_restarts = channel.agent_restarts();
     let mut listener: ServerListener = None;
+    let mut listener_retry = ListenerRetry::default();
+    let mut snapshot_retry = Backoff::default();
+    let mut attach_refusal: Option<&'static str> = None;
     let mut attach_retry: Option<std::time::Duration> = None;
     // Retry an ambiguous probe without weakening the identity request.
     let mut identity_retry: Option<tokio::time::Instant> = None;
@@ -624,7 +813,7 @@ pub async fn run(
                     dns_names = identity.dns_names;
                 }
                 current_identity = Some(identity.clone());
-                transport_port = if !channel.is_server() && channel.supports_server_paths() {
+                transport_port = if channel.supports_server_paths() {
                     // Status is extensible; keep the strict identity response
                     // unchanged for older coordinators. The control channel
                     // authenticates these public local socket coordinates.
@@ -640,9 +829,14 @@ pub async fn run(
                     None
                 };
                 let reported = read_hostname(channel.as_ref()).await;
-                let ip = channel.observed_ip();
-                let endpoint =
-                    (!ip.is_unspecified()).then(|| std::net::SocketAddr::new(ip, identity.port));
+                let endpoint = attach_endpoint(
+                    &store,
+                    &service,
+                    channel.id(),
+                    channel.observed_ip(),
+                    identity.port,
+                )
+                .await;
                 let attached = {
                     let Ok(_permit) = work.acquire().await else {
                         return;
@@ -652,7 +846,7 @@ pub async fn run(
                             channel.id(),
                             identity.public_key,
                             endpoint,
-                            channel.is_server(),
+                            false,
                             reported.as_deref(),
                             key_rotation,
                             authority_epoch_supported,
@@ -665,6 +859,18 @@ pub async fn run(
                 attach_retry = matches!(attached, Err(crate::store::ROTATION_IN_PROGRESS))
                     .then_some(UNKNOWN_SUPPORT_RETRY);
                 publish_removed = matches!(attached, Err(crate::store::MEMBERSHIP_REMOVED));
+                // A refused attach leaves the device out of the mesh with nothing on screen, so say
+                // why once each time the reason changes, never on every probe (#1116). The reasons
+                // are fixed public strings; the host id is the authenticated channel id.
+                let refusal = attached.as_ref().err().copied();
+                if refusal != attach_refusal {
+                    if let Some(reason) = refusal {
+                        tracing::warn!(host = channel.id(), reason, "mesh: device not attached");
+                    } else if attach_refusal.is_some() {
+                        tracing::info!(host = channel.id(), "mesh: device attached");
+                    }
+                    attach_refusal = refusal;
+                }
                 if let Ok((node, updated)) = attached {
                     binding = Some(node);
                     // Ask before the first snapshot, so a new node's first peers already carry candidates.
@@ -716,6 +922,8 @@ pub async fn run(
         let local_identity = current_identity
             .as_ref()
             .map(|identity| identity.public_key);
+        // Set when this pass's read found the mesh waiting for the server's own device (#1116).
+        let mut server_waiting = false;
         let config = if authority_epoch_supported.is_some()
             && let Some(node) = binding
         {
@@ -737,13 +945,27 @@ pub async fn run(
                         refresh_identity = true;
                         continue;
                     }
-                    Err(_) => None,
+                    Err(_) => {
+                        // Waiting for the server's own device is a state the store logs once; that
+                        // device's attach commits a revision, which wakes this worker. Any other
+                        // failure is retried on a bounded backoff, since nothing else may wake it.
+                        if store.server_device().waiting() {
+                            server_waiting = true;
+                            snapshot_retry.stop();
+                        } else {
+                            snapshot_retry.failed();
+                        }
+                        None
+                    }
                 },
                 Err(_) => return,
             }
         } else {
             None
         };
+        if config.is_some() {
+            snapshot_retry.stop();
+        }
         let mut assignment = publish_removed.then_some((None, false));
         if let Some((config, snapshot)) = config {
             let assigned = snapshot.publish_assigned(config.node);
@@ -753,7 +975,7 @@ pub async fn run(
                 let candidates = snapshot.candidates_of(config.node);
                 ingress_worker.observe(crate::ingress_check::Facts {
                     node: config.node,
-                    server: channel.is_server(),
+                    server: serves_as_server(&config),
                     publish: assigned,
                     mesh_port: identity.port,
                     public_ip: candidates.primary().map(|address| address.ip()),
@@ -791,7 +1013,8 @@ pub async fn run(
                     || authority_changed
             });
             if changed || (dns_pending && config_retry.is_none()) {
-                if !channel.is_server()
+                // The server node reaches the server over its own computer; it routes no peer path.
+                if !serves_as_server(&config)
                     && let Some(port) = transport_port.filter(|port| *port != 0)
                 {
                     let address = std::net::SocketAddr::new(config.addresses.ipv4.into(), port);
@@ -964,7 +1187,7 @@ pub async fn run(
                 {
                     publish_sent = Some(assignment);
                 }
-                Err(infraternal_plugin_api::node_channel::CALL_REFUSED) if !channel.is_server() => {
+                Err(infraternal_plugin_api::node_channel::CALL_REFUSED) => {
                     publish_unsupported = true;
                 }
                 _ => publish_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY),
@@ -992,23 +1215,36 @@ pub async fn run(
                 }
             }
         }
+        // The server node's duties follow the delivered configuration: a node holds them only while
+        // the snapshot it applied names it as the server (#1116). While the mesh waits for the
+        // server's own device (the mark moved off this node or was cleared) no node holds them,
+        // even one whose applied snapshot still names it, so the listener closes and presence
+        // stops polling it. A plain storage error keeps them: nothing says the role moved.
+        let serving = binding
+            .filter(|_| !server_waiting)
+            .zip(installed.as_ref())
+            .and_then(|(node, snapshot)| snapshot.config(node).ok())
+            .filter(serves_as_server);
         if binding.is_none() {
             // Local off and membership removal own listener teardown too.
             listener = None;
+            listener_retry.stop();
             peer_route = None;
-        } else if channel.is_server()
-            && let Some(snapshot) = &installed
-            && let Some(node) = binding
-            && let Ok(config) = snapshot.config(node)
-        {
+        } else if let Some(config) = &serving {
             let address = std::net::IpAddr::V4(config.addresses.ipv4);
-            update_listener(channel.as_ref(), address, &mut listener).await;
+            let open = update_listener(channel.as_ref(), address, &mut listener).await;
+            listener_retry.attempted(address, open);
+        } else if installed.is_some() || server_waiting {
+            listener_retry.stop();
+            // A delivered snapshot names another server node, or the mesh waits for the server's
+            // own device: the role moved, so the listener goes. While nothing is installed (a
+            // retried delivery) and nothing says the role moved, it stays, so links that moved
+            // onto the mesh are not cut by a transient failure.
+            listener = None;
         }
-        // Presence polls the server's own node only while it holds a delivered configuration (#562).
+        // Presence polls the server node only while it holds a delivered configuration (#562).
         // Other nodes' workers never speak for the server.
-        if channel.is_server() {
-            service.set_server_configured(installed.is_some());
-        }
+        service.set_server_configured(channel.id(), serving.is_some());
         // The relay list follows a delivered configuration, so a node learns its relays from
         // the same link and only once it is a member (D402 Q2). It is sent only on a change.
         if binding.is_some() && installed.is_some() {
@@ -1017,9 +1253,6 @@ pub async fn run(
                 updates.borrow_and_update();
             }
             crate::relay_list::push(&store, &service, channel.as_ref(), &mut relays).await;
-        } else if channel.is_server() && binding.is_none() {
-            // The server's node left the mesh: its relay is gone for everyone.
-            service.set_server_relay(None);
         }
         // Consume our completed finalizer's publication before reading durable receipts.
         // Coalesced peer progress is covered by that read; later progress stays unseen.
@@ -1096,6 +1329,8 @@ pub async fn run(
                 }
             },
             () = sleep_until_optional(config_retry) => { config_retry = None; }
+            () = sleep_until_optional(listener_retry.deadline) => { listener_retry.deadline = None; }
+            () = sleep_until_optional(snapshot_retry.deadline) => { snapshot_retry.deadline = None; }
             () = sleep_optional(rotation_wait) => {}
             () = sleep_optional(attach_retry) => {
                 attach_retry = None;
@@ -1228,6 +1463,12 @@ mod tests {
         path_capable: AtomicBool,
         leases: Arc<AtomicUsize>,
         refuse_listener: AtomicBool,
+        /// When set, refuse every listener attempt that follows the previous one sooner than this,
+        /// and open on the first attempt after such a quiet gap. Only a timer, never the burst of
+        /// wakes that delivering a role causes, can make that attempt (#1116).
+        listen_after_quiet: Mutex<Option<std::time::Duration>>,
+        /// When each listener attempt was made, refused or not.
+        listen_attempts: Mutex<Vec<tokio::time::Instant>>,
         listened: tokio::sync::Notify,
         notices: Mutex<Option<tokio::sync::watch::Sender<()>>>,
         enabled: AtomicBool,
@@ -1293,6 +1534,8 @@ mod tests {
                 path_capable: AtomicBool::new(server),
                 leases: Arc::default(),
                 refuse_listener: AtomicBool::new(false),
+                listen_after_quiet: Mutex::new(None),
+                listen_attempts: Mutex::new(Vec::new()),
                 listened: tokio::sync::Notify::new(),
                 notices: Mutex::new(Some(notices)),
                 enabled: AtomicBool::new(true),
@@ -1388,9 +1631,11 @@ mod tests {
         }
     }
     impl NodeChannel for Channel {
+        /// The server's own device is an ordinary channel for the host the server agent mark
+        /// names (#1116); every other test node is one fixed host.
         fn id(&self) -> &'static str {
             if self.server {
-                "server"
+                crate::server_device_fixture::SERVER_DEVICE
             } else {
                 "00000000-0000-4000-8000-000000000001"
             }
@@ -1398,8 +1643,8 @@ mod tests {
         fn observed_ip(&self) -> std::net::IpAddr {
             std::net::Ipv4Addr::new(192, 0, 2, 1).into()
         }
-        fn is_server(&self) -> bool {
-            self.server
+        fn is_relay_host(&self) -> bool {
+            false
         }
         fn supports_server_paths(&self) -> bool {
             self.path_capable.load(Ordering::Acquire)
@@ -1426,6 +1671,18 @@ mod tests {
         ) -> PluginOperation<'_, Option<Box<dyn infraternal_plugin_api::server_path::ListenerLease>>>
         {
             Box::pin(async move {
+                let now = tokio::time::Instant::now();
+                let previous = {
+                    let mut attempts = self.listen_attempts.lock().unwrap();
+                    let previous = attempts.last().copied();
+                    attempts.push(now);
+                    previous
+                };
+                if let Some(quiet) = *self.listen_after_quiet.lock().unwrap()
+                    && previous.is_none_or(|previous| now.duration_since(previous) < quiet)
+                {
+                    return Err("Listener refused.");
+                }
                 if self.refuse_listener.load(Ordering::Acquire) {
                     return Err("Listener refused.");
                 }
@@ -1644,9 +1901,7 @@ mod tests {
             .bind(uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap().as_bytes().as_slice())
             .execute(&pool).await.unwrap();
         let service = MeshService::new(pool);
-        service
-            .dataplane()
-            .attach("server", PublicKey([1; 32]), None, true)
+        crate::server_device_fixture::attach(&service.dataplane(), PublicKey([1; 32]), None, None)
             .await
             .unwrap();
         service
@@ -2208,6 +2463,8 @@ mod tests {
         assert_eq!(channel.leases.load(Ordering::Acquire), 0);
     }
 
+    /// A refused listener replacement keeps the current lease: the old listener stays open until
+    /// a new one binds, so links on the mesh are never cut by a failed move.
     #[tokio::test]
     async fn refused_listener_replacement_preserves_the_current_lease() {
         let channel = Channel::with_server(true);
@@ -2226,6 +2483,242 @@ mod tests {
         assert_eq!(channel.leases.load(Ordering::Acquire), 1);
         drop(listener);
         assert_eq!(channel.leases.load(Ordering::Acquire), 0);
+    }
+
+    /// #1116: the server role can arrive before its mesh address takes a listener. The worker
+    /// retries on its own, with nothing else changing, and opens the listener once it can.
+    ///
+    /// Delivering the role wakes the worker several times in quick succession, and each wake
+    /// tries the listener again. So the channel refuses every attempt that comes within 900 ms of
+    /// the one before, and opens only after a quiet gap: only the retry timer makes that attempt.
+    /// The bound is a fixed literal above the longest backoff, never derived from the retry
+    /// constants, so a changed constant cannot move it.
+    #[tokio::test]
+    async fn the_server_listener_opens_when_its_address_becomes_usable_after_the_role() {
+        const QUIET: std::time::Duration = std::time::Duration::from_millis(900);
+        let service = service().await;
+        let channel = Channel::with_server(true);
+        *channel.listen_after_quiet.lock().unwrap() = Some(QUIET);
+        let task = tokio::spawn(run(
+            service.dataplane(),
+            service,
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        channel.wait().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(40),
+            channel.listened.notified(),
+        )
+        .await
+        .expect("the server listener was not retried after its first attempts were refused");
+        assert_eq!(channel.leases.load(Ordering::Acquire), 1);
+        let attempts = channel.listen_attempts.lock().unwrap().clone();
+        let [.., before, opened] = attempts[..] else {
+            panic!("the listener opened without a refused attempt first: {attempts:?}");
+        };
+        assert!(opened.duration_since(before) >= QUIET, "{attempts:?}");
+        task.abort();
+    }
+
+    /// #1116: when the mark leaves the server node and the mesh waits for the server's own
+    /// device, the old server node gives up its duties at once: its listener closes and presence
+    /// stops polling it, though the snapshot it applied still names it as the server.
+    #[tokio::test]
+    async fn the_old_server_node_drops_its_listener_and_presence_while_the_mesh_waits() {
+        let service = service().await;
+        let channel = Channel::with_server(true);
+        let mut configured = service.subscribe_server_configured();
+        let task = tokio::spawn(run(
+            service.dataplane(),
+            service.clone(),
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        channel.wait().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            channel.listened.notified(),
+        )
+        .await
+        .expect("the server node never opened its listener");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            configured.wait_for(|node| node.as_deref() == Some(channel.id())),
+        )
+        .await
+        .expect("presence never polled the server node")
+        .map(drop)
+        .unwrap();
+        sqlx::query("UPDATE server_settings SET server_agent_host_id=NULL WHERE id=1")
+            .execute(&service.pool_for_tests())
+            .await
+            .unwrap();
+        service.invalidate_dataplane().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            configured.wait_for(Option::is_none),
+        )
+        .await
+        .expect("presence still polls the old server node")
+        .map(drop)
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while channel.leases.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the old server node kept its listener");
+        assert!(service.dataplane().server_device().waiting());
+        task.abort();
+    }
+
+    /// #1116: the server's own device, seen at a loopback, private or unspecified address, is
+    /// attached at the server's configured address; at a public address it keeps that. Any other
+    /// device keeps what it was seen at, private or not, and nothing changes while no address is
+    /// configured.
+    #[tokio::test]
+    async fn only_the_servers_own_device_falls_back_to_the_configured_address() {
+        let service = service().await;
+        let store = service.dataplane();
+        let server = crate::server_device_fixture::SERVER_DEVICE;
+        let other = "00000000-0000-4000-8000-0000000000b1";
+        let at = |address: &str| -> std::net::IpAddr { address.parse().unwrap() };
+        let endpoint = |address: &str| -> Option<std::net::SocketAddr> {
+            Some(std::net::SocketAddr::new(address.parse().unwrap(), 51820))
+        };
+        assert_eq!(
+            attach_endpoint(&store, &service, server, at("127.0.0.1"), 51820).await,
+            endpoint("127.0.0.1"),
+            "nothing configured"
+        );
+        assert_eq!(
+            attach_endpoint(&store, &service, server, at("0.0.0.0"), 51820).await,
+            None
+        );
+        service.set_server_address(at("198.51.100.7"));
+        for seen in [
+            "127.0.0.1",
+            "10.20.30.40",
+            "0.0.0.0",
+            "::1",
+            "fd00::5",
+            "::ffff:127.0.0.1",
+            "::ffff:10.20.30.40",
+        ] {
+            assert_eq!(
+                attach_endpoint(&store, &service, server, at(seen), 51820).await,
+                endpoint("198.51.100.7"),
+                "{seen}"
+            );
+        }
+        assert_eq!(
+            attach_endpoint(&store, &service, server, at("203.0.113.9"), 51820).await,
+            endpoint("203.0.113.9")
+        );
+        assert_eq!(
+            attach_endpoint(&store, &service, server, at("::ffff:203.0.113.9"), 51820).await,
+            endpoint("::ffff:203.0.113.9")
+        );
+        for seen in ["127.0.0.1", "10.20.30.40"] {
+            assert_eq!(
+                attach_endpoint(&store, &service, other, at(seen), 51820).await,
+                endpoint(seen),
+                "another device keeps {seen}"
+            );
+        }
+    }
+
+    /// #1116: a worker whose snapshot read fails, with nothing else changing, reads again on its
+    /// own and configures its node once the read works. The failure here is a stored allocation of
+    /// the wrong shape (valid JSON, which the schema requires, but not an allocation); it is repaired
+    /// without a revision, so only the retry timer can wake the worker.
+    #[tokio::test]
+    async fn a_failed_snapshot_read_is_retried_without_a_revision() {
+        let service = service().await;
+        let pool = service.dataplane().fixture_pool().clone();
+        let broken =
+            sqlx::query("UPDATE mesh_dataplane SET allocation_json='[]' WHERE singleton=1")
+                .execute(&pool)
+                .await
+                .unwrap();
+        assert_eq!(broken.rows_affected(), 1);
+        let channel = Channel::new();
+        let task = tokio::spawn(run(
+            service.dataplane(),
+            service.clone(),
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        // The worker reads its snapshot right after it attaches. Wait for the attach, then give
+        // the worker's read time to happen with a few failing reads of our own: each one is a
+        // database round trip. A worker that read only after the repair would pass without the
+        // retry, so the retry mutant (`mutant snapshot-retry`) is what proves this test bites.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let attached: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM mesh_nodes WHERE dataplane_host=?)",
+                )
+                .bind(channel.id())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if attached {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the worker attached its node");
+        for _ in 0..10 {
+            assert!(
+                service.dataplane().snapshot().await.is_err(),
+                "the read fails"
+            );
+        }
+        assert!(!service.dataplane().server_device().waiting());
+        sqlx::query("UPDATE mesh_dataplane SET allocation_json=NULL WHERE singleton=1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        channel.wait().await;
+        task.abort();
+    }
+
+    /// #1116: a failed snapshot read is retried, waiting 1 s, then doubling up to 60 s.
+    #[test]
+    fn the_snapshot_retry_backs_off_within_bounds() {
+        let mut retry = Backoff::default();
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            retry.failed();
+            waits.push(retry.delay.unwrap().as_secs());
+            assert!(retry.deadline.is_some());
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+        retry.stop();
+        assert!(retry.delay.is_none() && retry.deadline.is_none());
+    }
+
+    /// The retry's wait doubles from one second and stops at thirty; the role ending stops it.
+    #[test]
+    fn the_listener_retry_backs_off_within_bounds() {
+        let address = std::net::Ipv4Addr::new(100, 64, 0, 1).into();
+        let mut retry = ListenerRetry::default();
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            retry.attempted(address, false);
+            waits.push(retry.delay.unwrap().as_secs());
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
+        assert!(retry.deadline.is_some());
+        retry.attempted(address, true);
+        assert!(retry.delay.is_none() && retry.deadline.is_none());
+        retry.attempted(address, false);
+        retry.stop();
+        assert!(retry.delay.is_none() && retry.deadline.is_none());
     }
 
     /// The server's listener lives only while its worker has applied an enabled configuration.
@@ -2281,13 +2774,13 @@ mod tests {
         assert_eq!(channel.leases.load(Ordering::Acquire), 0);
     }
 
-    /// The server's node worker tells presence when its node holds a delivered configuration (#562); an
-    /// ordinary node's worker never speaks for the server.
+    /// The server's node worker tells presence when its node holds a delivered configuration (#562), naming
+    /// its own channel (#1116); an ordinary node's worker never speaks for the server.
     #[tokio::test]
     async fn the_servers_worker_publishes_that_its_node_has_a_mesh_configuration() {
         let service = service().await;
         let mut configured = service.subscribe_server_configured();
-        assert!(!*configured.borrow(), "nothing is delivered yet");
+        assert!(configured.borrow().is_none(), "nothing is delivered yet");
         let ordinary = tokio::spawn(run(
             service.dataplane(),
             service.clone(),
@@ -2296,7 +2789,10 @@ mod tests {
         ));
         // sleep: an ordinary worker publishes nothing, so there is no event to wait for.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(!*configured.borrow(), "an ordinary node does not set it");
+        assert!(
+            configured.borrow().is_none(),
+            "an ordinary node does not set it"
+        );
         ordinary.abort();
         let channel = Channel::with_server(true);
         let task = tokio::spawn(run(
@@ -2307,11 +2803,50 @@ mod tests {
         ));
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            configured.wait_for(|on| *on),
+            configured
+                .wait_for(|on| on.as_deref() == Some(crate::server_device_fixture::SERVER_DEVICE)),
         )
         .await
         .expect("a delivered configuration is announced")
         .unwrap();
+        task.abort();
+    }
+
+    /// #1116 provenance: the server role follows the channel's id, which the server takes from the
+    /// host's admitted certificate, never from what the node reports. A node authenticated as
+    /// another host that reports the server's name gets an ordinary configuration, never the role,
+    /// and never speaks for the server in presence.
+    #[tokio::test]
+    async fn a_node_reporting_the_servers_name_never_gets_the_server_role() {
+        let service = service().await;
+        let mut configured = service.subscribe_server_configured();
+        configured.borrow_and_update();
+        let channel = Channel::named(false, Some("server"));
+        let task = tokio::spawn(run(
+            service.dataplane(),
+            service.clone(),
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        channel.wait().await;
+        let store = service.dataplane();
+        let server = store
+            .server_node()
+            .await
+            .expect("the marked device is attached");
+        let node: i64 = sqlx::query_scalar("SELECT id FROM mesh_nodes WHERE dataplane_host=?")
+            .bind(channel.id())
+            .fetch_one(store.fixture_pool())
+            .await
+            .unwrap();
+        let node = NodeId(u64::try_from(node).unwrap());
+        assert_ne!(node, server);
+        assert_eq!(store.config(node).await.unwrap().server, Some(server));
+        assert!(!store.is_server_device(channel.id()).await);
+        assert!(
+            !configured.has_changed().unwrap() && configured.borrow().is_none(),
+            "an ordinary node never speaks for the server"
+        );
         task.abort();
     }
 
@@ -3239,7 +3774,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let server = store.node_for_host("server").await.unwrap();
+        let server = store
+            .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+            .await
+            .unwrap();
         let pool = service.pool_for_tests();
         let operation_id = "00000000-0000-4000-8000-000000000001";
         // Rotation starts only once every node supports it (D166), the server included.
@@ -3395,7 +3933,10 @@ mod tests {
                 .is_err()
         );
 
-        let server = store.node_for_host("server").await.unwrap();
+        let server = store
+            .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+            .await
+            .unwrap();
         let peer = snapshot.config(server).unwrap().peers[&node].peer.clone();
         assert_eq!(peer.key, PublicKey([2; 32]));
         assert_eq!(peer.previous_key, Some(PublicKey([3; 32])));
@@ -3791,7 +4332,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let server = store.node_for_host("server").await.unwrap();
+        let server = store
+            .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+            .await
+            .unwrap();
         let pool = service.pool_for_tests();
         let operation_id = uuid::Uuid::new_v4().to_string();
         // Rotation starts only once every node supports it (D166), the server included.
@@ -3842,7 +4386,11 @@ mod tests {
 
     /// Reload mesh state from the database the way a server restart does, and say whether it loads.
     async fn state_loads(service: &MeshService) -> Result<(), crate::api::MeshApiError> {
-        let server = service.dataplane().node_for_host("server").await.unwrap();
+        let server = service
+            .dataplane()
+            .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+            .await
+            .unwrap();
         crate::store::Store::new(service.pool_for_tests())
             .config(server)
             .await

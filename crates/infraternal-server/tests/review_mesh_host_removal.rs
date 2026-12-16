@@ -29,7 +29,17 @@ async fn revoked_remote_host_is_withdrawn_from_mesh_peer_policy() {
         .bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());
     let mesh = service.dataplane();
-    mesh.attach("server", PublicKey([1; 32]), None, true)
+    // The server's own device: a host of the owner carrying the server agent mark, whose node is
+    // the mesh's server node (#1116).
+    let server = uuid::Uuid::from_u128(0x5e7e);
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)")
+        .bind(server.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+        .bind(server.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    mesh.attach(&server.to_string(), PublicKey([1; 32]), None, false)
         .await
         .unwrap();
     let (target, _) = mesh

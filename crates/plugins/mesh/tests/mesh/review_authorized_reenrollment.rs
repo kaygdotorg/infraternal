@@ -32,8 +32,7 @@ async fn reenroll(fallback: bool) {
         .execute(&pool).await.unwrap();
     let service = MeshService::new(pool);
     let store = service.dataplane();
-    store
-        .attach("server", PublicKey([1; 32]), None, true)
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, None)
         .await
         .unwrap();
     let mut node = Node::with_firewall(if fallback {

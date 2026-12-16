@@ -134,6 +134,41 @@ async fn named_rule_for_one_host() {
     );
 }
 
+/// Mark `host` as the infraternal agent on the server's own computer (the server agent mark), or
+/// clear the mark with `None`.
+async fn mark(pool: &SqlitePool, host: Option<uuid::Uuid>) {
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+        .bind(host.map(|host| host.as_bytes().to_vec()))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// #1116: a rule written for "the server" keeps meaning the server's own terminal. It gives the
+/// server's own device (the marked host) nothing: that device's infraternal agent reaches
+/// accounts the unprivileged server terminal never could, so carrying the rule over would widen
+/// access, which needs an owner decision first. Nor does "Names match people here" set for the
+/// server carry over.
+#[tokio::test]
+async fn a_rule_for_the_server_gives_the_servers_own_device_nothing() {
+    let pool = owner_and_bob().await;
+    let own = host(&pool, "kayg").await;
+    sqlx::query("INSERT INTO login_rules(subject,account_kind,account,host_id,created_at) VALUES ('bob','any',NULL,X'',0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO login_names_match(host_id) VALUES(X'')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    mark(&pool, Some(own)).await;
+    assert!(grant(&pool, "bob", None).await.unwrap().any_account);
+    let device = grant(&pool, "bob", Some(own)).await.unwrap();
+    assert!(!device.any_account);
+    assert!(!device.allows("root", 0, LINUX));
+    assert!(!device.allows("bob", 1001, LINUX));
+}
+
 /// Removed or unknown host and unknown person refuse.
 #[tokio::test]
 async fn removed_or_unknown_host_and_unknown_person_refuse() {

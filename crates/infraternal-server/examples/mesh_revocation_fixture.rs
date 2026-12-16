@@ -27,7 +27,7 @@ impl NodeChannel for Channel {
     fn observed_ip(&self) -> std::net::IpAddr {
         self.ip
     }
-    fn is_server(&self) -> bool {
+    fn is_relay_host(&self) -> bool {
         false
     }
     fn changes(&self) -> tokio::sync::watch::Receiver<()> {
@@ -117,7 +117,15 @@ async fn initialize(
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,?,'rootful',0,1)").bind(host.as_bytes().as_slice()).bind(&retiring_owner).execute(&pool).await?;
     let service = MeshService::new(pool.clone());
     let mesh = service.dataplane();
-    mesh.attach("server", PublicKey([1; 32]), None, true)
+    // The server's own device: a host of the owner carrying the server agent mark, whose node is
+    // the mesh's server node (#1116).
+    let server = uuid::Uuid::from_u128(0x5e7e);
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)").bind(server.as_bytes().as_slice()).execute(&pool).await?;
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+        .bind(server.as_bytes().as_slice())
+        .execute(&pool)
+        .await?;
+    mesh.attach(&server.to_string(), PublicKey([1; 32]), None, false)
         .await?;
     let hosts = [host.to_string(), "peer-1".to_owned(), "peer-2".to_owned()];
     let ips = ["10.220.0.1", "10.220.0.2", "10.221.0.3"];

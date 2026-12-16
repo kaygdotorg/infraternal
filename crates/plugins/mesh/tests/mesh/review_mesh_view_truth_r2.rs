@@ -192,16 +192,29 @@ async fn evidence_migrations_0026_and_0029_upgrade_a_realistic_database_without_
         migration_revision
     );
     assert_eq!(automatic_renames(&pool).await, migration_audits);
+    // D548, #1116: an old embedded `server` row is not migrated; the server's node is the marked
+    // own device. Re-point the old row at that device, so this keeps checking naming churn.
+    sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE dataplane_host='server'")
+        .bind(crate::server_device::SERVER_DEVICE)
+        .execute(&pool)
+        .await
+        .unwrap();
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     let round = |order: [(&'static str, u8, Option<&'static str>); 4]| {
         let store = store.clone();
         async move {
             for (host, key, reported) in order {
-                store
-                    .attach_named(host, PublicKey([key; 32]), None, host == "server", reported)
-                    .await
-                    .unwrap();
+                if host == "server" {
+                    crate::server_device::attach(&store, PublicKey([key; 32]), None, reported)
+                        .await
+                        .unwrap();
+                } else {
+                    store
+                        .attach_named(host, PublicKey([key; 32]), None, false, reported)
+                        .await
+                        .unwrap();
+                }
             }
         }
     };
@@ -278,8 +291,7 @@ async fn a_node_moved_aside_keeps_its_name_on_its_next_attach() {
     add_host(&pool, C, "root@10.0.0.12").await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     store
@@ -330,8 +342,7 @@ async fn a_person_can_take_a_name_a_machine_reported() {
     add_host(&pool, B, "root@10.69.69.6").await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     store
@@ -360,8 +371,7 @@ async fn no_viewer_sees_a_remote_machine_called_server() {
     add_guest_manager(&pool).await;
     let service = MeshService::new(pool);
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     let (a, _) = store
@@ -391,8 +401,7 @@ async fn a_viewer_without_host_facts_still_sees_distinct_names() {
     add_guest_manager(&pool).await;
     let service = MeshService::new(pool);
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     store

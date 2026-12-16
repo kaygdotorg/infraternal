@@ -1068,6 +1068,18 @@ async fn build_router_core(
     };
     #[cfg(feature = "remote")]
     enrollment_store.bind_plugins(&ws_state.plugins);
+    // A moved server agent mark changes the mesh's server node: plugins reread their authority
+    // at once, so the old server node gives up the role (#1116). The hook is synchronous, so it
+    // only starts the reread.
+    #[cfg(feature = "remote")]
+    {
+        let plugins = ws_state.plugins.downgrade();
+        auth.on_server_agent_mark(std::sync::Arc::new(move || {
+            if let Some(plugins) = plugins.upgrade() {
+                tokio::spawn(async move { plugins.authority_changed().await });
+            }
+        }));
+    }
     #[cfg(feature = "remote")]
     let action_guard = crate::api_actions::ActionGuard::new(auth.clone(), pool.clone());
     #[cfg(feature = "remote")]
@@ -1099,7 +1111,9 @@ async fn build_router_core(
                 #[cfg(feature = "remote")]
                 authority: None,
                 #[cfg(feature = "remote")]
-                listeners: Some(hosts.clone()),
+                // The relay host is never a mesh node, so it never opens the server-path
+                // listener; the server computer's own device does (#1116).
+                listeners: None,
                 #[cfg(feature = "remote")]
                 peer_routes: None,
                 #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]

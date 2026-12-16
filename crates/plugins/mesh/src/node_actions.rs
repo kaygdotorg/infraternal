@@ -368,6 +368,10 @@ impl CredentialProxyRole {
     }
 }
 
+/// The only calls a relay-only component ([`MeshNodePlugin::relay_only`]) answers: the relay list
+/// with its serve role (D402 Q4), and the status and peer views, which change nothing.
+const RELAY_ONLY_ACTIONS: [&str; 3] = [crate::relay_list::ACTION, "mesh.status", "mesh.peers"];
+
 /// Owns the process's mesh actions and their startup diagnostics.
 pub struct MeshNodePlugin {
     owner: Arc<SharedOwner>,
@@ -409,6 +413,10 @@ pub struct MeshNodePlugin {
     /// The host roster's authorization of local Linux key changes.
     #[cfg(target_os = "linux")]
     rotation_gate: Option<Arc<dyn RotationGate>>,
+    /// Set on the server process's embedded infraternal agent only ([`Self::relay_only`]): this
+    /// component then hosts the relay role and nothing else. It never makes a mesh key, never
+    /// takes a configuration and never brings a link up, in any install scope (#1116).
+    relay_only: bool,
 }
 /// Lets the Linux host bind its durable mesh candidate to a signed roster change.
 pub trait RotationGate: Send + Sync {
@@ -849,6 +857,7 @@ impl MeshNodePlugin {
             peer_watch: None,
             #[cfg(target_os = "linux")]
             rotation_gate: None,
+            relay_only: false,
         }
     }
 
@@ -884,6 +893,7 @@ impl MeshNodePlugin {
             peer_watch: None,
             #[cfg(target_os = "linux")]
             rotation_gate: None,
+            relay_only: false,
         }
     }
 
@@ -959,6 +969,7 @@ impl MeshNodePlugin {
             peer_watch: None,
             #[cfg(target_os = "linux")]
             rotation_gate: None,
+            relay_only: false,
         }
     }
 
@@ -1042,6 +1053,96 @@ impl MeshNodePlugin {
         }
         self.network_changes = Some(changes.clone());
         self
+    }
+
+    /// Make this the server process's embedded component, which hosts only the relay role (#1116).
+    ///
+    /// The server computer's mesh node is its own installed infraternal agent (D436, D512, #901),
+    /// which the coordinator picks from the server agent mark. A second node on the same computer,
+    /// with a second key and link, is never wanted, whether the server runs as root, as a person or
+    /// as its own unprivileged account. So this component answers only the relay list and the two
+    /// read-only views ([`RELAY_ONLY_ACTIONS`]) and refuses every other call, so it never makes a
+    /// key, never takes a configuration and never brings a link up.
+    #[must_use]
+    pub fn relay_only(mut self) -> Self {
+        self.relay_only = true;
+        self
+    }
+
+    /// Answer one of the relay host's calls ([`RELAY_ONLY_ACTIONS`]) without a mesh node (#1116).
+    ///
+    /// Nothing here restores a node or reads its saved mesh state. The relay list goes to the
+    /// relay manager, which needs the folder only for the relay's private HTTPS entrance (a
+    /// socket) and saves no relay list while it serves its own relay; no names are refreshed,
+    /// since the relay host has no mesh link to resolve them on. Without a relay manager the list
+    /// is not saved either: the coordinator sends the role again after a restart. The status says
+    /// the node is off and carries the relay's own status and the link to the server; the peer
+    /// list is empty, since the relay host has no peers of its own.
+    fn relay_only_call(&self, request: Request) -> Result<Vec<u8>, PluginError> {
+        let value = match request {
+            Request::Relays(list) => {
+                #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+                {
+                    let folder = self
+                        .owner
+                        .lock()
+                        .map_err(|_| PluginError::Rejected)?
+                        .path
+                        .clone();
+                    let outcome = self.relays.as_ref().map_or_else(
+                        relays::SetListOutcome::unchanged,
+                        |relays| {
+                            relays.set_list(&list, folder.as_deref(), || std::io::Result::Ok(true))
+                        },
+                    );
+                    json!(crate::relay_list::RelaysReply {
+                        accepted: outcome.accepted,
+                        dns_pending: false,
+                        serving: outcome.serving,
+                        websocket: outcome.websocket,
+                        bind_refused: outcome.bind_refused,
+                    })
+                }
+                #[cfg(not(all(feature = "relay", any(target_os = "linux", target_os = "macos"))))]
+                {
+                    let _ = list;
+                    json!(crate::relay_list::RelaysReply {
+                        accepted: true,
+                        dns_pending: false,
+                        serving: None,
+                        websocket: false,
+                        bind_refused: None,
+                    })
+                }
+            }
+            Request::Status => {
+                #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+                let relay = self.relays.as_deref().map(relays::RelayManager::status);
+                #[cfg(not(all(feature = "relay", any(target_os = "linux", target_os = "macos"))))]
+                let relay: Option<serde_json::Value> = None;
+                json!({
+                    "state": "Off",
+                    "version": null,
+                    "addresses": null,
+                    "peer_count": 0,
+                    "relay_only": true,
+                    "server_link": self.server_link,
+                    "relay": relay,
+                })
+            }
+            Request::Peers(page) => {
+                validate_peer_cursor(None, &page)?;
+                peer_page(
+                    None,
+                    &Counters::default(),
+                    page.cursor.as_ref(),
+                    page.presence,
+                    |_| None,
+                )?
+            }
+            _ => return Err(PluginError::Rejected),
+        };
+        serde_json::to_vec(&value).map_err(|_| PluginError::Rejected)
     }
 
     /// Put Linux direct-path notices on the existing coordinator transport.
@@ -1285,6 +1386,7 @@ impl Default for MeshNodePlugin {
             peer_watch: None,
             #[cfg(target_os = "linux")]
             rotation_gate: None,
+            relay_only: false,
         }
     }
 }
@@ -1650,6 +1752,11 @@ impl AgentPlugin for MeshNodePlugin {
         }))
     }
     fn call(&mut self, action: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        // The embedded relay host never becomes a mesh node (#1116): refused before any state is
+        // read, so not even a restore runs for an action outside its list.
+        if self.relay_only && !RELAY_ONLY_ACTIONS.contains(&action) {
+            return Err(PluginError::Rejected);
+        }
         #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
         if action == infraternal_plugin_secrets::proxy_policy::ASSIGNMENT_ACTION {
             return self.assign_credential_proxy(input);
@@ -1672,6 +1779,11 @@ impl AgentPlugin for MeshNodePlugin {
             }
             request => request,
         };
+        // The relay host answers its calls without restoring a node: a restore
+        // would read leftover mesh state and could bring a second link up (#1116).
+        if self.relay_only {
+            return self.relay_only_call(request);
+        }
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let mut relay_identity_changed = false;
         // Proxy callbacks update this node's firewall, so release the Mesh owner lock before
@@ -2274,6 +2386,93 @@ mod restore_publication_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    /// The server process's embedded component hosts the relay only (#1116): every call that could
+    /// make a key, take a configuration or bring a link up is refused before any state is read,
+    /// so its folder stays empty. Without the switch, a root server's child would be a second mesh
+    /// node on the server computer, beside its own infraternal agent.
+    #[test]
+    fn a_relay_only_component_refuses_every_mesh_node_call_and_writes_nothing() {
+        let directory = std::env::temp_dir().join(format!(
+            "relay-only-mesh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let mut plugin = MeshNodePlugin::new(&directory).relay_only();
+        for action in [
+            "mesh.identity",
+            "mesh.up",
+            "mesh.down",
+            "mesh.configure",
+            "mesh.candidates",
+            "mesh.rotation.prepare",
+            "mesh.rotation.commit",
+            "mesh.rotation.finish",
+        ] {
+            assert_eq!(
+                plugin.call(action, b"{}"),
+                Err(PluginError::Rejected),
+                "{action} must be refused on the relay host"
+            );
+        }
+        assert!(
+            std::fs::read_dir(&directory).unwrap().next().is_none(),
+            "a relay-only component wrote mesh state"
+        );
+        assert!(!RELAY_ONLY_ACTIONS.contains(&"mesh.identity"));
+        assert!(RELAY_ONLY_ACTIONS.contains(&crate::relay_list::ACTION));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The relay host answers its own three calls (the relay list, status and peers) without a
+    /// mesh node (#1116). Neither an empty folder nor one holding leftover mesh state is read or
+    /// written, and no node is restored: a restore of leftover state could bring a second link
+    /// up on the server computer, and an unsafe leftover would make the relay list fail.
+    #[test]
+    fn a_relay_only_component_answers_its_calls_without_restoring_a_node() {
+        use std::os::unix::fs::symlink;
+        let empty = crate::node_state::tests::Directory::new();
+        let leftover = crate::node_state::tests::Directory::new();
+        let unrelated = leftover.0.join("unrelated");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        symlink(&unrelated, leftover.0.join("mesh-interface.json")).unwrap();
+        std::fs::write(leftover.0.join("mesh-private-key"), b"leftover").unwrap();
+        let listing = |directory: &std::path::Path| {
+            let mut names = std::fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        for directory in [&empty.0, &leftover.0] {
+            let before = listing(directory);
+            let mut plugin = MeshNodePlugin::new(directory).relay_only();
+            let mut answer = |action: &str, input: &[u8]| -> serde_json::Value {
+                serde_json::from_slice(&plugin.call(action, input).unwrap()).unwrap()
+            };
+            // Taken, with no name refresh pending (the reply leaves a false flag out).
+            let relays = answer("mesh.relays", br#"{"relays":[],"serve":null}"#);
+            assert!(relays["accepted"].is_boolean(), "{relays}");
+            assert!(relays.get("dns_pending").is_none(), "{relays}");
+            let status = answer("mesh.status", b"{}");
+            assert_eq!(status["state"], "Off");
+            assert_eq!(status["relay_only"], true);
+            let peers = answer("mesh.peers", b"{}");
+            assert_eq!(peers["peers"], json!([]));
+            assert!(plugin.owner.lock().unwrap().node.is_none());
+            assert_eq!(listing(directory), before, "{}", directory.display());
+        }
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        assert_eq!(
+            std::fs::read(leftover.0.join("mesh-private-key")).unwrap(),
+            b"leftover"
+        );
+    }
     /// Embedded infraternal agents have no tracing subscriber; repeated restore failures still reach stderr once.
     #[test]
     #[cfg(target_os = "linux")]

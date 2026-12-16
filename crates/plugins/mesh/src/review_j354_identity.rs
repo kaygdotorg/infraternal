@@ -14,7 +14,7 @@ impl NodeChannel for OldNode {
         "192.0.2.1".parse().unwrap()
     }
     /// Models a remote infraternal agent rather than the embedded server node.
-    fn is_server(&self) -> bool {
+    fn is_relay_host(&self) -> bool {
         false
     }
     /// Supplies the required unused lifecycle notification channel.

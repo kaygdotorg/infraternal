@@ -313,13 +313,16 @@ impl Tracker {
     }
 }
 
-/// Clears presence when the server's worker ends, so a stopped worker never leaves nodes shown online. It also
-/// forgets that the server's node was configured: the next channel starts from "nothing delivered yet" (#562).
-struct Clear(MeshService);
+/// Clears presence when the server node's worker ends, so a stopped worker never leaves nodes shown online. It
+/// also forgets that the server's node was configured: the next channel starts from "nothing delivered yet"
+/// (#562). It holds the channel's id and acts only if that channel still carries the server node (#1116).
+struct Clear(MeshService, String);
 impl Drop for Clear {
     fn drop(&mut self) {
-        self.0.set_presence(Live::new());
-        self.0.set_server_configured(false);
+        if self.0.subscribe_server_configured().borrow().as_deref() == Some(self.1.as_str()) {
+            self.0.set_presence(Live::new());
+            self.0.set_server_configured(&self.1, false);
+        }
     }
 }
 
@@ -342,8 +345,9 @@ pub async fn publish_reflexive(service: &MeshService, tracker: &Tracker) -> bool
     }
 }
 
-/// Keeps presence current for as long as the server's own node channel is attached **and** its node holds a mesh
-/// configuration. The caller runs it only for the server's channel (socket.rs), so a remote host's worker never polls.
+/// Keeps presence current for as long as `channel` carries the server node **and** that node holds a mesh
+/// configuration. It runs for every node channel (socket.rs), because any of them may be the server computer's own
+/// device, which the coordinator picks from the server agent mark (#1116); all others only wait.
 ///
 /// While the mesh is off, nothing is polled: the task sleeps on the "configured" signal the node worker publishes
 /// (`node_coordination.rs`), so an idle server wakes no thread for it (D81, #562). When the signal drops (the mesh
@@ -355,14 +359,22 @@ pub async fn run(service: MeshService, channel: Arc<dyn NodeChannel>) {
 /// [`run`] with the time between polls given, so a test need not wait [`POLL`].
 #[doc(hidden)]
 pub async fn run_every(service: MeshService, channel: Arc<dyn NodeChannel>, period: Duration) {
-    let _clear = Clear(service.clone());
+    let id = channel.id().to_owned();
+    let _clear = Clear(service.clone(), id.clone());
     let mut configured = service.subscribe_server_configured();
     loop {
-        if configured.wait_for(|on| *on).await.is_err() {
+        if configured
+            .wait_for(|on| on.as_deref() == Some(id.as_str()))
+            .await
+            .is_err()
+        {
             return;
         }
-        poll_while_configured(&service, channel.as_ref(), &mut configured, period).await;
-        service.set_presence(Live::new());
+        poll_while_configured(&service, channel.as_ref(), &mut configured, &id, period).await;
+        // Nodes read offline only when no node serves now; a new server node's worker publishes its own reading.
+        if configured.borrow().is_none() {
+            service.set_presence(Live::new());
+        }
     }
 }
 
@@ -371,14 +383,15 @@ pub async fn run_every(service: MeshService, channel: Arc<dyn NodeChannel>, peri
 async fn poll_while_configured(
     service: &MeshService,
     channel: &dyn NodeChannel,
-    configured: &mut tokio::sync::watch::Receiver<bool>,
+    configured: &mut tokio::sync::watch::Receiver<Option<String>>,
+    id: &str,
     period: Duration,
 ) {
     let mut tracker = Tracker::default();
     let mut server = None;
     loop {
         if server.is_none() {
-            server = service.dataplane().node_for_host("server").await;
+            server = service.dataplane().server_node().await;
         }
         tracker.record(observe(channel).await, unix_now());
         service.set_presence(tracker.live(server, unix_now()));
@@ -386,7 +399,7 @@ async fn poll_while_configured(
         // The first poll runs at once, so presence is rebuilt within one poll of a restart.
         tokio::select! {
             () = tokio::time::sleep(period) => {}
-            gone = configured.wait_for(|on| !*on) => {
+            gone = configured.wait_for(|on| on.as_deref() != Some(id)) => {
                 let _ = gone;
                 return;
             }
@@ -606,13 +619,13 @@ mod tests {
     }
     impl NodeChannel for ServerNode {
         fn id(&self) -> &'static str {
-            "server"
+            crate::server_device_fixture::SERVER_DEVICE
         }
         fn observed_ip(&self) -> std::net::IpAddr {
             std::net::Ipv4Addr::LOCALHOST.into()
         }
-        fn is_server(&self) -> bool {
-            true
+        fn is_relay_host(&self) -> bool {
+            false
         }
         fn changes(&self) -> tokio::sync::watch::Receiver<()> {
             tokio::sync::watch::channel(()).1

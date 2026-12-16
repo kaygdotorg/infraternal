@@ -144,6 +144,13 @@ mod identity_rotation;
 mod inherited_listeners;
 #[cfg(all(test, feature = "mesh"))]
 mod mesh_api_tests;
+/// The server's own device for tests: a marked host whose node is the mesh's server node (#1116).
+/// Shared with the mesh crate's tests, which name the same two modules for it.
+#[cfg(all(test, feature = "mesh"))]
+#[path = "../../plugins/mesh/fixtures/server_device.rs"]
+mod server_device;
+#[cfg(all(test, feature = "mesh"))]
+use infraternal_plugin_mesh::{policy as server_device_policy, store as server_device_store};
 pub mod plugins;
 #[cfg(feature = "ssh")]
 pub mod preferred_accounts;

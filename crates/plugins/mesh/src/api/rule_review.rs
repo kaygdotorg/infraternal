@@ -1011,10 +1011,14 @@ pub(super) fn directed_pair_count(
 
 /// Check the same binding used by the coordinator to identify its server.
 async fn active_server(tx: &mut Transaction<'_, Sqlite>) -> Result<bool, MeshApiError> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mesh_nodes WHERE dataplane_host='server')")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(map_sql_error)
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM mesh_nodes WHERE unhex(dataplane_host,'-')=",
+        infraternal_plugin_api::marked_server_device_sql!(),
+        ")"
+    ))
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_sql_error)
 }
 
 /// Address pair slots by ordinal. A later page skips in constant time even

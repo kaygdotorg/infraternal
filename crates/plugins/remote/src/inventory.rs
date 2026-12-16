@@ -182,7 +182,7 @@ impl Plugin for InventoryPlugin {
         &self,
         channel: Arc<dyn infraternal_plugin_api::node_channel::NodeChannel>,
     ) -> Option<Operation<'static, ()>> {
-        if channel.is_server() {
+        if channel.is_relay_host() {
             return None;
         }
         let source = self.0.clone();

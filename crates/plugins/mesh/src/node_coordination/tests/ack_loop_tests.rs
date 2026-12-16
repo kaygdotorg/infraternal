@@ -49,8 +49,8 @@ impl NodeChannel for StuckFinish {
         self.inner.observed_ip()
     }
     /// Identify the embedded server worker when present.
-    fn is_server(&self) -> bool {
-        self.inner.is_server()
+    fn is_relay_host(&self) -> bool {
+        self.inner.is_relay_host()
     }
     /// Share the wrapped node's channel notices.
     fn changes(&self) -> tokio::sync::watch::Receiver<()> {
@@ -106,7 +106,10 @@ async fn coalesced_peer_progress_is_read_before_overlap_retires() {
         )
         .await
         .unwrap();
-    let server = store.node_for_host("server").await.unwrap();
+    let server = store
+        .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+        .await
+        .unwrap();
     let live = [node, server].into_iter().collect();
     let channel = StuckFinish {
         inner: Channel::candidate(),
@@ -197,12 +200,18 @@ async fn unchanged_views_do_not_loop_acknowledgments() {
             let store = service.dataplane();
             let pool = service.pool_for_tests();
             if workers == 2 {
+                crate::server_device_fixture::mark_device(
+                    &pool,
+                    crate::server_device_fixture::SERVER_DEVICE,
+                )
+                .await
+                .unwrap();
                 store
                     .attach_named_with_probed_capabilities(
-                        "server",
+                        crate::server_device_fixture::SERVER_DEVICE,
                         PublicKey([1; 32]),
                         Some("192.0.2.1:44000".parse().unwrap()),
-                        true,
+                        false,
                         None,
                         Some(true),
                         Some(true),
@@ -386,7 +395,10 @@ async fn identical_stale_concurrent_and_new_instance_receipts() {
     let (directory, service) = file_service().await;
     let pool = service.pool_for_tests();
     let store = service.dataplane();
-    let node = store.node_for_host("server").await.unwrap();
+    let node = store
+        .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+        .await
+        .unwrap();
     sqlx::query("UPDATE mesh_node_key_rotation SET rotation_phase='preparing',operation_id='00000000-0000-4000-8000-000000000537',sequence=1")
         .execute(&pool).await.unwrap();
     count_receipt_writes(&pool).await;
@@ -457,7 +469,10 @@ async fn reordered_receipts_keep_the_highest_revision() {
     let (directory, service) = file_service().await;
     let store = service.dataplane();
     let pool = service.pool_for_tests();
-    let node = store.node_for_host("server").await.unwrap();
+    let node = store
+        .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+        .await
+        .unwrap();
     sqlx::query("UPDATE mesh_node_key_rotation SET rotation_phase='preparing',operation_id='00000000-0000-4000-8000-000000000537',sequence=1")
         .execute(&pool).await.unwrap();
     for round in 1..=32 {
@@ -509,7 +524,10 @@ async fn peer_progress_wakes_retirement_and_the_next_revision() {
         .commit_rotation(node, &operation.operation_id)
         .await
         .unwrap();
-    let server = store.node_for_host("server").await.unwrap();
+    let server = store
+        .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+        .await
+        .unwrap();
     service.set_presence([(node, None), (server, None)].into_iter().collect());
     let channel = Arc::new(StuckFinish {
         inner: Channel::candidate(),
@@ -580,7 +598,7 @@ impl NodeChannel for OtherPeer {
         self.0.observed_ip()
     }
     /// This peer has no server-side presence tracker to create an unrelated wakeup.
-    fn is_server(&self) -> bool {
+    fn is_relay_host(&self) -> bool {
         false
     }
     /// Reuse the authenticated channel notice stream.
@@ -665,7 +683,10 @@ async fn canceled_receipt_commit_is_not_lost_on_worker_replacement() {
         .commit_rotation(node, &operation.operation_id)
         .await
         .unwrap();
-    let server = store.node_for_host("server").await.unwrap();
+    let server = store
+        .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+        .await
+        .unwrap();
     let live: std::collections::BTreeSet<_> = [node, server, peer].into_iter().collect();
     service.set_presence(live.iter().map(|node| (*node, None)).collect());
     assert!(store.acknowledge_applied(server, revision).await.unwrap());
@@ -772,7 +793,11 @@ async fn canceled_receipt_commit_is_not_lost_on_worker_replacement() {
 async fn failed_finalizer_releases_admission_for_a_durable_retry() {
     let (directory, service) = file_service().await;
     let pool = service.pool_for_tests();
-    let node = service.dataplane().node_for_host("server").await.unwrap();
+    let node = service
+        .dataplane()
+        .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+        .await
+        .unwrap();
     sqlx::query("UPDATE mesh_node_key_rotation SET rotation_phase='preparing',operation_id='00000000-0000-4000-8000-000000000537',sequence=1")
         .execute(&pool).await.unwrap();
     count_receipt_writes(&pool).await;
@@ -813,7 +838,11 @@ async fn failed_finalizer_releases_admission_for_a_durable_retry() {
 async fn canceled_admission_does_not_queue_a_detached_receipt() {
     let (directory, service) = file_service().await;
     let pool = service.pool_for_tests();
-    let node = service.dataplane().node_for_host("server").await.unwrap();
+    let node = service
+        .dataplane()
+        .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+        .await
+        .unwrap();
     sqlx::query("UPDATE mesh_node_key_rotation SET rotation_phase='preparing',operation_id='00000000-0000-4000-8000-000000000537',sequence=1")
         .execute(&pool).await.unwrap();
     count_receipt_writes(&pool).await;
@@ -898,7 +927,7 @@ fn stopped_runtime_receipt_is_reacknowledged_by_a_fresh_service() {
             });
         let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(8).connect_with(options).await.unwrap();
         let service = service_on_pool(pool.clone()).await;
-        let node = service.dataplane().node_for_host("server").await.unwrap();
+        let node = service.dataplane().node_for_host(crate::server_device_fixture::SERVER_DEVICE).await.unwrap();
         sqlx::query("UPDATE mesh_node_key_rotation SET rotation_phase='preparing',operation_id='00000000-0000-4000-8000-000000000537',sequence=1")
             .execute(&pool).await.unwrap();
         sqlx::raw_sql("CREATE TRIGGER pause_ack AFTER INSERT ON mesh_node_applied BEGIN SELECT 1 WHERE 'a' COLLATE pause_receipt = 'b'; END;")

@@ -76,8 +76,7 @@ async fn name_of(service: &MeshService, id: u64) -> String {
 async fn a_host_record_name_beats_another_machines_reported_hostname() {
     let service = service(&[(A, "root@10.69.69.5"), (B, "root@minipc01")]).await;
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     let (a, _) = store
@@ -102,16 +101,14 @@ async fn a_host_record_name_beats_another_machines_reported_hostname() {
 async fn a_remote_machine_cannot_take_the_servers_hostname() {
     let service = service(&[(A, "root@10.69.69.5")]).await;
     let store = service.dataplane();
-    let (server, _) = store
-        .attach("server", PublicKey([1; 32]), None, true)
+    let (server, _) = crate::server_device::attach(&store, PublicKey([1; 32]), None, None)
         .await
         .unwrap();
     store
         .attach_named(A, PublicKey([10; 32]), None, false, Some("monitor01"))
         .await
         .unwrap();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     assert_eq!(name_of(&service, server.0).await, "monitor01");
@@ -123,8 +120,7 @@ async fn a_remote_machine_cannot_take_the_servers_hostname() {
 async fn a_remote_machine_cannot_be_called_server() {
     let service = service(&[(A, "root@10.69.69.5")]).await;
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     let (a, _) = store
@@ -139,10 +135,10 @@ async fn a_remote_machine_cannot_be_called_server() {
 async fn a_hand_set_name_equal_to_the_placeholder_is_kept() {
     let service = service(&[]).await;
     let store = service.dataplane();
-    let (server, _) = store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
-        .await
-        .unwrap();
+    let (server, _) =
+        crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
+            .await
+            .unwrap();
     assert_eq!(name_of(&service, server.0).await, "monitor01");
     service
         .execute(
@@ -153,8 +149,7 @@ async fn a_hand_set_name_equal_to_the_placeholder_is_kept() {
         )
         .await
         .unwrap();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     assert_eq!(
@@ -183,13 +178,13 @@ struct FailingAfterOnce {
 }
 impl NodeChannel for FailingAfterOnce {
     fn id(&self) -> &'static str {
-        "server"
+        crate::server_device::SERVER_DEVICE
     }
     fn observed_ip(&self) -> std::net::IpAddr {
         std::net::Ipv4Addr::LOCALHOST.into()
     }
-    fn is_server(&self) -> bool {
-        true
+    fn is_relay_host(&self) -> bool {
+        false
     }
     fn changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.notices.subscribe()
@@ -220,8 +215,7 @@ impl NodeChannel for FailingAfterOnce {
 async fn a_peer_does_not_stay_online_past_its_session_when_the_server_node_stops_answering() {
     let service = service(&[(A, "root@minipc01")]).await;
     let store = service.dataplane();
-    store
-        .attach("server", PublicKey([1; 32]), None, true)
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, None)
         .await
         .unwrap();
     let (peer, _) = store
@@ -235,6 +229,8 @@ async fn a_peer_does_not_stay_online_past_its_session_when_the_server_node_stops
         broken: AtomicBool::new(false),
         notices: tokio::sync::watch::channel(()).0,
     });
+    // The node worker reports that this channel carries the server node (#1116).
+    service.set_server_configured(crate::server_device::SERVER_DEVICE, true);
     let worker = tokio::spawn(infraternal_plugin_mesh::presence::run(
         service.clone(),
         channel,

@@ -12,7 +12,7 @@ use crate::restart_binary::fixture::{
 use std::os::{
     fd::AsRawFd,
     unix::{
-        fs::{DirBuilderExt as _, PermissionsExt as _},
+        fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _},
         process::CommandExt,
     },
 };
@@ -132,100 +132,6 @@ async fn same_uid_local_status_reads_ca_lock_and_distinguishes_unavailable_socke
     assert!(status.roots.is_empty());
     server.abort();
     assert!(server.await.is_err_and(|error| error.is_cancelled()));
-}
-
-/// The owner-only Mesh status reports a running server's public-key fingerprint and no secret.
-#[tokio::test]
-async fn same_uid_mesh_status_reports_only_the_running_servers_public_fingerprint() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let directory = Directory::new();
-    let mesh = directory.state().join("mesh");
-    std::fs::create_dir(&mesh).unwrap();
-    std::fs::set_permissions(&mesh, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let public_path = mesh.join("mesh-public.json");
-    std::fs::write(&public_path, mesh_public_state([7_u8; 32])).unwrap();
-    std::fs::set_permissions(&public_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-    assert!(query_mesh_fingerprint(directory.state()).is_err());
-    let mut control = Control::start(directory.state()).unwrap();
-    let source: std::sync::Arc<dyn infraternal_server::ca::CaKeySource> =
-        std::sync::Arc::new(infraternal_server::ca_memory::MemoryCaSource::unprovisioned(None));
-    let server = tokio::spawn(async move {
-        loop {
-            let _ = control.requested(Some(&source)).await?;
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), io::Error>(())
-    });
-
-    let state = directory.state().to_owned();
-    let fingerprint = tokio::task::spawn_blocking(move || query_mesh_fingerprint(&state))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        fingerprint,
-        "SHA256:S7Bvjk46dxXSAdVz0KpCN2LlXavWGiwCJ4+lbMbSlOA",
-    );
-    server.abort();
-    assert!(server.await.is_err_and(|error| error.is_cancelled()));
-}
-
-/// Refuse a fingerprint when the legacy runtime state location cannot be resolved.
-#[test]
-fn mesh_identity_refuses_an_unresolved_runtime_state_path() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let directory = Directory::new();
-    let mesh = directory.state().join("mesh");
-    std::fs::create_dir(&mesh).unwrap();
-    std::fs::set_permissions(&mesh, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let public_path = mesh.join("mesh-public.json");
-    std::fs::write(&public_path, mesh_public_state([7_u8; 32])).unwrap();
-    std::fs::set_permissions(&public_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-    assert_eq!(
-        select_server_mesh_key(
-            &mesh,
-            Err(io::ErrorKind::PermissionDenied.into()),
-            nix::unistd::Uid::effective().as_raw(),
-        )
-        .unwrap_err()
-        .kind(),
-        io::ErrorKind::PermissionDenied,
-    );
-}
-
-/// The public identity reader refuses symlinks and hard-link aliases.
-#[test]
-fn public_mesh_identity_refuses_linked_state_files() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let directory = Directory::new();
-    let mesh = directory.state().join("mesh");
-    std::fs::create_dir(&mesh).unwrap();
-    std::fs::set_permissions(&mesh, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let public_path = mesh.join("mesh-public.json");
-    std::fs::write(&public_path, mesh_public_state([7_u8; 32])).unwrap();
-    std::fs::set_permissions(&public_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-    let alias = mesh.join("mesh-public-alias.json");
-    std::fs::hard_link(&public_path, &alias).unwrap();
-    assert!(public_mesh_key(&mesh, nix::unistd::Uid::effective().as_raw()).is_err());
-    std::fs::remove_file(&alias).unwrap();
-    std::fs::remove_file(&public_path).unwrap();
-    std::os::unix::fs::symlink(&alias, &public_path).unwrap();
-    assert!(public_mesh_key(&mesh, nix::unistd::Uid::effective().as_raw()).is_err());
-}
-
-/// Encode the public fields of a saved Mesh state using the node store's current schema.
-fn mesh_public_state(local_key: [u8; 32]) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "enabled": true,
-        "config": { "local_key": local_key },
-    }))
-    .expect("encode public mesh state")
 }
 
 /// The control endpoint accepts a read-only status request frame.
@@ -972,43 +878,6 @@ fn reviewer_fifo_replacement_is_refused_without_waiting_for_a_writer() {
 #[cfg(target_os = "linux")]
 #[path = "restart_path_review_tests.rs"]
 mod path_review;
-
-/// `server mesh status` on a machine without a server names the folder it checked and says
-/// what is wrong in words; a socket nobody answers on is unreachable (exit 5, D303) (#794).
-#[test]
-fn mesh_status_without_a_server_says_why_in_words() {
-    let data = Path::new("/srv/infraternal");
-    let (message, details, next, exit) = mesh_status_failure(io::ErrorKind::NotFound, data);
-    assert_eq!(
-        message,
-        "No infraternal server is running with its data in /srv/infraternal."
-    );
-    assert_eq!(details, "Its control socket is missing.");
-    assert!(next.starts_with("Run this on the server machine"), "{next}");
-    assert_eq!(exit, Exit::NotFound);
-    let (message, _, _, exit) = mesh_status_failure(io::ErrorKind::ConnectionRefused, data);
-    assert_eq!(
-        message,
-        "The infraternal server with its data in /srv/infraternal is not answering."
-    );
-    assert_eq!(exit, Exit::Unreachable);
-    assert_eq!(
-        mesh_status_failure(io::ErrorKind::PermissionDenied, data).3,
-        Exit::NotAllowed
-    );
-    for kind in [
-        io::ErrorKind::NotFound,
-        io::ErrorKind::ConnectionRefused,
-        io::ErrorKind::PermissionDenied,
-        io::ErrorKind::InvalidData,
-    ] {
-        let (message, details, ..) = mesh_status_failure(kind, data);
-        assert!(
-            !format!("{message}{details}").contains("Error"),
-            "{message} {details}"
-        );
-    }
-}
 
 /// The kernel's name for the open file behind descriptor `fd` of this process, such as
 /// `socket:[123]`, or `closed`. Reading the link opens nothing.

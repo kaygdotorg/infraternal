@@ -296,7 +296,7 @@ pub(crate) async fn push(
     if pushed.unsupported || pushed.dns_retry.is_some() {
         return;
     }
-    let mut list = if channel.is_server() {
+    let mut list = if channel.is_relay_host() {
         let Some(source) = serve_source() else {
             return;
         };
@@ -335,7 +335,7 @@ pub(crate) async fn push(
         return;
     };
     let mut result = channel.call(ACTION, input).await;
-    if !channel.is_server()
+    if !channel.is_relay_host()
         && list.relays.iter().any(|relay| relay.websocket)
         && result
             .as_ref()
@@ -397,7 +397,7 @@ pub(crate) async fn push(
         // lost channel is tried again on the next wake-up. The server's own node runs this
         // same binary, so it is never written off.
         Err(error) if error == infraternal_plugin_api::node_channel::CALL_REFUSED => {
-            pushed.unsupported = !channel.is_server();
+            pushed.unsupported = !channel.is_relay_host();
         }
         Err(_) => {}
     }
@@ -788,7 +788,7 @@ mod push_tests {
         fn observed_ip(&self) -> std::net::IpAddr {
             std::net::Ipv4Addr::LOCALHOST.into()
         }
-        fn is_server(&self) -> bool {
+        fn is_relay_host(&self) -> bool {
             self.server
         }
         fn changes(&self) -> tokio::sync::watch::Receiver<()> {
@@ -994,6 +994,89 @@ mod push_tests {
             kept,
             &revoked[..kept.len()],
             "the newest entries remain first"
+        );
+    }
+
+    /// #1116: the relay host (the server process's embedded channel) gets the relay role from
+    /// its own worker before any device is a mesh member, and is never asked for anything else
+    /// (the recorder refuses any other action). Its bound relay is published to the other workers.
+    #[tokio::test]
+    async fn the_relay_host_serves_before_any_device_is_a_mesh_member() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("../../infraternal-server/migrations")
+            .run(&pool)
+            .await
+            .unwrap();
+        let service = crate::api::MeshService::new(pool);
+        let (_changes, receiver) = tokio::sync::watch::channel(0);
+        // The serve source is set once per process; another test may have set the same one.
+        set_serve_source(ServeSource {
+            websocket: false,
+            identity: Arc::new(|| {
+                Some(ServeIdentity {
+                    name: "relay.example.org".into(),
+                    leaf: "LEAF".into(),
+                    roots: vec!["ROOT".into()],
+                })
+            }),
+            changes: receiver,
+            port: 3478,
+        });
+        let mut published = service.subscribe_server_relay();
+        let relay = Arc::new(Recorder::new(
+            true,
+            Ok(r#"{"accepted":true,"serving":3478}"#),
+        ));
+        let worker = tokio::spawn(crate::node_coordination::run(
+            service.dataplane(),
+            service.clone(),
+            relay.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            published.wait_for(Option::is_some),
+        )
+        .await
+        .expect("the relay host's relay was not published")
+        .unwrap();
+        assert!(!worker.is_finished(), "the relay host's worker ended");
+        let sent = relay.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["serve"]["port"], 3478);
+        assert!(sent[0].get("relays").is_none());
+        worker.abort();
+    }
+
+    /// The relay host's channel records the server's configured address as it is connected,
+    /// before its worker first runs (#1116). Recorded later, a device channel connected right
+    /// after it could find no address, and the server's own device would be attached at an
+    /// address only the server's computer can reach.
+    #[tokio::test]
+    async fn the_server_address_is_recorded_when_the_relay_host_connects() {
+        use infraternal_plugin_api::Plugin as _;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("../../infraternal-server/migrations")
+            .run(&pool)
+            .await
+            .unwrap();
+        let plugin = crate::socket::MeshPlugin::new(pool);
+        let relay = Arc::new(Recorder::new(true, Ok("{}")));
+        assert_eq!(plugin.service().server_address(), None);
+        let work = plugin.node_connected(relay.clone());
+        assert!(work.is_some());
+        assert_eq!(
+            plugin.service().server_address(),
+            Some(relay.observed_ip()),
+            "recorded before the relay host's worker ran"
         );
     }
 }

@@ -65,26 +65,31 @@ struct Request {
 }
 /// The names the fixture reports for its machines, in identity order; the first is the server.
 const HOSTS: [&str; 4] = ["server", "proof", "peer", "third"];
-/// The authenticated host ids the fixture attaches, in identity order. The server keeps its
-/// reserved `server` id. Every other id is a live `remote_hosts` row owned by the fixture
-/// owner, so all proof machines share one owner. Since #686, reach between machines of
+/// The authenticated host ids the fixture attaches, in identity order. Every id is a live
+/// `remote_hosts` row owned by the fixture owner, so all proof machines share one owner; the
+/// first carries the server agent mark, which makes its node the mesh's server node (#1116). Since #686, reach between machines of
 /// different owners (or of no owner) is always Deny, so without a shared owner the `allow`
 /// starter would never connect the pair and every proof row would fail on its first ping.
 const HOST_IDS: [&str; 4] = [
-    "server",
+    "00000000-0000-4000-8000-0000000000a0",
     "00000000-0000-4000-8000-0000000000a1",
     "00000000-0000-4000-8000-0000000000a2",
     "00000000-0000-4000-8000-0000000000a3",
 ];
-/// Register every non-server fixture host as a live machine of the fixture owner. Repeated
-/// calls are harmless, so a reconnect can run it again.
+/// Register every fixture host as a live machine of the fixture owner and mark the first as the
+/// server's own device (the server agent mark, #1116). Repeated calls are harmless, so a
+/// reconnect can run it again.
 async fn own_fixture_hosts(pool: &sqlx::SqlitePool) -> Result<(), Box<dyn std::error::Error>> {
-    for host in &HOST_IDS[1..] {
+    for host in &HOST_IDS {
         sqlx::query("INSERT OR IGNORE INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(unhex(?,'-'),'owner','rootful',0,1)")
             .bind(host)
             .execute(pool)
             .await?;
     }
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=unhex(?,'-') WHERE id=1")
+        .bind(HOST_IDS[0])
+        .execute(pool)
+        .await?;
     Ok(())
 }
 /// Adds `count` extra members with valid unique public keys and no private key
@@ -128,7 +133,7 @@ async fn attach_all(
                 HOST_IDS[index],
                 identity.public_key,
                 endpoints.get(index).copied(),
-                index == 0,
+                false,
                 Some(HOSTS[index]),
             )
             .await?;
@@ -144,16 +149,20 @@ async fn routed_policy(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let store = service.dataplane();
     let mut members = Vec::new();
-    for (index, name) in ["server", "fixture-router", "fixture-client"]
-        .into_iter()
-        .enumerate()
+    for (index, (host, name)) in [
+        (HOST_IDS[0], "server"),
+        ("fixture-router", "fixture-router"),
+        ("fixture-client", "fixture-client"),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let (node, _) = store
             .attach_named(
-                name,
+                host,
                 PublicKey([u8::try_from(index + 1)?; 32]),
                 Some("127.0.0.1:18742".parse()?),
-                index == 0,
+                false,
                 Some(name),
             )
             .await?;
@@ -678,7 +687,7 @@ async fn enrollment_policy(
     use infraternal_plugin_mesh::policy::model::PublicKey;
     let store = service.dataplane();
     store
-        .attach("server", PublicKey([1; 32]), None, true)
+        .attach(HOST_IDS[0], PublicKey([1; 32]), None, false)
         .await?;
     let (target, _) = store
         .attach(
