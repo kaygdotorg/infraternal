@@ -2694,6 +2694,44 @@ mod tests {
         task.abort();
     }
 
+    /// #1116 provenance: the server role follows the channel's id, which the server takes from the
+    /// host's admitted certificate, never from what the node reports. A node authenticated as
+    /// another host that reports the server's name gets an ordinary configuration, never the role,
+    /// and never speaks for the server in presence.
+    #[tokio::test]
+    async fn a_node_reporting_the_servers_name_never_gets_the_server_role() {
+        let service = service().await;
+        let mut configured = service.subscribe_server_configured();
+        configured.borrow_and_update();
+        let channel = Channel::named(false, Some("server"));
+        let task = tokio::spawn(run(
+            service.dataplane(),
+            service.clone(),
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        channel.wait().await;
+        let store = service.dataplane();
+        let server = store
+            .server_node()
+            .await
+            .expect("the marked device is attached");
+        let node: i64 = sqlx::query_scalar("SELECT id FROM mesh_nodes WHERE dataplane_host=?")
+            .bind(channel.id())
+            .fetch_one(store.fixture_pool())
+            .await
+            .unwrap();
+        let node = NodeId(u64::try_from(node).unwrap());
+        assert_ne!(node, server);
+        assert_eq!(store.config(node).await.unwrap().server, Some(server));
+        assert!(!store.is_server_device(channel.id()).await);
+        assert!(
+            !configured.has_changed().unwrap() && configured.borrow().is_none(),
+            "an ordinary node never speaks for the server"
+        );
+        task.abort();
+    }
+
     /// A restarted server sends its fresh authority epoch when policy is otherwise identical.
     #[tokio::test]
     async fn authority_epoch_change_reapplies_identical_mesh_snapshot() {
