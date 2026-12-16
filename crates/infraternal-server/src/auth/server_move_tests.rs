@@ -1568,3 +1568,151 @@ async fn the_service_move_back_publishes_after_its_commit() {
     );
     assert!(events.has_changed().unwrap());
 }
+
+/// The p50 and the largest of `samples`, which it sorts.
+fn p50_and_max(samples: &mut [Duration]) -> (Duration, Duration) {
+    samples.sort_unstable();
+    (samples[samples.len() / 2], samples[samples.len() - 1])
+}
+
+/// What a move start's wake-up costs at the server's socket ceiling (#1042, orch r2 ruling).
+///
+/// The start publishes to every subscribed account (`publish_all`). This measures, on a disk
+/// database like production's (WAL, the D379 read pool):
+/// 1. `publish_all` alone over 256 subscribed accounts (`MAX_CONNECTIONS` is 256 sockets);
+/// 2. the drain: 256 live leases, one per account, each re-reading its authority after the
+///    start, through the `AUTHORITY_READS` places they share (time from the start's return
+///    to each lease's refusal);
+/// 3. how long an ordinary authority read waits behind that drain: a browser signed in on the
+///    new address asks for authority while the 256 re-reads are queued ahead of it, the worst
+///    place in the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement only; run with --ignored --nocapture on build-std or a perf VM"]
+async fn move_start_wake_measurement() {
+    const ACCOUNTS: usize = 256;
+    const PUBLISHES: usize = 1000;
+    let _guard = SERIAL.lock_for_measurement().await;
+    std::fs::create_dir_all("target/l1042-probes").unwrap();
+    let path = std::path::absolute("target/l1042-probes")
+        .unwrap()
+        .join(format!("wake-{}.sqlite", uuid::Uuid::new_v4()));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .busy_timeout(Duration::from_secs(10)),
+        )
+        .await
+        .unwrap();
+    let (auth, token) = empty_with_pool(pool).await;
+    let f = fixture_with_auth(auth, token).await;
+    assert!(
+        f.auth.sessions_on_pool(),
+        "the measurement needs the D379 read pool"
+    );
+
+    // 1. publish_all alone.
+    let subscribed: Vec<_> = (0..ACCOUNTS)
+        .map(|index| f.auth.revocation_events(&format!("measure-{index}")))
+        .collect();
+    let mut publishes = Vec::with_capacity(PUBLISHES);
+    for _ in 0..PUBLISHES {
+        let began = Instant::now();
+        f.auth.revocations.publish_all();
+        publishes.push(began.elapsed());
+    }
+    assert!(
+        subscribed
+            .iter()
+            .all(|events| events.has_changed().unwrap())
+    );
+    drop(subscribed);
+    let (publish_p50, publish_max) = p50_and_max(&mut publishes);
+
+    // 2. 256 accounts, each with one live lease.
+    let mut accounts = vec![(f.user.clone(), f.session.clone())];
+    for index in 1..ACCOUNTS {
+        let user = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'m',0,'unused',?,'M')")
+            .bind(&user)
+            .bind(format!("measure{index}"))
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+        let session = random();
+        let mut tx = f.auth.pool.begin().await.unwrap();
+        insert_session(&mut tx, &session, &user, "measure", NOW, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        accounts.push((user, session));
+    }
+    let (socket, _host) = UnixStream::pair().unwrap();
+    let state = crate::websocket::WebSocketState::new(
+        f.auth.clone(),
+        f.auth.pool.clone(),
+        EmbeddedAgent::from_test_socket(socket),
+    )
+    .await
+    .unwrap();
+    let mut leases = Vec::with_capacity(ACCOUNTS);
+    for (user, session) in &accounts {
+        leases.push(
+            crate::websocket::probe_authority::Lease::new(&state, user, session)
+                .await
+                .unwrap(),
+        );
+    }
+    start_move(&f, NOW).await;
+    // A browser that signs in on the new address right after the start.
+    let fresh = random();
+    let mut tx = f.auth.pool.begin().await.unwrap();
+    insert_session(&mut tx, &fresh, &f.user, "fresh", NOW, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // 3. The drain and the ordinary read queued behind it. `join!` polls the drain first, so
+    // all 256 re-reads take their places in the semaphore's queue before the ordinary read.
+    let state = &state;
+    let began = Instant::now();
+    let drain = futures_util::future::join_all(leases.iter_mut().zip(&accounts).map(
+        |(lease, (user, session))| async move {
+            let result = lease.run(state, user, session, async { Ok(()) }).await;
+            assert!(result.is_err(), "a stamped session must be refused");
+            began.elapsed()
+        },
+    ));
+    let ordinary = async {
+        let asked = Instant::now();
+        crate::websocket::probe_authority::Lease::new(state, &f.user, &fresh)
+            .await
+            .unwrap();
+        asked.elapsed()
+    };
+    let (mut drained, waited) = tokio::join!(drain, ordinary);
+    let (drain_p50, drain_max) = p50_and_max(&mut drained);
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    println!(
+        "move_start_wake publish_all accounts={ACCOUNTS} n={PUBLISHES} p50_us={} max_us={}",
+        publish_p50.as_micros(),
+        publish_max.as_micros()
+    );
+    println!(
+        "move_start_wake drain leases={ACCOUNTS} authority_reads_places=4 p50_us={} max_us={}",
+        drain_p50.as_micros(),
+        drain_max.as_micros()
+    );
+    println!(
+        "move_start_wake ordinary_read_behind_drain wait_us={} arch={} load={}",
+        waited.as_micros(),
+        std::env::consts::ARCH,
+        load.trim()
+    );
+    f.auth.pool.close().await;
+    f.auth.close_database().await;
+    let _ = std::fs::remove_file(&path);
+}
