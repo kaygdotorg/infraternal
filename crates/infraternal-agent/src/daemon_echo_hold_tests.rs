@@ -282,10 +282,9 @@ async fn quiet_typing_after_a_flood_repaint_echoes_each_key() {
     return_credit(&mut fixture, usize::try_from(BULK_CREDIT).unwrap());
     return_credit(&mut fixture, screen.len());
 
-    let mut cursor = flood_end;
     let mut screen = screen;
     let mut outcomes = Vec::new();
-    for seq in 1..=SESSION_KEYS {
+    for (cursor, seq) in (flood_end..).zip(1..=SESSION_KEYS) {
         let key = key_at(seq);
         screen.push(key);
         let echoed = type_and_wait_for_echo(&mut fixture, seq, cursor, key, &screen).await;
@@ -293,7 +292,6 @@ async fn quiet_typing_after_a_flood_repaint_echoes_each_key() {
             outcomes.push(None);
             break;
         };
-        cursor += 1;
         return_credit(&mut fixture, echo_cost(&echoed));
         outcomes.push(Some(echoed));
     }
