@@ -1144,6 +1144,9 @@ pub async fn open_mesh_ssh_shell(
 /// `manager` is the login backend detection to use. Callers pass one they share (a browser
 /// link passes the cell its channel loop warmed), so an open never probes the backend twice
 /// (#893: the first private-path shell used to run a second probe of its own).
+///
+/// `progress` is marked [`crate::node_terminals::OpenStage::LoginBackend`] while the backend is
+/// found and [`crate::node_terminals::OpenStage::Spawn`] from then on (#1096).
 /// # Errors
 /// Returns the same refusals as a server terminal open, and refuses a host that
 /// cannot open the shell under the permitted id.
@@ -1158,11 +1161,15 @@ pub(crate) async fn open_direct_shell(
     session_id: uuid::Uuid,
     cols: u16,
     rows: u16,
+    progress: &crate::node_terminals::OpenProgress,
 ) -> io::Result<()> {
+    use crate::node_terminals::OpenStage;
     if cols == 0 || rows == 0 || usize::from(cols) * usize::from(rows) > 200_000 {
         return Err(sessions::invalid("invalid terminal dimensions"));
     }
+    progress.reach(OpenStage::LoginBackend);
     let manager = Manager::resolve(manager).await;
+    progress.reach(OpenStage::Spawn);
     let input = Open {
         person: Some(person),
         account,

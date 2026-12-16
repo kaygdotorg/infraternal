@@ -59,6 +59,7 @@
 
 use crate::daemon_writer::Message;
 use crate::node_identity::{IdentityHome, identity};
+use crate::node_terminals::{OpenProgress, OpenStage};
 use crate::{channel::Channel, daemon::Viewer, reply_arbiter::DirectViewer, transport::Receive};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use infraternal_browser_peer::{
@@ -266,6 +267,9 @@ pub(crate) struct Host {
     /// Tests read which sessions had their shell ended after a cancelled open.
     #[cfg(test)]
     pub(crate) ended: std::sync::Mutex<Vec<Uuid>>,
+    /// Tests read the lines [`log_refused_open`] wrote, in order.
+    #[cfg(test)]
+    pub(crate) logged: std::sync::Mutex<Vec<String>>,
     /// Where the durable identity key lives. `None` means this process has no installation to
     /// bind a key to (the embedded agent, the SSH session bridge, or any other process that did
     /// not call [`crate::node_identity::set_identity_home`]); browser links are then refused rather than keyed by a
@@ -319,6 +323,8 @@ impl Host {
             opener,
             #[cfg(test)]
             ended: std::sync::Mutex::default(),
+            #[cfg(test)]
+            logged: std::sync::Mutex::default(),
         }
     }
 
@@ -630,6 +636,10 @@ impl Peers {
     /// cancelled, but nothing is dropped mid-spawn: the task keeps running, and when it
     /// finishes, [`Peers::finish`] ends the shell it made. A launch that never binds its socket
     /// is bounded by the launch's own deadline, whose drop kills and reaps it.
+    ///
+    /// Every `resource_unavailable` this answers on its own (the bound passed, or the new shell
+    /// could not be read back) is logged with the [`OpenStage`] the open had reached and the
+    /// time it took, so a slow host reads apart from a failing one (#1096, #562).
     fn spawn_open(&mut self, call: u32, prepared: Box<Prepared>) {
         let session = prepared.grant.session;
         self.pending_opens.insert(
@@ -645,8 +655,11 @@ impl Peers {
         let task = self.opens.spawn(async move {
             // One deadline for the open and its read-back, so the answer still leaves within
             // `OPEN_BOUND`, ahead of the coordinator's own bound.
-            let deadline = tokio::time::Instant::now() + OPEN_BOUND;
-            let open = open_shell(host, prepared);
+            let bound = OPEN_BOUND;
+            let started = tokio::time::Instant::now();
+            let deadline = started + bound;
+            let progress = OpenProgress::new();
+            let open = open_shell(Arc::clone(&host), prepared, &progress);
             tokio::pin!(open);
             let finished = tokio::select! {
                 opened = &mut open => Some(opened),
@@ -657,20 +670,39 @@ impl Peers {
                 // bound, so the loop can list it in the census before the answer (see
                 // `Peers::opened`). A shell that cannot be read back is not answered as
                 // opened: [`Peers::finish`] ends it, because a shell the census never lists
-                // would have its row closed as gone while it still ran.
+                // would have its row closed as gone while it still ran. Either miss is
+                // logged here, since the answer alone reads like a busy device (#1096).
                 let observed = if opened.is_ok() {
-                    tokio::time::timeout_at(
+                    progress.reach(OpenStage::ReadBack);
+                    match tokio::time::timeout_at(
                         deadline,
                         crate::sessions::observe(rendezvous, session.into_bytes()),
                     )
                     .await
-                    .ok()
-                    .and_then(Result::ok)
+                    {
+                        Ok(Ok(observed)) => Some(observed),
+                        Ok(Err(error)) => {
+                            log_refused_open(
+                                &host,
+                                &format!(
+                                    "the new shell could not be read back ({:?}) after {} ms",
+                                    error.kind(),
+                                    started.elapsed().as_millis()
+                                ),
+                            );
+                            None
+                        }
+                        Err(_) => {
+                            log_refused_open(&host, &past_bound(&progress, started, bound));
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
                 (opened, observed)
             } else {
+                log_refused_open(&host, &past_bound(&progress, started, bound));
                 // Room is reserved: at most `MAX_LINKS` opens are pending.
                 let _ = expired.send(session).await;
                 // The open is already answered and its shell will be ended: no read-back.
@@ -906,19 +938,53 @@ impl Peers {
     }
 }
 
+/// Log why a browser open is answered `resource_unavailable` when nothing else logged it: the
+/// answer alone reads the same as a busy device, so the reason goes in the log (#562, #1096).
+/// `why` names only this device's own steps and times, never an account, a path or a command.
+/// Unit tests also keep the line on [`Host`].
+fn log_refused_open(host: &Host, why: &str) {
+    infraternal_plugin_api::log_line!(
+        "Browser terminal open refused as resource_unavailable: {why}"
+    );
+    #[cfg(test)]
+    host.logged
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(why.to_owned());
+    #[cfg(not(test))]
+    let _ = host;
+}
+
+/// Why an open that `bound` cut short, started at `started`, was refused: the stage it had
+/// reached on `progress`, how long it had been there and how long the open took in all.
+fn past_bound(progress: &OpenProgress, started: tokio::time::Instant, bound: Duration) -> String {
+    let (stage, since) = progress.stage();
+    format!(
+        "not ready within {} ms, stopped at {} for {} ms ({} ms in all)",
+        bound.as_millis(),
+        stage.name(),
+        since.elapsed().as_millis(),
+        started.elapsed().as_millis()
+    )
+}
+
 /// Open the shell `prepared`'s grant names, under this device's checks (component admission,
 /// the account exists and the rules allow it, an ended shell never reopens), and hand the
-/// prepared link back for [`Peers::finish`].
+/// prepared link back for [`Peers::finish`]. Each [`OpenStage`] it reaches is marked on
+/// `progress`.
 fn open_shell(
     host: Arc<Host>,
     prepared: Box<Prepared>,
-) -> impl Future<Output = Result<Box<Prepared>, BrowserPeerRefusal>> + Send {
+    progress: &OpenProgress,
+) -> impl Future<Output = Result<Box<Prepared>, BrowserPeerRefusal>> + Send + '_ {
     // Copied out first so the future holds no borrow of `prepared` across an await.
     let (person, session) = (prepared.grant.person, prepared.grant.session);
     let (account, login) = (prepared.grant.account.clone(), prepared.grant.login.clone());
     async move {
         #[cfg(test)]
         if let Some(opener) = host.opener.clone() {
+            // The stand-in opener takes the place of starting the shell.
+            progress.reach(OpenStage::Spawn);
             opener(session)
                 .await
                 .map_err(|error| BrowserPeerRefusal::of_error(&error))?;
@@ -926,7 +992,7 @@ fn open_shell(
         }
         let (cols, rows) = DEFAULT_SIZE;
         host.terminals
-            .open_for_browser(person, session, account, login, cols, rows)
+            .open_for_browser(person, session, account, login, cols, rows, progress)
             .await
             .map_err(|error| BrowserPeerRefusal::of_error(&error))?;
         Ok(prepared)

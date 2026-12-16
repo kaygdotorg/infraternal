@@ -49,6 +49,62 @@ struct Opening {
     expires_at: u64,
 }
 
+/// The stages of one new shell, in the order an open passes them. A caller that gives up on a
+/// slow open (the browser path's `OPEN_BOUND`) logs the stage the open had reached, so a load
+/// stall reads apart from a real resource failure (#1096, #562).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenStage {
+    /// The host checks: an ended shell never reopens, component admission, the account exists.
+    Admission,
+    /// Finding the login backend (the service manager probe) the shell starts under.
+    LoginBackend,
+    /// Starting the login and the shim, until the shim answers its launcher.
+    Spawn,
+    /// Reading the new shim's identity back for the census (`crate::browser_peers` only).
+    ReadBack,
+}
+
+impl OpenStage {
+    /// The stage's name in a log line. It names a step of this device's own code and nothing
+    /// the client sent.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Admission => "admission",
+            Self::LoginBackend => "login backend",
+            Self::Spawn => "spawn",
+            Self::ReadBack => "read back",
+        }
+    }
+}
+
+/// How far one new shell got, and since when: written by the open as it passes each
+/// [`OpenStage`], read by the caller that bounds it. Starts at [`OpenStage::Admission`].
+///
+/// A plain mutex: it is written three or four times per open and read at most once, never
+/// held across an await.
+pub(crate) struct OpenProgress(Mutex<(OpenStage, tokio::time::Instant)>);
+
+impl OpenProgress {
+    /// A new open, at [`OpenStage::Admission`] from now.
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new((
+            OpenStage::Admission,
+            tokio::time::Instant::now(),
+        )))
+    }
+
+    /// Record that the open has reached `stage`, now.
+    pub(crate) fn reach(&self, stage: OpenStage) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) =
+            (stage, tokio::time::Instant::now());
+    }
+
+    /// The stage the open last reached and when it reached it.
+    pub(crate) fn stage(&self) -> (OpenStage, tokio::time::Instant) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// The terminal handler; one per infraternal agent process.
 pub struct Terminals {
     state: PathBuf,
@@ -177,6 +233,9 @@ impl Terminals {
 
     /// Open the shell a `terminal_open` permission names, or find it already
     /// open. A shell that ended is never opened again under the same id.
+    ///
+    /// The open marks each [`OpenStage`] it reaches on `progress`. It starts at
+    /// [`OpenStage::Admission`], which also covers waiting for another open of the same session.
     async fn open(
         &self,
         expires_at: u64,
@@ -185,6 +244,7 @@ impl Terminals {
         account: Option<String>,
         login: LoginGrant,
         size: Size,
+        progress: &OpenProgress,
     ) -> io::Result<()> {
         #[cfg(test)]
         self.attempted_opens
@@ -240,6 +300,7 @@ impl Terminals {
                 session,
                 size.cols,
                 size.rows,
+                progress,
             )
             .await
             .inspect_err(|error| {
@@ -262,6 +323,9 @@ impl Terminals {
     /// permission; this passes the same host checks (component admission, the account exists,
     /// an ended shell never reopens).
     ///
+    /// The open marks each [`OpenStage`] it reaches on `progress`, so the browser path can say
+    /// where an open it gave up on had got to (#1096).
+    ///
     /// # Errors
     /// Refuses as a direct open does.
     #[cfg(feature = "remote")]
@@ -273,6 +337,7 @@ impl Terminals {
         login: LoginGrant,
         cols: u16,
         rows: u16,
+        progress: &OpenProgress,
     ) -> io::Result<()> {
         // The opening cell lives as long as a permission would: the link exists only while the
         // coordinator keeps it, so the longest permission lifetime bounds the entry.
@@ -285,6 +350,7 @@ impl Terminals {
             account,
             login,
             Size { cols, rows },
+            progress,
         )
         .await
     }
@@ -360,6 +426,9 @@ impl Terminals {
                         account.clone(),
                         login.clone(),
                         size,
+                        // A direct open is bounded by its connection, which logs its own end;
+                        // nothing reads where it got to.
+                        &OpenProgress::new(),
                     )
                     .await?;
                     *session

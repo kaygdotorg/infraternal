@@ -279,6 +279,49 @@ fn ended(peers: &Peers) -> Vec<Uuid> {
     peers.host.ended.lock().unwrap().clone()
 }
 
+/// The reasons this node logged for opens it refused `resource_unavailable` (#1096).
+fn logged(peers: &Peers) -> Vec<String> {
+    peers.host.logged.lock().unwrap().clone()
+}
+
+/// The one reason logged for an open that passed its bound, checked to name `stage`. The
+/// times depend on the paused clock's steps, so only their shape is checked.
+fn assert_past_bound_at(peers: &Peers, stage: &str) {
+    let lines = logged(peers);
+    let [line] = lines.as_slice() else {
+        panic!("one reason is logged per refused open: {lines:?}");
+    };
+    assert!(
+        line.starts_with(&format!(
+            "not ready within {} ms, stopped at {stage} for ",
+            OPEN_BOUND.as_millis()
+        )) && line.ends_with(" ms in all)"),
+        "{line}"
+    );
+}
+
+/// Peers whose shells really open (no stand-in opener) and whose login backend detection is
+/// held by a task that never finishes, so every real open stalls finding the backend. Call it
+/// inside the runtime: the holder is spawned and runs before this returns.
+async fn backend_stalled(scratch: &Scratch) -> Peers {
+    let manager: Arc<tokio::sync::OnceCell<crate::sessions::Manager>> = Arc::default();
+    let holder = Arc::clone(&manager);
+    tokio::spawn(async move {
+        holder.get_or_init(std::future::pending).await;
+    });
+    // The holder runs first on this one-thread runtime and keeps the cell from then on.
+    tokio::task::yield_now().await;
+    Peers::new(
+        Host::sharing_manager(
+            scratch.0.clone(),
+            PathBuf::from("/nonexistent"),
+            None,
+            manager,
+        )
+        .with_identity_home(test_home(&scratch.0)),
+    )
+}
+
 /// Collect leg-A frames the node sends until `want` frames arrived.
 async fn frames(peers: &mut Peers, tunnel: &mut BrowserPeer, want: usize) -> Vec<(u32, Vec<u8>)> {
     let mut pending = Vec::new();
@@ -747,6 +790,153 @@ async fn a_shell_that_cannot_be_read_back_is_refused_and_ended() {
     assert!(peers.take_opened().is_empty());
     assert!(peers.links.is_empty());
     assert_eq!(ended(&peers), vec![session]);
+    // The answer reads like a busy device, so the reason is logged (#1096).
+    let lines = logged(&peers);
+    let [line] = lines.as_slice() else {
+        panic!("one reason is logged: {lines:?}");
+    };
+    assert!(
+        line.starts_with("the new shell could not be read back (") && line.contains(") after "),
+        "{line}"
+    );
+}
+
+/// An open whose shell start never finishes is answered at the bound, and the device logs
+/// that it stopped while starting the shell, with the time (#1096, #562).
+#[tokio::test(start_paused = true)]
+async fn an_open_stuck_starting_its_shell_logs_the_spawn_stage() {
+    let scratch = Scratch::new();
+    let mut peers = stubbed(&scratch, stuck);
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), SESSION);
+    assert!(peers.open_call(3, &browser.grant()).is_none());
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!((call, ok), (3, false));
+    assert_eq!(refusal(&answer), "resource_unavailable");
+    assert_past_bound_at(&peers, "spawn");
+}
+
+/// An open stuck finding the login backend (another open holds the detection) is answered at
+/// the bound, and the device logs that stage (#1096).
+#[tokio::test(start_paused = true)]
+async fn an_open_stuck_finding_the_login_backend_logs_that_stage() {
+    let scratch = Scratch::new();
+    let mut peers = backend_stalled(&scratch).await;
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), SESSION);
+    assert!(peers.open_call(4, &browser.grant()).is_none());
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!((call, ok), (4, false));
+    assert_eq!(refusal(&answer), "resource_unavailable");
+    assert_past_bound_at(&peers, "login backend");
+}
+
+/// An open that waits behind another open of the same session never gets past the host
+/// checks; at the bound the device logs the admission stage (#1096).
+#[tokio::test(start_paused = true)]
+async fn an_open_waiting_behind_another_open_logs_the_admission_stage() {
+    let scratch = Scratch::new();
+    let mut peers = backend_stalled(&scratch).await;
+    // A direct open of the same session takes the session's opening cell and stalls finding
+    // the backend, holding the cell.
+    let terminals = Arc::clone(&peers.host.terminals);
+    tokio::spawn(async move {
+        let progress = OpenProgress::new();
+        let login = LoginGrant {
+            any_account: true,
+            ..LoginGrant::default()
+        };
+        let _ = terminals
+            .open_for_browser(
+                Uuid::from_bytes([1; 16]),
+                SESSION,
+                None,
+                login,
+                80,
+                24,
+                &progress,
+            )
+            .await;
+    });
+    tokio::task::yield_now().await;
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), SESSION);
+    assert!(peers.open_call(5, &browser.grant()).is_none());
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!((call, ok), (5, false));
+    assert_eq!(refusal(&answer), "resource_unavailable");
+    assert_past_bound_at(&peers, "admission");
+}
+
+/// A shell that opens late and whose shim then stays silent is answered at the bound while it
+/// is read back, and the device logs the read-back stage (#1096). The clock is moved on by
+/// hand, so the bound passes before the shim handshake's own two seconds do.
+#[tokio::test(start_paused = true)]
+async fn an_open_stuck_reading_its_shell_back_logs_that_stage() {
+    let (_fixture, state) = shim_state();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::clone(&release);
+    let opener_state = state.clone();
+    let mut host = Host::new(state.clone(), PathBuf::from("/nonexistent"), None)
+        .with_identity_home(test_home(&state));
+    host.opener = Some(Arc::new(move |id: Uuid| -> Opening {
+        let (gate, state) = (Arc::clone(&gate), opener_state.clone());
+        Box::pin(async move {
+            gate.notified().await;
+            // A shim that takes connections and never greets.
+            let listener = tokio::net::UnixListener::bind(crate::sessions::rendezvous(
+                &state,
+                id.into_bytes(),
+            ))?;
+            tokio::spawn(async move {
+                let _held = listener.accept().await;
+                std::future::pending::<()>().await;
+            });
+            Ok::<(), io::Error>(())
+        })
+    }));
+    let mut peers = Peers::new(host);
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), SESSION);
+    assert!(peers.open_call(6, &browser.grant()).is_none());
+    tokio::task::yield_now().await;
+    tokio::time::advance(OPEN_BOUND.saturating_sub(Duration::from_secs(1))).await;
+    release.notify_one();
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!((call, ok), (6, false));
+    assert_eq!(refusal(&answer), "resource_unavailable");
+    assert_past_bound_at(&peers, "read back");
+}
+
+/// The real shell opener marks the spawn stage once it has the login backend: an open that
+/// fails while starting the shell (here there is no infraternal executable) is left at it.
+#[tokio::test]
+async fn a_real_open_reaches_the_spawn_stage_after_the_login_backend() {
+    let scratch = Scratch::new();
+    let manager = Arc::new(tokio::sync::OnceCell::new_with(Some(
+        crate::sessions::Manager::Detached,
+    )));
+    let host = Host::sharing_manager(
+        scratch.0.clone(),
+        PathBuf::from("/nonexistent"),
+        None,
+        manager,
+    );
+    let progress = OpenProgress::new();
+    let login = LoginGrant {
+        any_account: true,
+        ..LoginGrant::default()
+    };
+    let opened = host
+        .terminals
+        .open_for_browser(
+            Uuid::from_bytes([1; 16]),
+            SESSION,
+            None,
+            login,
+            80,
+            24,
+            &progress,
+        )
+        .await;
+    assert!(opened.is_err());
+    assert_eq!(progress.stage().0, OpenStage::Spawn);
 }
 
 /// An open still running at the bound is answered `resource_unavailable` at 8 s, before the
