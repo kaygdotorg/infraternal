@@ -278,49 +278,119 @@ const SESSION_WRITES: &[(&str, &str, SessionWrite)] = &[
     ),
 ];
 
-/// Whether `sql` deletes from or updates the `sessions` table (any schema, any conflict
-/// action). Inserts are not writes that end anything.
-fn writes_sessions(sql: &str) -> bool {
-    let words: Vec<String> = sql
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|word| !word.is_empty())
-        .map(str::to_ascii_uppercase)
-        .collect();
-    words.iter().enumerate().any(|(at, word)| {
-        if word != "SESSIONS" {
-            return false;
-        }
-        // `main.sessions` splits into `MAIN`, `SESSIONS`; step over the schema.
-        let at = if at > 0 && matches!(words[at - 1].as_str(), "MAIN" | "TEMP") {
-            at - 1
-        } else {
-            at
-        };
-        let before = |back: usize| at.checked_sub(back).map_or("", |i| words[i].as_str());
-        (before(1) == "FROM" && before(2) == "DELETE")
-            || before(1) == "UPDATE"
-            || (before(2) == "OR" && before(3) == "UPDATE")
-    })
+/// How many times `sql` writes the `sessions` table in a way that can end or change a row
+/// that is already there (any schema, any conflict action):
+/// - `DELETE FROM sessions` and `UPDATE [OR <action>] sessions`;
+/// - `REPLACE INTO sessions` and `INSERT OR REPLACE INTO sessions`, which delete the row they
+///   collide with;
+/// - an insert with `ON CONFLICT ... DO UPDATE` before the statement's next `;`, which rewrites
+///   the row it collides with.
+///
+/// A plain insert or `INSERT OR IGNORE` only adds rows, so it ends nothing. Every target counts,
+/// not just the first: one string list or one multi-statement string can hold two writes, and
+/// each needs its own [`SESSION_WRITES`] entry.
+fn session_writes(sql: &str) -> usize {
+    let words = sql_words(sql);
+    let word_at = |at: usize| words.get(at).map_or("", String::as_str);
+    // Whether the statement that names the table at `at` has `DO UPDATE` before its next `;`.
+    let upserts = |at: usize| {
+        words[at..]
+            .iter()
+            .take_while(|word| *word != ";")
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| pair[0] == "DO" && pair[1] == "UPDATE")
+    };
+    (0..words.len())
+        .filter(|&at| {
+            if words[at] != "SESSIONS" {
+                return false;
+            }
+            // `main.sessions` is the same table; `x.sessions` is a column of another one.
+            let at = match (word_at(at.wrapping_sub(1)), word_at(at.wrapping_sub(2))) {
+                (".", "MAIN" | "TEMP") => at - 2,
+                (".", _) => return false,
+                _ => at,
+            };
+            let before = |back: usize| at.checked_sub(back).map_or("", word_at);
+            match before(1) {
+                "FROM" => before(2) == "DELETE",
+                "UPDATE" => true,
+                "ABORT" | "FAIL" | "IGNORE" | "REPLACE" | "ROLLBACK" => {
+                    before(2) == "OR" && before(3) == "UPDATE"
+                }
+                "INTO" => {
+                    let insert =
+                        before(2) == "INSERT" || (before(3) == "OR" && before(4) == "INSERT");
+                    before(2) == "REPLACE" || (insert && upserts(at))
+                }
+                _ => false,
+            }
+        })
+        .count()
 }
 
-/// The production statements that write `sessions` without a [`SESSION_WRITES`] entry, the
-/// match count of each entry, and the `Ends` entries whose publisher is missing from its file.
+/// The words of `sql` in upper case, with `,`, `.` and `;` kept as words of their own so a
+/// schema prefix, a table list and a statement end stay visible.
+fn sql_words(sql: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    for c in sql.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            word.push(c.to_ascii_uppercase());
+        } else {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            if matches!(c, ',' | '.' | ';') {
+                words.push(c.to_string());
+            }
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// The production statements whose `sessions` writes are not all covered by
+/// [`SESSION_WRITES`] entries, the match count of each entry, and the `Ends` entries whose
+/// publisher is missing from its file.
+///
+/// Within one statement the entries of its file claim their pieces longest first, and each
+/// claim takes that text out of the statement, so a short piece cannot match inside a longer
+/// one that was already claimed, and a piece written twice counts twice. The statement is
+/// covered only when the claims equal its number of writes ([`session_writes`]).
 fn scan_writes(files: &[(String, String)]) -> (Vec<String>, Vec<usize>, Vec<String>) {
     let mut unlisted = Vec::new();
     let mut matched = vec![0; SESSION_WRITES.len()];
     for (file, src) in files {
+        let mut entries: Vec<(usize, &str)> = SESSION_WRITES
+            .iter()
+            .enumerate()
+            .filter(|(_, (path, _, _))| path == file)
+            .map(|(index, (_, piece, _))| (index, *piece))
+            .collect();
+        entries.sort_by_key(|(_, piece)| std::cmp::Reverse(piece.len()));
         for (_, sql) in statements(&without_test_modules(lex(src))) {
-            if !writes_sessions(&sql) {
+            let writes = session_writes(&sql);
+            if writes == 0 {
                 continue;
             }
-            let entry = SESSION_WRITES
-                .iter()
-                .enumerate()
-                .filter(|(_, (path, piece, _))| path == file && sql.contains(piece))
-                .max_by_key(|(_, (_, piece, _))| piece.len());
-            match entry {
-                Some((index, _)) => matched[index] += 1,
-                None => unlisted.push(format!("{file}: {}", sql.trim())),
+            let mut rest = sql.clone();
+            let mut claimed = 0;
+            for &(index, piece) in &entries {
+                while let Some(at) = rest.find(piece) {
+                    rest.replace_range(at..at + piece.len(), ";");
+                    matched[index] += 1;
+                    claimed += 1;
+                }
+            }
+            if claimed != writes {
+                unlisted.push(format!(
+                    "{file}: {writes} session write(s), {claimed} listed: {}",
+                    sql.trim()
+                ));
             }
         }
     }
@@ -373,23 +443,71 @@ fn every_session_end_is_listed_with_its_publisher() {
     assert!(unpublished.is_empty(), "{}", unpublished.join("\n"));
 }
 
-/// The write scanner: it sees deletes and updates in any spelling, not reads or inserts, and
-/// it flags an unlisted delete.
+/// The write scanner: it sees deletes, updates, replaces and upserts in any spelling, not reads
+/// or plain inserts, counts every target, and flags an unlisted write.
 #[test]
 fn the_write_scanner_flags_what_it_should() {
-    assert!(writes_sessions("DELETE FROM sessions WHERE user_id=?"));
-    assert!(writes_sessions("delete from main.sessions"));
-    assert!(writes_sessions("UPDATE OR IGNORE sessions SET x=1"));
-    assert!(writes_sessions("UPDATE sessions SET address=?"));
-    assert!(!writes_sessions("SELECT 1 FROM sessions"));
-    assert!(!writes_sessions("INSERT INTO sessions VALUES(?)"));
-    assert!(!writes_sessions("DELETE FROM terminal_sessions"));
-    assert!(!writes_sessions("UPDATE terminal_sessions SET closed_at=1"));
+    assert_eq!(session_writes("DELETE FROM sessions WHERE user_id=?"), 1);
+    assert_eq!(session_writes("delete from main.sessions"), 1);
+    assert_eq!(session_writes("UPDATE OR IGNORE sessions SET x=1"), 1);
+    assert_eq!(session_writes("UPDATE sessions SET address=?"), 1);
+    assert_eq!(session_writes("REPLACE INTO sessions VALUES(?)"), 1);
+    assert_eq!(
+        session_writes("INSERT OR REPLACE INTO main.sessions VALUES(?)"),
+        1
+    );
+    assert_eq!(
+        session_writes("INSERT INTO sessions(a) VALUES(?) ON CONFLICT(a) DO UPDATE SET b=1"),
+        1
+    );
+    assert_eq!(
+        session_writes("DELETE FROM sessions WHERE a=?; UPDATE sessions SET b=1"),
+        2
+    );
+    assert_eq!(session_writes("SELECT 1 FROM sessions"), 0);
+    assert_eq!(session_writes("INSERT INTO sessions VALUES(?)"), 0);
+    assert_eq!(
+        session_writes("INSERT OR IGNORE INTO sessions VALUES(?)"),
+        0
+    );
+    // The upsert belongs to the next statement, not to the plain insert.
+    assert_eq!(
+        session_writes(
+            "INSERT INTO sessions VALUES(?); INSERT INTO t VALUES(?) ON CONFLICT DO UPDATE SET a=1"
+        ),
+        0
+    );
+    assert_eq!(session_writes("DELETE FROM terminal_sessions"), 0);
+    assert_eq!(
+        session_writes("UPDATE terminal_sessions SET closed_at=1"),
+        0
+    );
+    assert_eq!(session_writes("SELECT s.sessions FROM t s"), 0);
     let files = vec![(
         "x.rs".to_owned(),
         r#"fn f() { q("DELETE FROM sessions WHERE device=?"); }"#.to_owned(),
     )];
     assert_eq!(scan_writes(&files).0.len(), 1);
+}
+
+/// A second write added to a listed statement is caught: the one entry covers one write only,
+/// and a listed piece written twice counts twice (#1042 review).
+#[test]
+fn a_second_write_in_a_listed_statement_is_flagged() {
+    let (file, piece, _) = &SESSION_WRITES[0];
+    let one = |sql: &str| vec![((*file).to_owned(), format!("fn f() {{ q({sql:?}); }}"))];
+    let (unlisted, matched, _) = scan_writes(&one(piece));
+    assert!(unlisted.is_empty(), "{unlisted:?}");
+    assert_eq!(matched[0], 1);
+    let (unlisted, _, _) = scan_writes(&one(&format!("{piece}; DELETE FROM sessions")));
+    assert_eq!(
+        unlisted.len(),
+        1,
+        "an unlisted second write must be flagged"
+    );
+    let (unlisted, matched, _) = scan_writes(&one(&format!("{piece}; {piece}")));
+    assert!(unlisted.is_empty(), "{unlisted:?}");
+    assert_eq!(matched[0], 2, "a piece written twice must count twice");
 }
 
 /// The move's own code, which stamps and reads the old address's sessions.
@@ -614,24 +732,7 @@ fn statements(pieces: &[Piece]) -> Vec<(String, String)> {
 /// How many times `sql` reads, joins or updates the `sessions` table. A bare delete does not
 /// count; one with `RETURNING` does, as it hands the deleted rows back.
 fn session_references(sql: &str) -> usize {
-    let mut words: Vec<String> = Vec::new();
-    let mut word = String::new();
-    for c in sql.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' {
-            word.push(c);
-        } else {
-            if !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-            if matches!(c, ',' | '.' | ';') {
-                words.push(c.to_string());
-            }
-        }
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
+    let upper = sql_words(sql);
     let returning = upper.iter().any(|w| w == "RETURNING");
     let word_at = |at: usize| upper.get(at).map_or("", String::as_str);
     (0..upper.len())
