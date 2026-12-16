@@ -1474,7 +1474,8 @@ fn rotation_response(
 }
 /// The identity reply, offering each optional capability only when both the node and the requester support it.
 ///
-/// `lan` is this node's LAN candidates ([`crate::candidates::lan_addresses`]); it is sent only to a
+/// `reported` is this node's LAN, global IPv6 and relay-reflexive candidates
+/// ([`crate::candidates::lan_addresses`], [`crate::candidates::global_addresses`], #1085); they are sent only to a
 /// coordinator that asked for candidates. `ipv4_only` is whether IPv6 is off on the mesh link (#578); it is
 /// reported only to a coordinator that asked, because a strict older one would not know the field.
 /// `side_port` is whether this node runs the side-mark receive rule with its second socket on
@@ -1482,7 +1483,7 @@ fn rotation_response(
 fn identity_response(
     identity: Option<crate::dataplane::Identity>,
     requested: IdentityProbe,
-    lan: Vec<std::net::SocketAddr>,
+    reported: crate::candidates::Reported,
     ipv4_only: bool,
     side_port: bool,
 ) -> Option<IdentityResponse> {
@@ -1498,8 +1499,10 @@ fn identity_response(
         candidates: requested.candidates,
         ipv6_state: requested.ipv6_state,
         ipv4_only: requested.ipv6_state && ipv4_only,
+        global: reported.global.filter(|_| requested.candidates),
+        relay_reflexive: reported.relay_reflexive.filter(|_| requested.candidates),
         lan: if requested.candidates {
-            lan
+            reported.lan
         } else {
             Vec::new()
         },
@@ -1541,6 +1544,12 @@ struct IdentityResponse {
     /// This node's LAN candidates, for peers behind the same public address (#515).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lan: Vec<std::net::SocketAddr>,
+    /// This node's stable global IPv6 address, for peers that have IPv6 too (#1085).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    global: Option<std::net::SocketAddr>,
+    /// Where this node's relay saw its mesh packets come from (#1085).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_reflexive: Option<std::net::SocketAddr>,
     /// This node understands `Peer::ipv4_only` and reports its own IPv6 state (#578, J1142).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     ipv6_state: bool,
@@ -1691,7 +1700,16 @@ impl AgentPlugin for MeshNodePlugin {
         CONTROL_ACTIONS
     }
     fn take_events(&mut self) -> Vec<(&'static str, Vec<u8>)> {
-        if self.changed.swap(false, Ordering::AcqRel) {
+        // Both marks are taken every time, so a relay observation never waits behind another
+        // change; the coordinator then asks for candidates again (#1085).
+        #[cfg(all(feature = "relay", target_os = "linux"))]
+        let relayed = self
+            .relays
+            .as_ref()
+            .is_some_and(|relays| relays.take_reflexive_change());
+        #[cfg(not(all(feature = "relay", target_os = "linux")))]
+        let relayed = false;
+        if self.changed.swap(false, Ordering::AcqRel) || relayed {
             vec![("mesh.changed", b"{}".to_vec())]
         } else {
             Vec::new()
@@ -1822,22 +1840,36 @@ impl AgentPlugin for MeshNodePlugin {
                     let candidates = requested.candidates;
                     let identity =
                         startup_result(node.ensure(), &mut self.ensure_failed, "activate")?;
-                    let lan = match (&identity, candidates) {
+                    // The relay observation exists only where the probe can leave from the mesh port.
+                    #[cfg(all(feature = "relay", target_os = "linux"))]
+                    let relay_reflexive = self
+                        .relays
+                        .as_ref()
+                        .and_then(|relays| relays.relay_reflexive());
+                    #[cfg(not(all(feature = "relay", target_os = "linux")))]
+                    let relay_reflexive = None;
+                    let reported = match (&identity, candidates) {
                         (Some(identity), true) => {
-                            // The node's own mesh addresses are never LAN candidates.
+                            // The node's own mesh addresses are never candidates.
                             let own: Vec<std::net::IpAddr> =
                                 node.config().map_or_default(|config| {
                                     vec![config.addresses.ipv4.into(), config.addresses.ipv6.into()]
                                 });
-                            crate::candidates::lan_addresses(identity.port, &own)
+                            crate::candidates::Reported {
+                                lan: crate::candidates::lan_addresses(identity.port, &own),
+                                global: crate::candidates::global_addresses(identity.port, &own)
+                                    .first()
+                                    .copied(),
+                                relay_reflexive,
+                            }
                         }
-                        _ => Vec::new(),
+                        _ => crate::candidates::Reported::default(),
                     };
                     let answer_routes = requested.routes;
                     let mut response = identity_response(
                         identity,
                         requested,
-                        lan,
+                        reported,
                         ipv4_only(node),
                         side_port(node),
                     );
@@ -1876,7 +1908,7 @@ impl AgentPlugin for MeshNodePlugin {
                     json!(identity_response(
                         Some(node.up().map_err(|error| node_action_error(&error))?),
                         IdentityProbe::default(),
-                        Vec::new(),
+                        crate::candidates::Reported::default(),
                         false,
                         false,
                     ))
@@ -3300,7 +3332,11 @@ mod identity_upgrade_tests {
         let legacy = serde_json::json!(super::identity_response(
             Some(identity.clone()),
             super::IdentityProbe::default(),
-            vec!["10.1.0.2:44000".parse().expect("LAN fixture")],
+            crate::candidates::Reported {
+                lan: vec!["10.1.0.2:44000".parse().expect("LAN fixture")],
+                global: Some("[2001:db8::4]:44000".parse().expect("global fixture")),
+                relay_reflexive: Some("198.51.100.4:44000".parse().expect("relay fixture")),
+            },
             false,
             false,
         ));
@@ -3321,7 +3357,7 @@ mod identity_upgrade_tests {
                 routes: false,
                 side_socket: false,
             },
-            Vec::new(),
+            crate::candidates::Reported::default(),
             false,
             false,
         ));
@@ -3337,7 +3373,7 @@ mod identity_upgrade_tests {
                 compact_access: true,
                 ..super::IdentityProbe::default()
             },
-            Vec::new(),
+            crate::candidates::Reported::default(),
             false,
             false,
         ));
@@ -3349,8 +3385,8 @@ mod identity_upgrade_tests {
         assert!(compact_only.get("dns_names").is_none());
     }
 
-    /// A coordinator that asks for candidates learns that this node takes them, and its LAN
-    /// addresses; nobody else sees either field (#515).
+    /// A coordinator that asks for candidates learns that this node takes them, and its LAN,
+    /// global IPv6 and relay-reflexive addresses; nobody else sees any of them (#515, #1085).
     #[test]
     fn candidates_and_lan_addresses_are_sent_only_when_asked() {
         let identity = crate::dataplane::Identity {
@@ -3363,7 +3399,11 @@ mod identity_upgrade_tests {
             authority_epoch: false,
             rotation_continuity: false,
         };
-        let lan: Vec<std::net::SocketAddr> = vec!["10.9.0.3:10254".parse().expect("LAN fixture")];
+        let lan = crate::candidates::Reported {
+            lan: vec!["10.9.0.3:10254".parse().expect("LAN fixture")],
+            global: Some("[2001:db8::3]:10254".parse().expect("global fixture")),
+            relay_reflexive: Some("198.51.100.3:41000".parse().expect("relay fixture")),
+        };
         let asked = serde_json::json!(super::identity_response(
             Some(identity.clone()),
             super::IdentityProbe {
@@ -3376,6 +3416,13 @@ mod identity_upgrade_tests {
         ));
         assert_eq!(asked["candidates"], true);
         assert_eq!(asked["lan"], serde_json::json!(["10.9.0.3:10254"]));
+        assert_eq!(asked["global"], "[2001:db8::3]:10254");
+        assert_eq!(asked["relay_reflexive"], "198.51.100.3:41000");
+        assert_eq!(
+            crate::node_coordination::parse_candidates(asked.to_string().as_bytes()),
+            Some(lan.clone()),
+            "the coordinator reads back what the node sent (#1085)"
+        );
         let parsed: super::IdentityProbe =
             super::parse(br#"{"candidates":true}"#).expect("candidate probe");
         assert!(parsed.candidates);
@@ -3388,6 +3435,7 @@ mod identity_upgrade_tests {
         ));
         assert!(plain.get("candidates").is_none());
         assert!(plain.get("lan").is_none());
+        assert!(plain.get("global").is_none() && plain.get("relay_reflexive").is_none());
         assert!(
             plain.get("ipv4_only").is_none() && plain.get("ipv6_state").is_none(),
             "a caller that did not ask never sees the IPv6 fields: {plain}"
@@ -3419,7 +3467,7 @@ mod identity_upgrade_tests {
                     side_socket: asked,
                     ..super::IdentityProbe::default()
                 },
-                Vec::new(),
+                crate::candidates::Reported::default(),
                 false,
                 takes_marks,
             ))
@@ -3474,7 +3522,7 @@ mod identity_upgrade_tests {
                     ipv6_state: true,
                     ..super::IdentityProbe::default()
                 },
-                Vec::new(),
+                crate::candidates::Reported::default(),
                 ipv4_only,
                 false,
             ))
