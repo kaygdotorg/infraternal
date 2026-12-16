@@ -32,6 +32,40 @@ async fn update_listener(
     false
 }
 
+/// The first wait before a worker reads a mesh snapshot again after a failed read.
+const SNAPSHOT_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest wait between snapshot reads while they fail.
+const SNAPSHOT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A bounded backoff for a worker's failed snapshot read (#1116). Before it, a failed read left
+/// the node without a configuration until an unrelated revision. The wait doubles from
+/// [`SNAPSHOT_RETRY_FIRST`] up to [`SNAPSHOT_RETRY_MAX`]; the store's own storage diagnostics
+/// log the failure, so this logs nothing.
+#[derive(Default)]
+struct Backoff {
+    /// The current wait, while reads fail.
+    delay: Option<std::time::Duration>,
+    /// When the worker reads again.
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl Backoff {
+    /// A read failed: wait longer before the next one.
+    fn failed(&mut self) {
+        let delay = self.delay.map_or(SNAPSHOT_RETRY_FIRST, |delay| {
+            delay.saturating_mul(2).min(SNAPSHOT_RETRY_MAX)
+        });
+        self.delay = Some(delay);
+        self.deadline = Some(tokio::time::Instant::now() + delay);
+    }
+
+    /// A read succeeded, or another wake owns the next one: no timer.
+    fn stop(&mut self) {
+        self.delay = None;
+        self.deadline = None;
+    }
+}
+
 /// The first wait before the server node's worker tries its listener again.
 const LISTENER_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 /// The longest wait between listener attempts.
@@ -706,6 +740,8 @@ pub async fn run(
     let mut agent_restarts = channel.agent_restarts();
     let mut listener: ServerListener = None;
     let mut listener_retry = ListenerRetry::default();
+    let mut snapshot_retry = Backoff::default();
+    let mut attach_refusal: Option<&'static str> = None;
     let mut attach_retry: Option<std::time::Duration> = None;
     // Retry an ambiguous probe without weakening the identity request.
     let mut identity_retry: Option<tokio::time::Instant> = None;
@@ -778,6 +814,18 @@ pub async fn run(
                 attach_retry = matches!(attached, Err(crate::store::ROTATION_IN_PROGRESS))
                     .then_some(UNKNOWN_SUPPORT_RETRY);
                 publish_removed = matches!(attached, Err(crate::store::MEMBERSHIP_REMOVED));
+                // A refused attach leaves the device out of the mesh with nothing on screen, so say
+                // why once each time the reason changes, never on every probe (#1116). The reasons
+                // are fixed public strings; the host id is the authenticated channel id.
+                let refusal = attached.as_ref().err().copied();
+                if refusal != attach_refusal {
+                    if let Some(reason) = refusal {
+                        tracing::warn!(host = channel.id(), reason, "mesh: device not attached");
+                    } else if attach_refusal.is_some() {
+                        tracing::info!(host = channel.id(), "mesh: device attached");
+                    }
+                    attach_refusal = refusal;
+                }
                 if let Ok((node, updated)) = attached {
                     binding = Some(node);
                     // Ask before the first snapshot, so a new node's first peers already carry candidates.
@@ -850,13 +898,26 @@ pub async fn run(
                         refresh_identity = true;
                         continue;
                     }
-                    Err(_) => None,
+                    Err(_) => {
+                        // Waiting for the server's own device is a state the store logs once; that
+                        // device's attach commits a revision, which wakes this worker. Any other
+                        // failure is retried on a bounded backoff, since nothing else may wake it.
+                        if store.server_device().waiting() {
+                            snapshot_retry.stop();
+                        } else {
+                            snapshot_retry.failed();
+                        }
+                        None
+                    }
                 },
                 Err(_) => return,
             }
         } else {
             None
         };
+        if config.is_some() {
+            snapshot_retry.stop();
+        }
         let mut assignment = publish_removed.then_some((None, false));
         if let Some((config, snapshot)) = config {
             let assigned = snapshot.publish_assigned(config.node);
@@ -1216,6 +1277,7 @@ pub async fn run(
             },
             () = sleep_until_optional(config_retry) => { config_retry = None; }
             () = sleep_until_optional(listener_retry.deadline) => { listener_retry.deadline = None; }
+            () = sleep_until_optional(snapshot_retry.deadline) => { snapshot_retry.deadline = None; }
             () = sleep_optional(rotation_wait) => {}
             () = sleep_optional(attach_retry) => {
                 attach_retry = None;
@@ -2404,6 +2466,21 @@ mod tests {
         };
         assert!(opened.duration_since(before) >= QUIET, "{attempts:?}");
         task.abort();
+    }
+
+    /// #1116: a failed snapshot read is retried, waiting 1 s, then doubling up to 60 s.
+    #[test]
+    fn the_snapshot_retry_backs_off_within_bounds() {
+        let mut retry = Backoff::default();
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            retry.failed();
+            waits.push(retry.delay.unwrap().as_secs());
+            assert!(retry.deadline.is_some());
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+        retry.stop();
+        assert!(retry.delay.is_none() && retry.deadline.is_none());
     }
 
     /// The retry's wait doubles from one second and stops at thirty; the role ending stops it.
