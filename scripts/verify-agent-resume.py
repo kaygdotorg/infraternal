@@ -10,6 +10,17 @@ import threading
 sys.dont_write_bytecode = True
 from agent_fixture import AckBarrier, Binary, cleanup, exact, fixture_state
 
+# The paste that stays unwritten across the restart. It reaches the device as one Input frame
+# inside the browser link, and that frame must fit the device's link queue of 512 datagrams even
+# if the device drains none of it while it arrives: 440 KiB is 441 datagrams. The 512 KiB used
+# before was 513, one more than the queue, so a busy host dropped the link and the oracle waited
+# for output that never came (#1094). The stand-in now refuses any frame that does not fit.
+PAYLOAD = 440 * 1024
+# Unwritten input the probe must see retained: far above what the kernel's PTY buffers can take
+# while the reader is blocked (a 64 KiB flip buffer and a 4 KiB line buffer), so most of the
+# paste is still the shim's own retained queue when the agent stops.
+RETAINED = 300000
+
 
 class StateBarrier(AckBarrier):
     """Observe accepted state, then delay restart StateRequest until a real Ack."""
@@ -30,7 +41,7 @@ class StateBarrier(AckBarrier):
                 if connection['owner']:
                     destination.sendall(prefix + body)
                     continue
-                if direction == 'input' and body[0] == 0x17 and len(body) > 500000 and not self.restart:
+                if direction == 'input' and body[0] == 0x17 and len(body) > PAYLOAD and not self.restart:
                     destination.sendall(prefix + body)
                     self.probe = True
                     destination.sendall(struct.pack('<I', 1) + b'\x19')
@@ -68,7 +79,7 @@ def run(binary):
         client.wait_for_shell()
         fifo = state.resolve() / 'read-gate'
         os.mkfifo(fifo)
-        payload = b'z' * 524288
+        payload = b'z' * PAYLOAD
         # The shell cannot read PTY input until the FIFO is opened by the oracle.
         # Read the whole payload before writing output, so State can be requested
         # while the retained queue drains without output socket backpressure.
@@ -84,7 +95,7 @@ def run(binary):
         client.input(payload)
         assert barrier.observed.wait(20)
         written, accepted = barrier.state
-        assert accepted == client.entered and accepted - written > 400000, barrier.state
+        assert accepted == client.entered and accepted - written > RETAINED, barrier.state
         client.kill()
         barrier.restart = True
         client.start()

@@ -115,10 +115,26 @@ const DEVICE_LINK_QUEUE: usize = 512;
 /// ping) are never paced.
 const PACE_BATCH: usize = DEVICE_LINK_QUEUE / 8;
 
-/// The pause between two batches of one long message. 64 datagrams per 20 ms is about 3 MB/s:
-/// a 512 KiB paste takes about 160 ms, and the device's link task needs far less than 20 ms for
-/// a batch even in a debug build.
+/// The pause between two batches of one long message. 64 datagrams per 20 ms is about 3 MB/s,
+/// so a 440 KiB paste takes about 140 ms. The pause only spreads a burst out. It proves nothing
+/// about the device, whose link task may not run at all under load (#1094), so
+/// [`MAX_MESSAGE_DATAGRAMS`] is what keeps a message inside the queue.
 const PACE_PAUSE: Duration = Duration::from_millis(20);
+
+/// The most datagrams one leg-A message may take: [`DEVICE_LINK_QUEUE`] less one
+/// [`PACE_BATCH`] (448, about 448 KiB of payload). The device's leg-B loop and its link tasks
+/// share one thread, and the loop can queue a whole message before the link task runs, so only
+/// a message that fits the queue, with room left for tunnel timers and the next small frames,
+/// arrives whatever the scheduling. A longer one is refused here with its size, before it is
+/// sent. Otherwise the device drops the link without a word on the stream, and the oracle waits
+/// for output that never comes (#1094: a 512 KiB Input is 513 datagrams).
+const MAX_MESSAGE_DATAGRAMS: usize = DEVICE_LINK_QUEUE - PACE_BATCH;
+
+/// Whether a leg-A message of `datagrams` tunnel datagrams always fits the device's link queue
+/// (see [`MAX_MESSAGE_DATAGRAMS`]).
+fn fits_link_queue(datagrams: usize) -> bool {
+    datagrams <= MAX_MESSAGE_DATAGRAMS
+}
 
 /// Whether the datagram at `index` within one message waits for [`PACE_PAUSE`] first: the
 /// first of every batch after the first.
@@ -503,6 +519,19 @@ impl Bridge {
             .tunnel
             .send_message_frames(&wire)
             .map_err(io::Error::other)?;
+        if !fits_link_queue(datagrams.len()) {
+            // The frame never reaches the device, so this side has to end the oracle's run.
+            // Ending the bridge fails the oracle at once, and the bridge error names the frame.
+            let (bytes, stream, needed) = (raw.wire.len(), raw.stream, datagrams.len());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a {bytes}-byte frame on oracle stream {stream} needs {needed} datagrams, \
+                     more than the {MAX_MESSAGE_DATAGRAMS} that always fit the device's link \
+                     queue; send it in smaller frames"
+                ),
+            ));
+        }
         let number = link.number;
         for (index, datagram) in datagrams.iter().enumerate() {
             if paces_before(index) {
@@ -992,14 +1021,13 @@ mod tests {
         );
     }
 
-    /// A 512 KiB Input (513 segments) goes out in batches of [`PACE_BATCH`], so no run of
-    /// unpaced datagrams comes near the device's link queue; a message of one batch or less is
-    /// never paced.
+    /// A long message goes out in batches of [`PACE_BATCH`], so no run of unpaced datagrams
+    /// comes near the device's link queue; a message of one batch or less is never paced.
     #[test]
     fn long_messages_are_paced_below_the_device_link_queue() {
         let mut run = 0;
         let mut longest = 0;
-        for index in 0..513 {
+        for index in 0..MAX_MESSAGE_DATAGRAMS {
             if paces_before(index) {
                 run = 0;
             }
@@ -1009,5 +1037,34 @@ mod tests {
         assert_eq!(longest, PACE_BATCH);
         assert!(longest * 4 <= DEVICE_LINK_QUEUE);
         assert!((0..PACE_BATCH).all(|index| !paces_before(index)));
+    }
+
+    /// The resume oracle's 440 KiB Input fits the device's link queue even if the device drains
+    /// none of it before the last datagram arrives. The 512 KiB Input it sent before (513
+    /// datagrams, one more than the whole queue) is refused before it is sent (#1094).
+    #[test]
+    fn only_messages_that_fit_the_device_link_queue_are_sent() {
+        // An established tunnel sends one datagram per segment of the leg-A frame.
+        let datagrams = |payload: usize| {
+            let mut wire = Vec::new();
+            let bytes = vec![b'z'; payload];
+            encode_muxed_frame_into(
+                TUNNEL_STREAM,
+                &Frame::Input {
+                    in_seq: 0,
+                    bytes: &bytes,
+                },
+                &mut wire,
+            )
+            .unwrap();
+            wire.len()
+                .div_ceil(infraternal_browser_peer::MAX_SEGMENT_PAYLOAD)
+        };
+        assert_eq!(datagrams(512 * 1024), 513);
+        assert!(!fits_link_queue(datagrams(512 * 1024)));
+        assert_eq!(datagrams(440 * 1024), 441);
+        assert!(fits_link_queue(datagrams(440 * 1024)));
+        assert!(fits_link_queue(MAX_MESSAGE_DATAGRAMS));
+        assert!(!fits_link_queue(MAX_MESSAGE_DATAGRAMS + 1));
     }
 }
