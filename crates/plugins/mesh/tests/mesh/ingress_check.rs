@@ -360,7 +360,7 @@ fn source_facts() -> Facts {
         candidates: NodeCandidates {
             guess: Some(address),
             reflexive: Some(address),
-            lan: Vec::new(),
+            ..NodeCandidates::default()
         },
     }
 }

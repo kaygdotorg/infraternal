@@ -145,7 +145,7 @@ fn node_facts(id: u64, ip: &str, publish: bool) -> Facts {
         candidates: NodeCandidates {
             guess: Some(address),
             reflexive: Some(address),
-            lan: Vec::new(),
+            ..NodeCandidates::default()
         },
     }
 }
