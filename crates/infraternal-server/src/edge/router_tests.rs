@@ -849,3 +849,28 @@ async fn connection_slots_are_held_until_the_handoff_ends() {
     let _again = router.admit(Ipv4Addr::LOCALHOST.into()).unwrap();
     assert_eq!(router.active.total.available_permits(), 1);
 }
+
+/// After the service ends its side, a client that never ends its own (no end of stream, no reset) is cut at the
+/// drain deadline, and its connection slot comes back.
+#[tokio::test]
+async fn a_client_that_never_ends_its_side_is_cut_at_the_drain_deadline() {
+    let sites = Sites::bind().await;
+    let limits = Limits {
+        drain_deadline: Duration::from_millis(200),
+        ..Limits::default()
+    };
+    let router = Router::new(sites.routes(Fallback::Refuse), limits);
+    let (mut client, answer) = send(&router, CHROMIUM).await;
+    let splice = tokio::spawn(answer.unwrap().splice());
+    let mut service = assert_arrives(&sites.a, CHROMIUM).await;
+    service.write_all(b"bye").await.unwrap();
+    service.shutdown().await.unwrap();
+    drop(service);
+    // The client reads the answer and the end of stream, and then holds its side open.
+    assert_eq!(read_exact(&mut client, 3).await, b"bye");
+    assert_closed(&mut client).await;
+    let ended = timeout(GUARD, splice).await.unwrap().unwrap();
+    assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(router.active.total.available_permits(), limits.active);
+    drop(client);
+}

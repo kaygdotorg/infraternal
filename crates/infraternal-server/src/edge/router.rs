@@ -36,6 +36,7 @@
 //! not obtained here: the ACME library is still the owner's choice (#1124, E4).
 
 use super::client_hello::{self, ClientHello, MAX_PEEK, Malformed, Peek, Scratch};
+use socket2::{SockRef, TcpKeepalive};
 use std::{
     cmp::Ordering,
     collections::HashMap,
@@ -48,7 +49,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
     time::Instant,
@@ -69,6 +70,28 @@ pub const PEEK_DEADLINE: Duration = Duration::from_secs(5);
 /// in two seconds is stuck or overloaded, and the client is better served by a closed connection it can retry than
 /// by a slot the edge holds for it.
 pub const CONNECT_DEADLINE: Duration = Duration::from_secs(2);
+
+/// How long the second direction of a spliced connection may run once the first has ended.
+///
+/// When one side ends its stream, the edge passes the end on and waits for the other side to end too. A peer that
+/// never does (a client that stops reading and never closes, after its service gave up on it) would otherwise hold
+/// its connection slot and two descriptors forever. TLS peers close both ways within moments of each other, so ten
+/// seconds is plenty for an honest ending; a transfer that keeps running long after one side said it was done is cut.
+pub const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a client connection may sit idle before the kernel starts probing whether its device is still there.
+///
+/// Probes cost nothing while traffic flows. A device that vanished (powered off, moved networks) without closing is
+/// found after this plus a few probe intervals, instead of holding its slot until the drain or the service gives up.
+pub const KEEPALIVE_IDLE: Duration = Duration::from_mins(1);
+
+/// The time between two keepalive probes once [`KEEPALIVE_IDLE`] has passed.
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The keepalive settings for accepted client connections; the probe count stays the system's.
+const KEEPALIVE: TcpKeepalive = TcpKeepalive::new()
+    .with_time(KEEPALIVE_IDLE)
+    .with_interval(KEEPALIVE_INTERVAL);
 
 /// How many connections may be in the peek stage at once, from all clients together.
 ///
@@ -124,6 +147,8 @@ pub struct Limits {
     pub connect_deadline: Duration,
     /// The shortest time between two refusal summaries ([`REFUSAL_SUMMARY_EVERY`]).
     pub refusal_summary_every: Duration,
+    /// How long the second direction of a splice may run once the first has ended ([`DRAIN_DEADLINE`]).
+    pub drain_deadline: Duration,
 }
 
 impl Default for Limits {
@@ -136,6 +161,7 @@ impl Default for Limits {
             peek_deadline: PEEK_DEADLINE,
             connect_deadline: CONNECT_DEADLINE,
             refusal_summary_every: REFUSAL_SUMMARY_EVERY,
+            drain_deadline: DRAIN_DEADLINE,
         }
     }
 }
@@ -793,6 +819,8 @@ impl Admission {
         let limits = router.limits;
         // Without this, the client's later small writes could wait for an acknowledgement before being sent on.
         let _ = client.set_nodelay(true);
+        // Best effort: a socket that refuses keepalive still has the drain deadline and the connection caps.
+        let _ = SockRef::from(&client).set_tcp_keepalive(&KEEPALIVE);
         let mut lease = router.lease();
         let buffers = lease.buffers();
         let Ok(answer) = timeout(
@@ -826,6 +854,7 @@ impl Admission {
             client,
             target,
             route,
+            drain: limits.drain_deadline,
             _active: active,
         })
     }
@@ -912,6 +941,8 @@ pub struct Handoff {
     target: TcpStream,
     /// Where it went, and why.
     route: Route,
+    /// How long the second direction may run once the first has ended.
+    drain: Duration,
     /// The connection slot, given back when the splice ends (or the handoff is dropped).
     _active: Slot,
 }
@@ -923,17 +954,58 @@ impl Handoff {
         self.route
     }
 
-    /// Copies bytes both ways until both directions have ended.
+    /// Copies bytes both ways until both directions have ended, and returns how many bytes went up (client to
+    /// service) and down.
     ///
     /// When one side ends its stream, the other side's write half is shut down and the opposite direction keeps
-    /// flowing, so a client that half-closes after its request still gets the whole answer.
+    /// flowing, so a client that half-closes after its request still gets its answer. That second direction has
+    /// [`Limits::drain_deadline`] to end; then both connections are closed.
     ///
     /// # Errors
     ///
-    /// The first read or write error on either side; both connections are closed when the handoff is dropped.
+    /// The first read or write error on either side, or [`io::ErrorKind::TimedOut`] when the second direction
+    /// outlived the drain deadline. Both connections are closed when the handoff is dropped.
     pub async fn splice(mut self) -> io::Result<(u64, u64)> {
-        tokio::io::copy_bidirectional(&mut self.client, &mut self.target).await
+        let drain = self.drain;
+        let (mut client_read, mut client_write) = self.client.split();
+        let (mut target_read, mut target_write) = self.target.split();
+        let mut up = std::pin::pin!(pass_on(&mut client_read, &mut target_write));
+        let mut down = std::pin::pin!(pass_on(&mut target_read, &mut client_write));
+        tokio::select! {
+            sent = &mut up => {
+                let sent = sent?;
+                Ok((sent, drain_rest(down, drain).await?))
+            }
+            received = &mut down => {
+                let received = received?;
+                Ok((drain_rest(up, drain).await?, received))
+            }
+        }
     }
+}
+
+/// Copies one direction until its reader ends, then passes the end on by shutting the writer down.
+async fn pass_on<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    from: &mut R,
+    to: &mut W,
+) -> io::Result<u64> {
+    let copied = tokio::io::copy(from, to).await?;
+    to.shutdown().await?;
+    Ok(copied)
+}
+
+/// Lets the second direction of a splice finish within `drain`.
+async fn drain_rest(
+    rest: impl Future<Output = io::Result<u64>>,
+    drain: Duration,
+) -> io::Result<u64> {
+    let Ok(result) = timeout(drain, rest).await else {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the second direction did not end within the drain deadline",
+        ));
+    };
+    result
 }
 
 /// Routing, bounds and byte-exact pass-through over real loopback sockets, with the captured hellos.
