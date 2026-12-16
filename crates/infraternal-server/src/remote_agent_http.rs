@@ -691,12 +691,23 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     // Proof and Hello are validated. Cleanup has its own bounded per-host
     // lane, so neither its queue nor its durable receipt may hold handshake slots.
     drop((source, permit));
+    // A host that takes server path proposals can move this link onto the mesh once it
+    // knows the server's link port there (#1086).
+    #[cfg(feature = "mesh")]
+    let mesh_capable =
+        (link.peer_capabilities() & infraternal_plugin_api::channel::SERVER_PATH_PROPOSALS != 0)
+            .then_some(authority.identity.host);
     admission_phase(
         "host registration",
         api.hosts
             .admit_observed(authority, link, Some(address))
             .await,
-    )
+    )?;
+    #[cfg(feature = "mesh")]
+    if let Some(host) = mesh_capable {
+        api.hosts.announce_mesh_port(host).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

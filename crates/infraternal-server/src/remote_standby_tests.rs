@@ -746,6 +746,28 @@ async fn primed_fixture(
     // promoted transport.
     prior_authority.expire_for_test();
     assert!(hosts.0.lock().await[&host_id].authority.permits());
+    // A late TCP link finds the promoted QUIC link, which the device holds and
+    // which answers, not the connection it replaced (closed when
+    // `close_primary`), so it is refused and the promotion stays (#1086).
+    let promoted = hosts.0.lock().await[&host_id].generation;
+    let config = remote_tls::client_config(&node, std::slice::from_ref(&root)).unwrap();
+    let late = remote_tls::dial(address, "localhost", &config)
+        .await
+        .unwrap();
+    Transmit::default()
+        .send(&late.channel, 0, &hello())
+        .await
+        .unwrap();
+    let mut late_receive = Receive::default();
+    let refused = tokio::time::timeout(Duration::from_secs(10), async {
+        while late_receive.next(&late.channel).await.is_ok() {}
+    })
+    .await;
+    assert!(
+        refused.is_ok(),
+        "a late TCP link was kept open beside the promoted QUIC link"
+    );
+    assert_eq!(hosts.0.lock().await[&host_id].generation, promoted);
 }
 
 #[path = "remote_control_queue_tests.rs"]

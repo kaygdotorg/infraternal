@@ -342,6 +342,9 @@ struct Host {
     generation: Uuid,
     changed: tokio::sync::watch::Sender<Uuid>,
     retirement: Retirement,
+    /// The QUIC connection of the link admitted last, when that link is QUIC.
+    /// A link over TCP that arrives while it still answers is stale (#1086).
+    native: Option<quinn::Connection>,
 }
 
 /// The registry owns its one event/deadline waiter. Superseding or dropping a
@@ -363,6 +366,36 @@ impl RemoteHosts {
     pub(crate) fn listener_port(&self) -> Option<u16> {
         let factory = self.3.lock().ok()?;
         factory.as_ref().map(|factory| factory.address.port())
+    }
+
+    /// Tell host `id`, which just linked over the web port, the port the server's link
+    /// listener answers on at the server's mesh address
+    /// (`transport.server.link_port {"port": P}`, #1086).
+    ///
+    /// The host already learns the server's mesh address from its mesh configuration;
+    /// with this port it can open a QUIC link over the mesh and move onto it, for App
+    /// Windows lanes and the direct path. Without `--remote-listen` the listener's port is
+    /// picked at start, so it is told again on every web-port link. Nothing is said before
+    /// the listener runs. The call runs on its own task with a bounded wait and holds only
+    /// a weak handle, so a host that never answers keeps neither the admission nor its
+    /// actor; a refusal changes nothing here.
+    #[cfg(feature = "mesh")]
+    pub(crate) async fn announce_mesh_port(&self, id: Uuid) {
+        let Some(port) = self.listener_port() else {
+            return;
+        };
+        let Some(actor) = self.actor(id).await else {
+            return;
+        };
+        let actor = actor.downgrade();
+        tokio::spawn(async move {
+            let input = format!(r#"{{"port":{port}}}"#).into_bytes();
+            let _ = tokio::time::timeout(
+                MESH_PORT_CALL,
+                actor.call("transport.server.link_port", input),
+            )
+            .await;
+        });
     }
 
     /// The TCP/TLS acceptor the listeners use for a handshake starting now.
@@ -705,6 +738,31 @@ impl RemoteHosts {
         Ok(())
     }
 
+    /// Ask whether host `id` still holds the QUIC link it was admitted on last,
+    /// for a link over TCP that wants to replace it (#1086).
+    ///
+    /// Refuses with `AlreadyExists` when that QUIC link still answers a liveness
+    /// probe: the device holds it, so the TCP link is one it already left.
+    /// Otherwise returns the [`quinn::Connection::stable_id`] of the QUIC
+    /// connection found gone, or `None` when the host held none. The caller
+    /// takes the registry lock only after this probe, and checks under the lock
+    /// that the host still holds that same connection (or none).
+    async fn quic_left_behind(&self, id: Uuid) -> io::Result<Option<usize>> {
+        let native = self
+            .0
+            .lock()
+            .await
+            .get(&id)
+            .and_then(|host| host.native.clone());
+        let Some(connection) = native else {
+            return Ok(None);
+        };
+        if quic_link_answers(&connection).await {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(Some(connection.stable_id()))
+    }
+
     /// Admit a link and update its source only when this transport exposes one.
     /// SSH pipes have no observed socket IP; preserve an existing value or use
     /// the unspecified address until the enrolled network link is admitted.
@@ -730,9 +788,37 @@ impl RemoteHosts {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let id = authority.identity.host;
+        // A device holds one link at a time, so a QUIC link that still answers
+        // means a TCP link arriving now is one the device already left: its
+        // Hello was in flight while the device moved onto QUIC. It must not
+        // push the QUIC link aside (#1086). The probe takes up to seconds, so
+        // it runs outside the registry lock, and its answer is bound to the
+        // connection it probed (`left_behind`, checked under the lock below).
+        let over_tcp = link.over_tcp();
+        let left_behind = if over_tcp {
+            self.quic_left_behind(id).await?
+        } else {
+            None
+        };
+        #[cfg(test)]
+        admission_gap::pass(id, over_tcp).await;
         let uid = authority.identity.execution_uid;
+        let native = link.quic_connection();
         let runtime = self.2.lock().await.upgrade();
         let mut hosts = self.0.lock().await;
+        // A QUIC link admitted while the probe ran is newer than this TCP
+        // link, so the device is on it now: refuse this one too. Only the
+        // connection the probe found gone (or no QUIC link at all) may be
+        // replaced; another TCP link taking over meanwhile replaces nothing
+        // QUIC, so it does not refuse this one.
+        if over_tcp
+            && hosts
+                .get(&id)
+                .and_then(|host| host.native.as_ref())
+                .is_some_and(|held| Some(held.stable_id()) != left_behind)
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         if !hosts.contains_key(&id) && hosts.len() >= 10_000 {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -782,6 +868,7 @@ impl RemoteHosts {
             {
                 host.ip = ip.to_canonical();
             }
+            host.native = native;
             host.changed.send_replace(generation);
         } else {
             self.prove_paths(&mut link)?;
@@ -831,6 +918,7 @@ impl RemoteHosts {
                     generation,
                     changed,
                     retirement,
+                    native,
                 },
             );
         }
@@ -875,6 +963,7 @@ impl RemoteHosts {
         };
         let peer = link.peer_address();
         let caps = link.peer_capabilities();
+        let native = link.quic_connection();
         self.prove_paths(&mut link)?;
         let (activated, activation) = tokio::sync::oneshot::channel();
         link.activation(activated)?;
@@ -908,6 +997,9 @@ impl RemoteHosts {
         // The host follows the promoted certificate and its renewals from here,
         // not the retired connection's expiry.
         host.authority = authority;
+        // The promoted link is the one the device holds now, so a late TCP
+        // link must find it, not the connection it replaced (#1086).
+        host.native = native;
         // A promotion is a new link to the same actor: its roster follower offers the head
         // again, as after any relink.
         host.changed.send_replace(generation);
@@ -2212,6 +2304,115 @@ pub(crate) fn install_move_push(auth: &crate::auth::Auth, hosts: &RemoteHosts) {
 
 /// How often the push retries machines that have not confirmed while a move is open.
 const MOVE_PUSH_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a host may take to answer `transport.server.link_port` (#1086). Its web-port
+/// link is already up; the wait only bounds the task that tells it.
+#[cfg(feature = "mesh")]
+const MESH_PORT_CALL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The shortest wait for a QUIC link to answer before a TCP link of the same
+/// device may replace it (#1086).
+const QUIC_ANSWER_FLOOR: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest such wait, for links with a long round trip.
+const QUIC_ANSWER_CEILING: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether `connection` still answers: one ack-eliciting probe, a second one
+/// halfway, and any newly authenticated frame from the device within the
+/// RTT-scaled wait counts. A closed connection never answers.
+///
+/// The device closes a QUIC link it leaves, and a link it left over a silent
+/// path cannot answer, so an answer means the device still holds the link.
+/// The close itself is a new frame from the device, so a close never counts
+/// as an answer ([`answered_since`]).
+async fn quic_link_answers(connection: &quinn::Connection) -> bool {
+    if connection.close_reason().is_some() {
+        return false;
+    }
+    let wait = QUIC_ANSWER_FLOOR
+        .max(connection.rtt().saturating_mul(2) + std::time::Duration::from_millis(200))
+        .min(QUIC_ANSWER_CEILING);
+    let mut freshness = remote_quic::PeerFreshness::new(connection);
+    let started = tokio::time::Instant::now();
+    let mut retried = false;
+    remote_quic::probe_liveness(connection);
+    let answered = async {
+        let mut check = tokio::time::interval(std::time::Duration::from_millis(20));
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            if answered_since(&mut freshness, connection) {
+                return true;
+            }
+            if !retried && started.elapsed() >= wait / 2 {
+                retried = true;
+                remote_quic::probe_liveness(connection);
+            }
+            check.tick().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = connection.closed() => false,
+        answered = tokio::time::timeout(wait, answered) => answered.unwrap_or(false),
+    }
+}
+
+/// Whether the device sent `connection` a new authenticated frame since
+/// `freshness` last looked, and the connection is still open. A device that
+/// leaves its QUIC link sends a close, which is new traffic too, but it is the
+/// opposite of an answer (#1086).
+fn answered_since(
+    freshness: &mut remote_quic::PeerFreshness,
+    connection: &quinn::Connection,
+) -> bool {
+    freshness.observe_change(connection) && connection.close_reason().is_none()
+}
+
+/// Test seam (#1086): hold one host's TCP admission in the gap between its
+/// QUIC liveness probe and the registry lock, so a test can admit another
+/// link there without sleeping.
+#[cfg(test)]
+pub(crate) mod admission_gap {
+    use std::sync::{Mutex, PoisonError};
+    use tokio::sync::oneshot;
+    use uuid::Uuid;
+
+    /// One armed gap: the host it is for, the signal that an admission
+    /// reached it, and the signal that lets that admission go on.
+    type Gap = (Uuid, oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    /// The armed gaps. Each one holds a single admission, then is gone.
+    static GAPS: Mutex<Vec<Gap>> = Mutex::new(Vec::new());
+
+    /// Hold the next TCP admission of `host` in the gap. The receiver
+    /// resolves once that admission waits there; sending on the sender lets
+    /// it take the registry lock.
+    pub(crate) fn arm(host: Uuid) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, waiting) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        GAPS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((host, reached, resumed));
+        (waiting, resume)
+    }
+
+    /// Wait in the gap when a test armed it for this TCP admission of `host`;
+    /// return at once otherwise.
+    pub(super) async fn pass(host: Uuid, over_tcp: bool) {
+        if !over_tcp {
+            return;
+        }
+        let armed = {
+            let mut gaps = GAPS.lock().unwrap_or_else(PoisonError::into_inner);
+            gaps.iter()
+                .position(|(armed, ..)| *armed == host)
+                .map(|index| gaps.swap_remove(index))
+        };
+        if let Some((_, reached, resumed)) = armed {
+            let _ = reached.send(());
+            let _ = resumed.await;
+        }
+    }
+}
 
 /// How long one machine may take to answer `transport.server.origin` before the push moves on.
 /// The worker is shared, so one stuck machine must not hold back the others.

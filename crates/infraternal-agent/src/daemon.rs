@@ -2184,6 +2184,14 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                                 renewals.spawn_blocking(move || (call_id, renewal.action(&action, &input)));
                             }
                         }
+                        // `transport.server.link_port {"port": P}`: the server names the port its link
+                        // listener answers on at its mesh address, so a device on the web port can move
+                        // its link onto the mesh (#1086). Only the server's control stream may say it.
+                        #[cfg(feature = "remote")]
+                        Frame::Call {call_id, action_id: "transport.server.link_port", input_json} if !SESSION_ONLY && execution_uid.is_some() && stream == 0 => {
+                            let announced = plugins.as_ref().is_some_and(|plugins| plugins.announce_link_port(input_json));
+                            reply(&control, Message::Result(0, call_id, announced, b"{}".to_vec()))?;
+                        }
                         // `node.sign_in.end {"sign_in": "<uuid>", "session": "<uuid>"?, "through": <u64>?}`:
                         // the trusted server says a sign-in, or one terminal of it,
                         // ended. The node closes the direct connections admitted under

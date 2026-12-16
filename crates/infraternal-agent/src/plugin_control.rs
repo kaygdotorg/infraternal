@@ -42,7 +42,86 @@ pub(crate) struct Registry {
     relay_wakes: tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>,
     pending: std::sync::Arc<std::sync::Mutex<Option<PendingWorker>>>,
     paths: tokio::sync::watch::Sender<Option<std::net::IpAddr>>,
+    /// Where a device that links over the web port can reach the server over the mesh (#1086).
+    #[cfg(feature = "remote")]
+    destination: ServerDestination,
     link: std::sync::Arc<std::sync::Mutex<infraternal_plugin_api::server_path::ServerLink>>,
+}
+
+/// Where a device that links over the web port can dial the server over the mesh (#1086).
+///
+/// It has two parts from two sources: the server's mesh address, which the mesh proposes
+/// once its configuration is applied, and the port the server's link listener answers on
+/// there, which the server announces on its control stream (`transport.server.link_port`).
+/// The watch holds `Some(address:port)` only while both are known.
+///
+/// Both parts are updated and the watch recomputed under one lock, so the last writer
+/// always publishes the combined current value, whichever part arrived first. Nothing here
+/// is persisted: a restarted infraternal agent waits for the next announcement, and a
+/// server restart, which picks a new port, announces it on the next link.
+#[cfg(feature = "remote")]
+#[derive(Clone)]
+pub(crate) struct ServerDestination(std::sync::Arc<DestinationParts>);
+
+/// The two known parts of a [`ServerDestination`] and the watch that publishes them.
+#[cfg(feature = "remote")]
+struct DestinationParts {
+    /// The server's mesh address and its announced link port, each once known.
+    known: std::sync::Mutex<(Option<std::net::IpAddr>, Option<u16>)>,
+    /// The combined destination, published only when it changes.
+    watch: tokio::sync::watch::Sender<Option<std::net::SocketAddr>>,
+}
+
+#[cfg(feature = "remote")]
+impl ServerDestination {
+    /// A destination with neither part known yet.
+    fn new() -> Self {
+        Self(std::sync::Arc::new(DestinationParts {
+            known: std::sync::Mutex::new((None, None)),
+            watch: tokio::sync::watch::channel(None).0,
+        }))
+    }
+
+    /// Record the server's mesh address the mesh proposes now (`None` once withdrawn).
+    fn propose(&self, address: Option<std::net::IpAddr>) {
+        self.update(|known| known.0 = address);
+    }
+
+    /// Record the port the server announced for its link listener on its mesh address.
+    fn announce(&self, port: u16) {
+        self.update(|known| known.1 = Some(port));
+    }
+
+    /// Change one part and publish the combined destination if it changed.
+    fn update(&self, change: impl FnOnce(&mut (Option<std::net::IpAddr>, Option<u16>))) {
+        // A poisoned lock still holds both complete parts; nothing is half-written.
+        let mut known = self
+            .0
+            .known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut known);
+        let combined = match *known {
+            (Some(address), Some(port)) => Some(std::net::SocketAddr::new(address, port)),
+            _ => None,
+        };
+        self.0.watch.send_if_modified(|current| {
+            if *current == combined {
+                return false;
+            }
+            *current = combined;
+            true
+        });
+    }
+}
+
+/// The body of `transport.server.link_port`: the server's link listener port on its mesh address.
+#[cfg(feature = "remote")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkPort {
+    /// The UDP (QUIC) and TCP port; 0 is refused.
+    port: u16,
 }
 #[cfg(any(test, feature = "native-streams"))]
 type Factory = Box<dyn FnOnce() -> Result<crate::plugins::SharedRegistry, PluginError> + Send>;
@@ -97,9 +176,11 @@ enum Job {
     },
 }
 /// Publish intent before releasing a caller; contradictory proposals erase stale paths.
+/// The same proposal is the address part of the web-port device's mesh destination (#1086).
 fn publish_paths(
     registry: &PluginRegistry,
     paths: &tokio::sync::watch::Sender<Option<std::net::IpAddr>>,
+    #[cfg(feature = "remote")] destination: &ServerDestination,
 ) {
     let preferred = registry.preferred_server().unwrap_or_default();
     paths.send_if_modified(|current| {
@@ -109,6 +190,8 @@ fn publish_paths(
         *current = preferred;
         true
     });
+    #[cfg(feature = "remote")]
+    destination.propose(preferred);
 }
 
 // Only the opted-in native build transfers an owned future out of registry admission.
@@ -309,6 +392,8 @@ impl Registry {
             #[cfg(feature = "mesh")]
             relay_wakes: tokio::sync::broadcast::channel(8).0,
             paths: tokio::sync::watch::channel(None).0,
+            #[cfg(feature = "remote")]
+            destination: ServerDestination::new(),
             link: std::sync::Arc::default(),
             pending: std::sync::Arc::new(std::sync::Mutex::new(
                 factory.map(|factory| PendingWorker { factory, incoming }),
@@ -353,6 +438,8 @@ impl Registry {
             let publish_read: infraternal_plugin_api::ReadReady =
                 std::sync::Arc::new(move || read_ready.send_modify(|()| {}));
             let paths = self.paths.clone();
+            #[cfg(feature = "remote")]
+            let destination = self.destination.clone();
             let link = self.link.clone();
             #[cfg(any(test, feature = "native-streams"))]
             let capabilities = self.capabilities.clone();
@@ -406,7 +493,12 @@ impl Registry {
                             }
                             #[cfg(any(test, feature = "remote"))]
                             Job::Paths { result } => {
-                                publish_paths(&registry, &paths);
+                                publish_paths(
+                                    &registry,
+                                    &paths,
+                                    #[cfg(feature = "remote")]
+                                    &destination,
+                                );
                                 let _ = result.send(());
                             }
                             #[cfg(any(test, target_os = "linux", target_os = "macos"))]
@@ -439,7 +531,12 @@ impl Registry {
                                         let _ = notifications.send(event);
                                     }
                                 }
-                                publish_paths(&registry, &paths);
+                                publish_paths(
+                                    &registry,
+                                    &paths,
+                                    #[cfg(feature = "remote")]
+                                    &destination,
+                                );
                                 let _ = result.send(response);
                             }
                         }
@@ -530,9 +627,36 @@ impl Registry {
             *link = value;
         }
     }
+    /// The server's mesh address the mesh proposes now, if any: what the
+    /// supervisor of an enrollment with a direct endpoint moves onto.
     #[cfg(any(test, feature = "remote"))]
     pub(crate) fn server_paths(&self) -> tokio::sync::watch::Receiver<Option<std::net::IpAddr>> {
         self.paths.subscribe()
+    }
+    /// Where this device can dial the server over the mesh: `Some(mesh address:port)` once
+    /// the mesh proposes the address and the server has announced the port (#1086).
+    #[cfg(feature = "remote")]
+    pub(crate) fn server_destination(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<std::net::SocketAddr>> {
+        self.destination.0.watch.subscribe()
+    }
+    /// Keep the port the server announced for its link listener on its mesh address
+    /// (`transport.server.link_port {"port": P}`, #1086). Returns whether `input` was a valid
+    /// announcement: at most `MAX_CONTROL_JSON` bytes, exactly one field, and a port that
+    /// is not 0. The caller has already checked that the server's control stream sent it.
+    #[cfg(feature = "remote")]
+    pub(crate) fn announce_link_port(&self, input: &[u8]) -> bool {
+        if input.len() > infraternal_plugin_api::channel::MAX_CONTROL_JSON {
+            return false;
+        }
+        match serde_json::from_slice::<LinkPort>(input) {
+            Ok(LinkPort { port }) if port != 0 => {
+                self.destination.announce(port);
+                true
+            }
+            _ => false,
+        }
     }
     /// Subscribe to public plugin events sent over the host control link.
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
@@ -2209,6 +2333,88 @@ mod tests {
             .unwrap();
         paths.changed().await.unwrap();
         assert!(paths.borrow_and_update().is_none());
+    }
+    /// A web-port device's mesh destination is the proposed mesh address at the announced
+    /// link port, published only while both are known, in either order (#1086).
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn the_mesh_destination_needs_both_the_proposed_address_and_the_announced_port() {
+        use infraternal_plugin_api::server_path::ServerLink;
+        let mut plugins = PluginRegistry::default();
+        plugins
+            .register(Box::new(ProposedPath {
+                destination: Some("10.254.0.1".parse().unwrap()),
+                link: ServerLink::default(),
+            }))
+            .unwrap();
+        let registry = Registry::new(plugins);
+        let mut destination = registry.destination.0.watch.subscribe();
+        assert!(registry.announce_link_port(br#"{"port":41641}"#));
+        assert!(
+            destination.borrow_and_update().is_none(),
+            "a port alone is no destination"
+        );
+        registry.initialize_paths().await.unwrap();
+        assert_eq!(
+            *destination.borrow_and_update(),
+            Some("10.254.0.1:41641".parse().unwrap())
+        );
+        assert!(registry.announce_link_port(br#"{"port":41642}"#));
+        assert_eq!(
+            *destination.borrow_and_update(),
+            Some("10.254.0.1:41642".parse().unwrap()),
+            "a new announcement replaces the port"
+        );
+        registry
+            .call("fixture.read".into(), b"null".to_vec())
+            .await
+            .unwrap();
+        assert!(
+            destination.borrow_and_update().is_none(),
+            "a withdrawn mesh address withdraws the destination"
+        );
+
+        // The other order's first half: a proposed address before any announcement is no
+        // destination either, never the address at port 0.
+        let mut plugins = PluginRegistry::default();
+        plugins
+            .register(Box::new(ProposedPath {
+                destination: Some("10.254.0.1".parse().unwrap()),
+                link: ServerLink::default(),
+            }))
+            .unwrap();
+        let unannounced = Registry::new(plugins);
+        let mut destination = unannounced.destination.0.watch.subscribe();
+        unannounced.initialize_paths().await.unwrap();
+        assert_eq!(
+            *destination.borrow_and_update(),
+            None,
+            "an address alone is no destination"
+        );
+    }
+    /// Only a well-formed announcement of a real port is kept (#1086).
+    #[cfg(feature = "remote")]
+    #[test]
+    fn a_malformed_link_port_announcement_is_refused() {
+        let registry = Registry::new(PluginRegistry::default());
+        let refused: [&[u8]; 5] = [
+            br#"{"port":0}"#,
+            br#"{"port":65536}"#,
+            br#"{"port":41641,"address":"10.0.0.1"}"#,
+            br"{}",
+            b"not json",
+        ];
+        for input in refused {
+            assert!(!registry.announce_link_port(input));
+        }
+        let oversized = format!(
+            r#"{{"port":41641{}}}"#,
+            " ".repeat(infraternal_plugin_api::channel::MAX_CONTROL_JSON)
+        );
+        assert!(!registry.announce_link_port(oversized.as_bytes()));
+        assert_eq!(registry.destination.0.known.lock().unwrap().1, None);
+        assert!(registry.announce_link_port(br#"{"port":41641}"#));
+        assert_eq!(registry.destination.0.known.lock().unwrap().1, Some(41641));
     }
     /// Compile-out builds admit terminals without creating a worker for an empty catalog.
     #[cfg(target_os = "linux")]

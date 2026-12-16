@@ -480,6 +480,249 @@ async fn without_a_remote_listener_the_web_port_link_admits_the_device() {
         .expect("the device links through the web port without a remote listener");
 }
 
+/// A device that takes server path proposals is told, on its web-port link's control
+/// stream, the port the server's link listener answers on (and so on the server's mesh
+/// address), so it can move its link onto the mesh (#1086).
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn the_web_port_link_tells_the_device_the_mesh_link_port() {
+    let (material, agent, store, https) = setup().await;
+    let leaf = crate::server_leaf::issue(&material, "localhost", None, now()).unwrap();
+    let server = start_server_at(
+        crate::remote_startup::listener_address(None),
+        &leaf,
+        &agent.root,
+        store,
+        Some(&https),
+    )
+    .await;
+    let channel = agent.connect(server.app, &https.certificate).await.unwrap();
+    let hello = Frame::Hello {
+        version: 1,
+        caps: infraternal_plugin_api::channel::SERVER_PATH_PROPOSALS,
+        client_info: MARKER,
+    };
+    Transmit::default().send(&channel, 0, &hello).await.unwrap();
+    let mut receive = Receive::default();
+    let (stream, port) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let decoded = receive.next(&channel).await.unwrap();
+            if let Frame::Call {
+                action_id: "transport.server.link_port",
+                input_json,
+                ..
+            } = decoded.frame
+            {
+                let input: serde_json::Value = serde_json::from_slice(input_json).unwrap();
+                return (decoded.stream_id, input["port"].as_u64().unwrap());
+            }
+        }
+    })
+    .await
+    .expect("the server tells a web-port device its mesh link port");
+    assert_eq!(stream, 0, "only the server control stream says it");
+    assert_eq!(
+        port,
+        u64::from(server.listeners.local_addr().unwrap().port())
+    );
+}
+
+/// The device's QUIC link to `address`, Hello answered: the link the server
+/// admitted, with the endpoint that keeps it alive.
+async fn quic_admitted(
+    address: SocketAddr,
+    agent: &Agent,
+) -> (
+    quinn::Endpoint,
+    quinn::Connection,
+    infraternal_agent::remote_native::NativeChannel,
+) {
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(
+        remote_quic::client_config(&agent.identity, std::slice::from_ref(&agent.root)).unwrap(),
+    );
+    let connection = tokio::time::timeout(
+        Duration::from_secs(5),
+        endpoint.connect(address, "localhost").unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (send, receive) = connection.open_bi().await.unwrap();
+    let channel = infraternal_agent::remote_native::NativeChannel::control(send, receive).unwrap();
+    let hello = Frame::Hello {
+        version: 1,
+        caps: remote_quic::REMOTE_WRITER_BINDING,
+        client_info: MARKER,
+    };
+    Transmit::default().send(&channel, 0, &hello).await.unwrap();
+    let mut receive = Receive::default();
+    let answer = tokio::time::timeout(Duration::from_secs(5), receive.next(&channel))
+        .await
+        .expect("the server answers the QUIC link's Hello")
+        .unwrap();
+    assert!(matches!(answer.frame, Frame::Hello { version: 1, .. }));
+    (endpoint, connection, channel)
+}
+
+/// The generation of device `host`'s current link: it changes when another
+/// link replaces it.
+async fn generation(server: &Server, host: Uuid) -> Uuid {
+    server
+        .hosts
+        .binding(host)
+        .await
+        .expect("the device has a live link")
+        .3
+}
+
+/// A web-port Hello that reaches the server after the device moved onto QUIC
+/// (its Hello was in flight when the device left the web port) must not take
+/// over from the QUIC link the device still holds. Once that QUIC link is
+/// closed, the web port admits the device again (#1086).
+#[tokio::test]
+async fn a_late_web_port_link_never_replaces_a_quic_link_the_device_holds() {
+    let (_, node, root, material) = identities();
+    let (store, _pool, host, _) = super::revocation::admitted_store(&node, &root).await;
+    let https = https_certificate();
+    let agent = Agent {
+        identity: node,
+        root,
+        floor: ServerLeafFloor::default(),
+    };
+    let leaf = crate::server_leaf::issue(&material, "localhost", None, now()).unwrap();
+    let server = start_server(&leaf, &agent.root, store, Some(&https)).await;
+    let quic = server.listeners.local_addr().unwrap();
+    let (endpoint, connection, _control) = quic_admitted(quic, &agent).await;
+    let on_quic = generation(&server, host).await;
+    assert!(
+        agent
+            .admitted(server.app, &https.certificate)
+            .await
+            .is_err(),
+        "a web-port link is refused while the device's QUIC link answers"
+    );
+    assert_eq!(
+        generation(&server, host).await,
+        on_quic,
+        "the QUIC link stays current"
+    );
+    connection.close(0u32.into(), b"left the mesh");
+    endpoint.close(0u32.into(), b"left the mesh");
+    endpoint.wait_idle().await;
+    agent
+        .admitted(server.app, &https.certificate)
+        .await
+        .expect("once the device has left its QUIC link, the web port admits it");
+    assert_ne!(generation(&server, host).await, on_quic);
+}
+
+/// The other order: the web-port link is current and the device moves onto
+/// QUIC, which takes over. A web-port Hello that arrives after that is stale
+/// and is refused (#1086).
+#[tokio::test]
+async fn a_quic_link_takes_over_from_the_web_port_and_keeps_the_link() {
+    let (_, node, root, material) = identities();
+    let (store, _pool, host, _) = super::revocation::admitted_store(&node, &root).await;
+    let https = https_certificate();
+    let agent = Agent {
+        identity: node,
+        root,
+        floor: ServerLeafFloor::default(),
+    };
+    let leaf = crate::server_leaf::issue(&material, "localhost", None, now()).unwrap();
+    let server = start_server(&leaf, &agent.root, store, Some(&https)).await;
+    let web = agent.connect(server.app, &https.certificate).await.unwrap();
+    greet(&web)
+        .await
+        .expect("the web port admits the device first");
+    let on_web = generation(&server, host).await;
+    let quic = server.listeners.local_addr().unwrap();
+    let (_endpoint, _connection, _control) = quic_admitted(quic, &agent).await;
+    let on_quic = generation(&server, host).await;
+    assert_ne!(on_quic, on_web, "the QUIC link takes over");
+    assert!(
+        agent
+            .admitted(server.app, &https.certificate)
+            .await
+            .is_err(),
+        "a later web-port link is refused while the QUIC link answers"
+    );
+    assert_eq!(generation(&server, host).await, on_quic);
+    drop(web);
+}
+
+/// The race between a late web-port link and the move onto QUIC: the web-port
+/// link finds no QUIC link to keep, and while it waits for the registry the
+/// device's QUIC link is admitted. The web-port link must not push that QUIC
+/// link aside: the check that found nothing is bound to what it saw (#1086).
+#[tokio::test]
+async fn a_quic_link_admitted_while_a_web_port_link_waits_is_kept() {
+    let (_, node, root, material) = identities();
+    let (store, _pool, host, _) = super::revocation::admitted_store(&node, &root).await;
+    let https = https_certificate();
+    let agent = Agent {
+        identity: node,
+        root,
+        floor: ServerLeafFloor::default(),
+    };
+    let leaf = crate::server_leaf::issue(&material, "localhost", None, now()).unwrap();
+    let server = start_server(&leaf, &agent.root, store, Some(&https)).await;
+    let quic = server.listeners.local_addr().unwrap();
+    let (mut reached, resume) = crate::remote_runtime::admission_gap::arm(host);
+    let web = agent.admitted(server.app, &https.certificate);
+    tokio::pin!(web);
+    tokio::select! {
+        biased;
+        gap = &mut reached => gap.expect("the web-port admission reaches the gap"),
+        linked = &mut web => panic!("the web-port link ended before the gap: {linked:?}"),
+    }
+    let (_endpoint, _connection, _control) = quic_admitted(quic, &agent).await;
+    let on_quic = generation(&server, host).await;
+    resume.send(()).unwrap();
+    assert!(
+        web.await.is_err(),
+        "a web-port link that waited out a QUIC admission is refused"
+    );
+    assert_eq!(
+        generation(&server, host).await,
+        on_quic,
+        "the QUIC link admitted in the gap stays current"
+    );
+}
+
+/// A device that leaves its QUIC link sends a close, which is new traffic
+/// from it too. That close never counts as the link answering, so it cannot
+/// make the server refuse the device's next web-port link (#1086).
+#[tokio::test]
+async fn a_closed_quic_link_never_counts_as_answering() {
+    let (_, node, root, material) = identities();
+    let (store, _pool, host, _) = super::revocation::admitted_store(&node, &root).await;
+    let https = https_certificate();
+    let agent = Agent {
+        identity: node,
+        root,
+        floor: ServerLeafFloor::default(),
+    };
+    let leaf = crate::server_leaf::issue(&material, "localhost", None, now()).unwrap();
+    let server = start_server(&leaf, &agent.root, store, Some(&https)).await;
+    let quic = server.listeners.local_addr().unwrap();
+    let (_endpoint, connection, _control) = quic_admitted(quic, &agent).await;
+    let held = server.hosts.0.lock().await[&host]
+        .native
+        .clone()
+        .expect("the host holds the QUIC link it was admitted on");
+    let mut freshness = remote_quic::PeerFreshness::new(&held);
+    connection.close(0u32.into(), b"left the mesh");
+    tokio::time::timeout(Duration::from_secs(5), held.closed())
+        .await
+        .expect("the server sees the device close its QUIC link");
+    assert!(
+        !crate::remote_runtime::answered_since(&mut freshness, &held),
+        "the device's close counted as its QUIC link answering"
+    );
+}
+
 /// A server as production starts it with no `--remote-listen` (Q15): its
 /// loopback listeners run the expired-certificate recovery service
 /// (`start_with_recovery`), with a CA that can sign, and a healthy clock.

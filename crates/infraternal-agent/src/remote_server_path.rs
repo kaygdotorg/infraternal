@@ -28,6 +28,9 @@ use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 /// Starts the HTTPS link beside a silent direct dial.
 #[path = "remote_https_race.rs"]
 mod https_race;
+/// Moves a device that links over the web port onto the mesh, and back (#1086).
+#[path = "remote_mesh_move.rs"]
+mod mesh_move;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Acknowledgement requests while on the mesh; this is the path's idle cost.
@@ -992,7 +995,8 @@ pub(super) async fn run(
 
 /// Keeps the host's link to the server up for as long as the agent runs.
 ///
-/// With no direct QUIC endpoint it uses only the public HTTPS origin. With one,
+/// With no direct QUIC endpoint it links over the public HTTPS origin and moves
+/// onto the server's mesh address whenever that answers ([`mesh_move`], #1086). With one,
 /// it dials QUIC first (moving onto mesh paths when proposed). A dial that fails,
 /// or stays silent for 200 ms, gets an HTTPS session beside it, and the direct
 /// dial keeps its say: it takes the link over when it answers, so the server port
@@ -1011,14 +1015,14 @@ pub(super) async fn run_observed(
     #[cfg(any(test, feature = "native-streams"))] observer: Option<&super::FailureObserver<'_>>,
 ) -> io::Result<()> {
     if identity.endpoint.is_none() {
-        return run_https(
+        return Box::pin(mesh_move::run(
             identity,
-            state,
+            &state,
             renewal,
-            registry,
-            connected,
-            network_changes,
-        )
+            &registry,
+            &connected,
+            &network_changes,
+        ))
         .await;
     }
     // No preference is valid; an error means the local worker is unavailable.
@@ -1282,11 +1286,11 @@ enum HttpsOutcome {
 /// Mesh selection is deliberately separate; this link proves D168 key possession at the app.
 async fn run_https(
     identity: &RemoteIdentity,
-    state: PathBuf,
+    state: &std::path::Path,
     renewal: Option<&crate::remote_renewal::RenewalIdentity>,
-    registry: crate::plugin_control::Registry,
-    connected: tokio::sync::watch::Sender<bool>,
-    network_changes: infraternal_plugin_api::network_change::NetworkChanges,
+    registry: &crate::plugin_control::Registry,
+    connected: &tokio::sync::watch::Sender<bool>,
+    network_changes: &infraternal_plugin_api::network_change::NetworkChanges,
 ) -> io::Result<()> {
     let mut net_rx = network_changes.subscribe();
     let mut backoff = Duration::from_millis(200);
@@ -1297,10 +1301,10 @@ async fn run_https(
         let started = tokio::time::Instant::now();
         match https_once(
             identity,
-            &state,
+            state,
             renewal,
-            &registry,
-            &connected,
+            registry,
+            connected,
             &notes,
             &mut net_rx,
         )

@@ -938,6 +938,21 @@ impl RemoteLink {
     pub(crate) fn native(&self) -> bool {
         matches!(self.transport, LinkTransport::Quic(_))
     }
+    /// The QUIC connection under this link, when it is a QUIC link: what the
+    /// host registry asks whether the device still holds it (#1086).
+    pub(crate) fn quic_connection(&self) -> Option<quinn::Connection> {
+        match &self.transport {
+            LinkTransport::Quic(link) => Some(link.connection.clone()),
+            LinkTransport::Tcp { .. } => None,
+            #[cfg(feature = "ssh")]
+            LinkTransport::Ssh { .. } => None,
+        }
+    }
+    /// Whether TLS over TCP carries this link: the web port's `WebSocket` link
+    /// or a direct TCP link, never a QUIC or SSH one.
+    pub(crate) fn over_tcp(&self) -> bool {
+        matches!(self.transport, LinkTransport::Tcp { .. })
+    }
     pub(crate) fn primed(&self) -> bool {
         self.priming
             .lock()

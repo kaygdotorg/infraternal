@@ -1039,17 +1039,6 @@ impl EmbeddedAgent {
         self.reported_os.borrow().map(|reported| reported.os)
     }
 
-    /// True when the host's latest Hello said its enrollment has no direct
-    /// server address, so it links only over HTTPS and can never open App
-    /// Windows lanes until it is added again (#146, D349). False when it has
-    /// the address, before a Hello, and for agents that do not say.
-    #[cfg(feature = "remote")]
-    pub(crate) fn lacks_direct_endpoint(&self) -> bool {
-        self.reported_os
-            .borrow()
-            .is_some_and(|reported| !reported.direct_endpoint)
-    }
-
     /// Attach one stream to a terminal session and ask for replay from its last offsets.
     /// The host actor reports liveness for the shared link while the stream is attached.
     /// Test-only (#893): no production code attaches since the server relay went.

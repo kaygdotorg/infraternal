@@ -145,6 +145,47 @@ async fn restart_refuses_a_mismatched_enrolled_key_before_connecting() {
     );
 }
 
+/// Loading an enrollment that names no direct server address leaves this
+/// process's Hello text exactly `infraternal agent os=<target>`: such a device
+/// moves onto the server's mesh address and gets App Windows there, so its
+/// Hello never marks it (#1086). The start stops at a local refusal (a key
+/// that does not match), after the enrollment was read.
+#[tokio::test]
+async fn an_enrollment_without_a_direct_address_leaves_the_hello_plain() {
+    let directory = Directory::new();
+    let data = directory.0.join("data");
+    let enrolled = self_signed(&PKey::generate_ed25519().unwrap());
+    let replacement = PKey::generate_ed25519().unwrap();
+    let stored = StoredIdentity {
+        host_id: uuid::Uuid::new_v4(),
+        execution_uid: nix::unistd::Uid::effective().as_raw(),
+        endpoint: None,
+        server_name: "localhost".into(),
+        public_origin: Some("https://localhost:1".into()),
+        https_der: None,
+        https_system_roots: false,
+        ca_der: B64.encode(enrolled.to_der().unwrap()),
+        certificate_der: B64.encode(enrolled.to_der().unwrap()),
+        key_der: Zeroizing::new(B64.encode(replacement.private_key_to_pkcs8().unwrap())),
+        identity_rotation: None,
+        completed_identity_rotation: None,
+    };
+    publish(&data, &serialize_identity_document(&stored).unwrap()).unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(1), Box::pin(run(&data, None)))
+        .await
+        .expect("the start refuses the mismatched key without connecting")
+        .unwrap_err();
+    assert_eq!(
+        Failure::of(&error),
+        Some(Failure::IdentityMismatch),
+        "the start read the enrollment before it stopped"
+    );
+    assert_eq!(
+        infraternal_agent::host_os::client_info(),
+        format!("infraternal agent os={}", std::env::consts::OS)
+    );
+}
+
 /// A join whose uid or mode does not fit this process (including a `device` invitation) is refused before any key exists.
 #[tokio::test]
 async fn uid_and_privilege_mismatch_fails_before_key_generation() {
