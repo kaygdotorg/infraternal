@@ -56,8 +56,14 @@ pub(super) struct SetupCaller {
 /// Remove pending setup accounts whose token is gone or expired at `now`, or every pending
 /// account with `all`. Deletes the account with all it could have made: its sessions, passkeys
 /// and wraps (a pending account reaches nothing else).
+///
+/// Each removed account goes into `ends`, which the caller commits with
+/// [`Auth::commit_session_ends`] (#1042). A pending account's session is stamped
+/// [`SETUP_ADDRESS`] and so never backs a live socket, but the rule that every session delete
+/// publishes has no exceptions to reason about.
 pub(super) async fn purge_setup_pending(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ends: &mut super::SessionEnds,
     now: i64,
     all: bool,
 ) -> Result<()> {
@@ -82,6 +88,7 @@ pub(super) async fn purge_setup_pending(
         ] {
             sqlx::query(sql).bind(user).execute(&mut **tx).await?;
         }
+        ends.account(user.as_str());
     }
     if !stale.is_empty() {
         // The pending account's passkey pinned the passkey domain (`passkey_domain::pin_first`).
@@ -116,9 +123,9 @@ impl Auth {
         sqlx::query("DELETE FROM setup WHERE singleton=1")
             .execute(&mut *tx)
             .await?;
-        purge_setup_pending(&mut tx, 0, true).await?;
-        tx.commit().await?;
-        Ok(())
+        let mut ends = super::SessionEnds::new();
+        purge_setup_pending(&mut tx, &mut ends, 0, true).await?;
+        self.commit_session_ends(tx, ends).await
     }
 
     /// Issue a new local setup token, living [`SETUP_TOKEN_LIFE`], while no owner exists.
@@ -132,8 +139,9 @@ impl Auth {
         if inserted == 0 {
             return Err(Error::SetupClosed);
         }
-        purge_setup_pending(&mut tx, now, false).await?;
-        tx.commit().await?;
+        let mut ends = super::SessionEnds::new();
+        purge_setup_pending(&mut tx, &mut ends, now, false).await?;
+        self.commit_session_ends(tx, ends).await?;
         Ok(token)
     }
 

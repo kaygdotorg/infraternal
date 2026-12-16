@@ -156,6 +156,9 @@ impl Auth {
             return Err(Error::Conflict);
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Sessions this registration ends besides a recovery's: a replaced pending setup
+        // account's (#1042). Committed with the transaction below.
+        let mut ends = super::SessionEnds::new();
         // Hashing and writer contention can outlive any admission timestamp. Sample
         // again under the writer lock; SQLite also checks the consuming statement.
         let now: i64 = sqlx::query_scalar("SELECT MAX(?,unixepoch())")
@@ -181,7 +184,7 @@ impl Auth {
                 }
                 // A second registration with the live token replaces the pending account, so a
                 // retried setup can take the same username again.
-                super::setup::purge_setup_pending(&mut tx, now, true).await?;
+                super::setup::purge_setup_pending(&mut tx, &mut ends, now, true).await?;
                 let username_exists: bool =
                     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username=?)")
                         .bind(&registration.username)
@@ -271,13 +274,20 @@ impl Auth {
                 .await?;
         }
         if matches!(registration.authority, Authority::Recovery(_)) {
+            // Only the setup arm purges, so a recovery records no other session ends.
+            debug_assert!(
+                ends.is_empty(),
+                "a recovery registration ended other sessions"
+            );
+            // The recovery ended every sign-in of the person (`recovery::complete`). This
+            // commit publishes that on `revocations` after the commit, under the recovery
+            // completion barrier the sockets' teardown waits on (#1042: checked, not a gap).
             self.recovery_changes
                 .commit(tx, user, Some(self.revocations.clone()))
                 .await?;
-            // The recovery ended every sign-in of the person.
             self.sessions_ended();
         } else {
-            tx.commit().await?;
+            self.commit_session_ends(tx, ends).await?;
         }
         Ok(token)
     }
