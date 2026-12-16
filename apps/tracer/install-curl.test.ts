@@ -104,6 +104,48 @@ const ROOT = resolve(import.meta.dirname, "../..");
 /** Docs folders that record history or other products rather than commands to run, so they may quote older lines. */
 const HISTORY_DOCS = ["docs/research/", "docs/design/", "docs/superpowers/"];
 
+/**
+ * Whether a docs line runs `curl` as a download a reader could be steered by: it follows redirects (`-L` in any
+ * short-option group, or `--location`), pipes into a shell, or saves to a file (`-o`, `-O`, `--output`,
+ * `--remote-name`). Saving to `/dev/null`, as a certificate check does, keeps nothing and is not a download.
+ */
+function isDocsDownload(line: string): boolean {
+  if (!/(^|[\s`(;&|])curl\s/.test(line)) return false;
+  const kept = line.replace(/\s(-o|--output)\s+\/dev\/null\b/g, " ");
+  return (
+    /\s-[A-Za-z]*L/.test(kept) ||
+    /\s--location\b/.test(kept) ||
+    /\|\s*(sudo\s+)?(sh|bash|zsh)\b/.test(kept) ||
+    /\s-[A-Za-z]*[oO]/.test(kept) ||
+    /\s--(output|remote-name)\b/.test(kept)
+  );
+}
+
+test("the docs download matcher catches every way a line can fetch and run or keep a file", () => {
+  for (const line of [
+    "curl -fsSL https://infraternal.com/install.sh | sh",
+    "curl --location -fsS https://infraternal.com/install.sh",
+    "curl -fsS -L https://infraternal.com/install.sh",
+    "curl --proto '=https' -fsSL https://infraternal.com/install.sh",
+    "curl -fsS https://infraternal.com/install.sh | sh",
+    "curl -fsS https://infraternal.com/install.sh | sudo bash -s -- --root",
+    "  sudo curl -fsSLo \"$f\" \"$b/$f\"",
+    "curl -fsS -o install.sh https://infraternal.com/install.sh",
+    "curl -fsS --output install.sh https://infraternal.com/install.sh",
+    "curl -fsS -O https://infraternal.com/install.sh",
+    "curl -fsS --remote-name https://infraternal.com/install.sh",
+  ]) {
+    expect(isDocsDownload(line), line).toBe(true);
+  }
+  for (const line of [
+    "curl -sSv -o /dev/null https://infra.example.org/ 2>&1 | grep -E 'subject:|issuer:'",
+    "curl -sv https://mesh-staging.infraternal.com/healthz",
+    "sudo apt-get update && sudo apt-get install curl openssh-client nftables",
+  ]) {
+    expect(isDocsDownload(line), line).toBe(false);
+  }
+});
+
 test("every copy of the printed download uses the same HTTPS-only words", async () => {
   // The commands `up` prints are built from the Rust copy of the words at compile time.
   const rust = await readFile(join(ROOT, "crates/infraternal/src/printed_curl.rs"), "utf8");
@@ -116,15 +158,15 @@ test("every copy of the printed download uses the same HTTPS-only words", async 
   expect(usage.length).toBeGreaterThan(0);
   for (const line of usage) expect(line).toStartWith(`#   ${CURL_HTTPS} `);
 
-  // Every download in the docs that follows redirects (a `curl` whose options include `L`).
+  // Every download in the docs ({@link isDocsDownload}).
   const downloads: string[] = [];
   for await (const path of new Bun.Glob("docs/**/*.md").scan({ cwd: ROOT })) {
     if (HISTORY_DOCS.some((prefix) => path.startsWith(prefix))) continue;
     const text = await readFile(join(ROOT, path), "utf8");
     for (const line of text.split("\n")) {
-      if (/\bcurl\s+-[A-Za-z]*L/.test(line)) downloads.push(`${path}: ${line.trim()}`);
+      if (isDocsDownload(line)) downloads.push(`${path}: ${line.trim()}`);
     }
   }
-  expect(downloads.length).toBeGreaterThan(0);
+  expect(downloads.length).toBeGreaterThanOrEqual(4);
   expect(downloads.filter((line) => !line.includes(`${CURL_HTTPS} `))).toEqual([]);
 });
