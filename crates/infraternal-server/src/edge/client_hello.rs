@@ -591,6 +591,15 @@ fn server_name(data: &[u8]) -> Result<&str, Malformed> {
     host_name(name.ok_or(Malformed::BadServerName)?)
 }
 
+/// Whether `name` passes the same host name rules [`peek`] applies to a hello's name.
+///
+/// The edge's route table checks its configured names with this, so a table can never hold a name no accepted hello
+/// could carry (a final dot, an empty or dash-edged label, an address, an overlong name or label).
+#[must_use]
+pub(crate) fn is_host_name(name: &str) -> bool {
+    host_name(name.as_bytes()).is_ok()
+}
+
 /// Checks that `name` is a DNS host name a certificate can be issued for, and returns it as text.
 ///
 /// Letters, digits and `-` in labels of 1 to 63 bytes, separated by single dots, at most 253 bytes, no final dot

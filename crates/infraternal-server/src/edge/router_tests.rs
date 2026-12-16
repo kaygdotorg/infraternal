@@ -526,6 +526,14 @@ fn route_tables_refuse_names_no_client_could_send_and_duplicates() {
         "edge_example.com",
         "édge.example.com",
         "edge.example.com:443",
+        // Names made only of allowed bytes that the hello reader still refuses: each would be a dead route.
+        "edge.example.com.",
+        ".example.com",
+        "edge..example.com",
+        "-edge.example.com",
+        "edge-.example.com",
+        "192.0.2.1",
+        "2001:db8::1",
     ] {
         assert_eq!(
             Routes::new([(bad, to)], to, Fallback::Refuse).err(),
@@ -533,6 +541,25 @@ fn route_tables_refuse_names_no_client_could_send_and_duplicates() {
             "{bad:?}"
         );
     }
+    let long_label = format!("{}.example.com", "a".repeat(64));
+    let long_name = format!("b{}example.com", "a.".repeat(121));
+    assert_eq!(long_name.len(), 254);
+    for bad in [long_label, long_name] {
+        assert_eq!(
+            Routes::new([(bad.as_str(), to)], to, Fallback::Refuse).err(),
+            Some(RoutesError::BadName(bad.clone())),
+        );
+    }
+    // The longest name and label a hello may carry are accepted.
+    let longest_label = format!("{}.example.com", "a".repeat(63));
+    let longest_name = format!("{}example.com", "a.".repeat(121));
+    assert_eq!(longest_name.len(), 253);
+    Routes::new(
+        [(longest_label.as_str(), to), (longest_name.as_str(), to)],
+        to,
+        Fallback::Refuse,
+    )
+    .unwrap();
     assert_eq!(
         Routes::new(
             [

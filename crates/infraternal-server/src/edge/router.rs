@@ -136,8 +136,9 @@ pub struct Route {
 /// Why a [`Routes`] table was not built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutesError {
-    /// A name is empty or has a byte other than an ASCII letter, a digit, `-` or `.`, so no `ClientHello` the edge
-    /// accepts could ever carry it.
+    /// A name breaks the host name rules the `ClientHello` reader applies (letters, digits and `-` in labels of 1 to
+    /// 63 bytes, no dash at either end of a label, single dots, no final dot, at most 253 bytes, not an address), so
+    /// no hello the edge accepts could ever carry it.
     BadName(String),
     /// Two entries have the same name, compared without regard to letter case.
     Duplicate(String),
@@ -183,7 +184,10 @@ impl Routes {
             .into_iter()
             .map(|(name, to)| (name.into(), to))
             .collect();
-        if let Some((name, _)) = names.iter().find(|(name, _)| !is_route_name(name)) {
+        if let Some((name, _)) = names
+            .iter()
+            .find(|(name, _)| !client_hello::is_host_name(name))
+        {
             return Err(RoutesError::BadName(name.to_string()));
         }
         names.sort_by(|a, b| cmp_name(&a.0, &b.0));
@@ -240,15 +244,6 @@ fn cmp_name(a: &str, b: &str) -> Ordering {
     a.bytes()
         .map(|byte| byte.to_ascii_lowercase())
         .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
-}
-
-/// Whether a configured name could ever match: non-empty, and only the bytes the `ClientHello` reader accepts in a
-/// host name.
-fn is_route_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
 }
 
 /// Why the edge closed a connection instead of passing it on. Each refusal is logged once where it is decided.
