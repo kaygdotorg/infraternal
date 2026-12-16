@@ -99,27 +99,44 @@ function emptyQueryPage(catalogue: readonly PaletteEntry[], offset: number): { e
 }
 
 /**
- * Runs `run` once the page is idle, or after two seconds at the latest, and returns what cancels it. Where the browser has no
- * idle callback, it runs on the next task.
+ * Runs `run` after the page has loaded and painted a frame, at the browser's next idle time (or two seconds after that at the
+ * latest), and returns what cancels it. Where the browser has no idle callback (iOS Safari before 18.4, older web views), it
+ * runs on the task after that painted frame. Either way the search worker's start never competes with the shell's first paint
+ * (#1090 review: the previous fallback, `setTimeout(run, 0)`, ran during the mount, before the first paint).
  */
-function idleTask(run: () => void): () => void {
-  if (typeof requestIdleCallback === "function") {
-    const id = requestIdleCallback(run, { timeout: 2000 });
-    return () => cancelIdleCallback(id);
-  }
-  const id = setTimeout(run, 0);
-  return () => clearTimeout(id);
+export function idleTask(run: () => void): () => void {
+  let cancelled = false;
+  let frame = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let idle: number | undefined;
+  const whenIdle = (): void => {
+    if (cancelled) return;
+    if (typeof requestIdleCallback === "function") idle = requestIdleCallback(run, { timeout: 2000 });
+    else run();
+  };
+  // A frame callback runs just before that frame paints, so a task queued from it runs after the paint.
+  const afterPaint = (): void => { frame = requestAnimationFrame(() => { timer = setTimeout(whenIdle, 0); }); };
+  if (document.readyState === "complete") afterPaint();
+  else addEventListener("load", afterPaint, { once: true });
+  return () => {
+    cancelled = true;
+    removeEventListener("load", afterPaint);
+    cancelAnimationFrame(frame);
+    clearTimeout(timer);
+    if (idle !== undefined) cancelIdleCallback(idle);
+  };
 }
 
 /**
- * Mounts paged Search only on the shell's palette (#1090). The worker starts with the first open and stays until the mount is
- * disposed, so a later open and the first word typed in it never wait for a worker, its loader and its WebAssembly to load
- * again: that start took about 1.2 s at the test link's 300 ms round trip and showed "Searching…" on every open. Holding one
- * idle worker between opens is the cost. The empty query never waits for the worker at all (see `emptyQueryPage`).
+ * Mounts paged Search only on the shell's palette (#1090). One worker serves every open until the mount is disposed, so a
+ * later open and the first word typed in it never wait for a worker, its loader and its WebAssembly to load again: that start
+ * took about 1.2 s at the test link's 300 ms round trip and showed "Searching…" on every open. Holding one idle worker
+ * between opens is the cost. The empty query never waits for the worker at all (see `emptyQueryPage`).
  *
- * The worker starts when the page is first idle after the mount (`whenIdle`), not at the first open: started at the open, the
- * first word typed on a fresh page waited about 1.15 s for it. A page that never opens Search still loads the worker and its
- * WebAssembly once, about 200 KB before compression, which is the cost of that.
+ * The worker starts once the page has loaded, painted and gone idle after the mount (`whenIdle`, see `idleTask`), or at the
+ * first open if that comes sooner. Started only at the open, the first word typed on a fresh page waited about 1.15 s for it.
+ * A page that never opens Search still loads the worker and its WebAssembly once, about 200 KB before compression, which is
+ * the cost of that.
  */
 export function mountIndexedPalette(
   host: IndexedPaletteHost, create: () => SearchIndex, labelOf: (entry: PaletteEntry) => string,

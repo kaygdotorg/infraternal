@@ -6,7 +6,7 @@
  */
 import { expect, test } from "bun:test";
 import type { PaletteEntry } from "./core-screen";
-import { createPaletteIndex, type IndexedPaletteHost, mountIndexedPalette, PALETTE_NO_MATCH } from "./palette-index";
+import { createPaletteIndex, idleTask, type IndexedPaletteHost, mountIndexedPalette, PALETTE_NO_MATCH } from "./palette-index";
 import type { SearchIndex, SearchRow } from "./search-contract";
 
 test("the Devices group carries the old words for search only", async () => {
@@ -116,3 +116,61 @@ test("the worker starts at idle before the first open, and a dispose cancels a p
   expect(idle).toBeUndefined();
   expect(cancelled.counts.created).toBe(0);
 });
+
+/**
+ * Fake page globals for `idleTask`: a document still loading, a load event, frames and tasks that run only when the test says.
+ * `idle` says whether the browser has an idle callback. Restores the real globals when done.
+ */
+function withPage(idle: boolean, body: (page: { load(): void; frame(): void; task(): void; idleNow(): void }) => void): void {
+  const g = globalThis as Record<string, unknown>;
+  const names = ["document", "addEventListener", "removeEventListener", "requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout", "requestIdleCallback", "cancelIdleCallback"];
+  const saved = new Map(names.map((name) => [name, Object.getOwnPropertyDescriptor(g, name)]));
+  const queue = { load: [] as (() => void)[], frame: [] as (() => void)[], task: [] as (() => void)[], idle: [] as (() => void)[] };
+  const drain = (list: (() => void)[]): void => { for (const run of list.splice(0)) run(); };
+  const define = (name: string, value: unknown): void => { Object.defineProperty(g, name, { value, configurable: true, writable: true }); };
+  define("document", { readyState: "loading" });
+  define("addEventListener", (_type: string, run: () => void) => { queue.load.push(run); });
+  define("removeEventListener", () => {});
+  define("requestAnimationFrame", (run: () => void) => queue.frame.push(run));
+  define("cancelAnimationFrame", () => {});
+  define("setTimeout", (run: () => void) => queue.task.push(run));
+  define("clearTimeout", () => {});
+  define("requestIdleCallback", idle ? (run: () => void) => queue.idle.push(run) : undefined);
+  define("cancelIdleCallback", () => {});
+  try {
+    body({ load: () => drain(queue.load), frame: () => drain(queue.frame), task: () => drain(queue.task), idleNow: () => drain(queue.idle) });
+  } finally {
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(g, name, descriptor);
+      else delete g[name];
+    }
+  }
+}
+
+/**
+ * The worker's idle start waits for the page to load and paint a frame (#1090 review), with and without an idle callback:
+ * without one it used to run on the very next task, during the shell's mount and before its first paint.
+ */
+for (const idle of [true, false]) {
+  test(`the idle start waits for load and a painted frame${idle ? "" : ", with no idle callback"}`, () => {
+    withPage(idle, (page) => {
+      let ran = 0;
+      idleTask(() => { ran++; });
+      // An idle moment during the mount, before the page has loaded, must not start it.
+      page.task();
+      page.frame();
+      page.idleNow();
+      expect(ran).toBe(0);
+      page.load();
+      page.task();
+      page.idleNow();
+      expect(ran).toBe(0);
+      page.frame();
+      page.idleNow();
+      expect(ran).toBe(0);
+      page.task();
+      if (idle) { expect(ran).toBe(0); page.idleNow(); }
+      expect(ran).toBe(1);
+    });
+  });
+}
