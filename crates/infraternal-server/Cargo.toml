@@ -164,3 +164,7 @@ required-features = ["canvas"]
 # The edge's ClientHello peek, per parse (#1124); run in release, see the example's header.
 [[example]]
 name = "edge_client_hello_bench"
+
+# The edge's TCP router, first byte at the service through the edge against a direct connect (#1124).
+[[example]]
+name = "edge_router_bench"
