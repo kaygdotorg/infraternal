@@ -404,6 +404,10 @@ struct Published {
     /// Whether the system command's copy was replaced by different bytes. On an unseeded
     /// system server every unit runs that copy (#1065), so a running server then keeps the
     /// old program until it restarts.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only the Linux system install reads it")
+    )]
     command_replaced: bool,
 }
 
