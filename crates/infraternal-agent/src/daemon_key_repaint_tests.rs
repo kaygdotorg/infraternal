@@ -1509,3 +1509,7 @@ async fn an_abandoned_key_repaint_never_skips_a_discarded_staged_frame() {
         "recovery must resume at the client's last received byte, not after the discarded frame"
     );
 }
+
+/// A quiet key's echo never waits for the next key (#1114).
+#[path = "daemon_echo_hold_tests.rs"]
+mod echo_hold;
