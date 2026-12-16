@@ -45,17 +45,17 @@ async fn add_host(pool: &SqlitePool, host: Uuid, owner: Uuid, mode: &str) {
         .unwrap();
 }
 
-/// Join `host` (`server` for the server's own) to the mesh.
+/// Join `host` (`server` for the server's own device, #1116) to the mesh.
 async fn join_mesh(pool: &SqlitePool, host: &str, key: u8) {
-    infraternal_plugin_mesh::store::Store::new(pool.clone())
-        .attach(
-            host,
-            infraternal_plugin_mesh::policy::model::PublicKey([key; 32]),
-            None,
-            host == "server",
-        )
-        .await
-        .unwrap();
+    let store = infraternal_plugin_mesh::store::Store::new(pool.clone());
+    let key = infraternal_plugin_mesh::policy::model::PublicKey([key; 32]);
+    if host == "server" {
+        crate::server_device::attach(&store, key, None, None)
+            .await
+            .unwrap();
+    } else {
+        store.attach(host, key, None, false).await.unwrap();
+    }
 }
 
 impl Fixture {

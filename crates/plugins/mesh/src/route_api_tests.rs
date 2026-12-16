@@ -39,13 +39,21 @@ async fn mesh() -> (MeshService, [NodeId; 3], SqlitePool) {
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     let mut ids = Vec::new();
-    for (host, key) in [("server", 1), ("router", 2), ("client", 3)] {
+    // The server's own device is the host the server agent mark names (#1116).
+    crate::server_device_fixture::mark_device(&pool, crate::server_device_fixture::SERVER_DEVICE)
+        .await
+        .unwrap();
+    for (host, key) in [
+        (crate::server_device_fixture::SERVER_DEVICE, 1),
+        ("router", 2),
+        ("client", 3),
+    ] {
         let (id, _) = store
             .attach(
                 host,
                 PublicKey([key; 32]),
                 Some("198.51.100.10:10254".parse().unwrap()),
-                host == "server",
+                false,
             )
             .await
             .unwrap();

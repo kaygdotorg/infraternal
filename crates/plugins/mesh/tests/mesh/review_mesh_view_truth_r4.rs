@@ -208,10 +208,10 @@ async fn evidence_server_hostname_moves_only_with_server_rename_authority() {
     add_manager(&pool, "global-admin", None).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
-    let (server, _) = store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
-        .await
-        .unwrap();
+    let (server, _) =
+        crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
+            .await
+            .unwrap();
     let (own, _) = store
         .attach_named(A, PublicKey([10; 32]), None, false, None)
         .await
@@ -227,8 +227,7 @@ async fn evidence_server_hostname_moves_only_with_server_rename_authority() {
         Ok(())
     );
     assert_eq!(name_of(&pool, server).await, "monitor01-2");
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     assert_eq!(name_of(&pool, server).await, "monitor01-2");
@@ -323,16 +322,16 @@ async fn hidden_names_are_indistinguishable_for_every_non_global_node_manager() 
         .unwrap();
         let service = MeshService::new(pool.clone());
         let store = service.dataplane();
-        let (hidden, _) = store
-            .attach_named(
-                if source == "server" { "server" } else { A },
-                PublicKey([10; 32]),
-                None,
-                source == "server",
-                Some("private-machine"),
-            )
-            .await
-            .unwrap();
+        let (hidden, _) = if source == "server" {
+            crate::server_device::attach(&store, PublicKey([10; 32]), None, Some("private-machine"))
+                .await
+                .unwrap()
+        } else {
+            store
+                .attach_named(A, PublicKey([10; 32]), None, false, Some("private-machine"))
+                .await
+                .unwrap()
+        };
         if source == "hand" {
             rename(&service, "owner", hidden, "private-machine")
                 .await

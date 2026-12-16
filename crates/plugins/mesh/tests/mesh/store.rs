@@ -46,7 +46,9 @@ async fn insert_owned_host(conn: &mut sqlx::SqliteConnection, id: uuid::Uuid) ->
 async fn key_replacement_preserves_identity_and_addresses_after_restart() {
     let pool = pool().await;
     let store = Store::new(pool.clone());
-    store.attach("server", key(1), None, true).await.unwrap();
+    crate::server_device::attach(&store, key(1), None, None)
+        .await
+        .unwrap();
     let (node, changed) = store
         .attach(
             "host",
@@ -95,7 +97,9 @@ async fn key_replacement_preserves_identity_and_addresses_after_restart() {
 async fn mesh_authority_epoch_is_shared_by_store_handles_in_one_process() {
     let pool = pool().await;
     let first = Store::new(pool.clone());
-    let (server, _) = first.attach("server", key(1), None, true).await.unwrap();
+    let (server, _) = crate::server_device::attach(&first, key(1), None, None)
+        .await
+        .unwrap();
     let before = first.config(server).await.unwrap();
     let first_epoch = before
         .authority_epoch
@@ -135,12 +139,16 @@ async fn mesh_authority_epoch_is_shared_by_store_handles_in_one_process() {
     assert_eq!(second_snapshot.version, before.version);
 }
 
+/// The public origin sets the default mesh name suffix, and a changed origin advances the
+/// snapshot so nodes get the new names.
 #[tokio::test]
 #[cfg(feature = "mesh-dns")]
 async fn public_origin_sets_the_default_suffix_and_origin_changes_advance_the_snapshot() {
     let pool = pool().await;
     let first = Store::with_public_origin(pool.clone(), "https://ssh.kayg.org");
-    first.attach("server", key(1), None, true).await.unwrap();
+    crate::server_device::attach(&first, key(1), None, None)
+        .await
+        .unwrap();
     let (node, _) = first.attach("host", key(2), None, false).await.unwrap();
     let before = first.config(node).await.unwrap();
     assert_eq!(before.dns_suffix, "ssh.kayg.org");
@@ -157,7 +165,9 @@ async fn public_origin_sets_the_default_suffix_and_origin_changes_advance_the_sn
 async fn publication_identity_tracks_server_public_host_across_restart() {
     let pool = pool().await;
     let first = Store::with_public_origin(pool.clone(), "https://ssh.example.test");
-    first.attach("server", key(1), None, true).await.unwrap();
+    crate::server_device::attach(&first, key(1), None, None)
+        .await
+        .unwrap();
     let (node, _) = first.attach("host", key(2), None, false).await.unwrap();
     let before = first.config(node).await.unwrap();
 
@@ -199,7 +209,9 @@ async fn a_fallback_named_node_is_not_published_in_mesh_dns_until_it_has_a_real_
     .await;
     drop(conn);
     let store = Store::new(pool.clone());
-    let (server, _) = store.attach("server", key(1), None, true).await.unwrap();
+    let (server, _) = crate::server_device::attach(&store, key(1), None, None)
+        .await
+        .unwrap();
     let (unnamed, _) = store
         .attach("00000000-0000-4000-8000-0000000000aa", key(2), None, false)
         .await
@@ -258,13 +270,16 @@ async fn a_fallback_named_node_is_not_published_in_mesh_dns_until_it_has_a_real_
 async fn removed_host_cannot_restore_membership_without_authorized_enrollment() {
     let pool = pool().await;
     let store = Store::new(pool.clone());
-    store.attach("server", key(1), None, true).await.unwrap();
+    crate::server_device::attach(&store, key(1), None, None)
+        .await
+        .unwrap();
     let (node, _) = store
         .attach("00000000-0000-4000-8000-000000000001", key(2), None, false)
         .await
         .unwrap();
     let old = store.config(node).await.unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
+    // The server device fixture already added the owner; this keeps the test's own owner row.
+    sqlx::query("INSERT OR IGNORE INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());
     member_approval::remove_member(&service, "owner", node.0, 1_800_000_000)
         .await
@@ -299,7 +314,9 @@ async fn scale_preview_pages_do_not_allocate_the_pair_matrix() {
     let pool = pool().await;
     insert_mesh_owner(&pool).await;
     let store = Store::new(pool.clone());
-    store.attach("server", key(1), None, true).await.unwrap();
+    crate::server_device::attach(&store, key(1), None, None)
+        .await
+        .unwrap();
     // Bulk fixture enrollment is public and uses the same durable high-water sequence.
     let mut tx = pool.begin().await.unwrap();
     for id in 2i64..=1000 {
@@ -372,8 +389,11 @@ async fn scale_preview_pages_do_not_allocate_the_pair_matrix() {
 async fn required_server_membership_cannot_be_deleted() {
     let pool = pool().await;
     let store = Store::new(pool.clone());
-    let (server, _) = store.attach("server", key(1), None, true).await.unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
+    let (server, _) = crate::server_device::attach(&store, key(1), None, None)
+        .await
+        .unwrap();
+    // The server device fixture already added the owner; this keeps the test's own owner row.
+    sqlx::query("INSERT OR IGNORE INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());
     assert!(matches!(
         member_approval::remove_member(&service, "owner", server.0, 1_800_000_000).await,
@@ -382,11 +402,14 @@ async fn required_server_membership_cannot_be_deleted() {
     assert!(store.config(server).await.is_ok());
 }
 
+/// A node that reports no endpoint keeps the last one known, rather than losing its address.
 #[tokio::test]
 async fn absent_discovery_preserves_the_last_known_endpoint() {
     let pool = pool().await;
     let store = Store::new(pool);
-    let (server, _) = store.attach("server", key(1), None, true).await.unwrap();
+    let (server, _) = crate::server_device::attach(&store, key(1), None, None)
+        .await
+        .unwrap();
     let address = "192.0.2.1:44000".parse().unwrap();
     let (node, _) = store
         .attach("host", key(2), Some(address), false)
@@ -426,7 +449,9 @@ async fn attach_cancelled_at_any_await_leaves_the_store_writable() {
     for polls in 1..=6 {
         let pool = pool().await;
         let store = Store::new(pool.clone());
-        store.attach("server", key(1), None, true).await.unwrap();
+        crate::server_device::attach(&store, key(1), None, None)
+            .await
+            .unwrap();
         let mut attach = Box::pin(store.attach(
             "host",
             key(2),
@@ -473,7 +498,9 @@ async fn closing_the_default_previews_ssh_lost_toward_the_server() {
     drop(conn);
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
-    let (server, _) = store.attach("server", key(1), None, true).await.unwrap();
+    let (server, _) = crate::server_device::attach(&store, key(1), None, None)
+        .await
+        .unwrap();
     let (granted, _) = store
         .attach(&granted_host, key(2), None, false)
         .await
@@ -526,7 +553,9 @@ async fn the_server_node_admits_peers_to_the_control_plane_the_server_sets() {
     use infraternal_plugin_mesh::policy::rules::{Port, Protocol, TrafficPolicy};
     let pool = pool().await;
     let store = Store::new(pool.clone());
-    let (server, _) = store.attach("server", key(1), None, true).await.unwrap();
+    let (server, _) = crate::server_device::attach(&store, key(1), None, None)
+        .await
+        .unwrap();
     let (peer, _) = store.attach("peer", key(2), None, false).await.unwrap();
     sqlx::query("UPDATE mesh_dataplane SET default_policy='deny' WHERE singleton=1")
         .execute(&pool)

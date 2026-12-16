@@ -26,6 +26,55 @@ async fn update_listener(
         *listener = Some((address, lease));
     }
 }
+/// Whether `config` names its own node as the mesh's server node: the server computer's own
+/// device, which the coordinator picks from the server agent mark (#901, #1116). It is the one
+/// test for the server node's duties, read from the configuration the node was given.
+fn serves_as_server(config: &crate::dataplane::Config) -> bool {
+    config.server == Some(config.node)
+}
+
+/// The worker of the relay host, the server process's embedded channel (#1116). It is never a mesh
+/// node: it is not probed, attached or configured. It only hands that channel the relay role
+/// (D402 Q4), as soon as the server has a serve source and whether or not any device is a mesh
+/// member yet, and again when the relay leaf rotates, the revoked hosts change, or the
+/// infraternal agent behind the channel restarts (its relay key lives in memory only). When the
+/// relay answers with a bound port, [`crate::relay_list::push`] publishes it to every other
+/// worker. Without a serve source nothing is sent and no relay runs.
+async fn relay_host(store: &Store, service: &MeshService, channel: &dyn NodeChannel) {
+    let mut notices = channel.changes();
+    let mut revisions = service.subscribe();
+    let mut agent_restarts = channel.agent_restarts();
+    let mut relays = crate::relay_list::Pushed::default();
+    // On a first run the server sets its serve source only once its CA exists, after this worker
+    // started: `serve_set` waits for that, then the worker follows the source's rotations.
+    let crate::relay_list::Following {
+        updates: mut serve_updates,
+        set: mut serve_set,
+    } = crate::relay_list::follow_serve_source();
+    loop {
+        if let Some(updates) = serve_updates.as_mut() {
+            updates.borrow_and_update();
+        }
+        crate::relay_list::push(store, service, channel, &mut relays).await;
+        tokio::select! {
+            result = notices.changed() => if result.is_err() { return; },
+            result = revisions.recv() => {
+                if matches!(result, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    return;
+                }
+            },
+            () = sleep_until_optional(relays.dns_retry) => { relays.dns_retry = None; },
+            () = watch_optional(serve_updates.as_mut()) => {},
+            () = watch_optional(serve_set.as_mut()) => {
+                serve_updates =
+                    crate::relay_list::serve_source().map(|source| source.changes.clone());
+                serve_set = None;
+            },
+            () = watch_optional(agent_restarts.as_mut()) => relays.reset(),
+        }
+    }
+}
+
 /// How long a worker waits before it probes again after its attach was refused for unknown rotation support while
 /// a rotation is open (J273 P3-2). Each probe is a few small calls on an authenticated channel.
 const UNKNOWN_SUPPORT_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -392,9 +441,6 @@ async fn push_credential_proxy(
     use infraternal_plugin_secrets::proxy_policy::{
         ASSIGNMENT_ACTION, Assignment, AssignmentChunk, MAX_PROXY_GRANTS,
     };
-    if channel.is_relay_host() {
-        return true;
-    }
     let sent = &mut delivery.sent;
     let (node, version, assignment) = if let Some(node) = binding {
         let Some(version) = installed.map(Snapshot::proxy_revision) else {
@@ -532,12 +578,22 @@ async fn push_credential_proxy(
 /// One event-driven worker belongs to the generic plugin lifecycle; disabling
 /// aborts and joins it. A disconnect never deletes durable mesh membership.
 // Keep acknowledged-version recovery and source invalidation in one event loop.
+///
+/// The relay host (the server process's embedded channel) is never a mesh node (#1116): it is not
+/// probed, attached or configured. Every other channel is an ordinary node. The one whose node the
+/// loaded mesh names as its server (the server computer's own device, by the server agent mark)
+/// takes the server node's duties while that holds: the server-path listener on its mesh address,
+/// presence polling and the ingress `server` fact ([`serves_as_server`]).
 pub async fn run(
     store: Store,
     service: MeshService,
     channel: Arc<dyn NodeChannel>,
     work: Arc<tokio::sync::Semaphore>,
 ) {
+    if channel.is_relay_host() {
+        relay_host(&store, &service, channel.as_ref()).await;
+        return;
+    }
     #[cfg(feature = "credential-proxy")]
     let mut proxy_updates = Some(infraternal_plugin_secrets::proxy_policy::coordinator_updates());
     #[cfg(not(feature = "credential-proxy"))]
@@ -581,13 +637,9 @@ pub async fn run(
     let crate::relay_list::Following {
         updates: mut serve_updates,
         set: mut serve_set,
-    } = if channel.is_relay_host() {
-        crate::relay_list::follow_serve_source()
-    } else {
-        crate::relay_list::Following {
-            updates: None,
-            set: None,
-        }
+    } = crate::relay_list::Following {
+        updates: None,
+        set: None,
     };
     // A restarted infraternal agent has lost its relay role (its key lives in memory only):
     // send the list again.
@@ -624,7 +676,7 @@ pub async fn run(
                     dns_names = identity.dns_names;
                 }
                 current_identity = Some(identity.clone());
-                transport_port = if !channel.is_relay_host() && channel.supports_server_paths() {
+                transport_port = if channel.supports_server_paths() {
                     // Status is extensible; keep the strict identity response
                     // unchanged for older coordinators. The control channel
                     // authenticates these public local socket coordinates.
@@ -652,7 +704,7 @@ pub async fn run(
                             channel.id(),
                             identity.public_key,
                             endpoint,
-                            channel.is_relay_host(),
+                            false,
                             reported.as_deref(),
                             key_rotation,
                             authority_epoch_supported,
@@ -753,7 +805,7 @@ pub async fn run(
                 let candidates = snapshot.candidates_of(config.node);
                 ingress_worker.observe(crate::ingress_check::Facts {
                     node: config.node,
-                    server: channel.is_relay_host(),
+                    server: serves_as_server(&config),
                     publish: assigned,
                     mesh_port: identity.port,
                     public_ip: candidates.primary().map(|address| address.ip()),
@@ -791,7 +843,8 @@ pub async fn run(
                     || authority_changed
             });
             if changed || (dns_pending && config_retry.is_none()) {
-                if !channel.is_relay_host()
+                // The server node reaches the server over its own computer; it routes no peer path.
+                if !serves_as_server(&config)
                     && let Some(port) = transport_port.filter(|port| *port != 0)
                 {
                     let address = std::net::SocketAddr::new(config.addresses.ipv4.into(), port);
@@ -964,9 +1017,7 @@ pub async fn run(
                 {
                     publish_sent = Some(assignment);
                 }
-                Err(infraternal_plugin_api::node_channel::CALL_REFUSED)
-                    if !channel.is_relay_host() =>
-                {
+                Err(infraternal_plugin_api::node_channel::CALL_REFUSED) => {
                     publish_unsupported = true;
                 }
                 _ => publish_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY),
@@ -994,23 +1045,28 @@ pub async fn run(
                 }
             }
         }
+        // The server node's duties follow the delivered configuration: a node holds them only while
+        // the snapshot it applied names it as the server (#1116).
+        let serving = binding
+            .zip(installed.as_ref())
+            .and_then(|(node, snapshot)| snapshot.config(node).ok())
+            .filter(serves_as_server);
         if binding.is_none() {
             // Local off and membership removal own listener teardown too.
             listener = None;
             peer_route = None;
-        } else if channel.is_relay_host()
-            && let Some(snapshot) = &installed
-            && let Some(node) = binding
-            && let Ok(config) = snapshot.config(node)
-        {
+        } else if let Some(config) = &serving {
             let address = std::net::IpAddr::V4(config.addresses.ipv4);
             update_listener(channel.as_ref(), address, &mut listener).await;
+        } else if installed.is_some() {
+            // A delivered snapshot names another server node: the role moved, so the listener
+            // goes. While nothing is installed (a retried delivery) it stays, so links that moved
+            // onto the mesh are not cut by a transient failure.
+            listener = None;
         }
-        // Presence polls the server's own node only while it holds a delivered configuration (#562).
+        // Presence polls the server node only while it holds a delivered configuration (#562).
         // Other nodes' workers never speak for the server.
-        if channel.is_relay_host() {
-            service.set_server_configured(installed.is_some());
-        }
+        service.set_server_configured(channel.id(), serving.is_some());
         // The relay list follows a delivered configuration, so a node learns its relays from
         // the same link and only once it is a member (D402 Q2). It is sent only on a change.
         if binding.is_some() && installed.is_some() {
@@ -1019,9 +1075,6 @@ pub async fn run(
                 updates.borrow_and_update();
             }
             crate::relay_list::push(&store, &service, channel.as_ref(), &mut relays).await;
-        } else if channel.is_relay_host() && binding.is_none() {
-            // The server's node left the mesh: its relay is gone for everyone.
-            service.set_server_relay(None);
         }
         // Consume our completed finalizer's publication before reading durable receipts.
         // Coalesced peer progress is covered by that read; later progress stays unseen.
@@ -1390,9 +1443,11 @@ mod tests {
         }
     }
     impl NodeChannel for Channel {
+        /// The server's own device is an ordinary channel for the host the server agent mark
+        /// names (#1116); every other test node is one fixed host.
         fn id(&self) -> &'static str {
             if self.server {
-                "server"
+                crate::server_device_fixture::SERVER_DEVICE
             } else {
                 "00000000-0000-4000-8000-000000000001"
             }
@@ -1401,7 +1456,7 @@ mod tests {
             std::net::Ipv4Addr::new(192, 0, 2, 1).into()
         }
         fn is_relay_host(&self) -> bool {
-            self.server
+            false
         }
         fn supports_server_paths(&self) -> bool {
             self.path_capable.load(Ordering::Acquire)
@@ -1646,9 +1701,7 @@ mod tests {
             .bind(uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap().as_bytes().as_slice())
             .execute(&pool).await.unwrap();
         let service = MeshService::new(pool);
-        service
-            .dataplane()
-            .attach("server", PublicKey([1; 32]), None, true)
+        crate::server_device_fixture::attach(&service.dataplane(), PublicKey([1; 32]), None, None)
             .await
             .unwrap();
         service
@@ -2283,13 +2336,13 @@ mod tests {
         assert_eq!(channel.leases.load(Ordering::Acquire), 0);
     }
 
-    /// The server's node worker tells presence when its node holds a delivered configuration (#562); an
-    /// ordinary node's worker never speaks for the server.
+    /// The server's node worker tells presence when its node holds a delivered configuration (#562), naming
+    /// its own channel (#1116); an ordinary node's worker never speaks for the server.
     #[tokio::test]
     async fn the_servers_worker_publishes_that_its_node_has_a_mesh_configuration() {
         let service = service().await;
         let mut configured = service.subscribe_server_configured();
-        assert!(!*configured.borrow(), "nothing is delivered yet");
+        assert!(configured.borrow().is_none(), "nothing is delivered yet");
         let ordinary = tokio::spawn(run(
             service.dataplane(),
             service.clone(),
@@ -2298,7 +2351,10 @@ mod tests {
         ));
         // sleep: an ordinary worker publishes nothing, so there is no event to wait for.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(!*configured.borrow(), "an ordinary node does not set it");
+        assert!(
+            configured.borrow().is_none(),
+            "an ordinary node does not set it"
+        );
         ordinary.abort();
         let channel = Channel::with_server(true);
         let task = tokio::spawn(run(
@@ -2309,7 +2365,8 @@ mod tests {
         ));
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            configured.wait_for(|on| *on),
+            configured
+                .wait_for(|on| on.as_deref() == Some(crate::server_device_fixture::SERVER_DEVICE)),
         )
         .await
         .expect("a delivered configuration is announced")
@@ -3241,7 +3298,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let server = store.node_for_host("server").await.unwrap();
+        let server = store
+            .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+            .await
+            .unwrap();
         let pool = service.pool_for_tests();
         let operation_id = "00000000-0000-4000-8000-000000000001";
         // Rotation starts only once every node supports it (D166), the server included.
@@ -3397,7 +3457,10 @@ mod tests {
                 .is_err()
         );
 
-        let server = store.node_for_host("server").await.unwrap();
+        let server = store
+            .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+            .await
+            .unwrap();
         let peer = snapshot.config(server).unwrap().peers[&node].peer.clone();
         assert_eq!(peer.key, PublicKey([2; 32]));
         assert_eq!(peer.previous_key, Some(PublicKey([3; 32])));
@@ -3793,7 +3856,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let server = store.node_for_host("server").await.unwrap();
+        let server = store
+            .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+            .await
+            .unwrap();
         let pool = service.pool_for_tests();
         let operation_id = uuid::Uuid::new_v4().to_string();
         // Rotation starts only once every node supports it (D166), the server included.
@@ -3844,7 +3910,11 @@ mod tests {
 
     /// Reload mesh state from the database the way a server restart does, and say whether it loads.
     async fn state_loads(service: &MeshService) -> Result<(), crate::api::MeshApiError> {
-        let server = service.dataplane().node_for_host("server").await.unwrap();
+        let server = service
+            .dataplane()
+            .node_for_host(crate::server_device_fixture::SERVER_DEVICE)
+            .await
+            .unwrap();
         crate::store::Store::new(service.pool_for_tests())
             .config(server)
             .await

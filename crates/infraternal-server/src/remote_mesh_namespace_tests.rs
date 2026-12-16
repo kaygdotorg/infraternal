@@ -505,6 +505,24 @@ pub(crate) fn proof_routes(
     listeners.bindings.clone()
 }
 
+/// Stops a real-namespace proof that runs the server's mesh node as a bare `agent --fd` child.
+///
+/// Since #1116 the server's mesh node is the server computer's own device, the host the server
+/// agent mark names. These proofs still start the server's node as a bare `agent --fd` with no
+/// host row behind it, so the coordinator never takes it for the server and no device is ever
+/// configured against it. Moving them onto an enrolled server device is tracked in #1117. Until
+/// then they fail at their first line, with this message, whenever someone runs them: never a
+/// skip that reads as a pass. The condition is opaque to the compiler only so the proof body
+/// stays compiled and type-checked.
+pub(crate) fn embedded_server_node_proof_awaits_1117() {
+    if std::hint::black_box(true) {
+        panic!(
+            "this proof runs the server's mesh node as a bare child, which is not the server's own \
+             device the coordinator uses since #1116; moving it there is #1117"
+        );
+    }
+}
+
 pub(crate) fn local_daemon(binary: &Path, state: &Path) -> (Child, EmbeddedAgent) {
     let (socket, inherited) = std::os::unix::net::UnixStream::pair().unwrap();
     nix::fcntl::fcntl(
@@ -815,6 +833,7 @@ fn firewall_listing(pid: Option<u32>, scratch: &Path) {
 #[ignore = "Run as real root inside disposable network AND mount namespaces, in the local CPUWeight scope."]
 // Keep the complete path/PTY lifecycle in one fixture so every assertion observes the same open attachment.
 async fn mesh_transport_real_namespaces_preserve_the_terminal() {
+    embedded_server_node_proof_awaits_1117();
     if std::env::var("INFRATERNAL_MESH_PROOF").ok().as_deref() != Some("1") {
         return;
     }
@@ -941,7 +960,7 @@ async fn mesh_transport_real_namespaces_preserve_the_terminal() {
             server_paths: true,
             actor: actor.clone(),
             authority: None,
-            listeners: Some(hosts.clone()),
+            listeners: Some(hosts.downgrade()),
             peer_routes: None,
             #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
             roster_rotation: None,
@@ -959,18 +978,17 @@ async fn mesh_transport_real_namespaces_preserve_the_terminal() {
     assert_ne!(server_mesh.port, 0);
     assert_ne!(server_mesh.port, 51820);
     let inventory = infraternal_plugin_mesh::api::MeshService::new(pool.clone()).dataplane();
-    inventory
-        .attach(
-            "server",
-            server_mesh.public_key,
-            Some(SocketAddr::new(
-                "10.220.0.1".parse().unwrap(),
-                server_mesh.port,
-            )),
-            true,
-        )
-        .await
-        .unwrap();
+    crate::server_device::attach(
+        &inventory,
+        server_mesh.public_key,
+        Some(SocketAddr::new(
+            "10.220.0.1".parse().unwrap(),
+            server_mesh.port,
+        )),
+        None,
+    )
+    .await
+    .unwrap();
     // These are public inventory fixtures, not 998 additional running daemons.
     for index in 0_u64..998 {
         let mut key = [0_u8; 32];

@@ -1,10 +1,29 @@
 //! D424 actions exercise the real database, rule scopes and checker snapshot.
 use super::*;
 
-/// Register the fixture coordinator's server identity without starting a tunnel.
+/// Mark a fixture host as the server's own device (the server agent mark, #901) and register its
+/// node as the mesh's server node without starting a tunnel (#1116).
 async fn bind_server(fixture: &Fixture) {
-    sqlx::query("INSERT INTO mesh_nodes(id,name,public_key,dataplane_host) VALUES(4096,'server',?,'server')")
-        .bind(vec![255u8;32]).execute(&fixture.pool).await.unwrap();
+    let host = mark_server_device(fixture).await;
+    sqlx::query(
+        "INSERT INTO mesh_nodes(id,name,public_key,dataplane_host) VALUES(4096,'server',?,?)",
+    )
+    .bind(vec![255u8; 32])
+    .bind(host)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+}
+
+/// Add the owner's fixture host for key byte 255 and give it the server agent mark; returns its id.
+async fn mark_server_device(fixture: &Fixture) -> String {
+    let host = host_for(&fixture.pool, 255).await;
+    sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+        .bind(Uuid::parse_str(&host).unwrap().as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    host
 }
 
 /// Examples 27, 30, 31 and 33 under D425. Adding an explicit port rule
@@ -377,6 +396,8 @@ async fn rule_review_rejects_custom_role_paths() {
 #[ignore = "explicit 10k-rule by 1k-machine benchmark"]
 async fn rule_review_scale() {
     let fixture = Fixture::new().await;
+    // Node 1 is the server's own device, the host the server agent mark names (#1116).
+    let server = mark_server_device(&fixture).await;
     let mut tx = fixture.pool.begin().await.unwrap();
     sqlx::query("INSERT INTO mesh_tags(name,created_at) VALUES('workers',0)")
         .execute(&mut *tx)
@@ -384,7 +405,8 @@ async fn rule_review_scale() {
         .unwrap();
     sqlx::query("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
         INSERT INTO mesh_nodes(id,name,public_key,dataplane_host)
-        SELECT i,printf('worker-%04d',i),CAST(printf('%032d',i) AS BLOB),CASE WHEN i=1 THEN 'server' ELSE printf('fixture-%04d',i) END FROM n")
+        SELECT i,printf('worker-%04d',i),CAST(printf('%032d',i) AS BLOB),CASE WHEN i=1 THEN ? ELSE printf('fixture-%04d',i) END FROM n")
+        .bind(&server)
         .execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO mesh_tag_members(tag_name,node_id) SELECT 'workers',id FROM mesh_nodes WHERE id>1")
         .execute(&mut *tx).await.unwrap();

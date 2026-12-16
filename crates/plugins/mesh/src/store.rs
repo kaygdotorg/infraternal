@@ -11,6 +11,7 @@ use crate::{
     },
 };
 pub use infraternal_plugin_api::host_name::machine_name;
+use infraternal_plugin_api::marked_server_device_sql;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use std::{
@@ -476,12 +477,9 @@ fn naming(
         if current.is_some() && !stale_placeholder {
             return None;
         }
-        let name = if host == SERVER_LABEL {
-            SERVER_LABEL.to_owned()
-        } else {
-            // A node already at a free suffix of the fallback keeps it (see `free_name`), so restarts rename nothing.
-            fallback_name(nodes, fallback, id, "")
-        };
+        // The server's own device falls back to `server` itself ([`wanted_name`]); nobody else may hold it.
+        // A node already at a free suffix of the fallback keeps it (see `free_name`), so restarts rename nothing.
+        let name = fallback_name(nodes, fallback, id, "");
         if current == Some(name.as_str()) {
             return None;
         }
@@ -579,15 +577,34 @@ async fn abandon_rotation(
     Ok(())
 }
 
+/// The host id of the server computer's own infraternal agent: the host
+/// [`marked_server_device_sql!`] names. `None` while there is no mark or the marked host is
+/// revoked, being removed or not a host-mode row (#1116).
+async fn marked_server_device(
+    tx: &mut sqlx::SqliteConnection,
+) -> Result<Option<uuid::Uuid>, crate::api::MeshApiError> {
+    let id: Option<Vec<u8>> = sqlx::query_scalar(concat!("SELECT ", marked_server_device_sql!()))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| storage_sql_error(error))?;
+    id.map(|id| uuid::Uuid::from_slice(&id).map_err(|_| storage_error("Mesh server mark invalid.")))
+        .transpose()
+}
+
+/// Whether the node channel id `host` (as `dataplane_host` stores it) names the `marked` host.
+fn is_marked(host: &str, marked: Option<uuid::Uuid>) -> bool {
+    marked.is_some() && uuid::Uuid::parse_str(host).ok() == marked
+}
+
 /// What names a node of `host`, and who gives it, with the names the owner gave every other host.
 ///
-/// The server is named after its own hostname; a remote machine after the name the owner typed when adding it,
-/// else its reported hostname. `server` is never a remote machine's automatic name.
+/// The server's own device (the host the server agent mark names, #1116) is named after its own hostname, and
+/// `server` until it reports one; any other machine after the name the owner typed when adding it, else its
+/// reported hostname. `server` is never another machine's automatic name.
 /// Coordinates kept for pending cleanup do not reserve a removed machine's name.
 async fn wanted_name(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     host: &str,
-    server: bool,
     reported: Option<&str>,
 ) -> Result<WantedName, &'static str> {
     let own = host.replace('-', "").to_ascii_lowercase();
@@ -623,21 +640,25 @@ async fn wanted_name(
     // The SSH probe's OS name wins, as in the host list; a host that joined by invitation has no probe row, so
     // the OS its agent reported in the Hello names its fallback (D339, #337).
     let os = os.or(reported_os);
+    let server = marked_server_device(tx)
+        .await
+        .map_err(|_| "Mesh storage unavailable.")?
+        .is_some_and(|marked| is_marked(host, Some(marked)));
+    if server {
+        let wanted = reported.and_then(machine_name).map(|name| (name, "server"));
+        return Ok((wanted, records, SERVER_LABEL.to_owned()));
+    }
     let usable = |name: &String| name != SERVER_LABEL;
-    let wanted = if server {
-        reported.and_then(machine_name).map(|name| (name, "server"))
-    } else {
-        recorded
-            .filter(usable)
-            .map(|name| (name, "record"))
-            .or_else(|| {
-                reported
-                    .and_then(machine_name)
-                    .filter(usable)
-                    .or_else(|| cached.as_deref().and_then(machine_name).filter(usable))
-                    .map(|name| (name, "reported"))
-            })
-    };
+    let wanted = recorded
+        .filter(usable)
+        .map(|name| (name, "record"))
+        .or_else(|| {
+            reported
+                .and_then(machine_name)
+                .filter(usable)
+                .or_else(|| cached.as_deref().and_then(machine_name).filter(usable))
+                .map(|name| (name, "reported"))
+        });
     let fallback = infraternal_plugin_api::host_name::fallback_machine_name(os.as_deref(), &own);
     Ok((wanted, records, fallback))
 }
@@ -664,11 +685,16 @@ pub(crate) async fn make_room(
     // `server` is reserved for the server's node, so no other node may carry it: nobody sees two machines a
     // viewer could take for the server and `server.<suffix>` never points at a remote. The server's hostname is
     // an automatic name like any other, and only global node managers (who see every name) reach this code.
-    // Before the server's node exists, `server` is still kept for it.
+    // Before the server's node exists, `server` is still kept for it. The server's node is the server's own
+    // device, by the server agent mark (#1116).
+    let marked = marked_server_device(tx).await?;
     if name == SERVER_LABEL
-        && !nodes
-            .iter()
-            .any(|node| node.host.as_deref() == Some(SERVER_LABEL) && Some(node.id) == id)
+        && !nodes.iter().any(|node| {
+            node.host
+                .as_deref()
+                .is_some_and(|host| is_marked(host, marked))
+                && Some(node.id) == id
+        })
     {
         return Err(crate::api::MeshApiError::Reserved);
     }
@@ -770,6 +796,45 @@ pub struct Store {
     /// Where the server's infraternal control plane listens; shared by every
     /// clone, set once by the server ([`Self::set_control_plane`]).
     control_plane: std::sync::Arc<std::sync::OnceLock<ControlPlane>>,
+    /// Whether the mesh waits for the server computer's own device (#1116), shared by every clone.
+    server_device: ServerDevice,
+}
+
+/// Whether the coordinator is waiting for the server's own device: no attached host carries the
+/// server agent mark (#901), so there is no server node and no device gets a configuration (#1116).
+///
+/// It is a state, not a storage fault: one line is logged when it starts and one when it ends,
+/// never one per snapshot, and node workers wait for the next revision rather than retry on a
+/// timer. Shared by every clone of a [`Store`].
+#[derive(Clone, Default)]
+pub struct ServerDevice(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ServerDevice {
+    /// Record whether the mesh waits for the server's own device, logging only a change.
+    fn set_waiting(&self, waiting: bool) {
+        if self.0.swap(waiting, std::sync::atomic::Ordering::AcqRel) == waiting {
+            return;
+        }
+        if waiting {
+            tracing::warn!(
+                event = "mesh_server_device_waiting",
+                "mesh: waiting for the server's own device; no device gets a mesh configuration \
+                 until the infraternal agent on the server's computer is connected and recorded as \
+                 the server's own device"
+            );
+        } else {
+            tracing::info!(
+                event = "mesh_server_device_connected",
+                "mesh: the server's own device is connected; devices get their configuration"
+            );
+        }
+    }
+
+    /// Whether the last load found no server node because the server's own device is missing.
+    #[must_use]
+    pub fn waiting(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// The ports every member may reach on the server's own node: the server's
@@ -904,7 +969,36 @@ impl Store {
             preview_diagnostics: StorageDiagnostics::new("mesh.default.preview"),
             default_dns_suffix,
             control_plane: std::sync::Arc::default(),
+            server_device: ServerDevice::default(),
         }
+    }
+
+    /// The database this store reads, for test fixtures that set up rows the server owns, such as
+    /// the server agent mark (`fixtures/server_device.rs`, #1116). Production code never calls it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn fixture_pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Whether the mesh waits for the server computer's own device (#1116): read by node workers,
+    /// which then wait for a revision, and by `server mesh status`.
+    #[must_use]
+    pub fn server_device(&self) -> &ServerDevice {
+        &self.server_device
+    }
+
+    /// The node of the server computer's own device, the mesh's server node, while it has one (#1116).
+    pub async fn server_node(&self) -> Option<NodeId> {
+        let id: Option<i64> = sqlx::query_scalar(concat!(
+            "SELECT id FROM mesh_nodes WHERE unhex(dataplane_host,'-')=",
+            marked_server_device_sql!()
+        ))
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        id.and_then(|id| u64::try_from(id).ok()).map(NodeId)
     }
 
     /// Give unit tests a distinct process authority without changing the production singleton.
@@ -1625,6 +1719,7 @@ impl Store {
         let _ = self.control_plane.set(control_plane);
     }
     /// Attach an authenticated host using its approved inventory binding, never a public key as authority.
+    /// `server` must be `false`; see [`Self::attach_named_with_probed_capabilities`] (#1116, #1117).
     /// # Errors
     /// Returns fixed public errors, not database input or authentication data.
     pub async fn attach(
@@ -1773,6 +1868,11 @@ impl Store {
     ///
     /// A `None` epoch result stays unknown in storage. The inventory maps both unknown and
     /// unsupported to restore-unsafe, while a later successful identity probe can prove support.
+    ///
+    /// `server` must be `false`: `true` (the relay host, the server process's embedded channel)
+    /// is always refused, as is the host id `server`. The server node is not chosen here but by
+    /// the server agent mark when the mesh loads (#1116). The parameter stays only until the
+    /// call sites are trimmed (#1117).
     /// # Errors
     /// Returns fixed public errors, not database input or authentication data.
     pub async fn attach_named_with_probed_capabilities(
@@ -1786,7 +1886,10 @@ impl Store {
         authority_epoch: Option<bool>,
     ) -> Result<(NodeId, bool), &'static str> {
         let key_rotation_supported = key_rotation.unwrap_or(false);
-        if server != (host == "server") {
+        // The relay host (the server process's embedded channel) never becomes a mesh node, and
+        // no channel may take the old embedded node's id (#1116). The server node is an ordinary
+        // attached host that the server agent mark names; `load_in` picks it, never this call.
+        if server || host == SERVER_LABEL {
             return Err("Mesh host identity invalid.");
         }
         let endpoint = endpoint.map(|endpoint| endpoint.to_string());
@@ -1815,7 +1918,7 @@ impl Store {
         if removed {
             return Err(MEMBERSHIP_REMOVED);
         }
-        let (wanted, records, fallback) = wanted_name(&mut tx, host, server, reported).await?;
+        let (wanted, records, fallback) = wanted_name(&mut tx, host, reported).await?;
         let nodes = named_nodes(&mut tx)
             .await
             .map_err(|_| "Mesh storage unavailable.")?;
@@ -2229,7 +2332,7 @@ impl Store {
         }
         let id: i64 = row.get("id");
         let current: String = row.get("name");
-        let (wanted, records, fallback) = wanted_name(&mut tx, host, false, None).await?;
+        let (wanted, records, fallback) = wanted_name(&mut tx, host, None).await?;
         let nodes = named_nodes(&mut tx)
             .await
             .map_err(|_| "Mesh storage unavailable.")?;
@@ -2457,9 +2560,12 @@ impl Store {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(storage_sql_error)?;
-        let bound_server: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM mesh_nodes WHERE dataplane_host='server')",
-        )
+        // The server node is the marked device's node (#1116); without one there is no mesh yet.
+        let bound_server: bool = sqlx::query_scalar(concat!(
+            "SELECT EXISTS(SELECT 1 FROM mesh_nodes WHERE unhex(dataplane_host,'-')=",
+            marked_server_device_sql!(),
+            ")"
+        ))
         .fetch_one(&mut *tx)
         .await
         .map_err(storage_sql_error)?;
@@ -2593,6 +2699,7 @@ impl Store {
         .await
         .map_err(|error| storage_sql_error(error))?
         .flatten();
+        let marked = marked_server_device(&mut *tx).await?;
         // A member is a machine: a row that no host owns stays in the inventory, where it can
         // be seen and removed, but it gets no address and enters no peer list (#722). Rules
         // that name it stay dormant, like rules that name a deleted node.
@@ -2667,7 +2774,11 @@ impl Store {
             let host: Option<String> = row
                 .try_get("dataplane_host")
                 .map_err(|error| storage_sql_error(error))?;
-            if host.as_deref() == Some("server") {
+            // The server node is the attached host the server agent mark names (#901, #1116).
+            // `dataplane_host` is the node channel's id, which the server sets from the host's
+            // admitted certificate (`remote_runtime`, `authority.identity.host`), never from
+            // anything the infraternal agent reports, so no other host can take the role.
+            if host.as_deref().is_some_and(|host| is_marked(host, marked)) {
                 server = Some(id);
             }
             let known = stored_candidates(&row)?;
@@ -2727,7 +2838,13 @@ impl Store {
                 tags: tags.into_iter().collect(),
             });
         }
-        let server = server.ok_or_else(|| storage_error("Mesh server node is not connected."))?;
+        let Some(server) = server else {
+            // Not a storage fault: the server computer's own device has not connected yet, or the
+            // mark names no live host. Workers wait for the next revision instead of retrying.
+            self.server_device.set_waiting(true);
+            return Err(crate::api::MeshApiError::Storage);
+        };
+        self.server_device.set_waiting(false);
         let mut state = if let Some(serialized) = serialized {
             serde_json::from_str::<State>(&serialized)
                 .map_err(|_| storage_error("Mesh allocation invalid."))?
@@ -2770,7 +2887,15 @@ impl Store {
             .filter(|period| *period > 0)
             .ok_or_else(|| storage_error("Mesh rotation period invalid."))?;
         if state.server != server {
-            return Err(storage_error("Mesh server identity changed."));
+            // The mark moved to another device, or the old one left and a new one was marked.
+            // Every node's configuration names the new server, so each gets a full snapshot
+            // (`node_coordination`); the old server node stays an ordinary member while it is one.
+            tracing::info!(
+                from = state.server.0,
+                to = server.0,
+                "mesh: the server node is now the server's newly marked device"
+            );
+            state.server = server;
         }
         let membership: BTreeSet<_> = nodes.iter().map(|node| node.id).collect();
         for id in &state.members {
@@ -3188,19 +3313,21 @@ mod candidate_tests {
             ("c", 4, "203.0.113.9:10254"),
         ] {
             let host_id = if host == "server" {
-                "server".to_owned()
+                // The server's own device is the host the server agent mark names (#1116).
+                crate::server_device_fixture::mark_device(
+                    &pool,
+                    crate::server_device_fixture::SERVER_DEVICE,
+                )
+                .await
+                .unwrap();
+                crate::server_device_fixture::SERVER_DEVICE.to_owned()
             } else {
                 sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,0)")
                     .bind(vec![key; 16]).execute(&pool).await.unwrap();
                 format!("{key:02x}").repeat(16)
             };
             let (id, _) = store
-                .attach(
-                    &host_id,
-                    PublicKey([key; 32]),
-                    Some(at(guess)),
-                    host == "server",
-                )
+                .attach(&host_id, PublicKey([key; 32]), Some(at(guess)), false)
                 .await
                 .unwrap();
             ids.push(id);

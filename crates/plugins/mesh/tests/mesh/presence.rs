@@ -11,6 +11,8 @@ use sqlx::sqlite::SqlitePoolOptions;
 const NOW: i64 = 1_800_000_000;
 const HOST: &str = "00000000-0000-4000-8000-000000000003";
 
+/// A coordinator with the server's own device (#1116) and one more host attached; returns the
+/// service, the server node and the host's node.
 async fn service() -> (MeshService, NodeId, NodeId) {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -31,10 +33,10 @@ async fn service() -> (MeshService, NodeId, NodeId) {
         .unwrap();
     let service = MeshService::new(pool);
     let store = service.dataplane();
-    let (server, _) = store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
-        .await
-        .unwrap();
+    let (server, _) =
+        crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
+            .await
+            .unwrap();
     let (peer, _) = store
         .attach(HOST, PublicKey([2; 32]), None, false)
         .await
@@ -139,7 +141,8 @@ async fn an_unchanged_reading_is_not_announced_and_a_lost_session_goes_offline()
     assert!(nodes[1].get("path").is_none());
 }
 
-/// A server node channel that only counts the calls presence makes on it (#562).
+/// A server node channel that only counts the calls presence makes on it (#562). It is the server's own
+/// device: an ordinary node channel for the host the server agent mark names (#1116).
 struct CountingChannel {
     calls: std::sync::atomic::AtomicUsize,
     notices: tokio::sync::watch::Sender<()>,
@@ -147,13 +150,13 @@ struct CountingChannel {
 
 impl infraternal_plugin_api::node_channel::NodeChannel for CountingChannel {
     fn id(&self) -> &'static str {
-        "server"
+        crate::server_device::SERVER_DEVICE
     }
     fn observed_ip(&self) -> std::net::IpAddr {
         std::net::Ipv4Addr::LOCALHOST.into()
     }
     fn is_relay_host(&self) -> bool {
-        true
+        false
     }
     fn changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.notices.subscribe()
@@ -172,6 +175,51 @@ impl infraternal_plugin_api::node_channel::NodeChannel for CountingChannel {
         };
         Box::pin(async move { Ok(reply) })
     }
+}
+
+/// #1116: presence runs on every node channel, but only the channel that carries the server node polls. A device
+/// that is not the server's own device makes no presence call, and the server node moving away stops the old one.
+#[tokio::test]
+async fn presence_polls_only_the_channel_that_carries_the_server_node() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Duration;
+    let (service, _server, _peer) = service().await;
+    let channel = std::sync::Arc::new(CountingChannel {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        notices: tokio::sync::watch::channel(()).0,
+    });
+    let period = Duration::from_millis(40);
+    let worker = tokio::spawn(infraternal_plugin_mesh::presence::run_every(
+        service.clone(),
+        channel.clone(),
+        period,
+    ));
+    service.set_server_configured("00000000-0000-4000-8000-0000000000aa", true);
+    // sleep: waiting out absent polls; "nothing happens" has no event to wait for.
+    tokio::time::sleep(period * 10).await;
+    assert_eq!(
+        channel.calls.load(Relaxed),
+        0,
+        "another device's channel never polls"
+    );
+    service.set_server_configured(crate::server_device::SERVER_DEVICE, true);
+    // sleep: waiting out absent polls; "nothing happens" has no event to wait for.
+    tokio::time::sleep(period * 10).await;
+    let polling = channel.calls.load(Relaxed);
+    assert!(polling >= 4, "the server device's channel polls: {polling}");
+    service.set_server_configured("00000000-0000-4000-8000-0000000000aa", true);
+    // A poll in flight may finish; none starts after the role moved.
+    // sleep: waiting out absent polls; "nothing happens" has no event to wait for.
+    tokio::time::sleep(period * 3).await;
+    let stopped = channel.calls.load(Relaxed);
+    // sleep: waiting out absent polls; "nothing happens" has no event to wait for.
+    tokio::time::sleep(period * 10).await;
+    assert_eq!(
+        channel.calls.load(Relaxed),
+        stopped,
+        "the old server channel stopped"
+    );
+    worker.abort();
 }
 
 /// D81, #562: a server whose node has no mesh configuration makes no presence call at all; polling starts when a
@@ -200,7 +248,7 @@ async fn presence_polls_only_while_the_servers_node_has_a_mesh_configuration() {
         "an idle server polls nothing"
     );
 
-    service.set_server_configured(true);
+    service.set_server_configured(crate::server_device::SERVER_DEVICE, true);
     // sleep: waiting out absent polls; "nothing happens" has no event to wait for.
     tokio::time::sleep(period * 10).await;
     let polling = channel.calls.load(Relaxed);
@@ -210,7 +258,7 @@ async fn presence_polls_only_while_the_servers_node_has_a_mesh_configuration() {
     );
     assert!(service.subscribe_presence().borrow().contains_key(&server));
 
-    service.set_server_configured(false);
+    service.set_server_configured(crate::server_device::SERVER_DEVICE, false);
     // A poll in flight may finish; none starts after the signal.
     // sleep: waiting out absent polls; "nothing happens" has no event to wait for.
     tokio::time::sleep(period * 3).await;
@@ -224,7 +272,7 @@ async fn presence_polls_only_while_the_servers_node_has_a_mesh_configuration() {
     );
 
     // Turned on again later, it resumes.
-    service.set_server_configured(true);
+    service.set_server_configured(crate::server_device::SERVER_DEVICE, true);
     // sleep: waiting out absent polls; "nothing happens" has no event to wait for.
     tokio::time::sleep(period * 5).await;
     assert!(channel.calls.load(Relaxed) > stopped);

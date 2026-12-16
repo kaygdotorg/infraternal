@@ -65,8 +65,7 @@ async fn a_squatter_yields_to_a_host_added_later_and_the_renames_are_audited() {
     add_host(&pool, A, "root@10.69.69.5").await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     store
@@ -135,8 +134,7 @@ async fn a_manager_who_may_see_a_machine_reads_its_real_name() {
         .unwrap();
     let service = MeshService::new(pool);
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     store
@@ -180,10 +178,10 @@ async fn the_servers_names_are_kept_for_the_server() {
     add_host(&pool, A, "root@10.69.69.5").await;
     let service = MeshService::new(pool);
     let store = service.dataplane();
-    let (server, _) = store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
-        .await
-        .unwrap();
+    let (server, _) =
+        crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
+            .await
+            .unwrap();
     let (a, _) = store
         .attach_named(A, PublicKey([10; 32]), None, false, None)
         .await
@@ -195,8 +193,7 @@ async fn the_servers_names_are_kept_for_the_server() {
     assert_eq!(rename(&service, a.0, "monitor01").await, Ok(()));
     assert_eq!(names(&service, "owner").await, ["monitor01-2", "monitor01"]);
     // The server keeps its suffix across a restart; a person's name is never taken back.
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     assert_eq!(names(&service, "owner").await, ["monitor01-2", "monitor01"]);
@@ -213,8 +210,7 @@ async fn a_person_takes_an_automatic_name_and_the_machine_moves_aside() {
     add_host(&pool, B, "root@10.69.69.6").await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     store
@@ -452,8 +448,7 @@ async fn pending_removal_releases_its_typed_machine_name() {
     add_host(&pool, B, "root@10.69.69.6").await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
-    store
-        .attach_named("server", PublicKey([1; 32]), None, true, Some("monitor01"))
+    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     store

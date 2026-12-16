@@ -139,6 +139,7 @@ async fn command_answers(client: &mut Client, sequence: &mut u64, step: u32) {
 #[ignore = "Run as real root inside disposable network AND mount namespaces, in the local CPUWeight scope."]
 // One lifecycle: each check depends on what the earlier ones left running.
 async fn direct_sessions_reach_the_node_over_the_real_mesh_without_the_server() {
+    super::embedded_server_node_proof_awaits_1117();
     if std::env::var("INFRATERNAL_MESH_PROOF").ok().as_deref() != Some("1") {
         return;
     }
@@ -230,7 +231,7 @@ async fn direct_sessions_reach_the_node_over_the_real_mesh_without_the_server() 
             server_paths: true,
             actor: actor.clone(),
             authority: None,
-            listeners: Some(hosts.clone()),
+            listeners: Some(hosts.downgrade()),
             peer_routes: None,
             #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
             roster_rotation: None,
@@ -246,18 +247,17 @@ async fn direct_sessions_reach_the_node_over_the_real_mesh_without_the_server() 
     )
     .unwrap();
     let inventory = infraternal_plugin_mesh::api::MeshService::new(pool.clone()).dataplane();
-    inventory
-        .attach(
-            "server",
-            server_mesh.public_key,
-            Some(SocketAddr::new(
-                "10.220.0.1".parse().unwrap(),
-                server_mesh.port,
-            )),
-            true,
-        )
-        .await
-        .unwrap();
+    crate::server_device::attach(
+        &inventory,
+        server_mesh.public_key,
+        Some(SocketAddr::new(
+            "10.220.0.1".parse().unwrap(),
+            server_mesh.port,
+        )),
+        None,
+    )
+    .await
+    .unwrap();
     let private_pem = zeroize::Zeroizing::new(host.key.private_key_to_pem_pkcs8().unwrap());
     let mut bundle = ClientBundle {
         host_id,

@@ -31,6 +31,14 @@ use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
 #[path = "../../fixtures/member_approval.rs"]
 mod member_approval;
 
+// The fixture reaches the store and policy types under these names, as in the library's unit tests.
+#[cfg(feature = "server")]
+use infraternal_plugin_mesh::{policy as server_device_policy, store as server_device_store};
+/// The server computer's own device: a host the server agent mark names (#1116).
+#[cfg(feature = "server")]
+#[path = "../../fixtures/server_device.rs"]
+mod server_device;
+
 /// Socket ownership for parallel DNS tests, for `dns` and `review_j354_dns`.
 #[cfg(all(feature = "agent", feature = "mesh-dns", target_os = "linux"))]
 #[path = "../support/dns.rs"]

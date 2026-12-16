@@ -556,28 +556,33 @@ async fn invalid_stored_host_is_reported_once_by_id() {
     fixture.cleanup().await;
 }
 
+/// Clones of one coordinator share their storage failure counts, and the first success after
+/// failures reports the recovery once. The failure is a corrupt stored node name: a real storage
+/// fault, unlike waiting for the server's own device, which is a state and never counted (#1116).
 #[tokio::test]
 async fn coordinator_clones_share_failure_counts_and_report_recovery() {
     let fixture = Fixture::new().await;
     let store = fixture.service.dataplane();
+    let (id, _) = crate::server_device::attach(
+        &store,
+        infraternal_mesh::model::PublicKey([37; 32]),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    // Nothing has loaded yet, so no cached snapshot hides the corrupt row.
+    sqlx::query("UPDATE mesh_nodes SET name=zeroblob(1)")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
     let (capture, _guard) = Capture::start();
     for _ in 0..10 {
-        assert_eq!(
-            store
-                .clone()
-                .config(infraternal_mesh::model::NodeId(1))
-                .await,
-            Err(MeshApiError::Storage)
-        );
+        assert_eq!(store.clone().config(id).await, Err(MeshApiError::Storage));
     }
     let first_count = capture.errors().len();
-    let (id, _) = store
-        .attach(
-            "server",
-            infraternal_mesh::model::PublicKey([37; 32]),
-            None,
-            true,
-        )
+    sqlx::query("UPDATE mesh_nodes SET name='server'")
+        .execute(&fixture.pool)
         .await
         .unwrap();
     store.config(id).await.unwrap();
@@ -589,31 +594,45 @@ async fn coordinator_clones_share_failure_counts_and_report_recovery() {
     assert_eq!(recovered[0]["fields"]["operation"], "mesh.coordinator.load");
 }
 
+/// #1116: without the server's own device the coordinator waits. That is a state, not a storage
+/// fault: the load refuses, one waiting line is logged however often it is asked, no storage error
+/// is counted, and one line says when the device is connected. A real SQL fault still reports its
+/// reason and location.
 #[tokio::test]
-async fn coordinator_loading_preserves_missing_server_and_sql_reasons() {
+async fn coordinator_waits_for_the_servers_device_and_keeps_sql_reasons() {
     let fixture = Fixture::new().await;
     let store = fixture.service.dataplane();
     let (capture, _guard) = Capture::start();
-    assert_eq!(
-        store.config(infraternal_mesh::model::NodeId(1)).await,
-        Err(MeshApiError::Storage)
+    for _ in 0..3 {
+        assert_eq!(
+            store.config(infraternal_mesh::model::NodeId(1)).await,
+            Err(MeshApiError::Storage)
+        );
+    }
+    assert!(store.server_device().waiting());
+    assert_eq!(capture.events("mesh_server_device_waiting").len(), 1);
+    assert!(
+        capture.errors().is_empty(),
+        "waiting is not a storage fault"
     );
+    let (id, _) = crate::server_device::attach(
+        &store,
+        infraternal_mesh::model::PublicKey([38; 32]),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    store.config(id).await.unwrap();
+    assert!(!store.server_device().waiting());
+    assert_eq!(capture.events("mesh_server_device_connected").len(), 1);
+    fixture.pool.close().await;
+    assert_eq!(store.config(id).await, Err(MeshApiError::Storage));
     let errors = capture.errors();
     assert_eq!(errors.len(), 1);
-    assert_eq!(
-        errors[0]["fields"]["reason"],
-        "Mesh server node is not connected."
-    );
-    fixture.pool.close().await;
-    assert_eq!(
-        store.config(infraternal_mesh::model::NodeId(1)).await,
-        Err(MeshApiError::Storage)
-    );
-    let errors = capture.errors();
-    assert_eq!(errors.len(), 2);
-    assert_eq!(errors[1]["fields"]["reason"], "database pool closed");
+    assert_eq!(errors[0]["fields"]["reason"], "database pool closed");
     assert!(
-        errors[1]["fields"]["file"]
+        errors[0]["fields"]["file"]
             .as_str()
             .unwrap()
             .ends_with("store.rs")
@@ -621,20 +640,21 @@ async fn coordinator_loading_preserves_missing_server_and_sql_reasons() {
     fixture.cleanup().await;
 }
 
+/// A corrupt stored column makes the coordinator refuse with a storage error instead of
+/// panicking, and it serves again once the column is repaired.
 #[tokio::test]
 async fn coordinator_stored_column_refuses_without_panic_and_recovers_after_repair() {
     use futures_util::FutureExt;
     let fixture = Fixture::new().await;
     let store = fixture.service.dataplane();
-    let (id, _) = store
-        .attach(
-            "server",
-            infraternal_mesh::model::PublicKey([31; 32]),
-            None,
-            true,
-        )
-        .await
-        .unwrap();
+    let (id, _) = crate::server_device::attach(
+        &store,
+        infraternal_mesh::model::PublicKey([31; 32]),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let (capture, _guard) = Capture::start();
     sqlx::query("UPDATE mesh_nodes SET name=zeroblob(1)")
         .execute(&fixture.pool)

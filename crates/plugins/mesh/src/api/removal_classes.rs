@@ -38,9 +38,15 @@ impl RemovalRules {
         selected: &Arrow,
         route_snapshot: Option<&Coordinator>,
     ) -> Result<Option<Self>, MeshApiError> {
-        let inventory: Vec<(i64, bool)> = sqlx::query_as(
-            "SELECT id,dataplane_host='server' FROM mesh_nodes WHERE dataplane_host IS NOT NULL ORDER BY id",
-        ).fetch_all(&mut **tx).await.map_err(map_sql_error)?;
+        // The server node is the server's own device, by the server agent mark (#1116).
+        let inventory: Vec<(i64, bool)> = sqlx::query_as(concat!(
+            "SELECT id,COALESCE(unhex(dataplane_host,'-')=",
+            infraternal_plugin_api::marked_server_device_sql!(),
+            ",0) FROM mesh_nodes WHERE dataplane_host IS NOT NULL ORDER BY id"
+        ))
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sql_error)?;
         let mut active = BTreeSet::new();
         let mut server = None;
         for (id, is_server) in inventory {

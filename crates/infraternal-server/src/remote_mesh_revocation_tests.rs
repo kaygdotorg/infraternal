@@ -88,7 +88,7 @@ async fn watched_by_peer(
 ) -> Watched {
     let service = infraternal_plugin_mesh::api::MeshService::new(pool.clone());
     let mesh = service.dataplane();
-    mesh.attach("server", PublicKey([1; 32]), None, true)
+    crate::server_device::attach(&mesh, PublicKey([1; 32]), None, None)
         .await
         .unwrap();
     let (removed, _) = mesh

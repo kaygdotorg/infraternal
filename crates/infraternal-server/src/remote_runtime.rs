@@ -243,6 +243,29 @@ pub(crate) struct RemoteHosts(
     Arc<std::sync::Mutex<HashMap<Uuid, std::sync::Weak<admission::TerminalAdmission>>>>,
 );
 
+/// A [`RemoteHosts`] that does not keep the host registry alive (#1116).
+///
+/// Every admitted host's node channel may open the server-path listener once the coordinator
+/// makes its node the server node (the server computer's own device). The registry holds those
+/// channels, so a channel holding a strong [`RemoteHosts`] would keep itself alive in a cycle.
+/// This holds the registry weakly, like [`PeerRouting`], and rebuilds the full handle only for
+/// the length of one [`RemoteHosts::listen`] call.
+#[derive(Clone)]
+pub(crate) struct WeakRemoteHosts {
+    /// The registry, weakly: the one field that holds node channels.
+    registry: std::sync::Weak<Mutex<HashMap<Uuid, Host>>>,
+    /// Every other field, with an empty registry in place of the real one.
+    rest: RemoteHosts,
+}
+impl WeakRemoteHosts {
+    /// The full handle, while the server still runs; `None` once its registry is gone.
+    pub(crate) fn upgrade(&self) -> Option<RemoteHosts> {
+        let mut hosts = self.rest.clone();
+        hosts.0 = self.registry.upgrade()?;
+        Some(hosts)
+    }
+}
+
 /// The TCP/TLS acceptor every listener of one server uses, replaceable when
 /// the server's leaf rotates (#559).
 ///
@@ -486,6 +509,15 @@ impl RemoteHosts {
         self.9 = feed;
         self
     }
+    /// This handle without a strong hold on the host registry, for node channels (#1116).
+    pub(crate) fn downgrade(&self) -> WeakRemoteHosts {
+        let mut rest = self.clone();
+        rest.0 = Arc::default();
+        WeakRemoteHosts {
+            registry: Arc::downgrade(&self.0),
+            rest,
+        }
+    }
     /// Classify the accepted destination, including a pre-existing wildcard listener.
     pub(crate) fn for_local(&self, local: Option<std::net::IpAddr>) -> Self {
         let mut hosts = self.clone();
@@ -713,7 +745,9 @@ impl RemoteHosts {
                     != 0,
                 actor: host.actor.clone(),
                 authority: Some(host.authority.clone()),
-                listeners: None,
+                // Any admitted host may become the server node: the coordinator decides from the
+                // server agent mark, and asks for the listener only then (#1116).
+                listeners: Some(self.downgrade()),
                 peer_routes: Some(self.peer_capability()),
                 #[cfg(all(feature = "mesh", target_os = "linux"))]
                 roster_rotation: self

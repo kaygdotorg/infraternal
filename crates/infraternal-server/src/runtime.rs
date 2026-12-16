@@ -1099,7 +1099,9 @@ async fn build_router_core(
                 #[cfg(feature = "remote")]
                 authority: None,
                 #[cfg(feature = "remote")]
-                listeners: Some(hosts.clone()),
+                // The relay host is never a mesh node, so it never opens the server-path
+                // listener; the server computer's own device does (#1116).
+                listeners: None,
                 #[cfg(feature = "remote")]
                 peer_routes: None,
                 #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]

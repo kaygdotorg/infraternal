@@ -1258,17 +1258,17 @@ async fn atomic_journal_recovery_completes_the_pending_cleanup_retry() {
         changes: tokio::sync::watch::Sender<()>,
     }
     impl NodeChannel for FinishChannel {
-        /// Bind this isolated embedded node to the server inventory entry.
+        /// Bind this isolated node to the server's own device, the host the mark names (#1116).
         fn id(&self) -> &'static str {
-            "server"
+            crate::server_device_fixture::SERVER_DEVICE
         }
         /// Keep fixture observations inside its private network namespace.
         fn observed_ip(&self) -> std::net::IpAddr {
             std::net::Ipv4Addr::LOCALHOST.into()
         }
-        /// This fixture models the server's own embedded node.
+        /// The server's own device is an ordinary node channel, never the relay host.
         fn is_relay_host(&self) -> bool {
-            true
+            false
         }
         /// Offer the same watch contract without injecting a source event.
         fn changes(&self) -> tokio::sync::watch::Receiver<()> {
@@ -1312,8 +1312,7 @@ async fn atomic_journal_recovery_completes_the_pending_cleanup_retry() {
     let store = service.dataplane();
     let mut node = Node::restore(&state.0).unwrap();
     let identity = node.up().unwrap();
-    let (id, _) = store
-        .attach("server", identity.public_key, None, true)
+    let (id, _) = crate::server_device_fixture::attach(&store, identity.public_key, None, None)
         .await
         .unwrap();
     let old = store.config(id).await.unwrap();

@@ -239,6 +239,7 @@ async fn node_counters(node: std::net::IpAddr, server_key: PublicKey) -> serde_j
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "Run scripts/mesh-addhost-acceptance.py on the pinned perf VM under its shared lock."]
 async fn mesh_acceptance_real_addhost() {
+    crate::remote_runtime::tests::mesh_namespace::embedded_server_node_proof_awaits_1117();
     assert_eq!(nix::unistd::Uid::effective().as_raw(), 0);
     // The runner supplies fresh Docker mount/network namespaces, never host mode.
     assert_eq!(std::env::var("ACCEPTANCE_OWNED_CONTAINER").unwrap(), "1");
@@ -330,7 +331,7 @@ async fn mesh_acceptance_real_addhost() {
             server_paths: true,
             actor: local.clone(),
             authority: None,
-            listeners: Some(hosts.clone()),
+            listeners: Some(hosts.downgrade()),
             peer_routes: None,
             #[cfg(all(feature = "mesh", feature = "remote", target_os = "linux"))]
             roster_rotation: None,
@@ -352,15 +353,14 @@ async fn mesh_acceptance_real_addhost() {
         nft(&mesh_cut_rules(server_mesh.port, "acceptance_initial_hold"));
     }
     let inventory = infraternal_plugin_mesh::api::MeshService::new(pool.clone()).dataplane();
-    inventory
-        .attach(
-            "server",
-            server_mesh.public_key,
-            Some(SocketAddr::new(controller, server_mesh.port)),
-            true,
-        )
-        .await
-        .unwrap();
+    crate::server_device::attach(
+        &inventory,
+        server_mesh.public_key,
+        Some(SocketAddr::new(controller, server_mesh.port)),
+        None,
+    )
+    .await
+    .unwrap();
     let backend = Arc::new(RemoteBackend {
         base: PendingRemoteRuntime {
             auth: Some(auth.clone()),

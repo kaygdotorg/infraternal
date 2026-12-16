@@ -27,6 +27,36 @@
 //!   separate rule; it never inherits the own-username grant.
 //! - Account names compare byte for byte. Nothing is case-folded or trimmed.
 
+/// SQL for the id (a 16-byte blob) of the host the server agent mark names (#901, #1106), or NULL.
+///
+/// The server agent mark names the infraternal agent installed on the server's own computer. It is
+/// the only source of the mesh's server node (#1116). Login rules written for "the server" keep
+/// meaning the server's own terminal only: applying them to that device would reach accounts the
+/// unprivileged server terminal never could, which needs an owner decision first. The mark is written only by the owner's
+/// passkey approval of their own device and cleared with every revocation; on top of that, a host
+/// counts only while it is unrevoked, has no removal pending and is a host-mode row (`rootless` or
+/// `rootful`): a phone's `device` row can never be the server's device, even if a bad write marked
+/// it (defence in depth for the mark write's own host-mode check, L1106 review P2-2). All four
+/// conditions hold together in this one expression, which every reader uses, so they never drift
+/// apart. Each condition sits on its own line so a test can drop one at a time.
+///
+/// Compare it to a mesh node with `unhex(dataplane_host,'-')`: a node channel's id is the host id
+/// the server read from the host's admitted certificate (`remote_runtime`,
+/// `authority.identity.host`), never anything the infraternal agent reports.
+#[macro_export]
+macro_rules! marked_server_device_sql {
+    () => {
+        concat!(
+            "(SELECT h.id FROM server_settings s JOIN remote_hosts h ON h.id=s.server_agent_host_id",
+            " WHERE s.id=1",
+            " AND h.revoked_at IS NULL",
+            " AND h.mode IN ('rootless','rootful')",
+            " AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0)",
+            ")"
+        )
+    };
+}
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 

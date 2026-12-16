@@ -69,10 +69,18 @@ async fn audit_reads_live_wal_without_touching_source_entries() {
             .execute(&pool)
             .await
             .unwrap();
+        // The server node is the server's own device, the host the server agent mark names
+        // (#1116); the builder is another host of the same owner, so the starter connects them.
+        crate::server_device::mark_device(&pool, crate::server_device::SERVER_DEVICE)
+            .await
+            .unwrap();
         sqlx::raw_sql(
             r#"
+            INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at)
+            VALUES(X'02020202020202020202020202020202','owner','rootful',0,1);
             INSERT INTO mesh_nodes(id,name,public_key,dataplane_host)
-            VALUES(1,'coordinator',randomblob(32),'server'),(2,'builder',randomblob(32),'builder');
+            VALUES(1,'coordinator',randomblob(32),'5e7e0000-0000-4000-8000-000000000001'),
+                  (2,'builder',randomblob(32),'02020202020202020202020202020202');
             UPDATE mesh_dataplane SET default_policy='allow';
             INSERT INTO mesh_grants(name,from_kind,from_value,to_kind,to_value,both_ways,ports_json)
             VALUES('web','node','2','node','1',0,'{"Ports":[{"protocol":"Tcp","number":443}]}');
