@@ -10,9 +10,10 @@
 //! 2. **Peek.** [`Admission::open`] reads the client's first bytes into a pooled buffer and asks
 //!    [`client_hello::peek`] for the hello, reading more while it says [`Peek::NeedMore`]. The whole read runs under
 //!    one deadline ([`Limits::peek_deadline`]), so a client that drips bytes cannot keep its slot.
-//! 3. **Pick.** The [`Routes`] table answers, in this order: a hello whose only offered protocol is `acme-tls/1` goes
-//!    to the server's certificate challenge responder (D551 E2); a known name goes to its service; anything else
-//!    (no name, an unknown name) takes the table's [`Fallback`].
+//! 3. **Pick.** The [`Routes`] table answers: a hello for a listed name whose only offered protocol is `acme-tls/1`
+//!    goes to the server's certificate challenge responder (D551 E2); any other hello for a listed name goes to that
+//!    name's service; anything else (no name, an unknown name, with or without `acme-tls/1`) takes the table's
+//!    [`Fallback`].
 //! 4. **Connect and replay.** The edge connects to the chosen local address and writes the bytes it already read,
 //!    straight from the buffer it read them into (no copy of the hello), then returns the buffer and the slot.
 //! 5. **Splice.** [`Handoff::splice`] copies both directions until both are done. An end of stream on one side is
@@ -160,7 +161,11 @@ impl std::error::Error for RoutesError {}
 pub struct Routes {
     /// Exact names and their services, sorted by [`cmp_name`] so a lookup is a binary search with no allocation.
     names: Box<[(Box<str>, SocketAddr)]>,
-    /// Where the certificate challenge (`acme-tls/1` alone) goes: the server's responder.
+    /// Where the certificate challenge (`acme-tls/1` alone, for a listed name) goes: the server's responder.
+    ///
+    /// Security invariant: whatever listens here must refuse every handshake that does not answer a challenge it
+    /// has in progress. The edge only narrows who can reach it to clients naming a listed site; it cannot tell a
+    /// certificate authority from anyone else who offers `acme-tls/1`.
     challenge: SocketAddr,
     /// What happens to no name or an unknown name.
     fallback: Fallback,
@@ -170,7 +175,8 @@ impl Routes {
     /// Builds a table from exact names and their local addresses, the server's challenge address and the fallback.
     ///
     /// Names are matched exactly, ignoring ASCII letter case; there are no wildcards and no suffix matches, so a
-    /// name routes only where it is listed.
+    /// name routes only where it is listed. `challenge` receives `acme-tls/1` hellos for listed names only, and must
+    /// refuse any handshake that is not one of its own challenges in progress (see the field's invariant).
     ///
     /// # Errors
     ///
@@ -208,22 +214,19 @@ impl Routes {
 
     /// Picks the destination for a parsed hello, or `None` when the fallback refuses it.
     ///
-    /// The challenge rule comes first: the certificate authority sends the name being validated, which is usually a
-    /// listed name, and that connection must still reach the server's responder, not the name's service.
+    /// A listed name decides first. The certificate authority sends the name it validates, which is a listed name,
+    /// and offers only `acme-tls/1`: that hello goes to the server's responder, not to the name's service. A hello
+    /// offering `acme-tls/1` without a listed name is treated like any other unknown hello, so it cannot reach the
+    /// responder past a refusing fallback.
     #[must_use]
     pub fn pick(&self, hello: &ClientHello<'_>) -> Option<Route> {
-        if hello.alpn.is_only(ACME_TLS_ALPN) {
-            return Some(Route {
-                rule: Rule::Challenge,
-                to: self.challenge,
-            });
-        }
-        if let Some(name) = hello.server_name
-            && let Ok(found) = self
-                .names
-                .binary_search_by(|(entry, _)| cmp_name(entry, name))
-            && let Some(&(_, to)) = self.names.get(found)
-        {
+        if let Some(to) = hello.server_name.and_then(|name| self.lookup(name)) {
+            if hello.alpn.is_only(ACME_TLS_ALPN) {
+                return Some(Route {
+                    rule: Rule::Challenge,
+                    to: self.challenge,
+                });
+            }
             return Some(Route {
                 rule: Rule::Name,
                 to,
@@ -236,6 +239,15 @@ impl Routes {
             rule: Rule::Fallback,
             to,
         })
+    }
+
+    /// The service listed for `name`, compared without letter case, found by binary search with no allocation.
+    fn lookup(&self, name: &str) -> Option<SocketAddr> {
+        let found = self
+            .names
+            .binary_search_by(|(entry, _)| cmp_name(entry, name))
+            .ok()?;
+        self.names.get(found).map(|&(_, to)| to)
     }
 }
 

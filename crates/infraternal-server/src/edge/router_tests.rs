@@ -52,6 +52,52 @@ fn renamed(hello: &[u8], name: &str) -> Vec<u8> {
     out
 }
 
+/// Prefixes `bytes` with its length in two bytes.
+fn with_len16(bytes: &[u8]) -> Vec<u8> {
+    let mut out = u16::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// A minimal TLS 1.2-style hello in one record, with a name when given and an ALPN list when not empty. For the
+/// cases no captured hello covers; the parser must read back what was put in.
+fn built_hello(name: Option<&str>, alpn: &[&[u8]]) -> Vec<u8> {
+    let mut extensions = Vec::new();
+    if let Some(name) = name {
+        let mut entry = vec![0];
+        entry.extend(with_len16(name.as_bytes()));
+        extensions.extend_from_slice(&0_u16.to_be_bytes());
+        extensions.extend(with_len16(&with_len16(&entry)));
+    }
+    if !alpn.is_empty() {
+        let mut list = Vec::new();
+        for protocol in alpn {
+            list.push(u8::try_from(protocol.len()).unwrap());
+            list.extend_from_slice(protocol);
+        }
+        extensions.extend_from_slice(&16_u16.to_be_bytes());
+        extensions.extend(with_len16(&with_len16(&list)));
+    }
+    let mut body = vec![3, 3];
+    body.extend_from_slice(&[7; 32]);
+    body.push(0);
+    body.extend(with_len16(&[0x13, 0x01]));
+    body.extend_from_slice(&[1, 0]);
+    body.extend(with_len16(&extensions));
+    let mut handshake = vec![1];
+    handshake.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes()[1..]);
+    handshake.extend(body);
+    let mut record = vec![22, 3, 1];
+    record.extend(with_len16(&handshake));
+    let mut scratch = Scratch::new();
+    let Peek::Parsed(parsed) = client_hello::peek(&record, &mut scratch) else {
+        panic!("the built hello does not parse");
+    };
+    assert_eq!(parsed.server_name, name);
+    assert_eq!(parsed.alpn.protocols(), alpn);
+    record
+}
+
 /// A local service: a listener on a free loopback port.
 struct Service {
     /// The listener.
@@ -632,4 +678,44 @@ async fn a_dripped_hello_is_parsed_only_when_enough_bytes_arrived() {
     assert_eq!(filled, CHROMIUM.len());
     assert_eq!(route.to, sites.a.addr);
     assert_eq!(buffers.peeks, 3);
+}
+
+/// A hello offering `acme-tls/1` reaches the challenge responder only for a listed name: with no name or an
+/// unlisted one it takes the fallback like any unknown hello, and `acme-tls/1` beside another protocol is not a
+/// challenge.
+#[tokio::test]
+async fn a_challenge_needs_a_listed_name() {
+    let sites = Sites::bind().await;
+    let unnamed = built_hello(None, &[ACME_TLS_ALPN]);
+    let unlisted = renamed(ACME, "else.example.org");
+    let refusing = Router::new(sites.routes(Fallback::Refuse), Limits::default());
+    for hello in [unnamed.as_slice(), unlisted.as_slice()] {
+        let (mut client, answer) = send(&refusing, hello).await;
+        assert_eq!(answer.err(), Some(Refused::NoRoute));
+        assert_closed(&mut client).await;
+    }
+    // With an address fallback they go there as ordinary fallback traffic, not as a challenge.
+    let falling_back = Router::new(sites.routes(Fallback::To(sites.b.addr)), Limits::default());
+    for hello in [unnamed.as_slice(), unlisted.as_slice()] {
+        let (_client, answer) = send(&falling_back, hello).await;
+        assert_eq!(
+            answer.unwrap().route(),
+            Route {
+                rule: Rule::Fallback,
+                to: sites.b.addr
+            }
+        );
+        assert_arrives(&sites.b, hello).await;
+    }
+    // `acme-tls/1` offered beside `h2` for a listed name is ordinary traffic for that name.
+    let mixed = built_hello(Some("edge.example.com"), &[ACME_TLS_ALPN, b"h2".as_slice()]);
+    let (_client, answer) = send(&refusing, &mixed).await;
+    assert_eq!(
+        answer.unwrap().route(),
+        Route {
+            rule: Rule::Name,
+            to: sites.a.addr
+        }
+    );
+    assert_arrives(&sites.a, &mixed).await;
 }
