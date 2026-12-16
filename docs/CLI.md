@@ -284,16 +284,25 @@ server never binds port 443 itself.
 `server init --system` made, as init recorded it in
 `/var/lib/infraternal/server-install.json` (#1064):
 
-- the unit files that still start with init's line (a hand-written file at one
-  of those names stays);
+- the unit files that are still the files init wrote: regular files only root
+  can change, starting with init's line (a hand-written file, a masked unit or
+  any other link at one of those names stays). Triggers (`.path`, `.socket`)
+  stop before their services;
 - the server's host firewall role, the same way `--host-firewall-off` clears
-  it, so the shared table and its loader go only when no agent policy remains;
+  it, so the shared table and its loader go only when no infraternal agent
+  policy remains;
 - the `infraternal` command's copy in `/usr/local/lib/infraternal` and its
   `infraternal.previous`, while each is still a file only root can change (a
   copy a server update published since is the server's too and goes), the
   `/usr/local/bin/infraternal` link only while it still names that copy, and
-  the folder when nothing else is left in it.
+  the folder when nothing else is left in it. When the infraternal agent is
+  installed on the same device (`up --system`), or the host firewall unit still
+  runs that copy at boot for its policy, the copy and the link stay, the result
+  says why, and the record then names only them: run `server uninstall` again
+  after removing the infraternal agent to remove them.
 
+Each file is checked again just before it goes and stays if it changed. If a
+step fails, the record stays and running the command again finishes the rest.
 Anything else it finds there stays, and the result names it and says why. The
 server's data, root's releases and the two accounts stay too; remove them by
 hand when you no longer need them. Run it with `--dry-run` first. At a terminal
