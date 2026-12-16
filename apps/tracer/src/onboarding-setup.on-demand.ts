@@ -15,6 +15,7 @@ import { createCopyCommand } from "../../../packages/ui/src/copy-command";
 import { loading, type Loading } from "../../../packages/ui/src/countup";
 import { renderSetupSteps, setupEyebrow } from "./setup-steps";
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
+import { followPaneHeight } from "./auth-viewport";
 
 /** The longest display name, in characters: the input's maxlength, the validation and the hint all read this. */
 const DISPLAY_NAME_MAX = 64;
@@ -467,8 +468,8 @@ export function mountSetup(
   renderFooter();
 
   /**
-   * Keeps the card fitted to its pane, to the fraction of a pixel. Deliberate pointer step changes and the pane's own
-   * content changes glide; a keyboard step and a re-flow from a new width take the new height at once (#1059).
+   * Keeps the card fitted to its pane. Deliberate pointer step changes and the pane's own content changes glide; a
+   * keyboard step and a re-flow from a new width take the new height at once (`followPaneHeight`, #1059).
    */
   function fitViewport(viewport: HTMLElement, pane: HTMLElement, animate: boolean): void {
     viewport.style.transition = animate ? "" : "none";
@@ -476,25 +477,6 @@ export function mountSetup(
     if (!animate) void viewport.offsetHeight; // commit the jump before transitions resume
     viewport.style.transition = "";
     paneObserver?.disconnect();
-    /** The pane's width at its last size report; `undefined` until the first one. */
-    let width: number | undefined;
-    paneObserver = new ResizeObserver(([entry]) => {
-      const box = entry?.borderBoxSize[0];
-      if (!box) return;
-      // A new width (a resize, a phone turning) re-wraps the pane's text, a long command most of all. That re-flow is
-      // not a step of the flow, so it takes the new height at once: a glide would hold the old height for 240 ms and
-      // clip the pane's last line under the footer meanwhile (#1059). Only the flow's own changes (an error line
-      // appearing) glide. The first callback reports the size the pane was mounted at, so it is no re-flow.
-      const reflow = width !== undefined && box.inlineSize !== width;
-      width = box.inlineSize;
-      if (reflow) viewport.style.transition = "none";
-      // The layout size, not `offsetHeight`: that rounds to whole pixels, and a pane of 349.34 px lost its last 0.34.
-      viewport.style.height = `${box.blockSize}px`;
-      if (reflow) {
-        void viewport.offsetHeight; // commit the jump before transitions resume
-        viewport.style.transition = "";
-      }
-    });
-    paneObserver.observe(pane);
+    paneObserver = followPaneHeight(viewport, pane);
   }
 }
