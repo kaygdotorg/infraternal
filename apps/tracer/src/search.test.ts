@@ -146,15 +146,20 @@ test("replacements reuse the worker that holds the catalogue", async () => {
 });
 
 /**
- * A query started while a replacement is queued behind another message must not drop that replacement's message. The search
- * waits for the replacement, then reads the new catalogue.
+ * A query started while a replacement's message waits in the mailbox must not drop it. Here an older query's window is in the
+ * worker, so the replacement's `begin` is the queued message when the newer search cancels: the replacement still runs to its
+ * commit, and the newer search then reads the new catalogue.
  */
 test("a search during a replacement waits for it and does not cancel it", async () => {
   await withTestWorker(async (index) => {
     const live = await publish(index);
+    const older = index.search("first");
+    await expectNext(live, "window");
     const pending = index.replace([{ id: 5, text: "Third" }]);
-    await expectNext(live, "begin");
     const result = index.search("third");
+    live.reply({ ok: true, value: { ids: [3], more: false } });
+    expect(await older).toBeUndefined();
+    await expectNext(live, "begin");
     live.reply({ ok: true });
     await expectNext(live, "append");
     live.reply({ ok: true });
