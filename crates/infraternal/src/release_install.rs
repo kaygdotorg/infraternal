@@ -1717,8 +1717,6 @@ pub(crate) fn rollback_running(
             say(format_args!(
                 "warning: {reason}; the next roll back finishes root's record"
             ));
-            // The link already starts the target, so the command follows it now (#1065).
-            publish_cli_or_warn(releases, hooks, &target);
             None
         }
         Flip::NotFlipped(reason) => {
@@ -1726,9 +1724,15 @@ pub(crate) fn rollback_running(
             return Err(reason);
         }
     };
+    // The server froze its input at READY and waits for GO, so nothing slow runs before it:
+    // the command's publish (a lock that another publisher may hold, a hash, a copy and two
+    // syncs) comes after, on both paths.
     send_server_line(stream, GO, None);
     if let Some(installed) = &installed {
         after_commit(releases, hooks, installed);
+    } else {
+        // The link already starts the target, so the command follows it now (#1065).
+        publish_cli_or_warn(releases, hooks, &target);
     }
     let from = running;
     let to = target;

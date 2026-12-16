@@ -1629,6 +1629,44 @@ fn a_rollback_whose_record_lags_still_switches_the_cli_copy() {
     assert_cli_follows_current(&fixture, &paths);
 }
 
+/// #1065 review P2-1: the server freezes its input from READY until GO, so a roll back whose
+/// record lags publishes the command only after GO. The label hook runs inside that publish
+/// and waits for the server side to have read GO; a publish before GO would never see it.
+#[test]
+fn a_lagging_rollback_publishes_the_cli_copy_after_go() {
+    let (went, gone) = std::sync::mpsc::channel::<()>();
+    let mut fixture = committed_new();
+    let paths = with_cli(&mut fixture);
+    publish_cli_as(&fixture, NEW);
+    fixture.stop_at.set(Some(Step::RolledBack));
+    let (mut cli, server) = UnixStream::pair().unwrap();
+    let played = std::thread::spawn(move || {
+        let lines = ready_server(server).join().unwrap();
+        if lines[1] == "GO" {
+            went.send(()).unwrap();
+        }
+        lines
+    });
+    let labelled = Rc::new(Cell::new(0_u32));
+    let seen = Rc::clone(&labelled);
+    let mut hooks = fixture.hooks();
+    hooks.label_cli = Box::new(move |_| {
+        seen.set(seen.get() + 1);
+        gone.recv_timeout(ROLLBACK_LIMIT)
+            .map_err(|_| io::Error::other("the command was published before GO"))
+    });
+    let releases = Releases::open_locked(&fixture.layout).unwrap();
+    rollback_running(&releases, &hooks, &mut cli, Instant::now() + ROLLBACK_LIMIT).unwrap();
+    drop(releases);
+    assert_eq!(played.join().unwrap()[1], "GO");
+    assert_eq!(
+        labelled.get(),
+        1,
+        "the publish staged and labelled one copy"
+    );
+    assert_cli_follows_current(&fixture, &paths);
+}
+
 /// #1065: finishing a roll back that stopped half way republishes the CLI copy from the
 /// release the link starts, in case the roll back died before its own publish.
 #[test]
