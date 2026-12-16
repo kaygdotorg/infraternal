@@ -68,7 +68,8 @@ head -c 131072 /dev/zero > "$output"
     }
 }
 
-/// The target verifier accepts the signed payload, and refuses a replay, a
+/// The target verifier downloads over HTTPS only, redirects included, with TLS 1.2 or newer
+/// (#1080), accepts the signed payload, and refuses a replay, a
 /// changed payload or no network before making a program executable.
 #[test]
 fn direct_download_checks_signed_bytes_before_execution() {
@@ -91,9 +92,9 @@ fn direct_download_checks_signed_bytes_before_execution() {
         &curl,
         r#"#!/bin/sh
 set -eu
-[ "$#" -eq 9 ] && [ "$1 $2 $3 $4 $5 $6" = "-qfsSL --no-buffer --proto =https --proto-redir =https" ] || exit 1
-[ "${9%/*}" = "$fixture_url" ] || exit 1
-cat "$fixture_files/${9##*/}"
+[ "$#" -eq 10 ] && [ "$1 $2 $3 $4 $5 $6 $7 $8 $9" = "-qfsSL --no-buffer --proto =https --proto-redir =https --tlsv1.2 --connect-timeout 30" ] || exit 1
+[ "${10%/*}" = "$fixture_url" ] || exit 1
+cat "$fixture_files/${10##*/}"
 "#,
     )
     .unwrap();
