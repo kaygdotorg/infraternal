@@ -25,7 +25,7 @@ import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { buildDocs, INDEX_SLUG, readUserDocs, redirectPage, USER_DOCS_DIR, type DocsIndexPage } from "./docs-build";
 import { figures, type FigureManifest } from "./docs-figure";
-import { DEFAULT_SITE_ORIGIN, installCommandFor, SERVER_IMAGE_NAME } from "./install-release";
+import { DEFAULT_SITE_ORIGIN, installCommandFor, SERVER_IMAGE_NAME, SERVER_INIT_COMMAND } from "./install-release";
 import { AUDIENCES, escapeHtml, sitePage, type Audience } from "./site-chrome";
 
 /** The repository root, found from this file's place (`apps/tracer/`). */
@@ -111,7 +111,8 @@ ${command(installCommandFor(DEFAULT_SITE_ORIGIN, "stable"))}
 }
 
 /**
- * The download row of `/install`: the server image `infraternal`, with its checksum and signature next to it (D223, D184).
+ * The download row of `/install`: the server image `infraternal` with the other five files of its release, all from the
+ * same release folder: the web app, VERSION, SHA256SUMS and both its signatures (D223, D184, #1055).
  * Only the server image is offered. The `infraternal-<arch>-musl` files in a release are the add-host payloads: they have no
  * `server` command, and the server installs them on each machine you add, so nobody downloads or runs them by hand.
  * The server image is built for x86-64 Linux only (docs/operations/release.md).
@@ -124,13 +125,50 @@ function downloads(): string {
 }
 
 /**
+ * The by-hand check on the install page (#1055): all six release files present, the signed list verified against the
+ * published keys, the program, web app and VERSION checked against it with no file skipped (no `--ignore-missing`), and the
+ * composite signature held to its fixed length, the same checks `scripts/release/install.sh` makes before it installs.
+ * The signed list must hold exactly one exact `<64 lowercase hex>  <name>` row for each of the three files, so a list
+ * that leaves one out, repeats a name or carries a malformed digest cannot pass while the files go unchecked. Every
+ * row, including ones not selected below, must have a safe relative name (no leading slash, no `..`, only release
+ * name characters), the same rule `scripts/release/install.sh` and `install-release.ts` apply. The selected rows are
+ * checked with `sha256sum --strict`, so any warning stops the block.
+ * The steps are joined with `&&`, so a pasted block stops at the first failure, its status is every step's, and the
+ * closing line is printed only when all of them passed.
+ */
+export const MANUAL_CHECK = [
+  "ls infraternal infraternal-web.tar VERSION SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig",
+  "ssh-keygen -Y verify -f allowed_signers -I release@infraternal.com -n infraternal-release -s SHA256SUMS.sig < SHA256SUMS",
+  `awk '
+    BEGIN {
+      split("VERSION infraternal infraternal-web.tar", order, " ")
+      for (i = 1; i <= 3; i++) want[order[i]] = 1
+    }
+    {
+      name = substr($0, 67)
+      if (length($0) < 67 || substr($0, 65, 2) != "  " ||
+          substr($0, 1, 64) !~ /^[0-9a-f]+$/ || name !~ /^[A-Za-z0-9._\\/-]+$/ ||
+          index(name, "..") || substr(name, 1, 1) == "/") bad = 1
+      if (seen[name]++) bad = 1
+      if (name in want) { found[name] = 1; line[name] = $0 }
+    }
+    END {
+      for (i = 1; i <= 3; i++) if (!(order[i] in found)) bad = 1
+      if (bad) exit 1
+      for (i = 1; i <= 3; i++) print line[order[i]]
+    }
+  ' SHA256SUMS | sha256sum --strict --check`,
+  'test "$(wc -c < SHA256SUMS.csig)" -eq 3373 && echo "All six files check out"',
+].join(" &&\n");
+
+/**
  * The install page. Resolves the current release through the signed channel pointer (`stable` by default;
  * `edge` only when `?channel=edge` is explicitly requested) and never hard-codes a version or pushes edge builds.
  */
 function install(): string {
   return `<div class="plain" data-install-page data-site-origin="${DEFAULT_SITE_ORIGIN}" data-install-script="/docs/install-links.js">
 <h1>Install Infraternal</h1>
-<p class="lede">Install the server on a Linux x86-64 host, or build a customised command to join a Linux or macOS host.</p>
+<p class="lede">Install the server on a Linux x86-64 device, or build a customised command to join a Linux or macOS device.</p>
 <div class="note" data-install-notice hidden></div>
 <h2>1. Build your command</h2>
 <p>Choose what you are setting up. The installer reads the signed release, checks its signature and checksum, and runs safely in <code>zsh</code>, <code>bash</code>, and <code>sh</code>.</p>
@@ -140,14 +178,17 @@ function install(): string {
 <p>Or download the server files by hand:</p>
 ${downloads()}
 <p class="install-status" data-install-status aria-live="polite"></p>
-<p>Every file has a checksum and a signature next to it. Download <a href="/allowed_signers">allowed_signers</a> and check them before you run anything.</p>
-${command("ssh-keygen -Y verify -f allowed_signers -I release@infraternal.com -n infraternal-release -s SHA256SUMS.sig < SHA256SUMS\nsha256sum --check --ignore-missing SHA256SUMS")}
-<h2>2. Run the server</h2>
-<p>Set it up as a service on the host that will be your server. <code>--dry-run</code> prints the plan first. The server then prints a one-time setup code you use to create the first account.</p>
-${command("chmod +x infraternal\n./infraternal server init --dry-run")}
+<p>Download all six files above and <a href="/allowed_signers">allowed_signers</a> into one folder, and check them there before you run anything. Paste the whole block: each step runs only if the one before passed, the signed list must hold one exact checksum row for each of VERSION, the program and the web app, and the block ends with <code>All six files check out</code> only when every check passed. <code>server init</code> checks <code>SHA256SUMS.csig</code> itself; here you can only check its length.</p>
+${command(MANUAL_CHECK)}
+<h2>2. Set up the server</h2>
+<p>The installer puts the signed release in <code>/opt/infraternal</code>, a folder only root can change, and prints the command that sets up the server, the same as below. Replace each <code>&lt;…&gt;</code> with your own value, and add <code>--dry-run</code> first to see the plan.</p>
+${command(SERVER_INIT_COMMAND)}
+<p>The server listens on <code>127.0.0.1:7443</code>. A reverse proxy in front must pass TCP port 443 through to it by name, without decrypting; the second <code>--host-firewall-allow</code> opens port 443 for it, because the server's host firewall drops everything it was not told to open. Change <code>22</code> if <code>sshd</code> listens on another port.</p>
+<p>Installing by hand instead? Put <code>infraternal</code>, <code>infraternal-web.tar</code>, <code>VERSION</code>, <code>SHA256SUMS</code>, <code>SHA256SUMS.sig</code> and <code>SHA256SUMS.csig</code> from the release together in a folder only root can change, such as <code>/opt/infraternal</code>, with the program executable, and run the same command from there.</p>
+<p>Then <code>sudo infraternal server setup-token</code> prints the one-time setup code you use to create the first account.</p>
 <h2>3. Open the app</h2>
 <p>There is nothing to install on your devices: open your server's address in a browser. On an iPhone, choose Share, then Add to Home Screen.</p>
-<p>Then add your first host.</p><p class="link-row"><a href="/docs/user/start/">Get started</a><a href="/docs/admin/">Admin guide</a></p>
+<p>Then add your first device.</p><p class="link-row"><a href="/docs/user/start/">Get started</a><a href="/docs/admin/">Admin guide</a></p>
 </div>
 `;
 }

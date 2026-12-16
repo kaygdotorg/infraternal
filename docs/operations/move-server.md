@@ -25,8 +25,8 @@ Sizes below are from a small single-owner server with a handful of hosts.
   start (`passkey domain settled passkey_domain=...`); note it, and check that
   NEW logs the same (section 4, step 6).
 - **The new machine** runs the same OS family and CPU architecture the release
-  supports, has root, reaches the old machine over SSH, and is reachable by your
-  reverse proxy (or has its own TLS).
+  supports, has root, reaches the old machine over SSH, and can get its own TLS
+  certificate for the public address.
 - **Same release on both machines.** Database migrations only go forward. Read
   the version on the old machine (`/var/lib/infraternal/updates/current` points
   at `releases/<version>/`, or check the binary the unit's `ExecStart` names)
@@ -37,10 +37,13 @@ Sizes below are from a small single-owner server with a handful of hosts.
   `systemctl cat infraternal-server` (the name `server init --system` gives
   it; check `systemctl list-units 'infraternal*'` if yours differs). Note
   every flag: `--data`, `--remote-ca-dir`, `--public-origin`, `--listen`,
-  `--remote-listen`, `--relay-port`, `--behind-proxy`, `--trusted-proxy`,
-  `--tls-*`, `--passkey-domain`, `--no-relay`, the `--host-firewall-*` rules
-  and `--web-root`. You will repeat them on the new machine with the new
-  machine's own addresses; keep `--passkey-domain` exactly as it was. Also
+  `--remote-listen` (an optional direct device port, often absent),
+  `--relay-port`, `--behind-proxy`, `--trusted-proxy`, `--tls-*`,
+  `--passkey-domain`, `--no-relay`, the `--host-firewall-*` rules and
+  `--web-root`. You will repeat them on the new machine with the new machine's
+  own addresses; keep `--passkey-domain` exactly as it was. The exception: if
+  OLD had `--behind-proxy`, `--trusted-proxy` or a `--listen` outside loopback,
+  note them but do not repeat them (D537, see section 4, step 5). Also
   note the account the unit runs as (`User=`, root when absent) and any
   `Environment=` line, for example `INFRATERNAL_MESH_PORT`: `systemctl cat`
   shows the drop-ins too, and none of this is in the data folder.
@@ -169,21 +172,31 @@ flags you noted. The examples are for a system install with
    ```
    Then check owners and modes on NEW (`ssh NEW "sudo ls -la $DST"`). Compare sizes with
    section 2, and compare `sha256sum` of `infraternal.sqlite` on both sides.
-5. **Write the service on NEW** with `infraternal server init --system`, from
-   the release folder, repeating OLD's flags with NEW's own addresses. Keep
-   `--public-origin` exactly as it was. Run it with `--dry-run` first and check
-   that it names `/var/lib/infraternal` as the data folder and plans to write
-   only the units, `host-firewall-server.json` and the `/usr/local/bin` link;
-   it leaves the copied state as it is. Then run it again without `--dry-run`
-   and with `--yes` (it asks for confirmation otherwise, and refuses without a
-   terminal). Typically the flags are `--listen <NEW's address>:<port>`,
-   `--trusted-proxy <the proxy in front of NEW>`, and the host firewall rules
-   rewritten for NEW's interfaces. Keep an explicit rule for SSH, for example
+5. **Write the service on NEW.** First, set up the TCP 443 pass-through on NEW
+   (see
+   [Forward port 443 with systemd](../user/10-start/10-install.md#forward-port-443-with-systemd))
+   and get NEW's own certificate for the same name. Then run
+   `infraternal server init --system` from the release folder, repeating OLD's
+   flags with NEW's own addresses. Keep `--public-origin` exactly as it was.
+   Run it with `--dry-run` first and check that it names `/var/lib/infraternal`
+   as the data folder and plans to write only the units,
+   `host-firewall-server.json` and the `/usr/local/bin` link; it leaves the
+   copied state as it is. Then run it again without `--dry-run` and with
+   `--yes` (it asks for confirmation otherwise, and refuses without a
+   terminal). Typically the flags are
+   `--tls-cert`/`--tls-key` on the default `127.0.0.1:7443`, behind that
+   pass-through, `--host-firewall-allow '*,*,tcp,443'` so NEW's default-drop
+   host firewall admits port 443, and the other host firewall rules rewritten
+   for NEW's interfaces. Without the 443 rule, NEW keeps port 443 closed and
+   the check in step 8 fails. If OLD had `--behind-proxy`,
+   `--trusted-proxy` or a `--listen` outside loopback, do not repeat them: a
+   proxy that ends TLS in front and a public `--listen` are not for this
+   release (D537). Keep an explicit rule for SSH, for example
    `--host-firewall-allow eth0,*,tcp,22`: `server init` refuses to install a
    firewall that could cut off your own SSH session. For now `server init
    --system` also needs an sshd installed on NEW (it may stay disabled), and an
    SSH rule that is not pinned to one source address (#867).
-   `--remote-listen` and the relay: see section 6.
+   The optional `--remote-listen` and the relay: see section 6.
 6. **Watch NEW start.** `server init` starts the service itself:
    ```sh
    ssh NEW 'sudo systemctl status infraternal-server; sudo journalctl -u infraternal-server -n 50'
@@ -197,14 +210,14 @@ flags you noted. The examples are for a system install with
    ssh NEW 'sudo infraternal server channel edge --yes'   # or stable
    ```
    Add `--data` when NEW's data folder is not the default.
-7. **Point the name at NEW**: change the reverse proxy route (or DNS) for the
-   public address to NEW's `--listen` address.
+7. **Point the name at NEW**: point DNS for the public address, or your
+   router's or hypervisor's TCP 443 forward, at NEW.
 8. **Check from outside** (section 5). Only then call the move done.
 
 ## 5. Checks
 
-- `https://<address>/healthz` answers from NEW (check the proxy's access log or
-  stop the route to OLD to be sure).
+- `https://<address>/healthz` answers from NEW (stop OLD's service, or check
+  that the name resolves or forwards to NEW, to be sure).
 - Sign in with your existing passkey. It works without a new passkey because the
   address did not change.
 - The server starts with its CA locked, as after any cold restart. Unlock it
@@ -223,15 +236,22 @@ flags you noted. The examples are for a system install with
 
 ## 6. Things that do not follow on their own
 
-- **The direct leg-B endpoint.** Hosts saved the old `--remote-listen` address
-  (for example `10.0.0.5:7443`). After the move that address is dead,
-  and hosts keep using the HTTPS fallback on the public address, which works.
-  To give them a direct path again, re-add the host or reinstall its infraternal agent.
+- **The direct leg-B endpoint (optional).** Without `--remote-listen`, devices
+  connect through the public origin's web port, move onto the mesh by
+  themselves, and nothing changes here. When OLD had `--remote-listen`, devices
+  saved its address (for example `10.0.0.5:7443`). After the move that address
+  is dead, and those devices keep using the HTTPS link on the public address,
+  which works. They do not move onto the mesh by themselves: only a device
+  saved without a direct address does that, so these stay on the web port.
+  Re-add each such device or reinstall its infraternal agent. It then saves
+  NEW's direct address, or none when NEW has no `--remote-listen` and it moves
+  onto the mesh through the web port. Behind cloud NAT, pass
+  `--remote-listen 0.0.0.0:<port>` on NEW, so devices are told the public
+  origin's domain with that port.
 - **The relay** runs beside the server on the UDP port `--relay-port` names
   (443 when the flag is absent; none with `--no-relay`). On NEW that port must
   be reachable from outside, for example a UDP forward on your router or
-  hypervisor to NEW, and allowed by NEW's host firewall with an explicit rule
-  in step 5, for example `--host-firewall-allow eth0,*,udp,443`.
+  hypervisor to NEW. `server init` opens it in NEW's host firewall itself.
 - **The mesh port** is UDP 10254 unless OLD's unit set `INFRATERNAL_MESH_PORT`
   (section 1). That setting is not in the data folder: put the same line in
   NEW's unit (`sudo systemctl edit infraternal-server`, then restart).

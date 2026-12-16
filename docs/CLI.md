@@ -51,7 +51,7 @@ flags and wording. This is the map:
 | `hosts list`, `hosts add`, `hosts remove`, `hosts forget` | manage the hosts a server admits |
 | `remove-host <HOST>` | remove a host (needs `--server`) |
 | `sessions` | saved-session automation on this host (below) |
-| `up <server>` | join this Linux host or Mac to a server |
+| `up <server>` | join this Linux host to a server (Macs from the next release, D544) |
 | `uninstall` | review and remove the local install, with `--system` for system installs in scripts |
 | `permissions` | on a Mac: check Local Network, Screen Recording and Accessibility, and on a terminal guide each one that is off |
 | `agent join`, `agent run` | enrol this host and keep the infraternal agent connected |
@@ -60,7 +60,7 @@ flags and wording. This is the map:
 | `mesh status`, `mesh up`, `mesh down` | this host's Mesh node |
 | `mesh peers`, `mesh routes` | this host's mesh peers and routes (Linux only for now; a Mac has `mesh status`, `mesh up` and `mesh down`) |
 | `publish`, `unpublish` | expose a local service through the node proxy |
-| `server` and `server init`, `setup-token`, `channel`, `release`, `restart`, `mesh` | run and manage the server |
+| `server` and `server init`, `setup-token`, `channel`, `release`, `update`, `restart`, `mesh`, `roster` | run and manage the server |
 
 ## Command shape
 
@@ -103,30 +103,32 @@ lists `server init` as the first server-setup command. The legacy
 `infraternal server install` path remains hidden from help and only prints
 migration guidance; it does not create or change a service.
 
-A server started with `--remote-listen` also runs a relay on its host, on
-IPv4 UDP port 443. The relay runs in the host's infraternal agent, not in
-the server process. `--relay-port <port>` moves it to another UDP port and
-`--no-relay` turns it off. A relay port equal to the `--remote-listen` port is
-refused at start. When the port is taken or not allowed, the server keeps
-running without a relay and logs an error with the cause that names both
-flags. A Linux system server installed with `server init --system` runs
-without root and gets the port from systemd's
-`infraternal-server-relay-udp.socket`; without that socket it runs no relay
-and says to run `sudo infraternal server init --system`. A foreground server
-without root can still run the relay on a port above 1023. On Linux, nodes
-that cannot reach the relay's UDP socket can connect through
+Every server also runs a relay on its host, on IPv4 UDP port 443, with or
+without `--remote-listen` (Q15, #1053). The relay runs in the host's
+infraternal agent, not in the server process. `--relay-port <port>` moves it
+to another UDP port and `--no-relay` turns it off. When `--remote-listen` is
+set, a relay port equal to its port is refused at start.
+
+When the relay port is taken or not allowed, the server keeps running without
+a relay and logs an error with the cause that names both flags. A Linux
+system server installed with `server init --system` runs without root and
+gets the port from systemd's `infraternal-server-relay-udp.socket`; without
+that socket it runs no relay and says to reinstall with
+`sudo infraternal server init --system`, or pass `--no-relay`. A foreground
+server without root can still run the relay on a port above 1023. On Linux,
+nodes that cannot reach the relay's UDP socket can connect through
 `/remote/mesh-relay` on the server's existing public HTTPS origin.
 `infraternal server init --system` writes the persistent host-firewall rule
-for the relay port. A direct `infraternal server run` binds the socket but
-does not change firewall state.
+for the relay port. A direct `infraternal server` binds the socket but does
+not change firewall state.
 
 While first-owner setup is open, run `infraternal server setup-token` on the
 server host. Use `sudo infraternal server setup-token` for a system service.
 Each request replaces the previous token. Restart clears any unspent token.
 Enter the token on the server's setup screen to create the owner's passkey.
 Clients can read the setup state and exact command through `POST /auth/status`
-with the JSON body `{}`. Before setup, a foreground server, a user service or a macOS launchd
-server shows a command that starts with `cd` to its data directory, because
+with the JSON body `{}`. Before setup, a foreground server or a user
+service shows a command that starts with `cd` to its data directory, because
 the CLI cannot find that directory by itself. An installed system service
 shows `sudo infraternal server setup-token`: the CLI reads its directory
 from the unit file, so the public page does not name it.
@@ -144,9 +146,8 @@ changes nothing, even with `--force`. `--system` also reuses the data folder
 an installed system server records under another name, as before. The
 server's data folder is
 `$XDG_STATE_HOME/infraternal` (else `~/.local/state/infraternal`) per user on
-Linux, `/var/lib/infraternal/server` system-wide on Linux (D436), owned by
-the server account, and `~/Library/Application Support/infraternal` or
-`/Library/Application Support/infraternal` on macOS.
+Linux, and `/var/lib/infraternal/server` system-wide on Linux (D436), owned by
+the server account. The server runs on Linux only.
 The shared base keeps its traversal permissions, and the infraternal agent
 keeps its paths and the existing system command link. An empty or relative
 `XDG_STATE_HOME` is ignored, as the XDG specification says. Without
@@ -217,16 +218,16 @@ a combined system server in `/var/lib/infraternal/server`. Ordinary
 `server init` still reconciles the service and firewall. Relocation leaves sockets in `/run`
 alone. The server's updater (#211) is meant to call the same move while
 the service is stopped; `server restart --binary` keeps the service running
-and never moves the folder. On macOS, `server init` does not install a
-launchd service yet, so there is no macOS server install to move; the move
-itself works there the same way.
+and never moves the folder. The server runs on Linux only, so macOS builds
+do not include `server` or `server init`.
 
 ## The system server on its own account (D436)
 
 On Linux, `sudo infraternal server init --system` installs the server to run
 as its own account, `infraternal-server`, without root. The data folder is
-always `/var/lib/infraternal/server`. A `--data` somewhere else, or a
-`--remote-ca-dir` outside the data folder, is refused. The accounts, folders,
+always `/var/lib/infraternal/server`. A `--data` somewhere else, a
+`--remote-ca-dir` outside the data folder, or a `--name` other than
+`infraternal-server` is refused. The accounts, folders,
 units and hardening are described in
 [deploying a server](operations/deploy.md#the-system-server-on-its-own-account-d436).
 
@@ -249,6 +250,36 @@ folder left by a server that ran as root is refused: move it aside first.
 Running the command again on an installed server keeps its data and rewrites
 only the units that changed.
 
+**Required flags and listen default.** `--listen` defaults to `127.0.0.1:7443`
+(loopback only). Set up a TCP port 443 pass-through in front of it before you
+run `server init` and open TCP port 443 in the host firewall; see
+[Install the server](user/10-start/10-install.md#2-set-up-the-server). Pass
+`--tls-cert <cert> --tls-key <key>` so the server ends TLS itself; without
+them, `server init` exits 0 and the service restarts in a loop with
+`invalid server configuration`. Pass `--public-origin https://<name>` (without
+it, setting up the server's own device is skipped). Devices join and connect
+through that origin's web port, so no other TCP port is needed (Q15, #1053).
+`--remote-listen <address>:<port>` is an optional direct device port; behind
+cloud NAT use `0.0.0.0:<port>`, and devices are told the origin's host with
+that port. Always pass
+`--host-firewall-allow '*,*,tcp,22'` (or your `sshd` port), even over SSH,
+because `sudo` with `env_reset` drops `SSH_CONNECTION` (#1057), and pass
+`--host-firewall-allow '*,*,tcp,443'` so the default-drop host firewall admits
+port 443:
+
+```sh
+sudo infraternal server init --system \
+  --public-origin https://<name> \
+  --tls-cert <cert> --tls-key <key> \
+  --host-firewall-allow '*,*,tcp,22' \
+  --host-firewall-allow '*,*,tcp,443'
+```
+
+**Not for this release (D537).** `--behind-proxy` with `--trusted-proxy` (a
+proxy in front ends TLS) and a `--listen` address outside loopback are not
+install shapes for this release: every service ends its own TLS, and the
+server never binds port 443 itself.
+
 **Rolling back an update.** On this server only root rolls back an update
 that was already accepted:
 
@@ -257,7 +288,8 @@ sudo infraternal server update rollback
 ```
 
 The server must be running, because it restores its own copy of the database.
-A stopped server is refused with "start it, then roll back". The command takes
+A stopped server is refused with "The server is not running, so nothing was
+rolled back." The command takes
 the release folder's lock, asks the server to get ready, then points `current`
 at the previous release and tells the server to switch. All of this has
 10 seconds. If anything fails before the switch, nothing changes and the server
@@ -284,6 +316,8 @@ database (root-owned database files would lock the server out); start the
 server first.
 
 ## Adding a Mac: user mode and root mode (#146, D203 C2 as amended 2026-11-20)
+
+Macs can join from the next release (D544). This section describes how joining a Mac will work.
 
 `infraternal up https://infra.example.org` on a Mac joins in **user mode** by
 default. Run it as the person who uses the Mac, without `sudo`:

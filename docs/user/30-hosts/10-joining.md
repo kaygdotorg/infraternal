@@ -1,28 +1,31 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Role: user guide for joining a Linux device or Mac with `infraternal up` (passkey approval, installed files and services, Linux firewall unit). Published at /docs/hosts/joining/. -->
+<!-- Role: user guide for joining a Linux device with `infraternal up` (passkey approval, installed files and services, Linux firewall unit), and how Macs will join from the next release (D544). Published at /docs/hosts/joining/. -->
 # Joining a device
 
-Run `infraternal up` on a Linux device or Mac to add it to your server with a single passkey approval in your browser.
+Run `infraternal up` on a Linux device to add it to your server with a single passkey approval in your browser.
 
 > [!NOTE] What works today
-> **Works:** joining Linux devices (systemd) and Macs (user mode by default, or `--system` root mode) with `infraternal up`.
+> **Works:** joining Linux devices (systemd) with `infraternal up`.
+> **Next release:** joining Macs. The macOS sections below describe how that will work.
 > **Planned:** joining Windows devices as a Windows service.
 
 ## Running `infraternal up`
 
-On the device you want to join, pass your server's HTTPS origin (with no path, query or fragment):
+On a Linux device, run this as your account with your server's HTTPS origin (with no path, query or fragment). It verifies the signed release, runs `infraternal up` as you and asks for `sudo` once. On Debian or Ubuntu, install the tools it needs first: `sudo apt-get update && sudo apt-get install curl openssh-client nftables`.
 
 ```sh
-infraternal up https://infra.example.org
+curl -fsSL https://infraternal.com/install.sh | sh -s -- --join https://infra.example.org
 ```
 
-The command requests a one-time approval from the server and prints:
+Macs can join from the next release; see [What gets installed on macOS](#what-gets-installed-on-macos) for how it will work.
 
-- an **approval link** to open in a browser where you are signed in;
-- a short **one-time code** and the **host key** fingerprint so you can verify you are approving the right device;
+The command writes directly to your controlling terminal (never from a terminal relayed through the server) and prints:
+
+- a warning to use the link only on a terminal you trust;
+- a one-time **join link** (`<origin>/#join=...&k=...`) to open in a browser on your own device where you are signed in;
 - a **QR code** you can scan with your phone.
 
-Open the link and confirm with a fresh passkey tap before the code expires (10 minutes, one use). Once approved, `infraternal up` enrolls the device over HTTPS, installs and starts the infraternal agent, and reports its status.
+Open the link on your own device and confirm with a fresh passkey tap before it expires (10 minutes, one use). Once approved, `infraternal up` enrolls the device over HTTPS, installs and starts the infraternal agent, and reports its status.
 
 > [!TIP] Existing installations
 > `infraternal up` is for fresh devices. It checks for existing infraternal files and services before requesting an approval, so a conflict never wastes a passkey tap. If an installation is interrupted, the next run rolls back only the paths created by the unfinished attempt.
@@ -36,6 +39,7 @@ On Linux, `infraternal up` requires `systemd` (with `systemctl` at a root-owned 
 | `/var/lib/infraternal/bin/infraternal` | The binary run by the system service. |
 | `/usr/local/bin/infraternal` | A symlink to the installed binary so `infraternal` is on your `PATH`. |
 | `/var/lib/infraternal/agent` | The device's enrollment data and host certificate. |
+| `/var/lib/infraternal/node-identity` | The device's roster anchor and identity keys. |
 | `/etc/systemd/system/infraternal-agent.service` | The enabled systemd service that runs the infraternal agent. |
 | `/etc/systemd/system/infraternal-firewall.service` | The boot firewall unit described below. |
 
@@ -49,17 +53,19 @@ On Linux, `infraternal up` requires `systemd` (with `systemctl` at a root-owned 
 
 ## What gets installed on macOS
 
+Macs can join from the next release. This section describes how joining a Mac will work.
+
 ### User mode (default)
 
 On a Mac, `infraternal up https://infra.example.org` joins in **user mode** by default. Run it as your regular macOS user, without `sudo`:
 
 1. It asks for your administrator password **once**, before showing the approval code, to install a small on-demand mesh helper (`kayg.infraternal.mesh-helper`). The helper runs only when the infraternal agent needs a privileged mesh action (creating the tunnel interface, adding routes, or writing `/etc/resolver` files) and then exits.
 2. After you approve the device with your passkey, it installs everything under your home Library:
-   - `~/Library/Application Support/infraternal/bin/infraternal` — the binary (`up` prints the `PATH` line to add);
-   - `~/Library/Application Support/infraternal/agent` — the enrollment data;
-   - `~/Library/Application Support/infraternal/state` — mesh state and key;
-   - `~/Library/Logs/infraternal/agent.log` — the infraternal agent's log;
-   - `~/Library/LaunchAgents/kayg.infraternal.agent.plist` — the `LaunchAgent` that runs the infraternal agent in your login session.
+   - `~/Library/Application Support/infraternal/bin/infraternal`: the binary (`up` prints the `PATH` line to add);
+   - `~/Library/Application Support/infraternal/agent`: the enrollment data;
+   - `~/Library/Application Support/infraternal/state`: mesh state and key;
+   - `~/Library/Logs/infraternal/agent.log`: the infraternal agent's log;
+   - `~/Library/LaunchAgents/kayg.infraternal.agent.plist`: the `LaunchAgent` that runs the infraternal agent in your login session.
 
 Only one user account per Mac can use user mode, and user mode cannot be installed alongside root mode.
 
@@ -81,7 +87,7 @@ Without `sudo`, `infraternal status` shows the root-mode service as running but 
 
 > [!NOTE] What works today
 > **Works:** test builds of the iPhone app join the mesh after the owner approves them.
-> **Planned:** the same match words in `infraternal up` on a Linux device and on a Mac; approval by administrators.
+> **Planned:** approval by administrators.
 
 A phone or tablet that asks to join shows three **match words**. Approve it in any of these ways, signed in as the server's owner:
 
@@ -91,7 +97,7 @@ A phone or tablet that asks to join shows three **match words**. Approve it in a
 
 The approval page shows the device's name, its type, the account it joins and the match words. Approve only if the device shows the same words, then confirm with your passkey. A request lasts 10 minutes and can be approved once. A link without your passkey approves nothing. The server records every approval with who approved it, how the request was reached and which passkey signed it.
 
-After the approval the phone keeps its join, also across restarts. **Disconnect** and **Connect** turn the VPN off and on without a new approval. **Forget this device** erases the phone's key; joining again adds a new device, so remove the old one on the web. The phone says **Connected** only when another device has answered recently; otherwise it shows **Signed in · no peer path yet** and lists the address and last handshake of each device. The phone's certificate lasts 7 days. After that, join again.
+After the approval the phone keeps its join, also across restarts. **Disconnect** and **Connect** turn the VPN off and on without a new approval. **Forget this device** erases the phone's key; joining again adds a new device, so remove the old one on the web. The phone says **Connected** only when another device has answered recently; otherwise it shows **Signed in, no peer path yet** and lists the address and last handshake of each device. The phone's certificate lasts 7 days. After that, join again.
 
 ## Giving a device full access
 
@@ -111,7 +117,7 @@ infraternal uninstall
 ```
 
 Review the service, files, and mesh settings the command lists. Type `Remove`
-to uninstall, or press Enter to keep the installation. Run as the person who
+to uninstall, or press Enter to keep it. Run as the person who
 installed it in user mode. Use `--system` to select the system installation.
 Removing a system installation may ask for your administrator password.
 
@@ -131,4 +137,4 @@ then **Forget**.
 
 ---
 
-Behind this page: D203 C2, D311, D384, D386, D395, #146, #263, #338, #483 and #580.
+Behind this page: D544, D203 C2, D311, D384, D386, D395, #146, #263, #338, #483 and #580.

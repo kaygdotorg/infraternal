@@ -36,8 +36,6 @@ export interface InstallWizardState {
   channel: ReleaseChannel;
   /** Public HTTPS origin of the user's infraternal server when `mode === "join"`. */
   server: string;
-  /** When true, passes `--root` to install a system service instead of a rootless user agent; never for a Mac (D354). */
-  root: boolean;
 }
 
 /** The public origin for installation scripts, trust anchors and signed release files (D401). */
@@ -51,6 +49,19 @@ export const RELEASE_SIGNER_PRINCIPAL = "release@infraternal.com";
 
 /** The server image filename offered on `/install/` (x86-64 Linux only, J1134/J1135). */
 export const SERVER_IMAGE_NAME = "infraternal";
+
+/**
+ * The hint under the join command, per platform. User-facing text calls the computer a device (D469).
+ */
+export const JOIN_HINTS: Readonly<Record<InstallPlatform, string>> = {
+  macos:
+    "Run in Terminal on the Mac and open the link it prints to approve the Mac with your passkey. When macOS then asks, allow infraternal on the Local Network.",
+  linux:
+    "Run on the Linux device as your account. It asks for sudo itself, then open the link it prints to approve the device with your passkey.",
+};
+
+/** The web app archive the server serves, published beside the server image in every release. */
+export const WEB_ARCHIVE_NAME = "infraternal-web.tar";
 
 /** Maximum byte size accepted for `pointer.json` and `SHA256SUMS`, matching `crates/plugins/release/src/latest.rs`. */
 const MAX_MANIFEST_BYTES = 65_536;
@@ -90,8 +101,13 @@ export type ResolvedRelease =
       version: string;
       baseUrl: string;
       binaryUrl: string;
+      /** The web app archive the server serves; the installer puts it beside the program. */
+      webUrl: string;
+      versionUrl: string;
       sumsUrl: string;
       signatureUrl: string;
+      /** The composite signature over SHA256SUMS, which `server init` checks before it uses the release. */
+      compositeSignatureUrl: string;
       binarySha256: string;
     }
   | {
@@ -155,8 +171,8 @@ export function normalizeServerOrigin(raw: string): string | undefined {
 /**
  * Parses initial `/install/` web wizard state from a URL query string.
  * Supports `?mode=join|server`, `?platform=linux|macos`, `?channel=stable|edge`,
- * `?server=https://...`, and `?root=1`. There is no name parameter: a host always joins under the
- * hostname it reports (D339), so the wizard offers no override.
+ * and `?server=https://...`. Other parameters, including the old `name=` and `root=`, are ignored:
+ * a device always joins under the name it reports (D339), and joining never takes root options.
  */
 export function parseInstallWizardQuery(search: string): InstallWizardState {
   const params = new URLSearchParams(search);
@@ -165,8 +181,7 @@ export function parseInstallWizardQuery(search: string): InstallWizardState {
   const rawMode = params.get("mode");
   const mode: InstallMode = rawMode === "join" || (rawMode !== "server" && server !== "") ? "join" : "server";
   const platform: InstallPlatform = params.get("platform") === "macos" ? "macos" : "linux";
-  const root = params.get("root") === "1" || params.get("root") === "true";
-  return { mode, platform, channel, server, root };
+  return { mode, platform, channel, server };
 }
 
 /**
@@ -181,11 +196,29 @@ export function installCommandFor(origin: string, channel: ReleaseChannel): stri
 }
 
 /**
- * Builds the customised, zsh-safe `curl | sh` command for the `/install/` web install wizard (#580, #720).
+ * The `server init` command printed by `scripts/release/install.sh` for the default `/opt/infraternal` folder, with sshd's
+ * usual port and the passthrough port opened in the host firewall (#1055, D537). `server init` seeds root's release folder
+ * from the program's own folder. This is the only copy: the install page (site-build.ts) imports it, and tests compare the
+ * user install guide and the installer's printed line to it.
+ */
+export const SERVER_INIT_COMMAND = [
+  "sudo /opt/infraternal/infraternal server init --system \\",
+  "  --public-origin https://<domain> \\",
+  "  --tls-cert <certificate.pem> --tls-key <key.pem> \\",
+  "  --host-firewall-allow '*,*,tcp,22' \\",
+  "  --host-firewall-allow '*,*,tcp,443'",
+].join("\n");
+
+/**
+ * Builds the customised, zsh-safe command for the `/install/` web install wizard (#580, #720).
  *
- * Quotes `'=https'` because zsh (the default macOS shell) expands an unquoted leading `=` word
- * as command-path substitution (`EQUALS`), which fails with `zsh: https not found`.
- * The user-supplied `--join` argument is single-quoted via {@link shellQuoteArg}.
+ * Both Linux and Mac joins pipe the signed installer to `sh -s -- --join <server>`: the installer
+ * verifies the release, puts the verified program in a private folder and runs it as the person;
+ * `up` asks for sudo itself (D532). Server installs use the same installer command. Both fetches
+ * pin HTTPS with `--proto '=https'` and refuse redirect downgrades with `--proto-redir '=https'`;
+ * `'=https'` is quoted because zsh (the default macOS shell) expands an unquoted leading `=` word
+ * as command-path substitution (`EQUALS`), which fails with `zsh: https not found`. The
+ * user-supplied link is single-quoted via {@link shellQuoteArg}.
  */
 export function buildInstallCommand(siteOrigin: string, state: InstallWizardState): string {
   const cleanOrigin = siteOrigin.replace(/\/+$/, "");
@@ -194,14 +227,10 @@ export function buildInstallCommand(siteOrigin: string, state: InstallWizardStat
   if (state.mode === "join") {
     const server = state.server.trim() || "https://your-server.example";
     args.push("--join", shellQuoteArg(server));
-    // No --name: every host joins under the hostname it reports (D339, #716), and the installer
-    // refuses options it does not know (#799).
-    // A Mac joined as root runs no person logins (D354: no systemd to prove a revoked login is gone), so the wizard,
-    // whose job is a host you can open shells on, never asks for root on a Mac (#799). `up --system` stays for a
-    // headless, mesh-only Mac (docs: Joining a device).
-    if (state.root && state.platform !== "macos") args.push("--root");
+    // No --name: every device joins under the device name it reports (D339, #716), and the
+    // installer refuses options it does not know (#799).
   }
-  const base = `curl -qfsSL --proto-redir '=https' ${cleanOrigin}/install`;
+  const base = `curl -qfsSL --proto '=https' --proto-redir '=https' ${cleanOrigin}/install`;
   return args.length ? `${base} | sh -s -- ${args.join(" ")}` : `${base} | sh`;
 }
 
@@ -504,7 +533,9 @@ export async function verifyReleaseMetadata(
   await verifySshSignature(sumsBytes, signatureText, trustedPubBlobs);
   const sums = parseSha256Sums(decoder.decode(sumsBytes));
   const expectedVersionDigest = sums.get("VERSION");
-  if (!expectedVersionDigest || !sums.has(SERVER_IMAGE_NAME)) {
+  // The three files a server install checks against the list: VERSION, the program and the web archive (#1055).
+  // Names in the list are distinct (parseSha256Sums refuses a repeat), so each has exactly one digest.
+  if (!expectedVersionDigest || !sums.has(SERVER_IMAGE_NAME) || !sums.has(WEB_ARCHIVE_NAME)) {
     throw new Error("release manifest is missing required files");
   }
 
@@ -590,8 +621,11 @@ export async function resolveChannelRelease(options: ResolveChannelOptions): Pro
       version,
       baseUrl,
       binaryUrl: `${baseUrl}/${SERVER_IMAGE_NAME}`,
+      webUrl: `${baseUrl}/${WEB_ARCHIVE_NAME}`,
+      versionUrl: `${baseUrl}/VERSION`,
       sumsUrl: `${baseUrl}/SHA256SUMS`,
       signatureUrl: `${baseUrl}/SHA256SUMS.sig`,
+      compositeSignatureUrl: `${baseUrl}/SHA256SUMS.csig`,
       binarySha256: sums.get(SERVER_IMAGE_NAME)!,
     };
   } catch (error) {

@@ -8,7 +8,9 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildSite, writeFlatRedirects } from "./site-build";
+import { SERVER_INIT_COMMAND } from "./install-release";
+import { buildSite, MANUAL_CHECK, writeFlatRedirects } from "./site-build";
+import { escapeHtml } from "./site-chrome";
 
 test("old flat /docs/<page>/ addresses redirect to /docs/user/, and audience folders stay real pages", async () => {
   const out = await mkdtemp(join(tmpdir(), "site-"));
@@ -93,6 +95,74 @@ test("/install serves the shell entry point and keeps the browser installer", as
   expect(shell.headers.get("Vary")).toBe("Accept");
   expect(onRequestGet(request("/install", "text/html")).headers.get("Location")).toBe("https://infraternal.com/install/");
   expect(await onRequestGet(request("/install/", "text/html")).text()).toBe("Browser install page");
+});
+
+test("the install page shows the server init command the installer prints (#1055)", async () => {
+  const out = await mkdtemp(join(tmpdir(), "site-"));
+  try {
+    const site = join(out, "site");
+    await buildSite({ out: site });
+    const html = await readFile(join(site, "install", "index.html"), "utf8");
+    expect(html).toContain(escapeHtml(SERVER_INIT_COMMAND));
+    expect(html).toContain(escapeHtml(MANUAL_CHECK));
+    expect(html).not.toContain("--ignore-missing");
+    expect(html).not.toContain("chmod +x infraternal");
+    expect(html).toContain("sudo infraternal server setup-token");
+    // The same options, in the same order, as the line install.sh prints.
+    const script = await readFile(join(import.meta.dirname, "../../scripts/release/install.sh"), "utf8");
+    const printed = /init_line="\$\{as_root\}\$dir\/infraternal server init([\s\S]*?)'"\n/.exec(script);
+    expect(printed).not.toBeNull();
+    const options = (text: string) => [...text.matchAll(/--[a-z][a-z-]*/g)].map((match) => match[0]);
+    expect(options(SERVER_INIT_COMMAND)).toEqual(options(printed![1]!));
+    expect(SERVER_INIT_COMMAND).toContain("--host-firewall-allow '*,*,tcp,22' \\\n  --host-firewall-allow '*,*,tcp,443'");
+  } finally { await rm(out, { recursive: true, force: true }); }
+});
+
+test("the by-hand check on the install page passes a whole signed release and stops on a missing, changed or cut-off file", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "manual-check-"));
+  try {
+    const sh = (command: string, cwd = dir) => Bun.spawnSync(["sh", "-ec", command], { cwd, stdout: "pipe", stderr: "pipe" });
+    // The published block runs as a person pastes it: plain `sh -c`, no `-e` to stop it at a failure.
+    const check = (cwd = dir) => Bun.spawnSync(["sh", "-c", MANUAL_CHECK], { cwd, stdout: "pipe", stderr: "pipe" });
+    // A release folder like the site links: six files, the list signed with a key the allowed_signers file names.
+    const files: Record<string, string | Buffer> = {
+      infraternal: "program",
+      "infraternal-web.tar": "web app",
+      VERSION: "1.4.0\n",
+      "SHA256SUMS.csig": Buffer.alloc(3373, 1),
+    };
+    for (const [name, body] of Object.entries(files)) await Bun.write(join(dir, name), body);
+    expect(sh("sha256sum VERSION infraternal infraternal-web.tar > SHA256SUMS").exitCode).toBe(0);
+    expect(sh("ssh-keygen -q -t ed25519 -N '' -f key && ssh-keygen -q -Y sign -f key -n infraternal-release SHA256SUMS").exitCode).toBe(0);
+    expect(sh(`printf 'release@infraternal.com %s\\n' "$(cut -d' ' -f1-2 key.pub)" > allowed_signers`).exitCode).toBe(0);
+    const passed = check();
+    expect(passed.exitCode).toBe(0);
+    expect(passed.stdout.toString()).toContain("VERSION: OK\ninfraternal: OK\ninfraternal-web.tar: OK\nAll six files check out\n");
+
+    const fails = async (change: string) => {
+      const copy = join(dir, "copy");
+      expect(sh(`rm -rf copy && mkdir copy && cp infraternal infraternal-web.tar VERSION SHA256SUMS SHA256SUMS.sig SHA256SUMS.csig allowed_signers copy/ && cd copy && ${change}`).exitCode).toBe(0);
+      const failed = check(copy);
+      expect(failed.exitCode).not.toBe(0);
+      expect(failed.stdout.toString()).not.toContain("All six files check out");
+    };
+    await fails("rm infraternal-web.tar");
+    await fails("rm SHA256SUMS.csig");
+    await fails("printf changed > infraternal-web.tar");
+    await fails("printf changed >> SHA256SUMS");
+    await fails("head -c 3372 SHA256SUMS.csig > short && mv short SHA256SUMS.csig");
+    // A list signed without the web app: the other two still match, but the archive would go unchecked.
+    await fails("grep -v 'infraternal-web.tar$' SHA256SUMS > list && mv list SHA256SUMS && rm SHA256SUMS.sig && ssh-keygen -q -Y sign -f ../key -n infraternal-release SHA256SUMS");
+    // A malformed signed row that still ends in the web app's name: the old count took it as the third name and
+    // sha256sum checked only the other two.
+    await fails("sed 's/^[0-9a-f]*  infraternal-web\\.tar$/bad  infraternal-web.tar/' SHA256SUMS > list && mv list SHA256SUMS && rm SHA256SUMS.sig && ssh-keygen -q -Y sign -f ../key -n infraternal-release SHA256SUMS");
+    // The same valid row twice: one name with two rows must be refused, not collapsed or checked twice.
+    await fails("grep '  infraternal-web\\.tar$' SHA256SUMS > row && cat row >> SHA256SUMS && rm row SHA256SUMS.sig && ssh-keygen -q -Y sign -f ../key -n infraternal-release SHA256SUMS");
+    // A signed extra row that escapes the release folder, both forms the installer refuses: every row is checked
+    // before the three required rows are selected.
+    await fails(`printf '%s  ../VERSION\\n' "$(printf escaped | sha256sum | cut -d' ' -f1)" >> SHA256SUMS && rm SHA256SUMS.sig && ssh-keygen -q -Y sign -f ../key -n infraternal-release SHA256SUMS`);
+    await fails(`printf '%s  /VERSION\\n' "$(printf absolute | sha256sum | cut -d' ' -f1)" >> SHA256SUMS && rm SHA256SUMS.sig && ssh-keygen -q -Y sign -f ../key -n infraternal-release SHA256SUMS`);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("the install page resolves releases dynamically without hardcoded versions, placeholder links, or pushing edge", async () => {

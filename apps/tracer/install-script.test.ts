@@ -4,17 +4,17 @@
  *
  * Verifies that:
  * - the embedded trust anchors in `scripts/release/install.sh` match `release/allowed_signers` exactly;
- * - the default invocation resolves `stable.json` and never falls back to `edge.json`;
- * - `--channel edge` resolves `edge.json`, verifies `ssh-keygen -Y verify`, `VERSION`, and `infraternal` SHA-256;
- * - a tampered signature, untrusted key, mismatched `VERSION`, or tampered binary is refused with no output written;
  * - a Mac join accepts only programs signed by the published Apple team, and an installer with no team refuses (#725).
+ *
+ * The server path (channels, signatures, checksums, the install folder and the printed `server init` line) is tested in
+ * `install-server.test.ts` (#1055).
  */
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { APPLE_TEAM_PLACEHOLDER, publishedInstaller } from "./site-build";
 
 /** Repository root resolved from `apps/tracer/`. */
@@ -91,193 +91,6 @@ test("the installer header names both paths and the join ends option parsing", a
   expect(script).toContain('"$cli" up -- "$server"');
 });
 
-test("install.sh resolves stable/edge pointers, verifies signatures and checksums, and refuses tampering", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "install-sh-"));
-  try {
-    const fixture = await createFixture(dir);
-
-    // Prepare a test copy of install.sh with the ephemeral test key substituted for the production keys.
-    // Run the Linux download branch on either supported build architecture.
-    const rawScript = (await readFile(INSTALL_SCRIPT, "utf8"))
-      .replace('os="$(uname -s)"', "os=Linux")
-      .replace('arch="$(uname -m)"', "arch=x86_64");
-    const untrustedScript = join(dir, "production-keys.sh");
-    await writeFile(untrustedScript, rawScript);
-    const testScript = join(dir, "install.sh");
-    const replaced = rawScript.replace(
-      /cat <<'EOF' > "\$staging\/allowed_signers"[\s\S]*?\nEOF/,
-      `cat <<'EOF' > "$staging/allowed_signers"\n${fixture.allowedSignersLine}\nEOF`,
-    );
-    expect(replaced).not.toBe(rawScript);
-    await writeFile(testScript, replaced, { mode: 0o755 });
-
-    const stableVersion = "1.4.0";
-    const edgeVersion = "edge-20261129T050000Z";
-    const binaryPayload = "#!/bin/sh\necho infraternal-test-binary\n";
-    const pointerSignatures = new Map<string, string>();
-
-    /** Builds signed release files on disk and returns a pathname-to-body map. */
-    const makeRelease = async (version: string, channel: "stable" | "edge"): Promise<Map<string, string>> => {
-      const versionText = `${version}\n`;
-      const sumsText = `${sha256(versionText)}  VERSION\n${sha256(binaryPayload)}  infraternal\n`;
-      const sumsPath = join(dir, `${version}.SHA256SUMS`);
-      await writeFile(sumsPath, sumsText);
-      const sigText = await fixture.sign(sumsPath);
-      const pointerPath = join(dir, `${version}.pointer`);
-      await writeFile(pointerPath, `${channel}\n${version}\n`);
-      const signature = await fixture.sign(pointerPath, "infraternal-channel");
-      const channelPath = `/releases/channels/${channel}.json`;
-      pointerSignatures.set(channelPath, signature.trim().split("\n").slice(1, -1).join(""));
-      return new Map<string, string>([
-        [channelPath, JSON.stringify({ version, channel })],
-        [`/releases/${version}/SHA256SUMS`, sumsText],
-        [`/releases/${version}/SHA256SUMS.sig`, sigText],
-        [`/releases/${version}/VERSION`, versionText],
-        [`/releases/${version}/infraternal`, binaryPayload],
-      ]);
-    };
-
-    let files = new Map<string, string>();
-    let redirectPointer = false;
-    const requested: string[] = [];
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch(req) {
-        const pathname = new URL(req.url).pathname;
-        requested.push(pathname);
-        const signature = pointerSignatures.get(pathname);
-        const headers = new Headers();
-        if (signature) headers.set("X-Infraternal-Channel-Signature", signature);
-        if (redirectPointer && pathname === "/releases/channels/stable.json") {
-          headers.set("Location", "/redirected-pointer");
-          return new Response(null, { status: 307, headers });
-        }
-        const body = files.get(pathname);
-        if (body === undefined) return new Response("not found", { status: 404 });
-        return new Response(body, { status: 200, headers });
-      },
-    });
-    const origin = `http://127.0.0.1:${server.port}`;
-
-    try {
-      // 1. Empty stable channel refuses and never falls back to edge.
-      files = await makeRelease(edgeVersion, "edge");
-      requested.length = 0;
-      const outEmpty = join(dir, "out-empty");
-      const emptyRes = await runInstall(testScript, ["--output", outEmpty], origin);
-      expect(emptyRes.code).not.toBe(0);
-      expect(emptyRes.stderr).toContain("no stable release yet");
-      expect(requested).toEqual(["/releases/channels/stable.json"]);
-
-      // 2. Explicit --channel edge succeeds and installs executable binary.
-      const outEdge = join(dir, "out-edge");
-      const edgeRes = await runInstall(testScript, ["--channel", "edge", "--output", outEdge], origin);
-      expect(edgeRes.code).toBe(0);
-      expect(edgeRes.stdout).toContain(edgeVersion);
-      expect(await readFile(outEdge, "utf8")).toBe(binaryPayload);
-      expect((await stat(outEdge)).mode & 0o111).not.toBe(0);
-
-      // 3. Default (stable) succeeds when stable is published.
-      files = await makeRelease(stableVersion, "stable");
-      const outStable = join(dir, "out-stable");
-      const stableRes = await runInstall(testScript, ["--output", outStable], origin);
-      expect(stableRes.code).toBe(0);
-      expect(stableRes.stdout).toContain(stableVersion);
-      expect(await readFile(outStable, "utf8")).toBe(binaryPayload);
-
-      // 4. Shipping install.sh (production keys) refuses a release signed by the ephemeral test key.
-      const outUntrusted = join(dir, "out-untrusted");
-      const untrustedRes = await runInstall(untrustedScript, ["--output", outUntrusted], origin);
-      expect(untrustedRes.code).not.toBe(0);
-      expect(untrustedRes.stderr).toContain("signature could not be verified");
-      await expect(stat(outUntrusted)).rejects.toThrow();
-
-      // 5. Tampered binary (bad checksum) is refused and leaves no output file.
-      const tamperedBinFiles = await makeRelease(stableVersion, "stable");
-      tamperedBinFiles.set(`/releases/${stableVersion}/infraternal`, "tampered-payload");
-      files = tamperedBinFiles;
-      const outTamperedBin = join(dir, "out-tampered-bin");
-      const tamperedBinRes = await runInstall(testScript, ["--output", outTamperedBin], origin);
-      expect(tamperedBinRes.code).not.toBe(0);
-      expect(tamperedBinRes.stderr).toContain("checksum mismatch");
-      await expect(stat(outTamperedBin)).rejects.toThrow();
-
-      // 6. Cross-channel pointer (stable.json pointing to edge version) is refused.
-      const crossFiles = await makeRelease(edgeVersion, "edge");
-      crossFiles.set("/releases/channels/stable.json", JSON.stringify({ version: edgeVersion, channel: "stable" }));
-      files = crossFiles;
-      const outCross = join(dir, "out-cross");
-      const crossRes = await runInstall(testScript, ["--output", outCross], origin);
-      expect(crossRes.code).not.toBe(0);
-      expect(crossRes.stderr).toContain("another channel");
-      await expect(stat(outCross)).rejects.toThrow();
-
-      // 7. Refuses when --output is an existing directory, leaving it untouched.
-      files = await makeRelease(stableVersion, "stable");
-      const outDir = join(dir, "existing-dir");
-      await mkdir(outDir);
-      const dirRes = await runInstall(testScript, ["--output", outDir], origin);
-      expect(dirRes.code).not.toBe(0);
-      expect(dirRes.stderr).toContain("is a directory");
-      expect(await readdir(outDir)).toEqual([]);
-
-      // 8. Atomic replacement of an existing file leaves no stray temp files beside --output.
-      const atomicDir = join(dir, "atomic-dest");
-      await mkdir(atomicDir);
-      const atomicOut = join(atomicDir, "infraternal");
-      await writeFile(atomicOut, "old-binary");
-      const atomicRes = await runInstall(testScript, ["--output", atomicOut], origin);
-      expect(atomicRes.code).toBe(0);
-      expect(await readFile(atomicOut, "utf8")).toBe(binaryPayload);
-      expect(await readdir(atomicDir)).toEqual(["infraternal"]);
-
-      // The manifest alone cannot authorize an unsigned or edited channel pointer.
-      files = await makeRelease(stableVersion, "stable");
-      const stablePointer = "/releases/channels/stable.json";
-      const goodSignature = pointerSignatures.get(stablePointer)!;
-      for (const signature of [undefined, "A" + goodSignature.slice(1)]) {
-        if (signature) pointerSignatures.set(stablePointer, signature);
-        else pointerSignatures.delete(stablePointer);
-        requested.length = 0;
-        const out = join(dir, "out-refused-pointer");
-        const result = await runInstall(testScript, ["--output", out], origin);
-        expect(result.code).not.toBe(0);
-        expect(result.stderr).toContain("channel pointer signature");
-        expect(requested).toEqual(["/releases/channels/stable.json"]);
-        await expect(stat(out)).rejects.toThrow();
-      }
-
-      // A redirect can only supply its own headers. The final pointer must have a signature.
-      files.set("/redirected-pointer", files.get(stablePointer)!);
-      pointerSignatures.set(stablePointer, goodSignature);
-      redirectPointer = true;
-      requested.length = 0;
-      const redirected = await runInstall(testScript, ["--output", join(dir, "out-redirect")], origin);
-      expect(redirected.code).not.toBe(0);
-      expect(redirected.stderr).toContain("channel pointer signature");
-      expect(requested).toEqual([stablePointer, "/redirected-pointer"]);
-      redirectPointer = false;
-
-      // A complete, correctly signed old release is still below the installer floor.
-      for (const [version, channel] of [["0.0.9", "stable"], ["edge-20261128T235959Z", "edge"]] as const) {
-        files = await makeRelease(version, channel);
-        requested.length = 0;
-        const out = join(dir, "out-below-floor");
-        const result = await runInstall(testScript, ["--channel", channel, "--output", out], origin);
-        expect(result.code).not.toBe(0);
-        expect(result.stderr).toContain("older than the minimum");
-        expect(requested).toEqual([`/releases/channels/${channel}.json`]);
-        await expect(stat(out)).rejects.toThrow();
-      }
-    } finally {
-      server.stop(true);
-    }
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
 /** A made-up Apple team for the tests; the real one is build configuration and is never in the repository. */
 const TEAM = "STANDIN123";
 
@@ -286,7 +99,7 @@ const TEAM = "STANDIN123";
  * notarized by `signingTeam`. The stand-in `codesign` accepts a requirement that names that team or names no team, as Apple's does
  * for any Developer ID certificate. Returns what the installer printed and which release paths it asked for.
  */
-async function runMacJoin(script: string, signingTeam: string, extraArgs: readonly string[] = []): Promise<{ code: number; stdout: string; stderr: string; requested: string[] }> {
+async function runMacJoin(script: string, signingTeam: string, extraArgs: readonly string[] = [], edits: readonly [string, string][] = []): Promise<{ code: number; stdout: string; stderr: string; requested: string[] }> {
   const dir = await mkdtemp(join(tmpdir(), "install-mac-"));
   try {
     const fixture = await createFixture(dir);
@@ -314,7 +127,7 @@ async function runMacJoin(script: string, signingTeam: string, extraArgs: readon
     const ditto = await tool("ditto", `mkdir -p "$4/infraternal-macos-arm64-${version}-fixture"`);
     const spctl = await tool("spctl", "exit 0");
 
-    const standIn = script
+    let standIn = script
       .replace('os="$(uname -s)"', "os=Darwin")
       .replace('arch="$(uname -m)"', "arch=arm64")
       .replace("require_tools id shasum /usr/bin/ditto /usr/bin/codesign /usr/sbin/spctl", "require_tools id")
@@ -323,9 +136,14 @@ async function runMacJoin(script: string, signingTeam: string, extraArgs: readon
       .replaceAll("/usr/bin/codesign", codesign)
       .replaceAll("/usr/sbin/spctl", spctl)
       .replace(
-        /cat <<'EOF' > "\$staging\/allowed_signers"[\s\S]*?\nEOF/,
-        `cat <<'EOF' > "$staging/allowed_signers"\n${fixture.allowedSignersLine}\nEOF`,
+        /printf '%s\\n' \\\n(?: {4}'[^'\n]*' \\\n)+ {4}> "\$staging\/allowed_signers"/,
+        `printf '%s\\n' '${fixture.allowedSignersLine}' > "$staging/allowed_signers"`,
       );
+    expect(standIn).toContain(fixture.allowedSignersLine);
+    for (const [from, to] of edits) {
+      expect(standIn.split(from).length).toBe(2);
+      standIn = standIn.replace(from, () => to);
+    }
     const scriptPath = join(dir, "install.sh");
     await writeFile(scriptPath, standIn, { mode: 0o755 });
 
@@ -359,6 +177,407 @@ async function runMacJoin(script: string, signingTeam: string, extraArgs: readon
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+/**
+ * Creates a private 0700 scratch folder under the real user home so its ancestry up to `/` passes
+ * the same root/self ownership and no-group/other-write rule as `up`'s `trusted_image`.
+ */
+async function makeSafeHomeRoot(prefix: string): Promise<string> {
+  const root = await mkdtemp(join(homedir(), `.${prefix}`));
+  await chmod(root, 0o700);
+  return root;
+}
+
+/**
+ * Runs the Linux join of `script` on any build host against a signed loopback release. The signed
+ * payload is a shell script that records its argument count, argv, uid and path in `record`, then
+ * exits with `exitCode`; options can break the signature, signed sum, payload bytes or composite
+ * signature length before the program runs. Returns the output and requested release paths.
+ */
+async function runLinuxJoin(
+  script: string,
+  options: {
+    arch?: string;
+    channel?: "stable" | "edge";
+    home: string;
+    record: string;
+    exitCode?: number;
+    badSignature?: boolean;
+    badSum?: boolean;
+    badPayload?: boolean;
+    badCsig?: boolean;
+    server?: string;
+    extraArgs?: string[];
+    edits?: [string, string][];
+  },
+): Promise<{ code: number; stdout: string; stderr: string; requested: string[] }> {
+  const dir = await mkdtemp(join(tmpdir(), "install-linux-"));
+  try {
+    const fixture = await createFixture(dir);
+    const channel = options.channel ?? "stable";
+    const version = channel === "edge" ? "edge-20261215T000000Z" : "1.4.0";
+    const arch = options.arch ?? "x86_64";
+    const payloadName = arch === "aarch64" ? "infraternal-aarch64-musl" : "infraternal-x86_64-musl";
+    const payload = [
+      "#!/bin/sh",
+      `printf '%s\\n' "$#" > '${options.record}'`,
+      `for arg do printf 'arg:%s\\n' "$arg" >> '${options.record}'; done`,
+      `printf 'uid:%s\\n' "$(id -u)" >> '${options.record}'`,
+      `printf 'path:%s\\n' "$0" >> '${options.record}'`,
+      `exit ${options.exitCode ?? 0}`,
+      "",
+    ].join("\n");
+    const versionText = `${version}\n`;
+    const payloadDigest = options.badSum ? sha256("not the payload") : sha256(payload);
+    const sums = `${sha256(versionText)}  VERSION\n${payloadDigest}  ${payloadName}\n`;
+    const sumsPath = join(dir, "SHA256SUMS");
+    await writeFile(sumsPath, sums);
+    let signingKey = fixture;
+    if (options.badSignature) {
+      const otherDir = join(dir, "other");
+      await mkdir(otherDir);
+      signingKey = await createFixture(otherDir);
+    }
+    const sumsSig = await signingKey.sign(sumsPath);
+    const pointerPath = join(dir, "pointer");
+    await writeFile(pointerPath, `${channel}\n${version}\n`);
+    const pointerSignature = (await fixture.sign(pointerPath, "infraternal-channel")).trim().split("\n").slice(1, -1).join("");
+    let standIn = script
+      .replace('os="$(uname -s)"', "os=Linux")
+      .replace('arch="$(uname -m)"', `arch=${arch}`)
+      .replace(
+        /printf '%s\\n' \\\n(?: {4}'[^'\n]*' \\\n)+ {4}> "\$staging\/allowed_signers"/,
+        `printf '%s\\n' '${fixture.allowedSignersLine}' > "$staging/allowed_signers"`,
+      );
+    expect(standIn).toContain(fixture.allowedSignersLine);
+    for (const [from, to] of options.edits ?? []) {
+      expect(standIn.split(from).length).toBe(2);
+      standIn = standIn.replace(from, to);
+    }
+    const scriptPath = join(dir, "install.sh");
+    await writeFile(scriptPath, standIn, { mode: 0o755 });
+    const base = `/releases/${version}`;
+    const pointerPathname = `/releases/channels/${channel}.json`;
+    const files = new Map<string, string | Buffer>([
+      [pointerPathname, JSON.stringify({ version, channel })],
+      [`${base}/SHA256SUMS`, sums],
+      [`${base}/SHA256SUMS.sig`, sumsSig],
+      [`${base}/VERSION`, versionText],
+      [`${base}/${payloadName}`, options.badPayload ? "#!/bin/sh\nexit 99\n" : payload],
+      [`${base}/SHA256SUMS.csig`, options.badCsig ? Buffer.alloc(3372, "csig") : Buffer.alloc(3373, `csig ${version}`)],
+    ]);
+    const requested: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const pathname = new URL(req.url).pathname;
+        requested.push(pathname);
+        const body = files.get(pathname);
+        if (body === undefined) return new Response("not found", { status: 404 });
+        const headers = pathname === pointerPathname ? { "X-Infraternal-Channel-Signature": pointerSignature } : undefined;
+        return new Response(typeof body === "string" ? body : new Uint8Array(body), headers ? { headers } : {});
+      },
+    });
+    try {
+      const args = [
+        "sh",
+        scriptPath,
+        ...(options.channel ? ["--channel", options.channel] : []),
+        "--join",
+        options.server ?? "https://server.example",
+        ...(options.extraArgs ?? []),
+      ];
+      const proc = Bun.spawn(args, {
+        env: { ...process.env, HOME: options.home, INFRATERNAL_RELEASE_ORIGIN: `http://127.0.0.1:${server.port}` },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [code, stdout, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      return { code, stdout, stderr, requested };
+    } finally {
+      server.stop(true);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("a Linux --join verifies the signed release and runs up as the person, then removes its folder (#1055)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const root = await makeSafeHomeRoot("linux-join-");
+  try {
+    const home = join(root, "home");
+    await mkdir(home, { mode: 0o700 });
+    await chmod(home, 0o700);
+    for (const arch of ["x86_64", "aarch64"] as const) {
+      const record = join(root, `record-${arch}`);
+      const result = await runLinuxJoin(script, { arch, home, record });
+      expect({ arch, code: result.code }).toEqual({ arch, code: 0 });
+      expect(result.stderr).not.toContain("Could not remove");
+      const lines = (await readFile(record, "utf8")).trimEnd().split("\n");
+      expect(lines[0]).toBe("2");
+      expect(lines[1]).toBe("arg:up");
+      expect(lines[2]).toBe("arg:https://server.example");
+      expect(lines[3]).toBe(`uid:${process.getuid!()}`);
+      const executable = lines[4]!.replace(/^path:/, "");
+      expect(executable.startsWith(`${home}/infraternal.`)).toBe(true);
+      expect(executable).toMatch(/\/infraternal\.[A-Za-z0-9]{6}\/infraternal$/);
+      expect(await lstat(dirname(executable)).then(() => true, () => false)).toBe(false);
+      expect(await readdir(home)).toEqual([]);
+      const payload = arch === "aarch64" ? "infraternal-aarch64-musl" : "infraternal-x86_64-musl";
+      expect(result.requested).toContain(`/releases/1.4.0/${payload}`);
+      expect(result.requested).toContain("/releases/1.4.0/SHA256SUMS.csig");
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Linux --join refuses a bad signature, sum, payload or composite signature before up runs (#1055)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const root = await makeSafeHomeRoot("linux-join-bad-");
+  try {
+    const home = join(root, "home");
+    await mkdir(home, { mode: 0o700 });
+    await chmod(home, 0o700);
+    const cases = [
+      { name: "signature", options: { badSignature: true }, words: "The release signature could not be verified" },
+      { name: "sum", options: { badSum: true }, words: "The program's checksum does not match the signed list" },
+      { name: "payload", options: { badPayload: true }, words: "The program's checksum does not match the signed list" },
+      { name: "csig", options: { badCsig: true }, words: "composite signature (SHA256SUMS.csig) is 3372 bytes, not 3373" },
+    ] as const;
+    for (const item of cases) {
+      const record = join(root, `record-${item.name}`);
+      const result = await runLinuxJoin(script, { home, record, ...item.options });
+      expect({ name: item.name, code: result.code }).not.toEqual({ name: item.name, code: 0 });
+      expect(result.stderr).toContain(item.words);
+      expect(await lstat(record).then(() => true, () => false)).toBe(false);
+      expect(await readdir(home)).toEqual([]);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Linux --join removes its private folder when up fails (#1055)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const root = await makeSafeHomeRoot("linux-join-fail-");
+  try {
+    const home = join(root, "home");
+    await mkdir(home, { mode: 0o700 });
+    await chmod(home, 0o700);
+    const record = join(root, "record");
+    const result = await runLinuxJoin(script, { home, record, exitCode: 7 });
+    expect(result.code).toBe(7);
+    expect(result.stderr).toContain("Run the same install command again");
+    expect(result.stderr).not.toContain(home);
+    expect(await readFile(record, "utf8")).toContain("arg:up\n");
+    expect(await readdir(home)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Linux --join validates HOME and its ancestors before downloading, and accepts a symlinked HOME (#1055)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const root = await makeSafeHomeRoot("linux-join-home-");
+  try {
+    // 0775 HOME itself is refused before any HTTP request and stays empty.
+    const wideHome = join(root, "wide-home");
+    await mkdir(wideHome, { mode: 0o775 });
+    await chmod(wideHome, 0o775);
+    const wideRes = await runLinuxJoin(script, { home: wideHome, record: join(root, "rec-wide") });
+    expect(wideRes.code).not.toBe(0);
+    expect(wideRes.stderr).toContain(wideHome);
+    expect(wideRes.stderr).toContain("775");
+    expect(wideRes.requested).toEqual([]);
+    expect(await readdir(wideHome)).toEqual([]);
+
+    // 0775 ancestor of a 0700 HOME is refused before any HTTP request and names the ancestor.
+    const wideParent = join(root, "wide-parent");
+    const nestedHome = join(wideParent, "home");
+    await mkdir(wideParent, { mode: 0o775 });
+    await chmod(wideParent, 0o775);
+    await mkdir(nestedHome, { mode: 0o700 });
+    await chmod(nestedHome, 0o700);
+    const ancRes = await runLinuxJoin(script, { home: nestedHome, record: join(root, "rec-anc") });
+    expect(ancRes.code).not.toBe(0);
+    expect(ancRes.stderr).toContain(wideParent);
+    expect(ancRes.stderr).toContain("775");
+    expect(ancRes.requested).toEqual([]);
+    expect(await readdir(nestedHome)).toEqual([]);
+
+    // A HOME owned by another account (faked via a stat stub on PATH) is refused before any download.
+    const otherHome = join(root, "other-owner");
+    await mkdir(otherHome, { mode: 0o700 });
+    await chmod(otherHome, 0o700);
+    const bin = join(root, "bin");
+    await mkdir(bin, { mode: 0o755 });
+    await writeFile(
+      join(bin, "stat"),
+      [
+        "#!/bin/sh",
+        'target=""',
+        'for arg do target="$arg"; done',
+        `if [ "$target" = '${otherHome}' ]; then printf '65534 700 directory\\n'; exit 0; fi`,
+        'exec /usr/bin/stat "$@"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const statEdits: [string, string][] = [
+      [
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin",
+        `PATH='${bin}':/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin`,
+      ],
+      ["  PATH=/usr/bin:/bin:/usr/sbin:/sbin\n", `  PATH='${bin}':/usr/bin:/bin:/usr/sbin:/sbin\n`],
+    ];
+    const ownerRes = await runLinuxJoin(script, {
+      home: otherHome,
+      record: join(root, "rec-owner"),
+      edits: statEdits,
+    });
+    expect(ownerRes.code).not.toBe(0);
+    expect(ownerRes.stderr).toContain(otherHome);
+    expect(ownerRes.stderr).toContain("owned by another account");
+    expect(ownerRes.requested).toEqual([]);
+    expect(await readdir(otherHome)).toEqual([]);
+
+    // A symlinked HOME that resolves to a good 0700 folder is accepted and uses the canonical path.
+    const realHome = join(root, "real-home");
+    await mkdir(realHome, { mode: 0o700 });
+    await chmod(realHome, 0o700);
+    const linkHome = join(root, "link-home");
+    await symlink(realHome, linkHome);
+    const linkRec = join(root, "rec-link");
+    const linkRes = await runLinuxJoin(script, { home: linkHome, record: linkRec });
+    expect(linkRes.code).toBe(0);
+    const lines = (await readFile(linkRec, "utf8")).trimEnd().split("\n");
+    const executable = lines[4]!.replace(/^path:/, "");
+    expect(executable.startsWith(`${realHome}/infraternal.`)).toBe(true);
+    expect(await readdir(realHome)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Linux --join refuses root, --root, invalid server origins, unknown CPUs and missing HOME before downloading (#1055)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const root = await makeSafeHomeRoot("linux-join-guards-");
+  try {
+    const home = join(root, "home");
+    await mkdir(home, { mode: 0o700 });
+    await chmod(home, 0o700);
+
+    // Running as root (id -u returning 0) is refused before any HTTP request (D532).
+    const bin = join(root, "bin");
+    await mkdir(bin, { mode: 0o755 });
+    await writeFile(join(bin, "id"), "#!/bin/sh\nprintf '0\\n'\n", { mode: 0o755 });
+    const rootEdits: [string, string][] = [
+      [
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin",
+        `PATH='${bin}':/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin`,
+      ],
+      ["  PATH=/usr/bin:/bin:/usr/sbin:/sbin\n", `  PATH='${bin}':/usr/bin:/bin:/usr/sbin:/sbin\n`],
+    ];
+    const asRoot = await runLinuxJoin(script, { home, record: join(root, "rec-uid0"), edits: rootEdits });
+    expect(asRoot.code).not.toBe(0);
+    expect(asRoot.stderr).toContain("Run this command as your Linux account without sudo.");
+    expect(asRoot.requested).toEqual([]);
+
+    // --root is Mac-only; on Linux --join it is a usage error before any HTTP request.
+    const withRootFlag = await runLinuxJoin(script, {
+      home,
+      record: join(root, "rec-rootflag"),
+      extraArgs: ["--root"],
+    });
+    expect(withRootFlag.code).toBe(2);
+    expect(withRootFlag.stderr).toContain("usage: install.sh");
+    expect(withRootFlag.requested).toEqual([]);
+
+    // Invalid server origins (HTTP or path) fail valid_origin before any HTTP request.
+    for (const badServer of ["http://server.example", "https://server.example/path"]) {
+      const badOrigin = await runLinuxJoin(script, {
+        home,
+        record: join(root, "rec-origin"),
+        server: badServer,
+      });
+      expect(badOrigin.code).toBe(2);
+      expect(badOrigin.stderr).toContain("Use an HTTPS server address without a path.");
+      expect(badOrigin.requested).toEqual([]);
+    }
+
+    // Unsupported Linux CPU architecture is refused before any HTTP request.
+    const badArch = await runLinuxJoin(script, {
+      home,
+      record: join(root, "rec-arch"),
+      arch: "riscv64",
+    });
+    expect(badArch.code).not.toBe(0);
+    expect(badArch.stderr).toContain("Joining this Linux device needs x86_64 or aarch64, not riscv64");
+    expect(badArch.requested).toEqual([]);
+
+    // Missing HOME is refused before any HTTP request.
+    const missingHome = await runLinuxJoin(script, {
+      home: join(root, "nonexistent"),
+      record: join(root, "rec-nohome"),
+    });
+    expect(missingHome.code).not.toBe(0);
+    expect(missingHome.stderr).toContain("writable home folder");
+    expect(missingHome.requested).toEqual([]);
+
+    expect(await readdir(home)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Linux --join supports --channel edge and never follows a swapped staging link on cleanup (#1055)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const root = await makeSafeHomeRoot("linux-join-edge-");
+  try {
+    const home = join(root, "home");
+    await mkdir(home, { mode: 0o700 });
+    await chmod(home, 0o700);
+
+    // --channel edge fetches edge.json and the signed edge payload.
+    const edgeRecord = join(root, "rec-edge");
+    const edgeRes = await runLinuxJoin(script, { home, record: edgeRecord, channel: "edge" });
+    expect(edgeRes.code).toBe(0);
+    expect(edgeRes.requested).toContain("/releases/channels/edge.json");
+    expect(edgeRes.requested).toContain("/releases/edge-20261215T000000Z/infraternal-x86_64-musl");
+    expect(await readFile(edgeRecord, "utf8")).toContain("arg:up\n");
+    expect(await readdir(home)).toEqual([]);
+
+    // Swapping $staging under HOME for a symlink before EXIT must leave the link target untouched.
+    const keep = join(root, "keep");
+    await mkdir(keep, { mode: 0o755 });
+    await writeFile(join(keep, "keep"), "mine\n", { mode: 0o644 });
+    const stagePathFile = join(root, "staging-path");
+    const swapEdit: [string, string] = [
+      `  if [ "$join" -eq 1 ]; then\n    if [ "$os" = Darwin ]; then\n      join_mac\n    else\n      join_linux\n    fi\n    exit\n  fi`,
+      `  if [ "$join" -eq 1 ]; then\n    join_linux || :\n    printf '%s\\n' "$staging" > '${stagePathFile}'\n    rm -rf -- "$staging"\n    ln -s '${keep}' "$staging"\n    exit 0\n  fi`,
+    ];
+    const swapRes = await runLinuxJoin(script, {
+      home,
+      record: join(root, "rec-swap"),
+      edits: [swapEdit],
+    });
+    expect(swapRes.code).toBe(0);
+    expect(await readFile(join(keep, "keep"), "utf8")).toBe("mine\n");
+    const staged = (await readFile(stagePathFile, "utf8")).trim();
+    expect(staged.startsWith(`${home}/infraternal.`)).toBe(true);
+    expect((await lstat(staged)).isSymbolicLink()).toBe(true);
+    await rm(staged, { force: true });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("the published installer adds a Mac only when its programs are signed by our Apple team", async () => {
   const published = publishedInstaller(await readFile(INSTALL_SCRIPT, "utf8"), TEAM);
@@ -395,6 +614,71 @@ test("--root adds the Mac as a mesh-only system service, and only a Mac join tak
   const server = await runInstall(INSTALL_SCRIPT, ["--root"], "http://127.0.0.1:9");
   expect(server.code).toBe(2);
   expect(server.stderr).toContain("usage: install.sh");
+});
+
+test("a Mac join cleans only its private staging, even if the folder becomes a link (#1055)", async () => {
+  const published = publishedInstaller(await readFile(INSTALL_SCRIPT, "utf8"), TEAM);
+  const root = await mkdtemp(join(tmpdir(), "mac-keep-"));
+  try {
+    const keep = join(root, "keep");
+    await mkdir(keep, { mode: 0o755 });
+    await writeFile(join(keep, "keep"), "mine\n", { mode: 0o644 });
+    const record = join(root, "staging-path");
+    const swapped: [string, string] = [
+      `  if [ "$join" -eq 1 ]; then\n    if [ "$os" = Darwin ]; then\n      join_mac\n    else\n      join_linux\n    fi\n    exit\n  fi`,
+      `  if [ "$join" -eq 1 ]; then\n    join_mac || :\n    printf '%s\\n' "$staging" > '${record}'\n    rm -rf -- "$staging"\n    ln -s '${keep}' "$staging"\n    exit 0\n  fi`,
+    ];
+    const result = await runMacJoin(published, TEAM, [], [swapped]);
+    expect(result.code).toBe(0);
+    expect(await readFile(join(keep, "keep"), "utf8")).toBe("mine\n");
+    const staged = (await readFile(record, "utf8")).trim();
+    expect(staged.startsWith("/tmp/infraternal-install.")).toBe(true);
+    expect((await lstat(staged)).isSymbolicLink()).toBe(true);
+    await rm(staged, { force: true });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a Mac join's cleanup uses no GNU-only stat and removes its /tmp work folder (#1055)", async () => {
+  const published = publishedInstaller(await readFile(INSTALL_SCRIPT, "utf8"), TEAM);
+  const root = await mkdtemp(join(tmpdir(), "mac-stat-"));
+  try {
+    const bin = join(root, "bin");
+    await mkdir(bin, { mode: 0o755 });
+    await writeFile(
+      join(bin, "stat"),
+      [
+        "#!/bin/sh",
+        "for arg do",
+        '  if [ "$arg" = -c ]; then printf "stat: illegal option -- c\\n" >&2; exit 1; fi',
+        "done",
+        'exec /usr/bin/stat "$@"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const edits: [string, string][] = [
+      [
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin",
+        `PATH='${bin}':/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin`,
+      ],
+      ["  PATH=/usr/bin:/bin:/usr/sbin:/sbin\n", `  PATH='${bin}':/usr/bin:/bin:/usr/sbin:/sbin\n`],
+    ];
+    const before = new Set((await readdir("/tmp")).filter((name) => name.startsWith("infraternal-install.")));
+    const result = await runMacJoin(published, TEAM, [], edits);
+    const fresh = (await readdir("/tmp")).filter((name) => name.startsWith("infraternal-install.") && !before.has(name));
+    try {
+      expect(result.stderr).toContain("Run this command in Terminal to continue.");
+      expect(result.stderr).not.toContain("illegal option");
+      expect(result.stderr).not.toContain("Could not remove");
+      expect(fresh).toEqual([]);
+    } finally {
+      for (const name of fresh) await rm(join("/tmp", name), { recursive: true, force: true });
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("an installer without an Apple team refuses a Mac join before it downloads anything", async () => {

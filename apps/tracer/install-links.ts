@@ -2,16 +2,16 @@
 /**
  * Browser entrypoint for `/install/` (`/docs/install-links.js`, lazy-imported by `doc.js` only on the install page).
  *
- * Mounts the web install wizard (Mode, Platform, Channel, Server, and Root for Linux only) using shared `packages/ui`
- * components (`createCapsuleTabs`, `createSettingRow`, `.ui-row-card`), keeps the zsh-safe `curl | sh` command
- * updated live, and resolves the signed channel pointer against the embedded `release/allowed_signers` trust
- * anchors before populating any download link. Refuses unverified releases and never falls back from stable to edge.
+ * Mounts the web install wizard (Mode, Platform, Channel, Server) using shared `packages/ui`
+ * components (`createCapsuleTabs`, `.ui-row-card`), keeps the zsh-safe command updated live, and
+ * resolves the signed channel pointer against the embedded `release/allowed_signers` trust anchors
+ * before populating any download link. Refuses unverified releases and never falls back from stable to edge.
  */
 import { createCapsuleTabs } from "../../packages/ui/src/capsule-tabs";
-import { createSettingRow } from "../../packages/ui/src/setting-row";
 import {
   buildInstallCommand,
   DEFAULT_SITE_ORIGIN,
+  JOIN_HINTS,
   parseInstallWizardQuery,
   resolveChannelRelease,
   SERVER_IMAGE_NAME,
@@ -24,8 +24,14 @@ import {
 /** Contents of `release/allowed_signers`, injected at build time by `site-build.ts`. */
 declare const __INFRATERNAL_ALLOWED_SIGNERS__: string;
 
-/** Renders the verified download links (binary, checksums, signature) into `container` without raw HTML injection. */
-function renderVerifiedLinks(container: HTMLElement, binaryUrl: string, sumsUrl: string, signatureUrl: string): void {
+/** The verified release, as {@link resolveChannelRelease} returns it. */
+type VerifiedRelease = Extract<Awaited<ReturnType<typeof resolveChannelRelease>>, { state: "verified" }>;
+
+/**
+ * Renders the six files of the verified release into `container` without raw HTML injection, each labelled with its file
+ * name, all from the same release folder, so a by-hand install puts together exactly the set the installer would (#1055).
+ */
+function renderVerifiedLinks(container: HTMLElement, release: VerifiedRelease): void {
   const link = (href: string, label: string): HTMLAnchorElement => {
     const anchor = document.createElement("a");
     anchor.href = href;
@@ -33,9 +39,12 @@ function renderVerifiedLinks(container: HTMLElement, binaryUrl: string, sumsUrl:
     return anchor;
   };
   container.replaceChildren(
-    link(binaryUrl, "Download"),
-    link(sumsUrl, "Checksums"),
-    link(signatureUrl, "Signature"),
+    link(release.binaryUrl, SERVER_IMAGE_NAME),
+    link(release.webUrl, "infraternal-web.tar"),
+    link(release.versionUrl, "VERSION"),
+    link(release.sumsUrl, "SHA256SUMS"),
+    link(release.signatureUrl, "SHA256SUMS.sig"),
+    link(release.compositeSignatureUrl, "SHA256SUMS.csig"),
   );
 }
 
@@ -118,7 +127,7 @@ export async function enhanceInstallPage(
 
     if (result.state === "verified") {
       if (versionEl) versionEl.textContent = `${SERVER_IMAGE_NAME} ${result.version}`;
-      if (linksEl) renderVerifiedLinks(linksEl, result.binaryUrl, result.sumsUrl, result.signatureUrl);
+      if (linksEl) renderVerifiedLinks(linksEl, result);
       if (statusEl) {
         delete statusEl.dataset.state;
         const prefix = channel === "edge"
@@ -153,9 +162,7 @@ export async function enhanceInstallPage(
     if (hintEl) {
       if (state.mode === "join") {
         hintEl.hidden = false;
-        hintEl.textContent = state.platform === "macos"
-          ? "Run in Terminal on the Mac and open the link it prints to approve the Mac with your passkey. When macOS then asks, allow infraternal on the Local Network."
-          : "Run on the Linux host, then open the link it prints to approve the host with your passkey.";
+        hintEl.textContent = JOIN_HINTS[state.platform];
       } else {
         hintEl.hidden = true;
         hintEl.textContent = "";
@@ -172,25 +179,17 @@ export async function enhanceInstallPage(
     joinCard.dataset.installJoinFields = "";
 
     const platformWrap = document.createElement("div");
-    // Filled in below. A Mac joined as root opens no shells (D354), so a Mac has no "Install as root" row (#799).
-    let rootRowEl: HTMLElement | undefined;
     const syncVisibility = (): void => {
       const joining = state.mode === "join";
       platformWrap.hidden = !joining;
       // `.ui-row-card` sets its own display, so the `hidden` attribute alone left the join fields showing in
       // Install server mode.
       joinCard.style.display = joining ? "" : "none";
-      // Detach the row rather than hide it: a hidden last child would still be the card's `:last-child`, so the
-      // visible Server row would keep its divider and lose its rounded hover corners.
-      if (rootRowEl) {
-        if (state.platform === "macos") rootRowEl.remove();
-        else if (!rootRowEl.isConnected) joinCard.append(rootRowEl);
-      }
     };
 
     const modeTabs = createCapsuleTabs(
       [
-        { id: "join", label: "Join a host" },
+        { id: "join", label: "Join a device" },
         { id: "server", label: "Install server" },
       ],
       state.mode,
@@ -241,21 +240,7 @@ export async function enhanceInstallPage(
         updateCommand();
       },
     );
-    const rootRow = createSettingRow({
-      id: "install-root",
-      title: "Install as root",
-      explain: "Install a system service instead of a rootless user agent.",
-      spec: { kind: "switch", default: false },
-      value: state.root,
-      onSave: (value) => {
-        state.root = Boolean(value);
-        updateCommand();
-      },
-    });
-    rootRow.root.classList.add("ui-list-tint");
-
-    // No Host name row: every host joins under the hostname it reports (D339, #799).
-    rootRowEl = rootRow.root;
+    // No device name row: every device joins under the name it reports (D339, #799).
     joinCard.append(serverRow);
     wizardEl.replaceChildren(tabRow, joinCard);
     syncVisibility();

@@ -15,6 +15,7 @@ import {
   buildInstallCommand,
   DEFAULT_SITE_ORIGIN,
   installCommandFor,
+  JOIN_HINTS,
   normalizeServerOrigin,
   parseAllowedSigners,
   parseChannelPointer,
@@ -104,15 +105,20 @@ async function createTestSigner(): Promise<TestSigner> {
   };
 }
 
-/** Builds a complete in-memory release fixture signed by `signer`. */
+/**
+ * Builds a complete in-memory release fixture signed by `signer`: its SHA256SUMS lists VERSION, the server program and
+ * the web archive, the three files a server install needs. `withWeb = false` leaves the web archive out of the list.
+ */
 async function signedReleaseFiles(
   signer: TestSigner,
   version: string,
   channel: "stable" | "edge",
   binaryText = "fake-server-binary",
+  withWeb = true,
 ): Promise<Map<string, string>> {
   const versionText = `${version}\n`;
-  const sumsText = `${await sha256Hex(enc.encode(versionText))}  VERSION\n${await sha256Hex(enc.encode(binaryText))}  infraternal\n`;
+  const web = withWeb ? `${await sha256Hex(enc.encode("fake-web-archive"))}  infraternal-web.tar\n` : "";
+  const sumsText = `${await sha256Hex(enc.encode(versionText))}  VERSION\n${await sha256Hex(enc.encode(binaryText))}  infraternal\n${web}`;
   const sigText = await signer.sign(enc.encode(sumsText));
   const pointer = JSON.stringify({ version, channel, files: ["VERSION", "infraternal"] });
   return new Map<string, string>([
@@ -183,6 +189,10 @@ test("resolves and verifies a signed stable channel pointer", async () => {
   expect(resolved.binaryUrl).toBe("https://infraternal.com/releases/1.2.3/infraternal");
   expect(resolved.sumsUrl).toBe("https://infraternal.com/releases/1.2.3/SHA256SUMS");
   expect(resolved.signatureUrl).toBe("https://infraternal.com/releases/1.2.3/SHA256SUMS.sig");
+  // All six files of a by-hand install come from the same release folder (#1055).
+  expect(resolved.webUrl).toBe("https://infraternal.com/releases/1.2.3/infraternal-web.tar");
+  expect(resolved.versionUrl).toBe("https://infraternal.com/releases/1.2.3/VERSION");
+  expect(resolved.compositeSignatureUrl).toBe("https://infraternal.com/releases/1.2.3/SHA256SUMS.csig");
   expect(requested).not.toContain("/releases/channels/edge.json");
 });
 
@@ -290,7 +300,7 @@ test("refuses a tampered signature, untrusted signing key, and wrong namespace",
   expect(crlfSig.state).toBe("refused");
 });
 
-test("refuses a signed VERSION mismatch or a manifest missing the server binary", async () => {
+test("refuses a signed VERSION mismatch or a manifest missing the server binary or the web archive", async () => {
   const signer = await createTestSigner();
   const version = "edge-20261125T050000Z";
 
@@ -322,6 +332,16 @@ test("refuses a signed VERSION mismatch or a manifest missing the server binary"
     fetchFn: mockFetch(missingServerFiles).fetchFn,
   });
   expect(missingServer.state).toBe("refused");
+
+  // 3. Signed manifest listing VERSION and the program but not the web archive: a by-hand install would have an
+  // archive nothing checks, so the release gets no download links (#1055).
+  const noWebFiles = await signedReleaseFiles(signer, version, "edge", "fake-server-binary", false);
+  const noWeb = await resolveChannelRelease({
+    channel: "edge",
+    allowedSigners: signer.allowedSigners,
+    fetchFn: mockFetch(noWebFiles).fetchFn,
+  });
+  expect(noWeb).toEqual({ state: "refused", channel: "edge", message: expect.stringContaining("missing required files") });
 });
 
 /** One printed install command case with its expected `curl` and `sh` argument invariants. */
@@ -417,23 +437,21 @@ test("web install wizard query parsing validates https origins and defaults safe
     platform: "linux",
     channel: "stable",
     server: "",
-    root: false,
   });
-  // An old `name=` parameter is ignored: hosts join under the hostname they report (D339, #799).
+  // The old `name=` and `root=` parameters are ignored: devices join under the name they report (D339, #799)
+  // and joining has no root choice.
   expect(parseInstallWizardQuery("?mode=join&platform=macos&channel=edge&server=https%3A%2F%2Fssh.example.test&name=studio-mac&root=1")).toEqual({
     mode: "join",
     platform: "macos",
     channel: "edge",
     server: "https://ssh.example.test",
-    root: true,
   });
-  // Passing a valid https server without explicit mode defaults to join; root stays off by default.
+  // Passing a valid https server without explicit mode defaults to join.
   expect(parseInstallWizardQuery("?server=https%3A%2F%2Fssh.example.test")).toEqual({
     mode: "join",
     platform: "linux",
     channel: "stable",
     server: "https://ssh.example.test",
-    root: false,
   });
 });
 
@@ -441,39 +459,45 @@ test("web install wizard query parsing validates https origins and defaults safe
 const WIZARD_COMMANDS: readonly WizardCommandCase[] = [
   {
     label: "Wizard server (stable)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "stable", server: "", root: false }),
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "stable", server: "" }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: [],
   },
   {
     label: "Wizard server (edge)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "edge", server: "", root: false }),
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "edge", server: "" }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--channel", "edge"],
   },
   {
     label: "Wizard join macOS (stable)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "stable", server: "https://ssh.example.test", root: false }),
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "stable", server: "https://ssh.example.test" }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--join", "https://ssh.example.test"],
   },
   {
-    // A Mac joined as root opens no shells (D354), so the wizard never passes --root for one, even when set (#799).
-    label: "Wizard join macOS (edge, root ignored)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "edge", server: "https://ssh.example.test", root: true }),
+    label: "Wizard join macOS (edge)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "edge", server: "https://ssh.example.test" }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--channel", "edge", "--join", "https://ssh.example.test"],
   },
   {
-    label: "Wizard join Linux (edge, server with an apostrophe, root)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "linux", channel: "edge", server: "https://kay's.example.test", root: true }),
+    label: "Wizard join Linux (stable)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "linux", channel: "stable", server: "https://ssh.example.test" }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
-    expectedShArgs: ["--channel", "edge", "--join", "https://kay's.example.test", "--root"],
+    expectedShArgs: ["--join", "https://ssh.example.test"],
+  },
+  {
+    label: "Wizard join Linux (edge, server with an apostrophe)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "linux", channel: "edge", server: "https://kay's.example.test" }),
+    expectProtoRedir: true,
+    expectedUrl: "https://infraternal.com/install",
+    expectedShArgs: ["--channel", "edge", "--join", "https://kay's.example.test"],
   },
   {
     label: "Landing / static fallback (stable)",
@@ -505,6 +529,9 @@ test("every web install wizard command parses and runs cleanly under zsh, bash, 
       expect(result.curlArgv).toContain(entry.expectedUrl);
       expect(result.shArgv).toEqual(entry.expectedShArgs);
       if (entry.expectProtoRedir) {
+        const protoIndex = result.curlArgv.indexOf("--proto");
+        expect(protoIndex).toBeGreaterThanOrEqual(0);
+        expect(result.curlArgv[protoIndex + 1]).toBe("=https");
         const flagIndex = result.curlArgv.indexOf("--proto-redir");
         expect(flagIndex).toBeGreaterThanOrEqual(0);
         expect(result.curlArgv[flagIndex + 1]).toBe("=https");
@@ -513,16 +540,60 @@ test("every web install wizard command parses and runs cleanly under zsh, bash, 
   }
 });
 
+test("the Linux join line in the guide is the installer's join mode, and the wizard keeps its join one-liners (D532)", () => {
+  // The joining guide gives the same line as step 6 of the install guide: the stable installer in join mode,
+  // with no channel option (JDOCS review P2-1, P3-6).
+  const guide = readFileSync(join(import.meta.dirname, "../../docs/user/30-hosts/10-joining.md"), "utf8");
+  const section = guide.slice(guide.indexOf("## Running `infraternal up`"));
+  const block = /```sh\n([\s\S]*?)\n```/.exec(section)?.[1];
+  expect(block).toBe(`${installCommandFor(DEFAULT_SITE_ORIGIN, "stable")} -s -- --join https://infra.example.org`);
+  expect(guide).toContain("sudo apt-get update && sudo apt-get install curl openssh-client nftables");
+  expect(guide).not.toContain("--channel");
+  expect(guide).toContain("Macs can join from the next release");
+  const edge = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
+    mode: "join",
+    platform: "linux",
+    channel: "edge",
+    server: "https://infra.example.org",
+  });
+  expect(edge).toBe(
+    "curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install | sh -s -- --channel edge --join 'https://infra.example.org'",
+  );
+  expect(edge).not.toMatch(/\bsudo\b|--root/);
+  // The same kind of one-liner as the Mac join, using the wizard's channel value.
+  const mac = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
+    mode: "join",
+    platform: "macos",
+    channel: "edge",
+    server: "https://infra.example.org",
+  });
+  expect(edge).toBe(mac);
+  const stable = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
+    mode: "join",
+    platform: "linux",
+    channel: "stable",
+    server: "https://infra.example.org",
+  });
+  expect(stable).toBe(
+    "curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install | sh -s -- --join 'https://infra.example.org'",
+  );
+  expect(stable).not.toContain("/releases/channels/stable.json");
+});
+
 test("unquoted --proto-redir =https fails under zsh EQUALS expansion (J1499 regression guard)", () => {
   const valid = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
     mode: "join",
     platform: "macos",
     channel: "stable",
     server: "https://ssh.example.test",
-    root: false,
   });
   const broken = valid.replace("'=" + "https'", "=https");
   const result = runUnderShellWithCurlStub("zsh", broken);
   expect(result.stderr).toContain("https not found");
   expect(result.curlArgv).toEqual([]);
+});
+
+test("the join hints call the computer a device, never a host (D469)", () => {
+  for (const hint of Object.values(JOIN_HINTS)) expect(hint).not.toMatch(/\bhosts?\b/i);
+  expect(JOIN_HINTS.linux).toBe("Run on the Linux device as your account. It asks for sudo itself, then open the link it prints to approve the device with your passkey.");
 });

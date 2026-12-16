@@ -186,7 +186,7 @@ range as `infraternal-proxy`, and refuses an ID another account already uses.
 |---|---|---|
 | `infraternal-server.service` | `infraternal-server` | the server, on the sockets below |
 | `infraternal-server-https.socket` | systemd | binds `--listen` |
-| `infraternal-server-remote-tcp.socket`, `-remote-udp.socket` | systemd | bind `--remote-listen` |
+| `infraternal-server-remote-tcp.socket`, `-remote-udp.socket` | systemd | bind the optional `--remote-listen`, only when it is set |
 | `infraternal-server-relay-udp.socket` | systemd | binds the relay's UDP port, only while the relay is on |
 | `infraternal-web.service` | `infraternal-web` | the app file server |
 | `infraternal-web.socket`, `infraternal-web-reload.socket` | systemd | its local socket for the server's group, and root's reload socket |
@@ -203,15 +203,63 @@ AF_NETLINK`, empty `CapabilityBoundingSet=` and `AmbientCapabilities=`,
 Netlink is allowed so the server's own infraternal agent can watch network
 changes. Without capabilities it can only read links and addresses.
 
+### Required flags and listen address
+
+A working system install passes the server's public origin, its TLS certificate
+and key, and explicit SSH and port 443 firewall rules:
+
+```sh
+sudo infraternal server init --system \
+  --public-origin https://<name> \
+  --tls-cert <cert> --tls-key <key> \
+  --host-firewall-allow '*,*,tcp,22' \
+  --host-firewall-allow '*,*,tcp,443'
+```
+
+- **Listen address (`--listen`):** defaults to `127.0.0.1:7443` (loopback only).
+  Set up a TCP port 443 pass-through in front of it before you run `server init`;
+  see [Install the server](../user/10-start/10-install.md#2-set-up-the-server).
+- **HTTPS (`--tls-cert` and `--tls-key`):** the server ends TLS itself on
+  `127.0.0.1:7443`, behind the TCP pass-through on port 443. Without the
+  certificate and key, `server init` exits 0 and the service restarts in a loop
+  with `invalid server configuration`.
+- **Public origin (`--public-origin`):** required for the server's own computer
+  to be set up as a device; without it, that step is skipped.
+- **Devices use the web port (Q15, #1053):** devices, including the server's
+  own computer, join and connect through the public origin, so no other TCP
+  port is needed. `--remote-listen <address>:<port>` is an optional direct
+  device port. Behind cloud NAT use `--remote-listen 0.0.0.0:<port>`; devices
+  are then told the public origin's host with that port. `server init` opens a
+  `--remote-listen` port for TCP and UDP in its own host firewall.
+- **Relay:** every server runs a relay on UDP port 443 unless you pass
+  `--no-relay`, and `server init` opens it in its own host firewall. If UDP 443
+  is closed outside the server, devices reach the relay through the web port
+  instead, more slowly. With `--no-relay`, devices that can't reach each other
+  directly, such as two devices behind hard NAT, have no mesh path between them
+  (D402); terminals through the server still work.
+- **SSH firewall rule (`--host-firewall-allow`):** always pass
+  `--host-firewall-allow '*,*,tcp,22'` (or your `sshd` port) on a system
+  install, even over SSH, because `sudo` with `env_reset` drops `SSH_CONNECTION`
+  (#1057).
+
+**Not for this release (D537).** `--behind-proxy` with `--trusted-proxy` (a
+proxy in front ends TLS) and a `--listen` address outside loopback are not
+install shapes for this release: every service ends its own TLS, and the server
+never binds port 443 itself.
+
 ### Ports come from systemd
 
-systemd binds every port and hands the open socket to the server, so the server
-never needs root to listen on 443. The client's real address reaches the server
-unchanged, so rate limits per source address keep working. Each socket uses
-`FreeBind=yes`, so an address the device does not have yet at boot is still
-bound. The server checks that each socket it receives is the address its flags
-name. When a socket is missing or wrong, the server refuses to start rather
-than bind something else.
+systemd binds `--listen` (default `127.0.0.1:7443`), the optional
+`--remote-listen` and the relay's UDP port (`0.0.0.0:443` unless `--relay-port`
+says otherwise), and hands the open sockets to the server. So the server never
+needs root, even for the relay on UDP 443. It never binds TCP 443: the TCP 443
+pass-through in front of `127.0.0.1:7443` does (D537). Connections through that
+local pass-through reach the server from `127.0.0.1`, so per-address rate limits
+see one address for them; the optional `--remote-listen` socket sees each
+device's real address. Each socket uses `FreeBind=yes`, so an address the
+device does not have yet at boot is still bound. The server checks that each
+socket it receives is the address its flags name. When a socket is missing or
+wrong, the server refuses to start rather than bind something else.
 
 `systemctl reload infraternal-server` and the update switch are warm restarts:
 the new process gets the same sockets, so no connection attempt is refused
@@ -220,7 +268,7 @@ start, and the CA then needs a passkey unlock.
 
 ### The relay socket
 
-When the server has `--remote-listen` and no `--no-relay`, `server init` writes
+Unless the server has `--no-relay`, `server init` writes
 `infraternal-server-relay-udp.socket`. It listens on `0.0.0.0:<relay port>`
 (443 unless `--relay-port` says otherwise). The server passes it to its own
 infraternal agent, which runs the relay. When the port is taken, the server

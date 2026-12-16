@@ -10,6 +10,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildDocs, checkOutline, figureOptionsFor, formerSlugsOf, INDEX_SLUG, readUserDocs, renderDoc, splitPage, tocFor, USER_DOCS_DIR, type DocsIndexPage } from "./docs-build";
+import { DEFAULT_SITE_ORIGIN, installCommandFor, SERVER_INIT_COMMAND } from "./install-release";
 
 const page = (title: string, summary: string, body: string, footer = ""): string => `# ${title}\n\n${summary}\n\n${body}${footer ? `\n---\n\n${footer}\n` : ""}`;
 
@@ -206,6 +207,80 @@ test("a setting has one heading named like its Settings title, and its default a
     expect(found.length, `${title}: exactly one heading`).toBe(1);
     expect(found[0]!.facts, `${title}: quick facts with the default`).toMatch(/\bdefault\b/i);
   }
+});
+
+test("the install guide gives the shipped install commands, and the README links to it", async () => {
+  const { pages } = await readUserDocs(USER_DOCS_DIR);
+  const guide = pages.find((entry) => entry.slug === "start/install");
+  expect(guide, "the install guide is in the Get started section").toBeDefined();
+  const root = resolve(USER_DOCS_DIR, "../..");
+  const shellBlocks = [...guide!.text.matchAll(/```sh\n([\s\S]*?)\n```/g)].map((match) => match[1]!);
+  const installCommand = installCommandFor(DEFAULT_SITE_ORIGIN, "stable");
+  expect(shellBlocks.filter((block) => block === installCommand), "step 1 runs the installer").toHaveLength(1);
+
+  const initBlock = shellBlocks.find((block) => /\bserver init\s+--system\b/.test(block));
+  expect(initBlock, "the server init block").toBeDefined();
+  // The guide's init line equals the one shared constant (the install page imports it too, and
+  // docs-site.test.ts checks the page shows it) and the installer's printed line.
+  expect(initBlock).toBe(SERVER_INIT_COMMAND);
+
+  const installer = await readFile(resolve(root, "scripts/release/install.sh"), "utf8");
+  const printed = /init_line="\$\{as_root\}\$dir\/infraternal server init([\s\S]*?)"\n/.exec(installer);
+  expect(printed, "the installer's printed init_line").not.toBeNull();
+  const asRoot = /as_root='([^']+)'/.exec(installer)?.[1];
+  const dir = /dir="\$\{dir:-([^}]+)\}"/.exec(installer)?.[1];
+  const sshPort = /print \(p \? p : ([0-9]+)\)/.exec(installer)?.[1];
+  expect([asRoot, dir, sshPort].every((part) => part !== undefined), "the installer defines its init line values").toBe(true);
+  const printedLine = `${asRoot}${dir}/infraternal server init${printed![1]!.replace(/\\\\\n/g, "\\\n").replaceAll("$ssh_port", sshPort!)}`;
+  expect(initBlock, "the guide and the installer's printed init line").toBe(printedLine);
+
+  // Every long option in the guide's init line is a long flag in the server init action schema.
+  const cli = await readFile(resolve(root, "crates/infraternal-server/src/cli.rs"), "utf8");
+  const fields = (name: string): string[] => {
+    const start = cli.indexOf(`fn ${name}()`);
+    expect(start).toBeGreaterThan(-1);
+    const body = cli.slice(start, cli.indexOf("\n}\n", start));
+    return [...body.matchAll(/\(\s*"([a-z_]+)"\.to_owned\(\),\s*JsonSchema::/g)].map((match) => match[1]!.replaceAll("_", "-"));
+  };
+  const accepted = new Set([...fields("server_input_fields"), ...fields("server_init_action")]);
+  const guideFlags = [...initBlock!.matchAll(/--([a-z][a-z-]*)/g)].map((match) => match[1]!);
+  expect(guideFlags.length).toBeGreaterThan(0);
+  for (const option of guideFlags) expect(accepted.has(option), `server init accepts --${option}`).toBe(true);
+
+  // setup-token is the server CLI action's registered words, formatted with its sudo prefix.
+  const tokenWords = [...(/const SETUP_TOKEN_COMMAND: \[&str; \d+\] = \[([^\]]*)\]/.exec(cli)?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((match) => match[1]!);
+  const tokenSudo = /let sudo = if system_service \{ "([^"]*)" \} else \{ "" \};/.exec(cli)?.[1];
+  expect(tokenWords.length, "SETUP_TOKEN_COMMAND words").toBeGreaterThan(0);
+  expect(tokenSudo, "setup_token_command's sudo prefix").toBeDefined();
+  expect(cli).toContain('format!("{sudo}infraternal {}", SETUP_TOKEN_COMMAND.join(" "))');
+  const setupBlock = shellBlocks.find((block) => /\bserver setup-token\b/.test(block));
+  expect(setupBlock, "the setup-token block").toBe(`${tokenSudo}infraternal ${tokenWords.join(" ")}`);
+
+  // `up` is the registered action with its server positional and the server's origin.
+  const actions = await readFile(resolve(root, "crates/infraternal/src/cli/actions.rs"), "utf8");
+  const upStart = actions.indexOf("fn up_action()");
+  expect(upStart).toBeGreaterThan(-1);
+  const upBody = actions.slice(upStart, actions.indexOf("\n}\n", upStart));
+  const upName = /ActionDefinition::new\(\s*\["([^"]+)"\]/.exec(upBody)?.[1];
+  expect(upName, "up action name").toBeDefined();
+  expect(upBody).toContain('.with_cli_positionals(["server"])');
+  expect(upBody).toMatch(/JsonSchema::object\(inputs, \["server"\.to_owned\(\)\]\)/);
+  const upUrl = /--public-origin (\S+)/.exec(SERVER_INIT_COMMAND)?.[1]!;
+  const binary = /^sudo (\S+) server init/.exec(SERVER_INIT_COMMAND)?.[1]!;
+  const installDir = /dir="\$\{dir:-([^}]+)\}"/.exec(installer);
+  expect(installDir, "the installer's default folder").not.toBeNull();
+  expect(binary, "the server binary is in the installer's folder").toBe(`${installDir![1]}/infraternal`);
+  // The second device runs the same installer in join mode, which runs `up` with the server's origin as the
+  // person (install.sh join path). Running the server's /opt copy there would fail on arm64 and print the
+  // server init line on a device (JDOCS review P2-1).
+  const joinCommand = `${installCommand} -s -- --join ${upUrl}`;
+  expect(shellBlocks.filter((block) => block === joinCommand), "step 6 runs the installer in join mode").toHaveLength(1);
+  expect(installer, "the installer's join mode runs up with the server origin").toContain(`"$release_dir/infraternal" ${upName} "$server"`);
+  expect(shellBlocks.filter((block) => block === "sudo apt-get update && sudo apt-get install curl openssh-client nftables"), "both devices get the prerequisites").toHaveLength(2);
+  expect(guide!.text, "Macs are not offered in this release (D544)").toContain("Macs can join from the next release.");
+
+  const readme = await readFile(resolve(root, "README.md"), "utf8");
+  expect(readme).toContain("(docs/user/10-start/10-install.md)");
 });
 
 test("nested folders make section/page addresses; the section lists its pages and the front page lists the sections", async () => {
