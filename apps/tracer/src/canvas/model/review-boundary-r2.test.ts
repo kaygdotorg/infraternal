@@ -1,5 +1,6 @@
 /** Independent live-ID boundary sequences compare browser projections with the shipping reducer (#243, D183). */
-import { expect, test } from "bun:test";
+import { beforeAll, expect, test } from "bun:test";
+import { buildLayoutOracle, LAYOUT_ORACLE_BUILD_BOUND_MS, runLayoutOracle } from "./layout-oracle-support";
 import { reduce, type Intent } from "./operations";
 import { parseDocument, type CanvasDocument, type DocTarget } from "./schema";
 
@@ -31,15 +32,20 @@ function sequence(seed: number): Intent[] {
   }
   return intents;
 }
+
+/** Path of the built layout oracle, set in setup. */
+let oracle = "";
+
+// Building the Rust oracle is setup with its own long bound. The test runs the built executable directly, so its
+// 120 s covers only the oracle run and the comparison, never a cold build or cargo's target lock (#1037).
+beforeAll(async () => {
+  oracle = await buildLayoutOracle();
+}, LAYOUT_ORACLE_BUILD_BOUND_MS);
+
 test("review r2: longer boundary-weighted sequences preserve every accepted projection", () => {
   const seeds = [0x91e10da5, 0xdeadbeef, 0x12345678, 0xabcdef01, 97, 65537, 99991, 20261019];
   const cases = seeds.map((seed) => ({ document: initial(), intents: sequence(seed) }));
-  const oracle = Bun.spawnSync(["cargo", "run", "--quiet", "-p", "infraternal-canvas-model", "--example", "layout_oracle"], {
-    cwd: new URL("../../../../../", import.meta.url).pathname,
-    stdin: new TextEncoder().encode(cases.map((entry) => JSON.stringify(entry)).join("\n") + "\n"), maxBuffer: 128 * 1024 * 1024,
-  });
-  if (oracle.exitCode !== 0) throw Error(new TextDecoder().decode(oracle.stderr));
-  const results = new TextDecoder().decode(oracle.stdout).trim().split("\n").map((line) => JSON.parse(line) as Array<{ accepted: boolean; document: CanvasDocument }>);
+  const results = runLayoutOracle(oracle, cases).map((line) => JSON.parse(line) as Array<{ accepted: boolean; document: CanvasDocument }>);
   let accepted = 0;
   for (const [index, entry] of cases.entries()) {
     const projection = structuredClone(entry.document);
