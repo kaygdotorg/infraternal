@@ -1404,6 +1404,11 @@ async fn child_spawn_hands_off_the_server_host_identity() {
     std::fs::remove_dir_all(&folder).unwrap();
 
     result.unwrap().unwrap();
+    // The embedded child hosts the relay role only, never a mesh node (#1116).
+    assert!(
+        observed.lines().any(|line| line == "--relay-only"),
+        "{observed}"
+    );
     let data = identity.data.to_string_lossy().into_owned();
     assert!(observed.lines().collect::<Vec<_>>().ends_with(&[
         "--identity-data",

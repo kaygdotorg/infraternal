@@ -32,6 +32,7 @@ fn inherited_flags_keep_public_parser_validation_and_values() {
             relay_fd: None,
             relay_port: None,
             refuse_own_account: false,
+            relay_only: false,
         };
         let inherited = Inherited::try_parse_from(
             std::iter::once("infraternal agent").chain(flags.iter().copied()),
@@ -208,4 +209,21 @@ fn inherited_agent_accepts_refuse_own_account_only_with_fd() {
             .refuse_own_account
     );
     assert!(Inherited::try_parse_from(["infraternal agent", "--refuse-own-account"]).is_err());
+}
+
+/// The relay-only switch is off unless the server passes it, and only on the inherited-fd
+/// start-up: the mesh proofs start their simulated devices with `--fd` alone and need full mesh
+/// nodes (#1116).
+#[test]
+fn inherited_agent_is_relay_only_only_when_the_server_asks() {
+    let parsed = Inherited::try_parse_from(["infraternal agent", "--fd=3", "--relay-only"])
+        .expect("parse the relay-only switch");
+    assert!(parsed.options.relay_only);
+    assert!(
+        !Inherited::try_parse_from(["infraternal agent", "--fd=3"])
+            .unwrap()
+            .options
+            .relay_only
+    );
+    assert!(Inherited::try_parse_from(["infraternal agent", "--relay-only"]).is_err());
 }

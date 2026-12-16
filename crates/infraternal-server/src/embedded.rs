@@ -4368,6 +4368,9 @@ fn spawn_socketpair_agent_with_paths(
     let control = infraternal_shim::inherit_child_descriptor(&mut command, &child)
         .map_err(|_| AgentError::Unavailable)?;
     command.arg("agent").arg("--fd").arg(control.to_string());
+    // Every embedded child hosts the relay role only, never a mesh node: the server computer's
+    // mesh node is its own installed infraternal agent (#1116).
+    command.arg("--relay-only");
     if let (Some(relay), Some(port)) = (grants.relay_socket.as_deref(), grants.relay_port) {
         // The same mechanism as the control socket: a close-on-exec duplicate in this process
         // whose flag is cleared only in the child, so no other program the server starts
