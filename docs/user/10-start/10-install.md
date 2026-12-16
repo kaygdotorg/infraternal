@@ -111,7 +111,7 @@ The server needs one public web port. Devices' infraternal agents join and conne
 
 - TCP 443, the web port.
 - UDP 443, for the relay.
-- TCP 22 for SSH. Once the server's own infraternal agent has joined in step 5 and you reach the server's shell through the mesh, you can close TCP 22 in the provider or router firewall. Keep the server's own rule from `server init` either way.
+- TCP 22 for SSH. Once the server's own infraternal agent has joined in section 5 and you reach the server's shell through the mesh, you can close TCP 22 in the provider or router firewall. Keep the server's own rule from `server init` either way.
 
 As an optional speed-up, `--remote-listen 0.0.0.0:<port>` adds a direct device port; on a cloud server behind NAT, use `0.0.0.0` rather than the public address, and devices are told to dial your domain with that port. Open that port for TCP and UDP in your provider's firewall too.
 
@@ -137,11 +137,11 @@ This prints a one-time setup code that lasts 30 minutes. Running it again replac
 
 ## 4. Create your account in the browser
 
-Open `https://<domain>` in a browser on your own device. Enter the setup code and follow the setup pages: choose your username and display name, create a passkey (a sign-in key kept on your own device), and save the 24 recovery words somewhere safe and offline.
+Open `https://<domain>` in a browser on your own device. Enter the setup code and follow the setup pages: choose your username and display name, create a passkey (a sign-in key kept on your own device), and save the 24 recovery words somewhere safe and offline. The setup pages count six steps: these four, then the two below.
 
-Setup then goes straight on to **Set up device connections**: "Confirm with your passkey so this server can connect to your devices, starting with the computer it runs on." Select **Confirm with passkey** and confirm with the passkey you just made. Until this is done, the server can't add any device, not even its own computer. If you choose **Not now** instead, setup ends there. You can do the step later from the command palette or from Settings → Devices, and if you press Enter in step 5 before then, `server init` asks you to finish "Set up device connections" in the browser first.
+Setup then goes straight on to **Set up device connections** (step 5 of 6): "Confirm with your passkey so this server can connect to your devices, starting with the computer it runs on." Select **Confirm with passkey** and confirm with the passkey you just made. Until this is done, the server can't add any device, not even its own computer. If you choose **Not now** instead, setup ends there. You can do the step later from the command palette or from Settings → Devices, and if you press Enter in the terminal (section 5 below) before then, `server init` asks you to finish "Set up device connections" in the browser first.
 
-The next page, **Add your server's computer**, tells you to go back to the terminal and press Enter, then bring the link it shows back to this page. Keep this page open for step 5.
+The last page, **Add your server's computer** (step 6 of 6), tells you to go back to the terminal and press Enter, then bring the link it shows back to this page. Keep this page open for section 5 below.
 
 ## 5. Approve the server's own device
 
@@ -181,4 +181,4 @@ Macs can join from the next release.
 
 ---
 
-Behind this page: D291, D477, D532, D537, D544, #901, #1053, #1055, #1057 and #1073.
+Behind this page: D291, D477, D532, D537, D544, #901, #1053, #1055, #1057, #1073 and #1105.

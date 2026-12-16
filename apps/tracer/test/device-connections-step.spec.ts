@@ -12,6 +12,7 @@
  */
 import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
+import { expectSetupStep } from "./helpers/setup-steps";
 
 /** The card's title, which the terminal names too. */
 const TITLE = "Set up device connections";
@@ -72,7 +73,12 @@ test("a fresh server asks for one passkey touch, then sends the person back to t
   await signUp(page, { locked: true, initialized: false });
   await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
   await expect(page.getByText(BODY)).toBeVisible();
+  // Step 5 of setup's six (#1105).
+  await expectSetupStep(page, 5);
   const card = page.locator(".auth-card");
+  // Measure the card at rest: its entry animation scales it from 0.99, and a box read near the end of it came out at
+  // 43.999 px for the 44 px button (#1102). The button's own height never changed.
+  await card.evaluate((element) => Promise.all(element.getAnimations({ subtree: true }).map((animation) => animation.finished)));
   const words = (await card.innerText()).toLowerCase();
   for (const word of ["host", "machine", "certificate", "agent", "\u00b7", "\u2014"]) expect(words).not.toContain(word);
   // The card fits an iPhone screen with nothing to scroll sideways.
@@ -91,6 +97,7 @@ test("a fresh server asks for one passkey touch, then sends the person back to t
   await page.getByRole("button", { name: "Confirm with passkey" }).click();
   await expect(page.getByRole("heading", { name: OWN_DEVICE })).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText(OWN_DEVICE_BODY)).toBeVisible();
+  await expectSetupStep(page, 6);
   expect(await caStatus(page)).toMatchObject({ initialized: true, locked: false });
   await shot(page, "02-back-to-terminal-iphone");
 });
@@ -125,6 +132,8 @@ test("a server that does not answer in time shows checking, then Try again, whic
   await expect(page.getByRole("alert")).toHaveText("Couldn't check device connections. Check your connection and try again.", { timeout: 15_000 });
   await expect(button).toHaveText("Try again");
   expect(held).toBe(1);
+  // The view drawn again keeps its place in the count.
+  await expectSetupStep(page, 5);
   await shot(page, "05-no-answer-iphone");
   await button.click();
   await expect(page.getByRole("button", { name: "Confirm with passkey" })).toBeEnabled({ timeout: 15_000 });

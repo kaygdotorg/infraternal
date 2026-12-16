@@ -180,6 +180,12 @@
   cursor: pointer;
 }
 .auth-dot:disabled { cursor: default; }
+/* A finished step that goes back is a touch target of 44 px: the dot stays 24 px and an invisible square centred on it
+   takes the press. The square is sized, not inset: an inset counts from the dot's padding box, 2 px smaller than the
+   dot because of its border, which left the square at 42 px (#1105 review). The row keeps dot centres at least 44 px
+   apart at every phone width (see the narrow-screen rules below), so neighbouring squares never overlap. */
+.auth-dot { position: relative; }
+.auth-dot:not(:disabled)::before { position: absolute; top: 50%; left: 50%; width: max(2.75rem, 44px); height: max(2.75rem, 44px); transform: translate(-50%, -50%); content: ""; }
 .auth-steps .is-current .auth-dot { border-color: var(--fg); background: var(--fg); color: var(--on-fg); }
 .auth-steps .is-done .auth-dot { border-color: var(--edge); color: var(--fg); }
 .auth-step-bar { position: relative; height: 1px; flex: 1; overflow: hidden; margin: 0 0.5rem; background: var(--line); }
@@ -326,8 +332,18 @@
   .auth-signin { --auth-pad: 1.75rem; padding-inline: 1.375rem; padding-bottom: var(--auth-pad); }
   .auth-words { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+/* The smallest phones (320 px): setup's six step dots need 5 x 44 + 24 = 244 px so the 44 px press squares of
+   neighbouring finished steps don't overlap, and the usual insets left 236. The page and card insets give up 4 px a
+   side each (252 px for the row, dot centres 45.6 px apart), and the bars between dots keep half their margin so they
+   stay visible lines instead of 2 px specks (#1105 review). */
+@media (max-width: 360px) {
+  .auth-screen { padding-inline: 1rem; }
+  .auth-card, .auth-signin { padding-inline: 1.125rem; }
+  .auth-step-bar { margin-inline: 0.25rem; }
+}
 @media (prefers-reduced-motion: reduce) {
   .auth-card, .auth-pane, .auth-welcome p { animation: none; }
+  .auth-step-bar::after { transition: none; }
   .auth-pane { transition: opacity var(--t-pop) var(--ease-out); }
   .auth-viewport { transition: none; }
   .auth-primary:active { transform: none; transition: none; }

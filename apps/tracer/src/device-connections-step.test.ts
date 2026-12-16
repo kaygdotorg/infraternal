@@ -35,6 +35,8 @@ class FakeElement {
   focus(): void {}
   /** The only inner element the card asks for is the confirm button's `span`. */
   querySelector(): FakeElement | undefined { return this.span; }
+  /** The setup step row asks its list for its dots; the stand-in draws none (its markup is checked in setup-steps.test.ts). */
+  querySelectorAll(): FakeElement[] { return []; }
   /** A press: `detail` is 1 for a pointer and 0 for the keyboard, as in a browser. */
   click(detail = 1): void {
     if (this.disabled) return;

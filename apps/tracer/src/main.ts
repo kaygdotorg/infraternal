@@ -726,7 +726,9 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
   // Like the next step, this one belongs to the session that drew it: every wait checks it is still that one (#801).
   const generation = sessionGeneration;
   const current = (): boolean => generation === sessionGeneration;
-  const next = (): void => { if (current()) void showOwnDeviceStep(displayName, true); };
+  // Setup's step row (#1105): a card that follows a step just finished draws that step's tick on. The passkey sheet
+  // ended the ceremony, not a key press, so the tick moves.
+  const next = (): void => { if (current()) void showOwnDeviceStep(displayName, true, undefined, { instant: false }); };
   // Whether the server has no device connections yet, so a refusal says "set up" rather than "unlock".
   let settingUp = false;
   let modules: [typeof import("./device-connections-step.on-demand"), typeof import("./canvas/addhost/authority.on-demand"), typeof import("./canvas/addhost/authority-run.on-demand"), typeof import("./canvas/addhost/service")];
@@ -740,11 +742,13 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
   } catch {
     // Without its code the card can't be drawn: it is an offer, not a gate. The terminal says what is missing if the
     // person presses Enter too early.
-    if (current()) void showOwnDeviceStep(displayName, instant);
+    if (current()) void showOwnDeviceStep(displayName, instant, undefined, { instant });
     return;
   }
   if (!current()) return;
   const [step, ceremony, run, service] = modules;
+  // The first view drawn arrives from the recovery key, so that step's tick draws on; later views of the card don't.
+  let arrival: import("./setup-steps").SetupArrival | undefined = { instant };
   // The card's life: false once it went on, ended setup, or the page stopped it, so a late answer draws nothing.
   let live = true;
   // Each question to the server; only the newest one's answer may draw.
@@ -780,7 +784,8 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
   };
   const mount = (view: import("./device-connections-step.on-demand").DeviceConnectionsView): void => {
     stopCard?.();
-    stopCard = step.mountDeviceConnectionsStep(app, hooks, view);
+    stopCard = step.mountDeviceConnectionsStep(app, hooks, view, arrival);
+    arrival = undefined;
     scheduleBackdrop();
   };
   /**
@@ -803,7 +808,8 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
     if (answer === "no-answer") mount({ kind: "no-answer" });
     else if (answer === "none" || answer.locked === false) {
       leave();
-      void showOwnDeviceStep(displayName, instant);
+      // The card was skipped, so step 5 counts as done: there was nothing to set up.
+      void showOwnDeviceStep(displayName, instant, undefined, { instant });
     } else {
       settingUp = !answer.initialized;
       mount({ kind: "ready", initialized: answer.initialized });
@@ -816,9 +822,10 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
  * Setup's last step, "Add your server's computer" (#901 G4, D512): shown after the genesis on every first-time setup,
  * before the welcome. It asks the server nothing; a link the person pastes or opens goes to the join-link approval
  * screen, whose ended and success states come back here. "Not now", or going on after the device joined, shows the
- * welcome. `notice` says why the card is drawn again.
+ * welcome. `notice` says why the card is drawn again. `arrival` is set when the card follows "Set up device connections"
+ * (done, or skipped because there was nothing to set up), so the step row draws step 5's tick on (#1105).
  */
-async function showOwnDeviceStep(displayName: string, instant: boolean, notice?: import("./own-device-step.on-demand").OwnDeviceNotice): Promise<void> {
+async function showOwnDeviceStep(displayName: string, instant: boolean, notice?: import("./own-device-step.on-demand").OwnDeviceNotice, arrival?: import("./setup-steps").SetupArrival): Promise<void> {
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
   leaveOwnDeviceStep();
@@ -899,7 +906,7 @@ async function showOwnDeviceStep(displayName: string, instant: boolean, notice?:
         }
       })();
     },
-  }, notice);
+  }, notice, arrival);
   stopOwnDeviceStep = stop;
   scheduleBackdrop();
 }
