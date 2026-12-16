@@ -67,6 +67,19 @@ pub struct NodeCandidates {
     pub relay_reflexive: Option<SocketAddr>,
 }
 
+/// What a node said about its own candidates when the coordinator asked (#515, #1085), before the
+/// coordinator's checks: [`valid_lan`], [`valid_global`] and [`valid_relay_reflexive`] decide
+/// what of it is kept and published.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reported {
+    /// The node's private default-route addresses, at most [`MAX_LAN`] on the wire.
+    pub lan: Vec<SocketAddr>,
+    /// The node's stable global IPv6 address, if it has one ([`global_addresses`]).
+    pub global: Option<SocketAddr>,
+    /// What its relay last saw as the source of its mesh packets, if it asked one.
+    pub relay_reflexive: Option<SocketAddr>,
+}
+
 impl NodeCandidates {
     /// Whether this node and `other` sit behind one public address, so each may learn the
     /// other's LAN addresses ([`order`]).

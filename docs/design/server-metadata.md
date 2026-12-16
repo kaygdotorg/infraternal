@@ -57,6 +57,8 @@ Some rows describe today's code, while the server still relays terminals
 | The IP and port each machine's control connection comes from | To reach it and to offer it to peers | `mesh_nodes.endpoint`: `m/0020:4`; `crates/plugins/mesh/src/store.rs:1877,1902` | Until the machine is removed |
 | Its public address as other machines see it, and up to 8 earlier public addresses | To set up direct connections through NAT | `mesh_nodes.reflexive_endpoint`, `reflexive_history`: `m/20261113193137:8`, `m/20261113232229:7`; `crates/plugins/mesh/src/store.rs:2172`, limit `:3103` | Until the machine is removed (G4: the history has no age limit) |
 | Up to two LAN addresses | To connect machines on the same LAN directly | `mesh_nodes.lan_endpoints`: `m/20261113193137:9`; `crates/plugins/mesh/src/store.rs:1936` | Until the machine is removed |
+| One stable global IPv6 address (never a temporary privacy address) | To connect machines that both have IPv6 directly, with no NAT in the way (#1085) | `mesh_nodes.global_endpoint`: `m/20261216030855:10`; `crates/plugins/mesh/src/store.rs:1938` | Until the machine is removed |
+| Its public address as its relay sees it | A second view of its public address, published only while its IP is one the server saw (#1085) | `mesh_nodes.relay_reflexive_endpoint`: `m/20261216030855:11`; `crates/plugins/mesh/src/store.rs:3108` | Until the machine is removed |
 | NAT type | not stored | | |
 
 ### What you do on your machines

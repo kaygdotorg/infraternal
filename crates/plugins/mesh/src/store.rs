@@ -2027,9 +2027,14 @@ impl Store {
             true,
         ))
     }
-    /// Record what a node said about direct-path candidates when it attached (#515): whether it walks an ordered
-    /// list, and its LAN addresses, filtered to at most two private, sendable ones. `None` means the node refused
-    /// the probe (an older build), which stores "unsupported" and no LAN addresses.
+    /// Record what a node said about direct-path candidates when it attached (#515, #1085): whether it walks an
+    /// ordered list; its LAN addresses, filtered to at most two private, sendable ones; its global IPv6 address,
+    /// filtered to one global unicast one; and the address its relay saw. `None` means the node refused the probe
+    /// (an older build), which stores "unsupported" and no addresses.
+    ///
+    /// The relay-reflexive address is stored as reported, once it is a sendable address, and checked against the
+    /// node's control and server-reflexive IPs every time the row is loaded ([`stored_candidates`]): either may
+    /// change after this write, and the check must follow them.
     ///
     /// Writes, and advances the revision, only when something changed. Returns whether it did.
     /// # Errors
@@ -2037,27 +2042,40 @@ impl Store {
     pub async fn record_candidates(
         &self,
         node: NodeId,
-        reported: Option<&[SocketAddr]>,
+        reported: Option<&crate::candidates::Reported>,
     ) -> Result<bool, &'static str> {
         let supported = reported.is_some();
-        let lan = crate::candidates::valid_lan(reported.unwrap_or_default());
+        let empty = crate::candidates::Reported::default();
+        let reported = reported.unwrap_or(&empty);
+        let lan = crate::candidates::valid_lan(&reported.lan);
         let stored = (!lan.is_empty())
             .then(|| serde_json::to_string(&lan))
             .transpose()
             .map_err(|_| "Mesh identity invalid.")?;
+        let global = crate::candidates::valid_global(reported.global.as_slice())
+            .map(|address| address.to_string());
+        let relay = reported
+            .relay_reflexive
+            .and_then(|address| crate::policy::discovery::usable_address(address).ok())
+            .map(|address| address.to_string());
         let id = i64::try_from(node.0).map_err(|_| "Mesh identity invalid.")?;
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool)
             .await
             .map_err(|_| "Mesh storage unavailable.")?;
         let updated = sqlx::query(
-            "UPDATE mesh_nodes SET lan_endpoints=?,candidates_supported=? \
-             WHERE id=? AND (lan_endpoints IS NOT ? OR candidates_supported IS NOT ?)",
+            "UPDATE mesh_nodes SET lan_endpoints=?,candidates_supported=?,global_endpoint=?,\
+             relay_reflexive_endpoint=? WHERE id=? AND (lan_endpoints IS NOT ? OR candidates_supported IS NOT ? \
+             OR global_endpoint IS NOT ? OR relay_reflexive_endpoint IS NOT ?)",
         )
         .bind(&stored)
         .bind(supported)
+        .bind(&global)
+        .bind(&relay)
         .bind(id)
         .bind(&stored)
         .bind(supported)
+        .bind(&global)
+        .bind(&relay)
         .execute(&mut *tx)
         .await
         .map_err(|_| "Mesh storage unavailable.")?;
@@ -2719,11 +2737,11 @@ impl Store {
         // that name it stay dormant, like rules that name a deleted node.
         #[cfg(feature = "mesh-dns")]
         let nodes_query = sqlx::query(
-            "SELECT id,name,name_source,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes WHERE dataplane_host IS NOT NULL ORDER BY id",
+            "SELECT id,name,name_source,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,global_endpoint,relay_reflexive_endpoint,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes WHERE dataplane_host IS NOT NULL ORDER BY id",
         );
         #[cfg(not(feature = "mesh-dns"))]
         let nodes_query = sqlx::query(
-            "SELECT id,name,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes WHERE dataplane_host IS NOT NULL ORDER BY id",
+            "SELECT id,name,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,global_endpoint,relay_reflexive_endpoint,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes WHERE dataplane_host IS NOT NULL ORDER BY id",
         );
         let rows = nodes_query
             .fetch_all(&mut *tx)
@@ -3206,7 +3224,7 @@ impl Store {
         })
     }
 }
-/// One `mesh_nodes` row's direct-path candidates (#515). A stored address that no longer parses is a storage
+/// One `mesh_nodes` row's direct-path candidates (#515, #1085). A stored address that no longer parses is a storage
 /// error, like the guess has always been.
 fn stored_candidates(
     row: &sqlx::sqlite::SqliteRow,
@@ -3218,12 +3236,19 @@ fn stored_candidates(
             .transpose()
             .map_err(|_| storage_error("Mesh endpoint invalid."))
     };
+    let guess = address("endpoint")?;
+    let reflexive = address("reflexive_endpoint")?;
     Ok(crate::candidates::NodeCandidates {
-        guess: address("endpoint")?,
-        reflexive: address("reflexive_endpoint")?,
+        guess,
+        reflexive,
         lan: stored_addresses(row, "lan_endpoints")?,
-        global: None,
-        relay_reflexive: None,
+        global: crate::candidates::valid_global(address("global_endpoint")?.as_slice()),
+        // Checked on every load, so a node whose control or reflexive IP moved stops publishing it (#1085).
+        relay_reflexive: crate::candidates::valid_relay_reflexive(
+            address("relay_reflexive_endpoint")?,
+            guess,
+            reflexive,
+        ),
     })
 }
 /// A JSON array of addresses in `column` of a `mesh_nodes` row; empty when the column is NULL.
@@ -3399,6 +3424,14 @@ mod candidate_tests {
         }
     }
 
+    /// A candidate report with only LAN addresses, as nodes without IPv6 or a relay send it.
+    fn lan(addresses: &[SocketAddr]) -> crate::candidates::Reported {
+        crate::candidates::Reported {
+            lan: addresses.to_vec(),
+            ..crate::candidates::Reported::default()
+        }
+    }
+
     /// The addresses `config`'s node tries for `peer`, in order.
     fn tries(config: &Config, peer: NodeId) -> Vec<SocketAddr> {
         let peer = &config.peers[&peer].peer;
@@ -3413,16 +3446,21 @@ mod candidate_tests {
     #[tokio::test]
     async fn snapshots_carry_ordered_candidates_only_to_nodes_that_take_them() {
         let (store, [server, a, b, c]) = mesh().await;
-        assert!(store.record_candidates(server, Some(&[])).await.unwrap());
         assert!(
             store
-                .record_candidates(a, Some(&[at("10.9.0.2:10254")]))
+                .record_candidates(server, Some(&lan(&[])))
                 .await
                 .unwrap()
         );
         assert!(
             store
-                .record_candidates(b, Some(&[at("10.9.0.3:10254")]))
+                .record_candidates(a, Some(&lan(&[at("10.9.0.2:10254")])))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .record_candidates(b, Some(&lan(&[at("10.9.0.3:10254")])))
                 .await
                 .unwrap()
         );
@@ -3432,7 +3470,7 @@ mod candidate_tests {
         );
         assert!(
             !store
-                .record_candidates(a, Some(&[at("10.9.0.2:10254")]))
+                .record_candidates(a, Some(&lan(&[at("10.9.0.2:10254")])))
                 .await
                 .unwrap(),
             "the same report writes nothing"
@@ -3474,11 +3512,76 @@ mod candidate_tests {
         // Unobserved `b` keeps the pre-#515 address for the older node.
         assert_eq!(tries(&older, b), [at("198.51.100.21:10254")]);
         // Once `c` takes lists, it gets them, still without the LAN address of another site.
-        assert!(store.record_candidates(c, Some(&[])).await.unwrap());
+        assert!(store.record_candidates(c, Some(&lan(&[]))).await.unwrap());
         assert_eq!(
             tries(&store.config(c).await.unwrap(), a),
             [at("198.51.100.21:30254"), at("198.51.100.21:10254")],
             "a node elsewhere never learns the LAN address"
+        );
+    }
+
+    /// #1085: a node's global IPv6 address reaches only peers that reported one too, ahead of every IPv4
+    /// mapping; a unique local address is not global. A relay-reflexive address is published only while its IP
+    /// is one the server saw for the node, and becomes publishable once the server sees that IP.
+    #[tokio::test]
+    async fn global_ipv6_and_relay_reflexive_pass_the_coordinator_checks() {
+        let (store, [_, a, b, c]) = mesh().await;
+        let report = |global: Option<&str>, relay: Option<&str>| crate::candidates::Reported {
+            global: global.map(at),
+            relay_reflexive: relay.map(at),
+            ..crate::candidates::Reported::default()
+        };
+        let a_report = report(Some("[2001:db8:21::7]:10254"), Some("198.51.100.21:41000"));
+        assert!(store.record_candidates(a, Some(&a_report)).await.unwrap());
+        assert!(
+            !store.record_candidates(a, Some(&a_report)).await.unwrap(),
+            "the same report writes nothing"
+        );
+        let b_report = report(Some("[2001:db8:21::8]:10254"), None);
+        assert!(store.record_candidates(b, Some(&b_report)).await.unwrap());
+        let c_report = report(None, Some("198.51.100.99:41000"));
+        assert!(store.record_candidates(c, Some(&c_report)).await.unwrap());
+
+        assert_eq!(
+            tries(&store.config(b).await.unwrap(), a),
+            [
+                at("[2001:db8:21::7]:10254"),
+                at("198.51.100.21:41000"),
+                at("198.51.100.21:10254")
+            ]
+        );
+        assert_eq!(
+            tries(&store.config(c).await.unwrap(), a),
+            [at("198.51.100.21:41000"), at("198.51.100.21:10254")],
+            "a node without IPv6 never gets an IPv6 address"
+        );
+        assert_eq!(
+            tries(&store.config(a).await.unwrap(), c),
+            [at("203.0.113.9:10254")],
+            "a relay answer at an IP the server never saw for the node is not published"
+        );
+        assert!(
+            store
+                .record_reflexive(&[seen(c, "198.51.100.99:30254", true)])
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            tries(&store.config(a).await.unwrap(), c),
+            [
+                at("198.51.100.99:30254"),
+                at("198.51.100.99:41000"),
+                at("203.0.113.9:10254")
+            ],
+            "the server-reflexive IP vouches for it"
+        );
+
+        let ula = report(Some("[fd00::8]:10254"), None);
+        assert!(store.record_candidates(b, Some(&ula)).await.unwrap());
+        assert_eq!(
+            tries(&store.config(a).await.unwrap(), b),
+            [at("198.51.100.21:10254")],
+            "a unique local address is not a global one"
         );
     }
 
@@ -3488,7 +3591,7 @@ mod candidate_tests {
     async fn an_unproven_observation_counts_only_for_an_address_never_published() {
         let (store, [_, a, _, _]) = mesh().await;
         store
-            .record_candidates(a, Some(&[at("10.9.0.2:10254")]))
+            .record_candidates(a, Some(&lan(&[at("10.9.0.2:10254")])))
             .await
             .unwrap();
         for published in ["198.51.100.21:10254", "10.9.0.2:10254"] {
@@ -3528,10 +3631,10 @@ mod candidate_tests {
     async fn an_ungranted_peer_behind_the_same_public_address_gets_no_lan_candidate() {
         let (store, [_, a, b, _]) = mesh().await;
         store
-            .record_candidates(a, Some(&[at("10.9.0.2:10254")]))
+            .record_candidates(a, Some(&lan(&[at("10.9.0.2:10254")])))
             .await
             .unwrap();
-        store.record_candidates(b, Some(&[])).await.unwrap();
+        store.record_candidates(b, Some(&lan(&[]))).await.unwrap();
         // With Deny selected, nobody grants a and b access to each other.
         sqlx::query("UPDATE mesh_dataplane SET default_policy='deny' WHERE singleton=1")
             .execute(&store.pool)
@@ -3645,10 +3748,10 @@ mod candidate_tests {
     async fn a_reflexive_address_alone_does_not_put_a_node_on_another_site() {
         let (store, [_, a, _, c]) = mesh().await;
         store
-            .record_candidates(a, Some(&[at("10.9.0.2:10254")]))
+            .record_candidates(a, Some(&lan(&[at("10.9.0.2:10254")])))
             .await
             .unwrap();
-        store.record_candidates(c, Some(&[])).await.unwrap();
+        store.record_candidates(c, Some(&lan(&[]))).await.unwrap();
         // `c` connects to the coordinator from 203.0.113.9, but one packet "from" a's public
         // address moved the server device's endpoint for `c` there.
         for proven in [false, true] {
@@ -3698,7 +3801,7 @@ mod candidate_tests {
     #[tokio::test]
     async fn a_private_observed_address_is_not_a_reflexive_address() {
         let (store, [_, a, _, c]) = mesh().await;
-        store.record_candidates(c, Some(&[])).await.unwrap();
+        store.record_candidates(c, Some(&lan(&[]))).await.unwrap();
         for proven in [false, true] {
             assert!(
                 !store
@@ -3718,17 +3821,17 @@ mod candidate_tests {
         store
             .record_candidates(
                 a,
-                Some(&[
+                Some(&lan(&[
                     at("8.8.8.8:10254"),
                     at("127.0.0.1:10254"),
                     at("10.9.0.2:10254"),
                     at("192.168.1.2:10254"),
                     at("172.16.0.2:10254"),
-                ]),
+                ])),
             )
             .await
             .unwrap();
-        store.record_candidates(b, Some(&[])).await.unwrap();
+        store.record_candidates(b, Some(&lan(&[]))).await.unwrap();
         assert_eq!(
             tries(&store.config(b).await.unwrap(), a),
             [at("10.9.0.2:10254"), at("198.51.100.21:10254")],
