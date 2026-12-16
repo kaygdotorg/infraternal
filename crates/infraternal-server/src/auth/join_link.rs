@@ -26,6 +26,20 @@
 //!    redeem collects its certificate. A passkey tap alone no longer approves a host: the legacy
 //!    path is closed for hosts (§7 "Downgrade is closed").
 //!
+//! **The infraternal agent on your server is all or nothing (#1106, #901).** When the server
+//! owner approves a host as the infraternal agent on this server (`own_device`), the host is
+//! added only together with that mark. The mark's rules are checked before the keeper is asked
+//! ([`Auth::server_agent_markable`]), so an approval that could not record the mark is refused
+//! with nothing ordered. After the commit the approval row and the mark are written in one
+//! transaction ([`Auth::link_approve`]), which rolls back as a whole if the mark can't be
+//! written: the row stays unapproved, so the host never collects a certificate, and the
+//! approver reads the refusal ([`SERVER_AGENT_UNMARKED`]). The one gap two stores leave: a
+//! write that fails after the keeper committed (a storage error, or a host row revoked in the
+//! milliseconds between the check and the write) leaves the roster's record without an
+//! enrollment, the same as a refused anchor. Holding the database's write lock across the
+//! keeper's disk write would close the second case but not the first, and would stall every
+//! other write on the server behind one keeper write, so it was rejected.
+//!
 //! **No anchor-only answer is relayed in L1.** An anchor (§7 "A record only a person can recover
 //! from") approves a request with no change ordered and nothing the host signs, so nothing ties
 //! it to the host that owns the live record: anyone who copied that record's offer could start a
@@ -104,6 +118,11 @@ const FINALIZE_GRACE: i64 = 60;
 /// The reason an approver reads for an anchor-only answer, which the server refuses in L1
 /// (module docs).
 const ANCHOR_REFUSED: &str = "anchor_refused";
+
+/// The reason an approver reads when the server owner asked for the host to be the
+/// infraternal agent on this server and the server could not record that mark with it, so the
+/// host was not added (#1106, module docs).
+const SERVER_AGENT_UNMARKED: &str = "server_agent_unmarked";
 
 /// What the approver shows for [`ANCHOR_REFUSED`], with the server's own address in the
 /// command: the way out that needs no anchor. The approver can't tell a device whose join was
@@ -334,10 +353,11 @@ pub(super) struct Relay {
     /// commit for a host with a row frees its place, a key replacement too, but a key
     /// replacement is no re-join.
     rejoined: bool,
-    /// For an approval that asked for the server agent mark, whether the mark was written with
-    /// the commit (#901). `None` means the approval did not ask, or its outcome is not recorded
-    /// yet; while it is not, the approver's status does not show the commit ([`status`]).
-    server_agent_marked: Option<bool>,
+    /// Set once the approval row and the server agent mark were written together for an
+    /// approval that asked for the mark (#901, #1106). Until then the approver's status does not
+    /// show the commit ([`status`]); an approval whose mark could not be written ends instead
+    /// ([`SERVER_AGENT_UNMARKED`]), so this is never false on a commit the approver reads.
+    server_agent_marked: bool,
     /// What the keeper made of each answer, by number, once a proof for it was ordered. Every
     /// decided answer keeps its own, not only the latest, so a retried proof for any older
     /// answer still reads what became of it (`stale`), never another answer's outcome
@@ -553,11 +573,21 @@ fn record_outcome(relay: &mut Relay, seq: u32, reply: LinkSubjectReply) {
 }
 
 /// Whether the approver may see this relay's commit. An approval that asked for the server
-/// agent mark shows its commit only together with the mark's outcome, so a status never says
-/// `committed` without `server_agent_marked` and the page never mistakes a missing field for a
-/// written mark (#901).
+/// agent mark shows its commit only once the mark was written with it, so a status never says
+/// `committed` for such an approval without `"server_agent_marked": true` (#901, #1106).
 fn commit_settled(relay: &Relay) -> bool {
-    !relay.own_device || relay.server_agent_marked.is_some()
+    !relay.own_device || relay.server_agent_marked
+}
+
+/// Whether a relay at `stage` has had an answer taken to the keeper, so whether the host is to
+/// be the infraternal agent on this server is settled for it ([`Auth::link_bind`], #1106).
+/// Before that (approved, waiting for the host, or stale) a tap from the approver's session
+/// may still change it, and the next answer is checked for the new choice.
+fn mark_is_fixed(stage: &Stage) -> bool {
+    matches!(
+        stage,
+        Stage::Ordering(_) | Stage::Committed(_) | Stage::Redeemed(_) | Stage::Ended(_)
+    )
 }
 
 /// The status the approver reads.
@@ -580,10 +610,8 @@ fn status(relay: &Relay) -> Value {
     if relay.rejoined && matches!(relay.stage, Stage::Committed(_)) {
         value["rejoined"] = json!(true);
     }
-    if let Some(marked) = relay.server_agent_marked
-        && committed
-    {
-        value["server_agent_marked"] = json!(marked);
+    if relay.server_agent_marked && committed {
+        value["server_agent_marked"] = json!(true);
     }
     if let Stage::Ended(reason) = relay.stage {
         value["reason"] = json!(reason);
@@ -635,14 +663,19 @@ impl Auth {
         now: i64,
     ) -> Result<LinkSubjectReply> {
         let code_hash = hash(code);
-        let (poll_hash, proposal, offer) = {
+        let (poll_hash, proposal, offer, mark) = {
             let relays = self.link_relays.lock().await;
             let relay = relays.0.get(&code_hash).ok_or(Error::Denied)?;
             let Some((_, Answer::Proposal { proposal, .. })) = &relay.answer else {
                 return Err(Error::Invalid);
             };
             let proposal = Proposal::from_bytes(proposal).map_err(|_| Error::Invalid)?;
-            (relay.poll_hash.clone(), proposal, Arc::clone(&relay.offer))
+            (
+                relay.poll_hash.clone(),
+                proposal,
+                Arc::clone(&relay.offer),
+                relay.own_device,
+            )
         };
         let signature = decode_sized(subject_sig, SIGNATURE_BYTES, SIGNATURE_BYTES)?;
         let mut boxed = Box::new([0; SIGNATURE_BYTES]);
@@ -656,6 +689,7 @@ impl Auth {
             signature: RawSignature(boxed),
             offer,
             adds,
+            mark,
         };
         self.link_order_proof(order, now).await
     }
@@ -735,6 +769,12 @@ impl Auth {
                 relay.own_device = own_device;
                 Ok(())
             } else if relay.session_hash == session_hash {
+                // Once an answer is with the keeper, the mark it was checked for is the one it
+                // is written with: a tap that asks otherwise then is refused, never applied to
+                // a commit that was not checked for it (#1106).
+                if relay.own_device != own_device && mark_is_fixed(&relay.stage) {
+                    return Err(Error::Denied);
+                }
                 relay.own_device = own_device;
                 Ok(())
             } else {
@@ -769,7 +809,7 @@ impl Auth {
                 // Over for its approver from the start, so it holds none of their places.
                 released: refused,
                 rejoined: false,
-                server_agent_marked: None,
+                server_agent_marked: false,
                 outcomes: Vec::new(),
             },
         )
@@ -827,9 +867,8 @@ impl Auth {
             let relay = relays.0.get(&code_hash).unwrap();
             (LinkGrant::of(relay), relay.offer.installation_id.0)
         };
-        self.link_approve(&code_hash, &grant, host, true, now)
+        self.link_approve(&code_hash, &grant, host, true, false, now)
             .await
-            .map(|_| ())
     }
 
     /// Drop the relay of the request `code`, as a full table's eviction does, so a test can
@@ -1235,7 +1274,7 @@ impl Auth {
         self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
         // Take the proposal out and reserve it under the lock, order it without holding the
         // lock, and record the outcome only if the relay still holds that reservation.
-        let (proposal, offer, adds) = {
+        let (proposal, offer, adds, mark) = {
             let mut relays = self.link_relays.lock().await;
             let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
             let to_order = match (&relay.stage, &relay.answer) {
@@ -1262,7 +1301,7 @@ impl Auth {
             // Read from the proposal before the keeper takes it: whether this change adds the
             // host's record (§9 re-join when the server has its row) or replaces its key.
             let adds = matches!(proposal.operation(), Operation::AddMachine(_));
-            (proposal, Arc::clone(&relay.offer), adds)
+            (proposal, Arc::clone(&relay.offer), adds, relay.own_device)
         };
         // Ordered and recorded in its own task: a caller that goes away (a closed connection
         // drops this future) must never leave the answer reserved, or a change the keeper
@@ -1276,6 +1315,7 @@ impl Auth {
             signature,
             offer,
             adds,
+            mark,
         };
         tokio::spawn(async move { auth.link_order_proof(order, now).await })
             .await
@@ -1284,6 +1324,12 @@ impl Auth {
 
     /// Order the reserved answer's change with the host's proof and record the outcome in the
     /// relay, which still holds the reservation unless the request ended meanwhile.
+    ///
+    /// An answer the owner approved as the infraternal agent on this server (`mark`) adds the
+    /// host only together with the mark (#1106, module docs): the mark's rules are checked
+    /// before the keeper is asked, and after the commit the approval row and the mark are
+    /// written in one transaction before anyone is shown the commit. Either refusal ends the
+    /// request with [`SERVER_AGENT_UNMARKED`].
     async fn link_order_proof(&self, order: OrderedProof, now: i64) -> Result<LinkSubjectReply> {
         let OrderedProof {
             code_hash,
@@ -1293,9 +1339,20 @@ impl Auth {
             signature,
             offer,
             adds,
+            mark,
         } = order;
         let keeper = self.join_keeper.get().ok_or(Error::RemoteUnavailable)?;
         let host = offer.installation_id.0;
+        // A storage error reads as "can't be marked": the approval is refused, never let
+        // through without its mark.
+        if mark
+            && !self
+                .server_agent_markable(&code_hash, &host, adds)
+                .await
+                .unwrap_or(false)
+        {
+            return Ok(self.link_end_unmarked(&code_hash, &poll_hash, seq).await);
+        }
         let outcome = keeper.order_link_change(proposal, signature, offer).await;
         // A host the server already has a row for can never redeem: the redeem issues a receipt
         // only for a row its own approval made. The roster change stands on the host's own
@@ -1304,8 +1361,36 @@ impl Auth {
         // the §9 re-join (one that predates the roster, adding its record) the page shows as
         // `rejoined`; a key replacement is not. A storage error reads as no row, which only
         // keeps the approver's place until the grace and says nothing of a re-join.
-        let known = matches!(outcome, LinkOrder::Committed(_))
-            && self.host_row_exists(&host).await.unwrap_or(false);
+        let committed = matches!(outcome, LinkOrder::Committed(_));
+        let known = committed && self.host_row_exists(&host).await.unwrap_or(false);
+        #[cfg(test)]
+        test_pause(&self.link_approve_pause).await;
+        // With the mark asked for, the commit stays unseen (the relay keeps its reservation, so
+        // the host and the approver read "waiting") until the approval row and the mark are
+        // written together. A write that fails rolls both back and ends the request: the row is
+        // never approved, so the host never collects a certificate.
+        if committed && mark {
+            let grant = {
+                let relays = self.link_relays.lock().await;
+                let relay = relays.0.get(&code_hash).ok_or(Error::Denied)?;
+                if relay.stage != Stage::Ordering(seq) {
+                    return Ok(reply_for(relay, seq));
+                }
+                LinkGrant::of(relay)
+            };
+            if self
+                .link_approve(&code_hash, &grant, host, adds, true, now)
+                .await
+                .is_err()
+            {
+                // The roster holds the host's record now, with no enrollment the host can
+                // collect: the one gap two stores leave (module docs).
+                tracing::warn!(
+                    "Could not record a device as the infraternal agent on this server after the roster added it; the approval was refused"
+                );
+                return Ok(self.link_end_unmarked(&code_hash, &poll_hash, seq).await);
+            }
+        }
         let mut relays = self.link_relays.lock().await;
         let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
         if relay.stage != Stage::Ordering(seq) {
@@ -1320,6 +1405,8 @@ impl Auth {
                 relay.expires = now + COMMITTED_GRACE;
                 relay.released = known;
                 relay.rejoined = known && adds;
+                // Reached with the mark asked for only once it was written above.
+                relay.server_agent_marked = mark;
                 LinkSubjectReply::Committed
             }
             LinkOrder::Stale if relay.sent <= MAX_RESIGNS => {
@@ -1342,29 +1429,92 @@ impl Auth {
             relay.answer = None;
         }
         record_outcome(relay, seq, reply);
-        let grant = (reply == LinkSubjectReply::Committed).then(|| LinkGrant::of(relay));
+        // An approval with the mark was written above; any other commit approves its row now.
+        let grant = (reply == LinkSubjectReply::Committed && !mark).then(|| LinkGrant::of(relay));
         drop(relays);
-        let asked_mark = grant.as_ref().is_some_and(|grant| grant.own_device);
-        #[cfg(test)]
-        test_pause(&self.link_approve_pause).await;
         // The roster took the change whatever happens to the request row, so both sides are
         // woken before an approval that failed is reported.
         let approved = match grant {
-            Some(grant) => self.link_approve(&code_hash, &grant, host, adds, now).await,
-            None => Ok(None),
-        };
-        // An approval that asked for the mark always records its outcome, `false` for a key
-        // replacement, a skipped row or a failed write, so the held commit shows ([`status`]).
-        if asked_mark {
-            let mut relays = self.link_relays.lock().await;
-            if let Some(relay) = relays.0.get_mut(&code_hash) {
-                relay.server_agent_marked = Some(matches!(approved, Ok(Some(true))));
+            Some(grant) => {
+                self.link_approve(&code_hash, &grant, host, adds, false, now)
+                    .await
             }
-        }
+            None => Ok(()),
+        };
         self.join_approval_changes.publish(&poll_hash, None);
         self.join_approval_changes
             .publish(&approver_key(&code_hash), None);
-        approved.map(|_| reply)
+        approved.map(|()| reply)
+    }
+
+    /// End the request `code_hash`, whose answer numbered `seq` is reserved for ordering, because
+    /// the server agent mark its owner asked for can't be recorded with it (#1106): nothing was
+    /// approved, and the approver reads [`SERVER_AGENT_UNMARKED`]. A relay that no longer holds
+    /// the reservation is left as it is and its own outcome answered. Both sides are woken, as
+    /// for any decided answer.
+    async fn link_end_unmarked(
+        &self,
+        code_hash: &str,
+        poll_hash: &str,
+        seq: u32,
+    ) -> LinkSubjectReply {
+        let reply = {
+            let mut relays = self.link_relays.lock().await;
+            let Some(relay) = relays.0.get_mut(code_hash) else {
+                return LinkSubjectReply::Refused;
+            };
+            if relay.stage != Stage::Ordering(seq) {
+                return reply_for(relay, seq);
+            }
+            relay.stage = Stage::Ended(SERVER_AGENT_UNMARKED);
+            relay.answer = None;
+            record_outcome(relay, seq, LinkSubjectReply::Refused);
+            LinkSubjectReply::Refused
+        };
+        self.join_approval_changes.publish(poll_hash, None);
+        self.join_approval_changes
+            .publish(&approver_key(code_hash), None);
+        reply
+    }
+
+    /// Whether the owner's approval of the host `host` for the request `code_hash` could record
+    /// it as the infraternal agent on this server, read before the keeper is asked (#1106): the
+    /// request row is still waiting for its approval, and the mark may go on this host
+    /// ([`server_agent_mark_allowed`]) for an `AddMachine`, or already names it for a key
+    /// replacement, which keeps the installation ID and so never moves the mark. The same
+    /// rules are applied again in the write ([`Self::link_approve`]), which is what decides.
+    ///
+    /// The relay lock is let go before the database is read: a tap reads the database under
+    /// that lock ([`Self::link_bind`]), so holding both the other way round could deadlock.
+    async fn server_agent_markable(
+        &self,
+        code_hash: &str,
+        host: &[u8; 16],
+        adds: bool,
+    ) -> Result<bool> {
+        let approver = self
+            .link_relays
+            .lock()
+            .await
+            .0
+            .get(code_hash)
+            .map(|relay| relay.approver.clone())
+            .ok_or(Error::Denied)?;
+        let mut tx = self.pool.begin().await?;
+        let waiting = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM approvals WHERE code_hash=? AND user_id IS NULL \
+             AND kind='join_machine' AND link_refused IS NULL)",
+        )
+        .bind(code_hash)
+        .fetch_one(&mut *tx)
+        .await?;
+        let markable = match (waiting, adds) {
+            (false, _) => false,
+            (true, true) => server_agent_mark_allowed(&mut tx, host, &approver).await?,
+            (true, false) => server_agent_names(&mut tx, host).await?,
+        };
+        tx.rollback().await?;
+        Ok(markable)
     }
 
     /// The outcome of the answer numbered `seq` whose change another proof already took to the
@@ -1417,6 +1567,12 @@ impl Auth {
     /// approved even if it expired a moment ago, so a change that committed at the deadline
     /// is not lost (the redeem still needs a live row).
     ///
+    /// With `mark`, the owner asked for the host to be the infraternal agent on this server,
+    /// and the row is approved only together with that mark, in this one transaction (#1106):
+    /// an `AddMachine` moves the mark to the host, a key replacement needs the mark to name it
+    /// already. When the mark can't be recorded the whole transaction rolls back and this
+    /// answers [`Error::Denied`], so the row stays unapproved.
+    ///
     /// A row that is gone (pruned, removed with its person, or already approved) or refused for
     /// good ([`Self::link_refuse`]) is an error, [`Error::Denied`]: the host can never redeem it,
     /// and the caller must not report success.
@@ -1426,8 +1582,9 @@ impl Auth {
         grant: &LinkGrant,
         host: [u8; 16],
         adds: bool,
+        mark: bool,
         now: i64,
-    ) -> Result<Option<bool>> {
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let Some(row) = sqlx::query(
             "UPDATE approvals SET user_id=?,approved_session_hash=? \
@@ -1457,38 +1614,61 @@ impl Auth {
             now,
         )
         .await?;
-        // The mark never lands on a host row that is revoked, someone else's, or waiting for its
-        // removal cleanup to be confirmed: each would trap the mark on a host on its way out.
-        let marked = if grant.own_device && adds {
-            let changed = sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1 AND NOT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND (revoked_at IS NOT NULL OR owner_id!=?)) AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup WHERE host_id=? AND confirmed=0)")
-                .bind(host.as_slice())
-                .bind(host.as_slice())
-                .bind(&grant.approver)
-                .bind(host.as_slice())
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            Some(changed == 1)
-        } else if grant.own_device {
-            // A key replacement keeps the installation ID, so the mark stays where it was. The
-            // approver hears whether it already names this host, read in this transaction: setup
-            // retries ask again for the device it already marked, and must not be told to remove
-            // a device that can't be removed.
-            Some(
-                sqlx::query_scalar::<_, bool>(
-                    "SELECT COALESCE(server_agent_host_id=?,0) FROM server_settings WHERE id=1",
-                )
-                .bind(host.as_slice())
-                .fetch_one(&mut *tx)
-                .await?,
-            )
-        } else {
-            None
-        };
+        if mark && adds {
+            if !server_agent_mark_allowed(&mut tx, &host, &grant.approver).await? {
+                return Err(Error::Denied);
+            }
+            let changed =
+                sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+                    .bind(host.as_slice())
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            if changed != 1 {
+                return Err(Error::Denied);
+            }
+        } else if mark && !server_agent_names(&mut tx, &host).await? {
+            return Err(Error::Denied);
+        }
         self.commit_device_inbox(tx, false, Some(row.get("token_hash")))
-            .await?;
-        Ok(marked)
+            .await
     }
+}
+
+/// Whether the server agent mark may go on the host `host` for the owner `approver` (#901): it
+/// never lands on a host row that is revoked, someone else's, or waiting for its removal
+/// cleanup to be confirmed, since each would trap the mark on a host on its way out. A host
+/// with no row yet (a new device) may take it. Read on `conn`, so a caller inside a
+/// transaction reads what it is about to write against.
+async fn server_agent_mark_allowed(
+    conn: &mut sqlx::SqliteConnection,
+    host: &[u8; 16],
+    approver: &str,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT NOT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? \
+         AND (revoked_at IS NOT NULL OR owner_id!=?)) \
+         AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup WHERE host_id=? AND confirmed=0)",
+    )
+    .bind(host.as_slice())
+    .bind(approver)
+    .bind(host.as_slice())
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Whether the server agent mark already names the host `host`. A key replacement keeps the
+/// installation ID, so it never moves the mark: an owner approval asking for the mark on one
+/// passes only for the host that already carries it, as a setup retry for the server's own
+/// device does (#901, #1106).
+async fn server_agent_names(conn: &mut sqlx::SqliteConnection, host: &[u8; 16]) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT COALESCE(server_agent_host_id=?,0) FROM server_settings WHERE id=1",
+    )
+    .bind(host.as_slice())
+    .fetch_optional(conn)
+    .await?
+    .unwrap_or(false))
 }
 
 /// The verified tap that binds a person to a host join request ([`Auth::link_bind`]): the
@@ -1510,7 +1690,6 @@ struct LinkGrant {
     session_hash: String,
     credential: String,
     via: &'static str,
-    own_device: bool,
 }
 
 impl LinkGrant {
@@ -1521,7 +1700,6 @@ impl LinkGrant {
             session_hash: relay.session_hash.clone(),
             credential: relay.credential.clone(),
             via: relay.via,
-            own_device: relay.own_device,
         }
     }
 }
@@ -1546,6 +1724,10 @@ struct OrderedProof {
     offer: Arc<HostOffer>,
     /// Whether the proposal adds the host's record (`AddMachine`) rather than replacing its key.
     adds: bool,
+    /// Whether the owner asked for the host to be the infraternal agent on this server, read
+    /// when the answer was reserved. The mark is checked and written for this value, whatever
+    /// a later tap asks ([`mark_is_fixed`], #1106).
+    mark: bool,
 }
 
 /// Decode the approver's answer: a proposal with `tag_approver`, or `tag_anchor` alone, each

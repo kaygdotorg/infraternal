@@ -533,8 +533,9 @@ pub struct Auth {
     /// request at the first moment a full table could evict its relay (#801).
     #[cfg(all(test, feature = "remote"))]
     link_refuse_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
-    /// Where a committed join link stops before its approval write, so a test can read the
-    /// approver's status while the server agent mark's outcome is still unknown (#901).
+    /// Where a join link stops once the keeper answered and before its approval write, so a
+    /// test can read the approver's status while the server agent mark is not yet written, or
+    /// change what the write will find (#901, #1106).
     #[cfg(all(test, feature = "remote"))]
     link_approve_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
     #[cfg(test)]
