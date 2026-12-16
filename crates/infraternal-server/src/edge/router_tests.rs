@@ -639,6 +639,7 @@ fn every_refusal_has_its_own_reason() {
         Refused::NotTls,
         Refused::NoRoute,
         Refused::ServiceUnreachable,
+        Refused::ServiceTimedOut,
     ];
     let mut reasons: Vec<&str> = all.into_iter().map(Refused::as_str).collect();
     reasons.push(Refused::Malformed(Malformed::TooLarge).as_str());
@@ -718,4 +719,30 @@ async fn a_challenge_needs_a_listed_name() {
         }
     );
     assert_arrives(&sites.a, &mixed).await;
+}
+
+/// A local service that never accepts is refused when the connect deadline passes. Its listen queue holds one
+/// connection (backlog 0) and that one is taken, so the kernel drops the edge's connection attempt and the connect
+/// stays pending; the deadline, not an error, ends it.
+#[tokio::test]
+async fn a_service_that_never_accepts_is_refused_at_the_connect_deadline() {
+    let listener =
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    listener
+        .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+        .unwrap();
+    listener.listen(0).unwrap();
+    let stuck = listener.local_addr().unwrap().as_socket().unwrap();
+    let _queued = TcpStream::connect(stuck).await.unwrap();
+    let limits = Limits {
+        connect_deadline: Duration::from_millis(200),
+        ..Limits::default()
+    };
+    let router = Router::new(
+        Routes::new([("edge.example.com", stuck)], stuck, Fallback::Refuse).unwrap(),
+        limits,
+    );
+    let (mut client, answer) = send(&router, CHROMIUM).await;
+    assert_eq!(answer.err(), Some(Refused::ServiceTimedOut));
+    assert_closed(&mut client).await;
 }

@@ -277,8 +277,10 @@ pub enum Refused {
     Malformed(Malformed),
     /// No name or an unknown name, and the fallback refuses.
     NoRoute,
-    /// The local service did not take the connection and its replayed bytes within [`Limits::connect_deadline`].
+    /// Connecting to the local service, or replaying the hello into it, failed (for example nothing listens).
     ServiceUnreachable,
+    /// The local service did not take the connection and its replayed bytes within [`Limits::connect_deadline`].
+    ServiceTimedOut,
 }
 
 impl Refused {
@@ -295,6 +297,7 @@ impl Refused {
             Self::Malformed(reason) => reason.as_str(),
             Self::NoRoute => "no route for this name",
             Self::ServiceUnreachable => "local service unreachable",
+            Self::ServiceTimedOut => "local service did not answer in time",
         }
     }
 }
@@ -540,14 +543,21 @@ impl Admission {
         };
         let (filled, route) = answer?;
         let prefix = buffers.input.get(..filled).unwrap_or_default();
-        let Ok(Ok(target)) = timeout(
+        let target = match timeout(
             limits.connect_deadline,
             connect_and_replay(route.to, prefix),
         )
         .await
-        else {
-            log_refusal(Refused::ServiceUnreachable, None);
-            return Err(Refused::ServiceUnreachable);
+        {
+            Ok(Ok(target)) => target,
+            Ok(Err(_)) => {
+                log_refusal(Refused::ServiceUnreachable, None);
+                return Err(Refused::ServiceUnreachable);
+            }
+            Err(_) => {
+                log_refusal(Refused::ServiceTimedOut, None);
+                return Err(Refused::ServiceTimedOut);
+            }
         };
         Ok(Handoff {
             client,
