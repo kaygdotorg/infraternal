@@ -52,7 +52,7 @@ flags and wording. This is the map:
 | `remove-host <HOST>` | remove a host (needs `--server`) |
 | `sessions` | saved-session automation on this host (below) |
 | `up <server>` | join this Linux host to a server (Macs from the next release, D544) |
-| `uninstall` | review and remove the local install, with `--system` for system installs in scripts |
+| `uninstall --agent`, `--server`, `--all` | remove the infraternal agent, the server, or both from this device; alone, `uninstall` lists what is installed and the command for each, changes nothing and exits non-zero (below) |
 | `permissions` | on a Mac: check Local Network, Screen Recording and Accessibility, and on a terminal guide each one that is off |
 | `agent join`, `agent run` | enrol this host and keep the infraternal agent connected |
 | `agent move-to-system` | move this account's Linux user service to the system service, keeping the host: approve the printed link with your passkey, then type the password for sudo, doas or su (sealed in the terminal, never sent readable). Needs a `hosts:write` sign-in and closed terminals; the session directory is kept, not moved. `--dry-run` only checks and shows the steps (#795). On NixOS the system service comes from the infraternal NixOS module, so add that first (next row) |
@@ -60,7 +60,7 @@ flags and wording. This is the map:
 | `mesh status`, `mesh up`, `mesh down` | this host's Mesh node |
 | `mesh peers`, `mesh routes` | this host's mesh peers and routes (Linux only for now; a Mac has `mesh status`, `mesh up` and `mesh down`) |
 | `publish`, `unpublish` | expose a local service through the node proxy |
-| `server` and `server init`, `uninstall`, `setup-token`, `channel`, `release`, `update`, `restart`, `mesh`, `roster` | run and manage the server |
+| `server` and `server init`, `setup-token`, `channel`, `release`, `update`, `restart`, `mesh`, `roster` | run and manage the server |
 
 ## Command shape
 
@@ -280,9 +280,9 @@ proxy in front ends TLS) and a `--listen` address outside loopback are not
 install shapes for this release: every service ends its own TLS, and the
 server never binds port 443 itself.
 
-**Removing the server.** `sudo infraternal server uninstall` takes away what
+**Removing the server.** `sudo infraternal uninstall --server` takes away what
 `server init --system` made, as init recorded it in
-`/var/lib/infraternal/server-install.json` (#1064):
+`/var/lib/infraternal/server-install.json` (#1064, #1126):
 
 - the unit files that are still the files init wrote: regular files only root
   can change, starting with init's line (a hand-written file, a masked unit or
@@ -298,8 +298,9 @@ server never binds port 443 itself.
   the folder when nothing else is left in it. When the infraternal agent is
   installed on the same device (`up --system`), or the host firewall unit still
   runs that copy at boot for its policy, the copy and the link stay, the result
-  says why, and the record then names only them: run `server uninstall` again
-  after removing the infraternal agent to remove them.
+  says why, and the record then names only them: run `uninstall --server`
+  again after removing the infraternal agent to remove them, or use
+  `uninstall --all` (below), which does both in that order.
 
 Each file is checked again just before it goes and stays if it changed. If a
 step fails, the record stays and running the command again finishes the rest.
@@ -307,7 +308,24 @@ Anything else it finds there stays, and the result names it and says why. The
 server's data, root's releases and the two accounts stay too; remove them by
 hand when you no longer need them. Run it with `--dry-run` first. At a terminal
 it asks you to type `Remove`; in a script pass `--yes`. Without a record it
-changes nothing.
+changes nothing. A per-user server (`server init --user`) writes no record, so
+`--server` does not remove it; `infraternal uninstall` alone names it.
+
+**Removing everything.** `sudo infraternal uninstall --all` reviews the server
+and the infraternal agent's system service together and asks once. It removes
+the infraternal agent first, while the server still runs and can confirm the
+device is retired, then the server. With the infraternal agent gone, nothing
+uses the command copy any more, so the server step removes it in the same pass.
+If the infraternal agent step fails, the server is left untouched. If the server
+step fails, the result says the infraternal agent was already removed, and
+`sudo infraternal uninstall --server` finishes the rest. `--keep-state` keeps
+the infraternal agent's enrollment, as it does with `--agent`.
+
+**Seeing what is installed.** `infraternal uninstall` with no scope changes
+nothing: it lists the server record, the infraternal agent's system and user
+services and a per-user server it finds, with the exact command for each, and
+exits non-zero. `--agent`, `--server` and `--all` go one at a time; `--system`
+and `--keep-state` belong to `--agent` (`--all` takes `--keep-state`).
 
 **Rolling back an update.** On this server only root rolls back an update
 that was already accepted:
@@ -385,7 +403,7 @@ default. Run it as the person who uses the Mac, without `sudo`:
   capture app may skip its window picker. That question has no Settings pane
   and no way to check it in advance, so the CLI only says to choose Allow.
 - To remove it, run
-  `infraternal uninstall`
+  `infraternal uninstall --agent`
   as the same person. It stops the agent, which drops the mesh interface and
   its routes, removes the helper's resolver file and the helper itself, and
   deletes the files above. It needs no password.

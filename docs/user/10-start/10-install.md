@@ -179,6 +179,23 @@ The installer checks the signed release, then runs `infraternal up` as you. It a
 
 Macs can join from the next release.
 
+## Remove the server
+
+On the server's device, see what is installed first. This changes nothing:
+
+```sh
+infraternal uninstall
+```
+
+It lists the server and the infraternal agent it finds, with the command for each. To remove both, run the following. It removes the server's own infraternal agent first, while the server can still confirm it, and then the server:
+
+```sh
+sudo infraternal uninstall --all --dry-run
+sudo infraternal uninstall --all
+```
+
+`--server` removes only the server, and `--agent` only the infraternal agent. The server's data in `/var/lib/infraternal/server`, its releases and its two accounts stay; remove them by hand when you no longer need them. The command-line reference, under "Removing the server", says what goes and what stays.
+
 ---
 
-Behind this page: D291, D477, D532, D537, D544, #901, #1053, #1055, #1057, #1073 and #1105.
+Behind this page: D291, D477, D532, D537, D544, D552, #901, #1053, #1055, #1057, #1073, #1105 and #1126.

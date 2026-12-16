@@ -107,7 +107,7 @@ The SSH journey accepts a ready host or a clear refusal that points to
 service mode before approving with the passkey. It exercises status and mesh
 status, opens a shell, stops the fixture's own service so cleanup stays
 pending, cancels the first Remove confirmation, then removes and forgets.
-It runs the public `infraternal uninstall` command locally and checks the
+It runs the public `infraternal uninstall --agent` command locally and checks the
 installed files, services and managed network artifacts before rejoining. Older Mac candidates can fall back to their released receipt-bound removal command.
 Failures on existing deployed builds are findings to file, including a
 missing public command or sidebar action.
