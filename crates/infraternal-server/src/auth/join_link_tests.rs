@@ -2412,6 +2412,52 @@ async fn committed_status_waits_for_the_server_agent_mark() {
     );
 }
 
+/// An approval with the server agent mark approves its row before its relay records the
+/// commit, and nothing may tell the host about it in between (#1106): the write wakes no one,
+/// and a host that redeems in that moment anyway (its own poll found the row approved) leaves
+/// the relay for the proof to record. The proof then reads `Committed` and the approver
+/// `committed` with the mark, never a refusal for a device the roster and the server both added.
+#[tokio::test]
+async fn a_redeem_before_the_commit_is_recorded_keeps_the_marked_approval() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("srv-01");
+    let (poll, code) = own_device_add(&mut f, &approver, &host).await;
+    let host_wakes = f
+        .auth
+        .join_approval_changes
+        .subscribe(&crate::auth::hash(&poll));
+    let pause = std::sync::Arc::new(crate::auth::RecoveryPause::default());
+    *f.auth.link_record_pause.lock().await = Some(pause.clone());
+    let signature = subject_sig(&host, &approver);
+    let (proved, woken_early) =
+        tokio::join!(f.auth.link_subject(&poll, 1, &signature, NOW), async {
+            pause.verified.notified().await;
+            // The row and the mark are written; the relay still holds the reservation.
+            assert!(f.auth.device_join_approved(&poll, NOW).await.unwrap());
+            assert_eq!(
+                server_agent_host_id(&f.auth).await,
+                Some(host.id.as_bytes().to_vec())
+            );
+            let woken_early = host_wakes.has_changed().unwrap();
+            f.auth.link_forget(&poll, NOW).await;
+            pause.resume.notify_one();
+            woken_early
+        });
+    assert!(
+        !woken_early,
+        "the approval write woke the host before the commit was recorded"
+    );
+    assert_eq!(proved.unwrap(), LinkSubjectReply::Committed);
+    assert!(host_wakes.has_changed().unwrap());
+    let status = f
+        .auth
+        .link_status(&f.session, &code, NOW, None)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "committed");
+    assert_eq!(status["server_agent_marked"], true);
+}
+
 /// A live host of the owner whose removal cleanup is still unconfirmed never receives the
 /// server agent mark: the owner's approval of it as the infraternal agent on this server is
 /// refused before the roster changes, and the old mark stays (#901, #1106).

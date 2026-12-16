@@ -461,6 +461,12 @@ impl LinkRelays {
     /// [`COMMITTED_GRACE`] from now), or when a new tap needs its place ([`Self::admit`]). A
     /// relay redeemed before any outcome (the request was approved some other way) has nothing
     /// to tell and is dropped.
+    ///
+    /// A relay whose proof is still with the keeper ([`Stage::Ordering`]) is kept as it is: an
+    /// approval with the server agent mark approves its row before the relay records the commit
+    /// ([`Auth::link_order_proof`], #1106), and a host that polls in that moment redeems. The
+    /// proof records its outcome next, and the approver reads it; dropping the relay here would
+    /// turn that commit into a refusal.
     fn redeem(&mut self, poll_hash: &str, now: i64) {
         self.0.retain(|_, relay| {
             if relay.poll_hash != poll_hash {
@@ -469,6 +475,7 @@ impl LinkRelays {
             let word = match relay.stage {
                 Stage::Committed(_) => "committed",
                 Stage::Redeemed(word) => word,
+                Stage::Ordering(_) => return true,
                 _ => return false,
             };
             relay.stage = Stage::Redeemed(word);
@@ -1408,6 +1415,8 @@ impl Auth {
                 return Ok(self.link_end_unmarked(&code_hash, &poll_hash, seq).await);
             }
         }
+        #[cfg(test)]
+        test_pause(&self.link_record_pause).await;
         let mut relays = self.link_relays.lock().await;
         let relay = relays.0.get_mut(&code_hash).ok_or(Error::Denied)?;
         if relay.stage != Stage::Ordering(seq) {
@@ -1649,8 +1658,10 @@ impl Auth {
         } else if mark && !server_agent_names(&mut tx, &host).await? {
             return Err(Error::Denied);
         }
-        self.commit_device_inbox(tx, false, Some(row.get("token_hash")))
-            .await
+        // The host is not woken here: the caller wakes it once the relay records the commit
+        // ([`Self::link_order_proof`]). Woken now, a host would redeem while an approval with
+        // the mark still holds its reservation, before anyone may see the commit (#1106).
+        self.commit_device_inbox(tx, false, None).await
     }
 }
 
