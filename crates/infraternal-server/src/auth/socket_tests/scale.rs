@@ -9,6 +9,24 @@ async fn review_mesh_headroom_snapshot_does_not_close_shared_socket() {
     // real disk-backed eight-connection pool, matching the deployed runtime.
     // Live fixture data belongs in TMPDIR, independently of the build-artifact
     // disk. Contended artifact writes must not turn schema setup into a disk benchmark.
+    // Mesh storage failures are logged, not returned: the reply only says
+    // "mesh unavailable". Print warnings and errors into this test's captured
+    // output so a loaded-host failure names its cause (#1072). A second,
+    // silent dispatcher kept alive makes the tracing library ask this
+    // thread's subscriber on every event instead of caching another
+    // thread's "not interested".
+    let _other = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish(),
+    );
+    let _logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_test_writer()
+            .finish(),
+    );
     let root = std::env::temp_dir();
     let path = root.join(format!("mesh-headroom-{}.sqlite", Uuid::new_v4()));
     let pool = SqlitePoolOptions::new()
@@ -157,7 +175,14 @@ async fn review_mesh_headroom_snapshot_does_not_close_shared_socket() {
             json: payload,
         } = decode_muxed_frame(&wire).unwrap().frame
         else {
-            panic!("missing bounded list continuation")
+            panic!(
+                "missing bounded list continuation: {} after {pages} pages, {} ms since setup began, load={}",
+                describe_reply(&wire),
+                setup_started.elapsed().as_millis(),
+                std::fs::read_to_string("/proc/loadavg")
+                    .unwrap_or_default()
+                    .trim()
+            )
         };
         page = serde_json::from_slice(payload).unwrap();
         assert!(pages < 128);
@@ -190,6 +215,25 @@ async fn review_mesh_headroom_snapshot_does_not_close_shared_socket() {
         let mut file = path.as_os_str().to_owned();
         file.push(suffix);
         let _ = std::fs::remove_file(std::path::PathBuf::from(file));
+    }
+}
+
+/// Say which frame arrived instead of a page, with a refusal's JSON as text,
+/// so a failure under load names what the server answered (#1072).
+fn describe_reply(wire: &[u8]) -> String {
+    match decode_muxed_frame(wire) {
+        Ok(decoded) => match decoded.frame {
+            Frame::Result { call_id, ok, json } => format!(
+                "Result call_id={call_id} ok={ok} json={}",
+                String::from_utf8_lossy(json)
+            ),
+            Frame::Event { sub_id, event_json } => format!(
+                "Event sub_id={sub_id} json={}",
+                String::from_utf8_lossy(event_json)
+            ),
+            other => format!("stream={} {other:?}", decoded.stream_id),
+        },
+        Err(error) => format!("undecodable {} bytes: {error:?}", wire.len()),
     }
 }
 
