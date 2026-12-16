@@ -21,7 +21,9 @@
 //!   scope): at once, through the cut signal registered for the link;
 //! - the certificate's `notAfter`: at that instant (a timer);
 //! - a revocation of the certificate alone (the old certificate after an
-//!   identity rotation): within [`RECHECK`], when the next `admit_device`
+//!   identity rotation): at once when the revoking write cuts the link's
+//!   certificate slot after it commits (#1097); otherwise, for a revocation
+//!   that cuts nothing, within [`RECHECK`], when the next `admit_device`
 //!   read fails;
 //! - the same device opening a newer link: at once, with [`close::REPLACED`];
 //! - a ledger read that fails, or does not answer within [`LEDGER_DEADLINE`]:
@@ -46,7 +48,7 @@
 use crate::{
     enrollment::{DeviceAuthority, EnrollmentError, EnrollmentStore},
     remote_device_mesh::DeviceMeshContext,
-    remote_guard::Revocation,
+    remote_guard::{CertificateCut, Revocation},
 };
 use infraternal_agent::{
     remote_native::NativeChannel,
@@ -182,6 +184,20 @@ impl DeviceLinks {
             .contains_key(&device)
     }
 
+    /// Test stand-in for another carrier's live link of `device`, as a
+    /// superseding certificate's link would hold it. The returned receiver
+    /// gets the close code if a later link replaces it. The stand-in's lease
+    /// is kept for the registry's life, as a live link's would be.
+    #[cfg(test)]
+    pub(crate) fn stand_in(&self, device: Uuid) -> tokio::sync::oneshot::Receiver<u32> {
+        let (replaced, closed) = tokio::sync::oneshot::channel();
+        let lease = self.register(device, move |code| {
+            let _ = replaced.send(code);
+        });
+        std::mem::forget(lease);
+        closed
+    }
+
     /// How many device links are held now.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -306,18 +322,56 @@ pub(crate) async fn watch_admitted(
     store: &EnrollmentStore,
     authority: &DeviceAuthority,
     fingerprint: &[u8; 32],
-) -> Result<(Arc<Revocation>, tokio::sync::watch::Receiver<bool>), NotAdmitted> {
+) -> Result<Watched, NotAdmitted> {
     let signal = store
         .1
         .register(authority.host, DEVICE_EPOCH_UID)
         .map_err(|_| NotAdmitted::Unavailable)?;
     let mut cut = signal.cut_receiver();
+    // The certificate's own slot, registered before the read for the same
+    // reason as the signal (#1097).
+    let certificate = signal.hold_certificate(*fingerprint);
+    let mut revoked = certificate.cut_receiver();
     let live = admit_within(store, fingerprint).await;
     // A cut is a removal in progress, whatever the read managed to say.
-    if *cut.borrow_and_update() || live? != *authority {
+    if *cut.borrow_and_update() || *revoked.borrow_and_update() || live? != *authority {
         return Err(NotAdmitted::Refused);
     }
-    Ok((signal, cut))
+    // Test hook: a cut landing here, after this check and before the Hello,
+    // is seen only by `serve`'s check before it registers (#1097).
+    #[cfg(test)]
+    crate::remote_guard::Revocations::hold_at(&store.1.admission_pause).await;
+    Ok(Watched {
+        _signal: signal,
+        _certificate: certificate,
+        cut,
+        revoked,
+    })
+}
+
+/// What a held device link watches to learn it must end, from
+/// [`watch_admitted`]. Holding it keeps both registrations alive.
+pub(crate) struct Watched {
+    /// The device's epoch signal; keeps its registration alive.
+    _signal: Arc<Revocation>,
+    /// This link's certificate slot; keeps its registration alive.
+    _certificate: Arc<CertificateCut>,
+    /// Turns `true` when the device itself is removed.
+    cut: tokio::sync::watch::Receiver<bool>,
+    /// Turns `true` when this link's certificate is revoked, for example by
+    /// the device's identity rotation, which keeps the device (#1097).
+    revoked: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Watched {
+    /// Whether the device was removed or this link's certificate was revoked
+    /// since admission. Checked right before the link takes the device's
+    /// registry slot: a link whose certificate was revoked while it was still
+    /// in its Hello must never replace (and so close) the live link of the
+    /// certificate that superseded it (#1097).
+    fn ended(&self) -> bool {
+        *self.cut.borrow() || *self.revoked.borrow()
+    }
 }
 
 /// Serve one admitted device's link until something ends it (see the module
@@ -336,7 +390,7 @@ pub(crate) async fn serve<H: Send>(
     links: Arc<DeviceLinks>,
     handshake: H,
 ) -> io::Result<()> {
-    let (signal, mut cut) = match watch_admitted(&store, &authority, &fingerprint).await {
+    let mut watched = match watch_admitted(&store, &authority, &fingerprint).await {
         Ok(watched) => watched,
         Err(reason) => {
             connection.close(reason.close_code().into(), b"");
@@ -350,6 +404,10 @@ pub(crate) async fn serve<H: Send>(
             return Err(error);
         }
     };
+    if watched.ended() {
+        connection.close(close::REVOKED.into(), b"");
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let old_carrier = connection.clone();
     let Some(lease) = links.register(authority.host, move |code| {
         old_carrier.close(code.into(), b"");
@@ -362,7 +420,7 @@ pub(crate) async fn serve<H: Send>(
         &connection,
         &control,
         &mut receive,
-        &mut cut,
+        &mut watched,
         &authority,
         &fingerprint,
         &store,
@@ -372,7 +430,7 @@ pub(crate) async fn serve<H: Send>(
         connection.close(code.into(), b"");
     }
     drop(lease);
-    drop(signal);
+    drop(watched);
     Ok(())
 }
 
@@ -390,7 +448,7 @@ pub(crate) async fn serve_stream<H: Send>(
     handshake: H,
     mesh: Option<DeviceMeshContext>,
 ) -> io::Result<()> {
-    let (_signal, mut cut) = match watch_admitted(&store, &authority, &fingerprint).await {
+    let mut watched = match watch_admitted(&store, &authority, &fingerprint).await {
         Ok(admission) => admission,
         Err(reason) => {
             send_stream_close(control, reason.close_code()).await;
@@ -403,6 +461,10 @@ pub(crate) async fn serve_stream<H: Send>(
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     let mesh = mesh.filter(|_| capabilities & DEVICE_MESH_CAP != 0);
+    if watched.ended() {
+        send_stream_close(control, close::REVOKED).await;
+        return Ok(());
+    }
     let (replaced, wait_replaced) = tokio::sync::oneshot::channel();
     let lease = links
         .register(authority.host, move |code| {
@@ -423,7 +485,7 @@ pub(crate) async fn serve_stream<H: Send>(
     let ends = async {
         tokio::select! {
             biased;
-            code = authority_ends(&mut cut, &authority, &fingerprint, &store) => code,
+            code = authority_ends(&mut watched, &authority, &fingerprint, &store) => code,
             code = wait_replaced => code.unwrap_or(close::UNAVAILABLE),
         }
     };
@@ -534,23 +596,24 @@ async fn hold(
     connection: &quinn::Connection,
     control: &NativeChannel,
     receive: &mut Receive,
-    cut: &mut tokio::sync::watch::Receiver<bool>,
+    watched: &mut Watched,
     authority: &DeviceAuthority,
     fingerprint: &[u8; 32],
     store: &EnrollmentStore,
 ) -> Option<u32> {
     tokio::select! {
         biased;
-        code = authority_ends(cut, authority, fingerprint, store) => Some(code),
+        code = authority_ends(watched, authority, fingerprint, store) => Some(code),
         code = answer_pings(connection, control, receive) => code,
     }
 }
 
 /// Wait until the device may no longer hold its link, and return the close
-/// code: its cut, its certificate's expiry, or a recheck that did not admit
-/// it. The cut and the expiry are watched while a recheck reads the ledger.
+/// code: its cut, its certificate's revocation (#1097), its certificate's
+/// expiry, or a recheck that did not admit it. The cuts and the expiry are
+/// watched while a recheck reads the ledger.
 async fn authority_ends(
-    cut: &mut tokio::sync::watch::Receiver<bool>,
+    watched: &mut Watched,
     authority: &DeviceAuthority,
     fingerprint: &[u8; 32],
     store: &EnrollmentStore,
@@ -565,7 +628,8 @@ async fn authority_ends(
     let expires = Instant::now() + not_after.saturating_sub(now);
     tokio::select! {
         biased;
-        _ = cut.changed() => close::REVOKED,
+        _ = watched.cut.changed() => close::REVOKED,
+        _ = watched.revoked.changed() => close::REVOKED,
         () = tokio::time::sleep_until(expires) => close::EXPIRED,
         code = failed_recheck(authority, fingerprint, store) => code,
     }

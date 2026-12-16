@@ -37,6 +37,15 @@ pub(crate) struct Revocations {
     pub(crate) auth: Mutex<Option<crate::auth::Auth>>,
     #[cfg(test)]
     pub(crate) publication_pause: Mutex<Option<Arc<PublicationPause>>>,
+    /// Test hook: hold one certificate admission (ordinary or successor) right
+    /// after its final ledger read, before its last checks, so a test can
+    /// revoke and cut in that gap (#1097).
+    #[cfg(test)]
+    pub(crate) admission_pause: Mutex<Option<Arc<PublicationPause>>>,
+    /// Test hook: hold one renewal between its fresh admission and the
+    /// fingerprint swap, so a test can revoke and cut in that gap (#1097).
+    #[cfg(test)]
+    pub(crate) renewal_pause: Mutex<Option<Arc<PublicationPause>>>,
 }
 
 /// One authority epoch: the host and the uid its infraternal agent runs as.
@@ -88,6 +97,13 @@ pub(crate) struct Revocation {
     login_actor: Mutex<Option<crate::embedded::WeakEmbeddedAgent>>,
     changed: watch::Sender<bool>,
     writes: Arc<tokio::sync::RwLock<()>>,
+    /// The certificate slots of every transport admitted on this epoch
+    /// (#1097). [`Revocations::cut_certificates`] walks them while holding
+    /// this lock, and a renewal swaps its slot's fingerprint while holding it
+    /// too, so a walk sees each slot either before or after a swap, never in
+    /// between. Dead entries are dropped on every push and every walk, so the
+    /// list stays as long as the epoch's live transports.
+    certificates: Mutex<Vec<Weak<CertificateCut>>>,
 }
 
 impl Revocation {
@@ -97,7 +113,71 @@ impl Revocation {
             login_actor: Mutex::default(),
             changed: watch::channel(cut).0,
             writes: Arc::default(),
+            certificates: Mutex::default(),
         })
+    }
+
+    /// Register a cut slot for one transport admitted with `fingerprint` on
+    /// this epoch. Call it *before* the admission's final ledger read: a
+    /// revocation that commits after that read then finds the slot when it
+    /// cuts, and one that commits before it makes the read refuse (#1097).
+    pub(crate) fn hold_certificate(&self, fingerprint: [u8; 32]) -> Arc<CertificateCut> {
+        let slot = CertificateCut::detached(fingerprint);
+        let mut slots = self
+            .certificates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.retain(|held| held.strong_count() != 0);
+        slots.push(Arc::downgrade(&slot));
+        slot
+    }
+}
+
+/// One admitted transport's own certificate, and whether that certificate
+/// was revoked while the transport was open (#1097).
+///
+/// A revocation signal ([`Revocation`]) is shared by every transport of one
+/// epoch, so cutting it would also end the successor that replaced a revoked
+/// certificate on the same host and uid (an identity rotation keeps the uid,
+/// J415). This slot is the per-certificate part: a revocation that names some
+/// fingerprints cuts only the slots holding them, and the epoch, its other
+/// transports and its write drain are left alone.
+pub(crate) struct CertificateCut {
+    /// The certificate the transport holds now. A renewal replaces it, and
+    /// only while holding its epoch's slot list lock.
+    fingerprint: Mutex<[u8; 32]>,
+    /// Turns `true` once that certificate is revoked, and never back.
+    cut: watch::Sender<bool>,
+}
+
+impl CertificateCut {
+    /// A slot that no revocation walk can reach: for a transport whose
+    /// authority is not a certificate (SSH provisioning), or for a fresh one
+    /// before [`Revocation::hold_certificate`] registers it.
+    fn detached(fingerprint: [u8; 32]) -> Arc<Self> {
+        Arc::new(Self {
+            fingerprint: Mutex::new(fingerprint),
+            cut: watch::channel(false).0,
+        })
+    }
+
+    /// Whether this transport's certificate has been revoked.
+    pub(crate) fn is_cut(&self) -> bool {
+        *self.cut.borrow()
+    }
+
+    /// Watch for this certificate's revocation. A device link (#580) selects
+    /// on it beside its epoch's cut.
+    pub(crate) fn cut_receiver(&self) -> watch::Receiver<bool> {
+        self.cut.subscribe()
+    }
+
+    /// The certificate this slot holds now.
+    fn fingerprint(&self) -> [u8; 32] {
+        *self
+            .fingerprint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -314,6 +394,57 @@ impl Revocations {
         Ok(signal)
     }
 
+    /// Some of `host`'s certificates were just revoked, and the revocation
+    /// has committed: end every open transport that holds one of them, now
+    /// (#1097). Transports of the same host on other certificates, the
+    /// successor that replaced a revoked one included, are untouched, and so
+    /// are the epochs' write drains: nothing waits here.
+    ///
+    /// Host epochs, device epochs and the host's cleanup lane are all walked:
+    /// a cleanup-only transport is admitted for a host whose removal or login
+    /// cleanup is pending, but still only on an unrevoked certificate
+    /// (`admit_cleanup`), so revoking that certificate ends it too. Returns
+    /// how many transports were cut. Callers ignore the count; tests read it.
+    pub(crate) fn cut_certificates(&self, host: Uuid, fingerprints: &[[u8; 32]]) -> usize {
+        if fingerprints.is_empty() {
+            return 0;
+        }
+        let cleanup = self
+            .cleanup_signals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(host, 0))
+            .and_then(Weak::upgrade);
+        let mut cut = 0;
+        for signal in self.live_of(host).into_iter().chain(cleanup) {
+            let mut slots = signal
+                .certificates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots.retain(|held| {
+                let Some(slot) = held.upgrade() else {
+                    return false;
+                };
+                if fingerprints.contains(&slot.fingerprint()) {
+                    slot.cut.send_replace(true);
+                    cut += 1;
+                }
+                true
+            });
+        }
+        cut
+    }
+
+    /// Test hook: hold at `pause`, if a test armed it, until it is released.
+    #[cfg(test)]
+    pub(crate) async fn hold_at(pause: &Mutex<Option<Arc<PublicationPause>>>) {
+        let pause = pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.committed.notify_one();
+            pause.release.notified().await;
+        }
+    }
+
     /// The host's tombstone committed: release every cut of it.
     pub(crate) fn tombstoned(&self, host: Uuid) {
         let mut cuts = self
@@ -375,6 +506,8 @@ pub(crate) struct AuthorityGuard {
     pub(crate) identity: HostAuthority,
     signal: Arc<Revocation>,
     certificate: Arc<watch::Sender<Admission>>,
+    /// This transport's own certificate cut (#1097), shared by its clones.
+    certificate_cut: Arc<CertificateCut>,
 }
 #[derive(Clone)]
 struct Admission {
@@ -393,8 +526,15 @@ impl AuthorityGuard {
         let signal = store.1.register(identity.host, identity.execution_uid)?;
         // Register before the final ledger read, so revocation racing initial
         // admission either denies that read or marks the already registered guard.
+        // The certificate's own slot follows the same rule (#1097).
+        let certificate_cut = signal.hold_certificate(fingerprint);
         let live = store.admit(&fingerprint, now).await.map_err(|_| denied())?;
-        if live != identity || *signal.changed.borrow() {
+        #[cfg(test)]
+        Revocations::hold_at(&store.1.admission_pause).await;
+        // A revocation that committed after that read has cut the slot by now
+        // (it cuts after its commit), so a cut slot is refused here rather
+        // than returned as a guard that never permits (#1097).
+        if live != identity || *signal.changed.borrow() || certificate_cut.is_cut() {
             return Err(denied());
         }
         let remaining_at_admission =
@@ -432,6 +572,7 @@ impl AuthorityGuard {
             ),
             identity,
             signal,
+            certificate_cut,
         })
     }
 
@@ -464,11 +605,17 @@ impl AuthorityGuard {
             .await
             .map_err(unread)?;
         let signal = store.1.register_cleanup(identity.host)?;
+        // Its own slot, before the re-read, as in `admit` (#1097).
+        let certificate_cut = signal.hold_certificate(fingerprint);
         let live = store
             .admit_cleanup(&fingerprint, now)
             .await
             .map_err(|_| denied())?;
-        if live.0 != identity || live.1 != person || *signal.changed.borrow() {
+        if live.0 != identity
+            || live.1 != person
+            || *signal.changed.borrow()
+            || certificate_cut.is_cut()
+        {
             return Err(denied());
         }
         let lifetime =
@@ -491,6 +638,7 @@ impl AuthorityGuard {
                 })
                 .0,
             ),
+            certificate_cut,
         })
     }
 
@@ -516,13 +664,18 @@ impl AuthorityGuard {
                 .checked_sub(elapsed)
                 .ok_or_else(denied)?;
         let signal = store.1.register(successor.host, 0)?;
+        // Its own slot, before the re-read, as in `admit` (#1097).
+        let certificate_cut = signal.hold_certificate(successor.fingerprint);
         // Forget can end the promotion's cleanup between the initial lookup
         // and registration. Check again with the signal already pinned.
         let live = store
             .admit_successor(&successor.fingerprint, now)
             .await
             .map_err(|_| denied())?;
-        if live != successor || *signal.changed.borrow() {
+        #[cfg(test)]
+        Revocations::hold_at(&store.1.admission_pause).await;
+        // As in `admit`: a slot cut after the read is refused (#1097).
+        if live != successor || *signal.changed.borrow() || certificate_cut.is_cut() {
             return Err(denied());
         }
         let identity = HostAuthority {
@@ -546,6 +699,7 @@ impl AuthorityGuard {
             successor: Some(successor),
             identity,
             signal,
+            certificate_cut,
         })
     }
 
@@ -599,6 +753,8 @@ impl AuthorityGuard {
             cleanup_person: None,
             successor: None,
             signal,
+            // No certificate stands behind SSH provisioning, so nothing can cut this slot.
+            certificate_cut: CertificateCut::detached([0; 32]),
             certificate: Arc::new(
                 watch::channel(Admission {
                     // This slot is never read as certificate authority on SSH.
@@ -629,8 +785,12 @@ impl AuthorityGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(actor.downgrade());
     }
 
+    /// Whether this transport may still act: its epoch is not cut, its own
+    /// certificate is not revoked (#1097), and that certificate has not expired.
     pub(crate) fn permits(&self) -> bool {
-        !*self.signal.changed.borrow() && Instant::now() < self.certificate.borrow().expires
+        !*self.signal.changed.borrow()
+            && !self.certificate_cut.is_cut()
+            && Instant::now() < self.certificate.borrow().expires
     }
 
     /// A frame holds this permit until its write completes or cancellation
@@ -646,8 +806,12 @@ impl AuthorityGuard {
         Ok(permit)
     }
 
+    /// Return once this transport may no longer act: its epoch is cut, its
+    /// certificate is revoked (#1097) or its certificate expires. Links select
+    /// on it beside every read and write.
     pub(crate) async fn cancelled(&self) {
         let mut changed = self.signal.changed.subscribe();
+        let mut revoked = self.certificate_cut.cut_receiver();
         let mut certificate = self.certificate.subscribe();
         loop {
             let expires = certificate.borrow_and_update().expires;
@@ -657,6 +821,7 @@ impl AuthorityGuard {
             tokio::select! {
                 biased;
                 _ = changed.changed() => return,
+                _ = revoked.changed() => return,
                 _ = certificate.changed() => {},
                 () = tokio::time::sleep_until(expires) => {
                     if !self.permits() { return; }
@@ -689,14 +854,41 @@ impl AuthorityGuard {
             return Err(denied());
         }
         let fresh = Self::admit(self.store.clone(), fingerprint).await?;
-        if fresh.identity.host != self.identity.host
+        // The same epoch's signal, so `fresh`'s slot sits in the list the swap locks below.
+        if !Arc::ptr_eq(&fresh.signal, &self.signal)
+            || fresh.identity.host != self.identity.host
             || fresh.identity.mode != self.identity.mode
             || fresh.identity.execution_uid != self.identity.execution_uid
             || !self.permits()
         {
             return Err(denied());
         }
+        #[cfg(test)]
+        Revocations::hold_at(&self.store.1.renewal_pause).await;
         let admission = fresh.certificate.borrow().clone();
+        {
+            // Swap under the epoch's slot list lock, so a revocation walk
+            // sees this slot either holding the old fingerprint (and then
+            // `fresh`'s slot, still registered, holds the new one) or the new
+            // one. A walk that cut `fresh`'s slot before the swap is carried
+            // over here; a cut is never cleared (#1097).
+            let _walk = self
+                .signal
+                .certificates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *self
+                .certificate_cut
+                .fingerprint
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = admission.fingerprint;
+            if fresh.certificate_cut.is_cut() {
+                self.certificate_cut.cut.send_replace(true);
+            }
+        }
+        if !self.permits() {
+            return Err(denied());
+        }
         self.certificate.send_replace(admission);
         Ok(())
     }
@@ -755,8 +947,18 @@ impl AuthorityGuard {
         Ok(())
     }
 }
+/// The one refusal every guard check returns: `PermissionDenied`, with no detail.
 fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
+}
+
+/// The 32-byte fingerprints among `rows`, as a revoking statement's
+/// `RETURNING fingerprint` gives them, for [`Revocations::cut_certificates`].
+/// A row of another length is no certificate fingerprint and is skipped.
+pub(crate) fn fingerprints(rows: Vec<Vec<u8>>) -> Vec<[u8; 32]> {
+    rows.into_iter()
+        .filter_map(|row| <[u8; 32]>::try_from(row).ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -834,6 +1036,68 @@ mod cut_tests {
         let _removal = revocations.cut(host).unwrap();
         assert!(*root.changed.borrow());
     }
+    /// #1097: a certificate cut ends only the transports holding a revoked
+    /// fingerprint. A sibling on the same epoch (the successor of a rotation)
+    /// and the epoch itself stay live, device epochs and the cleanup lane are
+    /// walked, and dead slots are dropped as the walk passes.
+    #[test]
+    fn a_certificate_cut_ends_only_the_revoked_fingerprints() {
+        let revocations = Revocations::default();
+        let host = Uuid::new_v4();
+        let epoch = revocations.register(host, 1000).unwrap();
+        let predecessor = epoch.hold_certificate([1; 32]);
+        let successor = epoch.hold_certificate([2; 32]);
+        // Each signal lives only while a transport holds it, so the test holds them.
+        let device_epoch = revocations
+            .register(host, crate::remote_device_link::DEVICE_EPOCH_UID)
+            .unwrap();
+        let device = device_epoch.hold_certificate([1; 32]);
+        let cleanup_lane = revocations.register_cleanup(host).unwrap();
+        let cleanup = cleanup_lane.hold_certificate([1; 32]);
+        drop(epoch.hold_certificate([1; 32]));
+        assert_eq!(revocations.cut_certificates(host, &[[1; 32]]), 3);
+        assert!(predecessor.is_cut() && device.is_cut() && cleanup.is_cut());
+        assert!(!successor.is_cut());
+        assert!(!*cleanup_lane.changed.borrow());
+        assert!(!*epoch.changed.borrow());
+        assert_eq!(epoch.certificates.lock().unwrap().len(), 2);
+        // Another host's cut never reaches this one, and nothing named cuts nothing.
+        assert_eq!(revocations.cut_certificates(Uuid::new_v4(), &[[2; 32]]), 0);
+        assert_eq!(revocations.cut_certificates(host, &[]), 0);
+        assert!(!successor.is_cut());
+    }
+
+    /// #1097 cost: one certificate cut on a host while the epoch list is at
+    /// its 10,000 cap (9,999 other hosts and this one), timed over 1,000 cuts. Run by the
+    /// lane runner's bench row with `--ignored --nocapture`; it prints the
+    /// median and p99 and asserts nothing about speed.
+    #[test]
+    #[ignore = "bench row: prints the certificate cut's cost"]
+    fn certificate_cut_cost() {
+        let revocations = Revocations::default();
+        let others: Vec<_> = (0..9_999u128)
+            .map(|n| revocations.register(Uuid::from_u128(n + 1), 1000).unwrap())
+            .collect();
+        let host = Uuid::from_u128(0xc0de);
+        let epoch = revocations.register(host, 1000).unwrap();
+        let slots: Vec<_> = (0..3u8).map(|n| epoch.hold_certificate([n; 32])).collect();
+        let mut times: Vec<_> = (0..1_000)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                revocations.cut_certificates(host, &[[0; 32]]);
+                started.elapsed()
+            })
+            .collect();
+        times.sort_unstable();
+        eprintln!(
+            "certificate cut with {} other epochs: median {:?}, p99 {:?}",
+            others.len(),
+            times[499],
+            times[989]
+        );
+        assert!(slots[0].is_cut() && !slots[1].is_cut());
+    }
+
     #[cfg(feature = "ssh")]
     #[tokio::test]
     async fn provisional_ssh_authority_requires_exact_pending_owner_and_uid() {

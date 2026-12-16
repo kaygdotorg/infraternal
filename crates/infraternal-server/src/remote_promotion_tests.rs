@@ -872,3 +872,103 @@ async fn cancelling_an_open_promotion_releases_the_host_for_retry() {
         .await
         .unwrap();
 }
+
+/// A root-epoch registration and one certificate slot on it (#1097).
+type Sibling = (
+    std::sync::Arc<crate::remote_guard::Revocation>,
+    std::sync::Arc<crate::remote_guard::CertificateCut>,
+);
+
+/// A transport holding another certificate on the host's root epoch
+/// `(host, 0)`: the stand-in for a later root agent of the same host, which
+/// a cut of one successor's certificate must leave alone (#1097).
+fn root_sibling(store: &EnrollmentStore, host: Uuid) -> Sibling {
+    let epoch = store.1.register(host, 0).unwrap();
+    let slot = epoch.hold_certificate([0x51; 32]);
+    (epoch, slot)
+}
+
+/// Assert `successor` was cut by its certificate's revocation, while the
+/// root epoch, its sibling slot and the rootless agent stay live (#1097).
+async fn only_the_successor_cut(
+    successor: &crate::remote_guard::AuthorityGuard,
+    sibling: &Sibling,
+    rootless: &crate::remote_guard::AuthorityGuard,
+) {
+    assert!(!successor.permits(), "the revoked successor still permits");
+    tokio::time::timeout(std::time::Duration::from_secs(2), successor.cancelled())
+        .await
+        .expect("the revoked successor was not cancelled within 2 s");
+    assert!(
+        !*sibling.0.cut_receiver().borrow(),
+        "the root epoch was cut"
+    );
+    assert!(!sibling.1.is_cut(), "another root certificate was cut");
+    assert!(rootless.permits());
+}
+
+/// #1097, J569 P3-1: a rollback after the successor joined revokes its
+/// certificate, and a transport the successor still holds ends at once.
+#[tokio::test]
+async fn a_rollback_cuts_the_successors_open_transport_only() {
+    use crate::remote_guard::AuthorityGuard;
+    let (store, _, host, now) = promotion_on_real_clock().await;
+    let attempt = Uuid::from_u128(0x1097);
+    enrolled_promotion(&store, host, attempt, now).await;
+    let successor = AuthorityGuard::admit_transport(store.clone(), [7; 32])
+        .await
+        .unwrap();
+    let rootless = AuthorityGuard::admit(store.clone(), [1; 32]).await.unwrap();
+    let sibling = root_sibling(&store, host);
+    store.rolled_back(attempt, now).await.unwrap();
+    only_the_successor_cut(&successor, &sibling, &rootless).await;
+}
+
+/// #1097, R5: confirming an abandoned successor's uninstall revokes its
+/// certificate, and any other transport it still holds ends at once.
+#[tokio::test]
+async fn a_confirmed_uninstall_cuts_the_successors_open_transport_only() {
+    use crate::remote_guard::AuthorityGuard;
+    let (store, _, host, now) = promotion_on_real_clock().await;
+    let attempt = Uuid::from_u128(0x1098);
+    enrolled_promotion(&store, host, attempt, now).await;
+    store.abandon_promotion(attempt, now).await.unwrap();
+    let successor = AuthorityGuard::admit_transport(store.clone(), [7; 32])
+        .await
+        .unwrap();
+    assert_eq!(
+        successor.successor_authority().unwrap().purpose,
+        SuccessorPurpose::Uninstall
+    );
+    let rootless = AuthorityGuard::admit(store.clone(), [1; 32]).await.unwrap();
+    let sibling = root_sibling(&store, host);
+    store
+        .confirm_successor_uninstall(attempt, now)
+        .await
+        .unwrap();
+    only_the_successor_cut(&successor, &sibling, &rootless).await;
+}
+
+/// #1097: a successor whose certificate is revoked and cut after its
+/// admission's final ledger read is refused, not admitted with a dead guard.
+#[tokio::test]
+async fn a_successor_cut_during_its_admission_is_refused() {
+    use crate::remote_guard::{AuthorityGuard, PublicationPause};
+    let (store, _, host, now) = promotion_on_real_clock().await;
+    let attempt = Uuid::from_u128(0x1099);
+    enrolled_promotion(&store, host, attempt, now).await;
+    store.abandon_promotion(attempt, now).await.unwrap();
+    let pause = std::sync::Arc::new(PublicationPause::default());
+    *store.1.admission_pause.lock().unwrap() = Some(pause.clone());
+    let admitting = tokio::spawn(AuthorityGuard::admit_transport(store.clone(), [7; 32]));
+    pause.committed.notified().await;
+    store
+        .confirm_successor_uninstall(attempt, now)
+        .await
+        .unwrap();
+    pause.release.notify_one();
+    assert!(
+        admitting.await.unwrap().is_err(),
+        "a successor whose certificate was cut during its admission was admitted"
+    );
+}

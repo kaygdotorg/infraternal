@@ -15,7 +15,7 @@ use crate::{
     remote_device_link::NotAdmitted,
     remote_runtime::{RemoteHosts, RemoteListeners},
 };
-use infraternal_agent::remote_tls::Identity;
+use infraternal_agent::{remote_native::NativeChannel, remote_tls::Identity, transport::Transmit};
 use infraternal_link::{
     device::{
         DeviceLink,
@@ -1496,6 +1496,144 @@ async fn a_removal_closes_the_link_during_a_stalled_recheck() {
     let latency = removed.elapsed();
     assert!(latency < Duration::from_secs(1), "closed in {latency:?}");
     eprintln!("removal during a stalled recheck, to link close: {latency:?}");
+}
+
+/// #1097: cutting the link's own certificate (the old one after an identity
+/// rotation commits) closes the link at once, without waiting for a recheck,
+/// which is held stuck behind the ledger here.
+#[tokio::test]
+async fn a_certificate_cut_closes_the_link_during_a_stalled_recheck() {
+    let server = device_server().await;
+    let (joined, _) = server.joined_device().await;
+    let address = joined.quic_address().await.unwrap();
+    let endpoint = device_endpoint(&joined);
+    let floor = ServerLeafFloor::default();
+    let link = open_link(&endpoint, address, &floor).await.unwrap();
+    let fingerprint: [u8; 32] = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        joined.identity.chain[0].as_ref(),
+    )
+    .as_ref()
+    .try_into()
+    .unwrap();
+    let _stalled = stall_rechecks(&server).await;
+    let revoked = Instant::now();
+    assert_eq!(
+        server
+            .store
+            .1
+            .cut_certificates(joined.host_id, &[fingerprint]),
+        1
+    );
+    assert_eq!(close_code(&link).await, Some(REVOKED.into()));
+    let latency = revoked.elapsed();
+    assert!(latency < Duration::from_secs(1), "closed in {latency:?}");
+    eprintln!("certificate cut during a stalled recheck, to link close: {latency:?}");
+}
+
+/// #1097: a link whose certificate is cut while it is still in its Hello
+/// closes with `REVOKED` and never takes the device's registry slot, so the
+/// live link held there (the superseding certificate's, stood in for here)
+/// is not replaced. The cut lands after the link's admission check passed
+/// (held there by the admission pause), so only the check `serve` runs
+/// before registering can see it.
+#[tokio::test]
+async fn a_link_cut_during_its_hello_never_replaces_the_live_link() {
+    let server = device_server().await;
+    let (joined, _) = server.joined_device().await;
+    let address = joined.quic_address().await.unwrap();
+    let endpoint = device_endpoint(&joined);
+    let floor = ServerLeafFloor::default();
+    let fingerprint: [u8; 32] = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        joined.identity.chain[0].as_ref(),
+    )
+    .as_ref()
+    .try_into()
+    .unwrap();
+    let mut live = server.listeners.diagnostic_devices.stand_in(joined.host_id);
+    let pause = Arc::new(crate::remote_guard::PublicationPause::default());
+    *server.store.1.admission_pause.lock().unwrap() = Some(pause.clone());
+    let connection = infraternal_link::quic::connect(&endpoint, address, "localhost", &floor)
+        .await
+        .unwrap();
+    // Admitted and watched, its check passed, and no Hello sent yet.
+    tokio::time::timeout(Duration::from_secs(10), pause.committed.notified())
+        .await
+        .expect("the connection was never admitted and watched");
+    assert_eq!(
+        server
+            .store
+            .1
+            .cut_certificates(joined.host_id, &[fingerprint]),
+        1
+    );
+    pause.release.notify_one();
+    // Send the Hello on a raw control stream, not through DeviceLink::open:
+    // every client-side close (a dropped DeviceLink, or open's own error
+    // path) makes the connection report LocallyClosed, even after the
+    // server's close arrived, which would hide the server's code. Nothing
+    // here closes the connection, so what ends it is the server.
+    let cut = Instant::now();
+    let sent = async {
+        let (send, receive) = connection.open_bi().await.map_err(io::Error::other)?;
+        let control = NativeChannel::control(send, receive)?;
+        Transmit::default()
+            .send(
+                &control,
+                0,
+                &Frame::Hello {
+                    version: 1,
+                    caps: infraternal_link::device::DEVICE_CAPS,
+                    client_info: DEVICE,
+                },
+            )
+            .await?;
+        Ok::<_, io::Error>(control)
+    }
+    .await;
+    let hello = sent.as_ref().map(|_| ()).map_err(io::Error::kind);
+    // `Err(Elapsed)` here means nothing closed the connection within 10 s.
+    let ended = tokio::time::timeout(Duration::from_secs(10), connection.closed()).await;
+    let ended_after = cut.elapsed();
+    drop(sent);
+    let replaced = live.try_recv();
+    let code = match &ended {
+        Ok(quinn::ConnectionError::ApplicationClosed(close)) => Some(close.error_code.into_inner()),
+        _ => None,
+    };
+    assert_eq!(
+        code,
+        Some(REVOKED.into()),
+        "the connection ended with {ended:?} after {ended_after:?}; the Hello gave {hello:?}; \
+         the live link saw {replaced:?}"
+    );
+    assert_eq!(
+        replaced,
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+        "the cut link replaced the live link"
+    );
+}
+
+/// #1097: a cut of another certificate of the same device (one it rotated
+/// away from) leaves the link that holds the current certificate up.
+#[tokio::test]
+async fn cutting_another_certificate_keeps_the_device_link() {
+    let server = device_server().await;
+    let (joined, _) = server.joined_device().await;
+    let address = joined.quic_address().await.unwrap();
+    let endpoint = device_endpoint(&joined);
+    let floor = ServerLeafFloor::default();
+    let mut link = open_link(&endpoint, address, &floor).await.unwrap();
+    link.ping().await.unwrap();
+    assert_eq!(
+        server
+            .store
+            .1
+            .cut_certificates(joined.host_id, &[[0x5a; 32]]),
+        0
+    );
+    link.ping().await.unwrap();
 }
 
 /// The certificate's `notAfter` closes the link on time while a recheck waits

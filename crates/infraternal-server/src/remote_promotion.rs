@@ -962,17 +962,21 @@ impl EnrollmentStore {
         let Some(successor) = successor else {
             return Err(PromotionError::Denied);
         };
+        let mut revoked: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         if let Some(fingerprint) = successor {
-            sqlx::query(
+            revoked = sqlx::query_as(
                 "UPDATE remote_certificates SET revoked_at = COALESCE(revoked_at, ?) \
-                 WHERE fingerprint = ? AND role = 'successor'",
+                 WHERE fingerprint = ? AND role = 'successor' RETURNING host_id, fingerprint",
             )
             .bind(now)
             .bind(fingerprint.as_slice())
-            .execute(&mut *transaction)
+            .fetch_all(&mut *transaction)
             .await?;
         }
         transaction.commit().await?;
+        // The rollback normally removed the successor already; if a
+        // transport of it is still open, it ends now (#1097).
+        self.cut_revoked(revoked);
         Ok(())
     }
 
@@ -1000,7 +1004,8 @@ impl EnrollmentStore {
     }
 
     /// The abandoned successor confirmed it rolled back and removed itself:
-    /// revoke its certificate and retire the outbox entry, in one write.
+    /// revoke its certificate and retire the outbox entry, in one write, then
+    /// cut its other open transports (#1097).
     ///
     /// # Errors
     /// Storage failure only; a duplicate receipt changes nothing.
@@ -1017,18 +1022,36 @@ impl EnrollmentStore {
         .execute(&mut *transaction)
         .await?
         .rows_affected();
+        let mut revoked: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         if changed == 1 {
-            sqlx::query(
+            revoked = sqlx::query_as(
                 "UPDATE remote_certificates SET revoked_at = COALESCE(revoked_at, ?) \
-                 WHERE fingerprint = (SELECT successor_fingerprint FROM remote_host_promotions WHERE attempt = ?)",
+                 WHERE fingerprint = (SELECT successor_fingerprint FROM remote_host_promotions WHERE attempt = ?) \
+                 RETURNING host_id, fingerprint",
             )
             .bind(now)
             .bind(attempt.as_bytes().as_slice())
-            .execute(&mut *transaction)
+            .fetch_all(&mut *transaction)
             .await?;
         }
         transaction.commit().await?;
+        // Any other transport the uninstalled successor still holds ends
+        // now. Its epoch is `(host, 0)`, which a later root agent of the
+        // same host uses too, so only its certificate is cut (#1097).
+        self.cut_revoked(revoked);
         Ok(())
+    }
+
+    /// After a commit that revoked certificates by fingerprint, cut the
+    /// transports still open on them (#1097). `revoked` holds the revoking
+    /// statement's `RETURNING host_id, fingerprint` rows.
+    fn cut_revoked(&self, revoked: Vec<(Vec<u8>, Vec<u8>)>) {
+        for (host, fingerprint) in revoked {
+            if let Ok(host) = Uuid::from_slice(&host) {
+                self.1
+                    .cut_certificates(host, &crate::remote_guard::fingerprints(vec![fingerprint]));
+            }
+        }
     }
 
     /// The predecessor retirement still owed to `host`'s root infraternal

@@ -513,15 +513,16 @@ impl Service {
                 return Ok(stored_certificate);
             }
         }
-        sqlx::query(
+        let superseded: Vec<Vec<u8>> = sqlx::query_scalar(
             "UPDATE remote_certificates SET revoked_at=COALESCE(revoked_at,?) \
-             WHERE host_id=? AND public_key=? AND fingerprint<>? AND revoked_at IS NULL",
+             WHERE host_id=? AND public_key=? AND fingerprint<>? AND revoked_at IS NULL \
+             RETURNING fingerprint",
         )
         .bind(now)
         .bind(host.as_bytes().as_slice())
         .bind(candidate.as_bytes())
         .bind(record.fingerprint.as_slice())
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|_| denied())?;
         sqlx::query(
@@ -562,11 +563,17 @@ impl Service {
             return Err(denied());
         }
         tx.commit().await.map_err(|_| denied())?;
+        // Committed: end any transport still open on a superseded candidate
+        // certificate. The predecessor and this new one keep theirs (#1097).
+        self.store
+            .1
+            .cut_certificates(host, &crate::remote_guard::fingerprints(superseded));
         Ok(der.to_vec())
     }
 
     /// Record that the candidate was admitted over mTLS: revoke the predecessor key's certificates and mark the
-    /// operation committed, so the next connection receives the acknowledgment.
+    /// operation committed, so the next connection receives the acknowledgment. Once that commits, the
+    /// predecessor's open transports are cut (#1097).
     async fn commit_candidate(
         &self,
         host: Uuid,
@@ -596,14 +603,14 @@ impl Service {
         if !candidate_admitted {
             return Err(denied());
         }
-        sqlx::query(
+        let revoked: Vec<Vec<u8>> = sqlx::query_scalar(
             "UPDATE remote_certificates SET revoked_at=COALESCE(revoked_at,?) \
-             WHERE host_id=? AND public_key=? AND revoked_at IS NULL",
+             WHERE host_id=? AND public_key=? AND revoked_at IS NULL RETURNING fingerprint",
         )
         .bind(now)
         .bind(host.as_bytes().as_slice())
         .bind(predecessor)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|_| denied())?;
         let changed = sqlx::query(
@@ -623,6 +630,13 @@ impl Service {
             return Err(denied());
         }
         tx.commit().await.map_err(|_| denied())?;
+        // Committed: end every transport still open on the predecessor's
+        // certificates now, not at their expiry. The candidate's own link
+        // shares their epoch (same host, same uid), so only the revoked
+        // fingerprints are cut and the candidate stays up (#1097, J415).
+        self.store
+            .1
+            .cut_certificates(host, &crate::remote_guard::fingerprints(revoked));
         operation.acknowledgment()
     }
 
@@ -1150,6 +1164,195 @@ mod tests {
         assert_eq!(
             predecessor_live, 0,
             "the predecessor is revoked after the handover"
+        );
+    }
+
+    /// The candidate an Ed25519 host's due rotation issues for `candidate_key`:
+    /// the challenge, the proof signed by `old_key`, and the issued
+    /// certificate's fingerprint.
+    async fn issued_candidate(
+        service: &Service,
+        host: Uuid,
+        old_key: &PKey<openssl::pkey::Private>,
+        old_fingerprint: [u8; 32],
+        candidate_key: &PKey<openssl::pkey::Private>,
+    ) -> (Challenge, Vec<u8>, [u8; 32]) {
+        let challenge = due_challenge(service, host, old_fingerprint).await;
+        let csr_der = csr_for(candidate_key);
+        let handover =
+            infraternal_plugin_remote::identity_rotation::transcript(&challenge, &csr_der).unwrap();
+        let certificate_der = service
+            .accept_proof(
+                host,
+                old_fingerprint,
+                Proof {
+                    operation_id: challenge.operation_id,
+                    sequence: challenge.sequence,
+                    csr_der: csr_der.clone(),
+                    old_signature: sign_with(old_key, &handover),
+                },
+            )
+            .await
+            .unwrap();
+        (challenge, csr_der, Sha256::digest(&certificate_der).into())
+    }
+
+    /// Assert `cut` was ended by its certificate's revocation and `kept`, a
+    /// transport of the same host and uid, was not (#1097).
+    async fn only_cut(
+        cut: &crate::remote_guard::AuthorityGuard,
+        kept: &crate::remote_guard::AuthorityGuard,
+    ) {
+        use futures_util::FutureExt;
+        assert!(
+            !cut.permits(),
+            "the revoked certificate's transport still permits"
+        );
+        tokio::time::timeout(Duration::from_secs(2), cut.cancelled())
+            .await
+            .expect("the revoked certificate's transport was not cancelled within 2 s");
+        assert!(cut.write_permit().await.is_err());
+        assert!(kept.permits(), "the successor's transport was cut");
+        assert!(kept.cancelled().now_or_never().is_none());
+        assert!(kept.write_permit().await.is_ok());
+        kept.admit_operation().await.unwrap();
+    }
+
+    /// #1097, J415: committing a rotation ends the predecessor's open
+    /// transports at once, not at their certificate's expiry, and the
+    /// candidate's link on the same host and uid stays up.
+    #[tokio::test]
+    async fn a_committed_rotation_cuts_only_the_predecessors_transports() {
+        use crate::remote_guard::AuthorityGuard;
+        let old_key = PKey::generate_ed25519().unwrap();
+        let (service, _, host, old_fingerprint, _) = rotating_identity(&old_key).await;
+        let candidate_key = PKey::generate_ed25519().unwrap();
+        let (_, _, candidate) =
+            issued_candidate(&service, host, &old_key, old_fingerprint, &candidate_key).await;
+        let predecessor = AuthorityGuard::admit(service.store.clone(), old_fingerprint)
+            .await
+            .unwrap();
+        let successor = AuthorityGuard::admit(service.store.clone(), candidate)
+            .await
+            .unwrap();
+        assert_eq!(
+            predecessor.identity.execution_uid,
+            successor.identity.execution_uid
+        );
+        assert!(predecessor.permits());
+        // A link's read or write is already waiting on cancelled() when the cut lands.
+        let waiting = tokio::spawn({
+            let predecessor = predecessor.clone();
+            async move { predecessor.cancelled().await }
+        });
+        tokio::task::yield_now().await;
+        let Some(Action::Acknowledgment(_)) = service.next_action(host, candidate).await.unwrap()
+        else {
+            panic!("the admitted candidate was not acknowledged");
+        };
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("a waiting cancelled() did not return within 2 s of the cut")
+            .unwrap();
+        only_cut(&predecessor, &successor).await;
+    }
+
+    /// #1097: re-issuing a candidate after the stored one lapsed revokes the
+    /// lapsed one; its open transport ends, and the predecessor's stays.
+    #[tokio::test]
+    async fn a_reissued_candidate_cuts_only_the_superseded_candidate() {
+        use crate::remote_guard::AuthorityGuard;
+        let old_key = PKey::generate_ed25519().unwrap();
+        let (service, pool, host, old_fingerprint, now) = rotating_identity(&old_key).await;
+        let candidate_key = PKey::generate_ed25519().unwrap();
+        let (challenge, csr_der, first) =
+            issued_candidate(&service, host, &old_key, old_fingerprint, &candidate_key).await;
+        let lapsed = AuthorityGuard::admit(service.store.clone(), first)
+            .await
+            .unwrap();
+        let predecessor = AuthorityGuard::admit(service.store.clone(), old_fingerprint)
+            .await
+            .unwrap();
+        // The stored candidate lapses in the ledger while its transport is open:
+        // its whole 7-day window moves back to end now (the schema requires
+        // exactly 604800 s of validity).
+        sqlx::query("UPDATE remote_certificates SET not_before=?,not_after=? WHERE fingerprint=?")
+            .bind(now - ROTATION_PERIOD_SECS)
+            .bind(now)
+            .bind(first.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let handover =
+            infraternal_plugin_remote::identity_rotation::transcript(&challenge, &csr_der).unwrap();
+        let second = service
+            .accept_proof(
+                host,
+                old_fingerprint,
+                Proof {
+                    operation_id: challenge.operation_id,
+                    sequence: challenge.sequence,
+                    csr_der,
+                    old_signature: sign_with(&old_key, &handover),
+                },
+            )
+            .await
+            .unwrap();
+        assert_ne!(<[u8; 32]>::from(Sha256::digest(&second)), first);
+        only_cut(&lapsed, &predecessor).await;
+    }
+
+    /// #1097: a revocation that commits after a transport's final ledger read
+    /// but before its admission returns is caught: the certificate slot is
+    /// registered before the read, so the cut reaches it, and admission
+    /// refuses a cut slot instead of returning a guard.
+    #[tokio::test]
+    async fn a_cut_between_admission_read_and_return_is_kept() {
+        use crate::remote_guard::{AuthorityGuard, PublicationPause};
+        let old_key = PKey::generate_ed25519().unwrap();
+        let (service, _, host, fingerprint, _) = rotating_identity(&old_key).await;
+        let store = service.store.clone();
+        let pause = Arc::new(PublicationPause::default());
+        *store.1.admission_pause.lock().unwrap() = Some(pause.clone());
+        let admitting = tokio::spawn(AuthorityGuard::admit(store.clone(), fingerprint));
+        pause.committed.notified().await;
+        assert_eq!(store.1.cut_certificates(host, &[fingerprint]), 1);
+        pause.release.notify_one();
+        assert!(
+            admitting.await.unwrap().is_err(),
+            "a transport whose certificate was cut during its admission was admitted"
+        );
+    }
+
+    /// #1097: a renewal whose new certificate is revoked and cut between the
+    /// renewal's admission and its fingerprint swap keeps that cut: the
+    /// renewed transport ends and the renewal is refused.
+    #[tokio::test]
+    async fn a_renewal_racing_a_certificate_cut_keeps_the_cut() {
+        use crate::remote_guard::{AuthorityGuard, PublicationPause};
+        let old_key = PKey::generate_ed25519().unwrap();
+        let (service, _, host, old_fingerprint, _) = rotating_identity(&old_key).await;
+        let candidate_key = PKey::generate_ed25519().unwrap();
+        let (_, _, renewed) =
+            issued_candidate(&service, host, &old_key, old_fingerprint, &candidate_key).await;
+        let store = service.store.clone();
+        let guard = AuthorityGuard::admit(store.clone(), old_fingerprint)
+            .await
+            .unwrap();
+        let pause = Arc::new(PublicationPause::default());
+        *store.1.renewal_pause.lock().unwrap() = Some(pause.clone());
+        let renewing = tokio::spawn({
+            let guard = guard.clone();
+            async move { guard.acknowledge(renewed).await }
+        });
+        pause.committed.notified().await;
+        // Only the renewal's own fresh admission holds the new fingerprint yet.
+        assert_eq!(store.1.cut_certificates(host, &[renewed]), 1);
+        pause.release.notify_one();
+        assert!(renewing.await.unwrap().is_err());
+        assert!(
+            !guard.permits(),
+            "the renewed transport kept a revoked certificate"
         );
     }
 
