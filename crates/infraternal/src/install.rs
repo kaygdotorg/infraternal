@@ -871,7 +871,7 @@ fn render_firewall_unit() -> Result<String, InstallError> {
 #[cfg(target_os = "linux")]
 #[cfg_attr(
     all(feature = "release", machine_up),
-    allow(
+    expect(
         clippy::unnecessary_wraps,
         reason = "only a build without the copy can fail"
     )

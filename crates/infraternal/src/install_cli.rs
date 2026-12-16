@@ -298,7 +298,12 @@ fn publish_steps(
     let failed = |step: &str, error: &dyn std::fmt::Display| {
         Conflict::Failed(format!("could not {step}: {error}"))
     };
-    let source = open_source(binary).map_err(|error| failed("open the running binary", &error))?;
+    let source = open_source(binary).map_err(|error| {
+        failed(
+            &format!("open the program to publish, {}", binary.display()),
+            &error,
+        )
+    })?;
     let current = existing
         .map(|stat| open_image(&lib, stat))
         .transpose()
@@ -318,7 +323,8 @@ fn publish_steps(
     })
 }
 
-/// Open the running binary to copy it: a regular file, the final name never followed.
+/// Open the program to publish (the running binary, or a seeded release) to copy it: a
+/// regular file, the final name never followed.
 fn open_source(binary: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = std::fs::OpenOptions::new()
