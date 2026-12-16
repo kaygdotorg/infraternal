@@ -73,6 +73,9 @@ test("a fresh server asks for one passkey touch, then sends the person back to t
   await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
   await expect(page.getByText(BODY)).toBeVisible();
   const card = page.locator(".auth-card");
+  // Measure the card at rest: its entry animation scales it from 0.99, and a box read near the end of it came out at
+  // 43.999 px for the 44 px button (#1102). The button's own height never changed.
+  await card.evaluate((element) => Promise.all(element.getAnimations({ subtree: true }).map((animation) => animation.finished)));
   const words = (await card.innerText()).toLowerCase();
   for (const word of ["host", "machine", "certificate", "agent", "\u00b7", "\u2014"]) expect(words).not.toContain(word);
   // The card fits an iPhone screen with nothing to scroll sideways.
