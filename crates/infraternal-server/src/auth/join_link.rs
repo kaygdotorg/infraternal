@@ -1667,8 +1667,10 @@ impl Auth {
 
 /// Whether the server agent mark may go on the host `host` for the owner `approver` (#901): it
 /// never lands on a host row that is revoked, someone else's, or waiting for its removal
-/// cleanup to be confirmed, since each would trap the mark on a host on its way out. A host
-/// with no row yet (a new device) may take it. Read on `conn`, so a caller inside a
+/// cleanup to be confirmed, since each would trap the mark on a host on its way out. Nor on a
+/// row that is not a host at all (a phone or tablet, `mode='device'`): the mark names the
+/// server's own infraternal agent, which runs only as a rootless or rootful host (#1106, #1116).
+/// A host with no row yet (a new device) may take it. Read on `conn`, so a caller inside a
 /// transaction reads what it is about to write against.
 async fn server_agent_mark_allowed(
     conn: &mut sqlx::SqliteConnection,
@@ -1677,7 +1679,7 @@ async fn server_agent_mark_allowed(
 ) -> Result<bool> {
     Ok(sqlx::query_scalar::<_, bool>(
         "SELECT NOT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? \
-         AND (revoked_at IS NOT NULL OR owner_id!=?)) \
+         AND (revoked_at IS NOT NULL OR owner_id!=? OR mode NOT IN ('rootless','rootful'))) \
          AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup WHERE host_id=? AND confirmed=0)",
     )
     .bind(host.as_slice())

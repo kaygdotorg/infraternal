@@ -2204,6 +2204,38 @@ async fn own_device_approval_of_a_revoked_or_foreign_host_is_refused() {
     }
 }
 
+/// The server agent mark names the server's own infraternal agent, which runs only as a host,
+/// so it never lands on a phone or tablet row (#1106, #1116): an own-device approval whose
+/// host ID is the owner's live, approved phone is refused before the roster changes, and the
+/// old mark stays.
+#[tokio::test]
+async fn own_device_approval_of_the_owners_phone_row_is_refused() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let first = Host::new("srv-01");
+    join_host_with_own_device(&mut f, &mut approver, &first, true).await;
+    let old_mark = Some(first.id.as_bytes().to_vec());
+    let phone = Host::new("phone");
+    sqlx::query(
+        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved) \
+         VALUES(?,?,'device',NULL,1,1)",
+    )
+    .bind(phone.id.as_bytes().as_slice())
+    .bind(&f.user)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let (poll, code) = own_device_add(&mut f, &approver, &phone).await;
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&phone, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Refused
+    );
+    assert_unmarked_refusal(&f, &poll, &code, old_mark).await;
+    assert_roster_untouched(&f, &approver).await;
+}
+
 /// Tap `host`'s join request as the owner with `own_device` set and answer it with an
 /// `AddMachine` on the approver's view; the host's proof is left to the caller. Returns the
 /// request's poll token and code.
