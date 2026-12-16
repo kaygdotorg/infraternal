@@ -160,3 +160,7 @@ required-features = ["web-forward"]
 [[example]]
 name = "layout_bench"
 required-features = ["canvas"]
+
+# The edge's ClientHello peek, per parse (#1124); run in release, see the example's header.
+[[example]]
+name = "edge_client_hello_bench"
