@@ -15,6 +15,7 @@ import { createCopyCommand } from "../../../packages/ui/src/copy-command";
 import { loading, type Loading } from "../../../packages/ui/src/countup";
 import { renderSetupSteps, setupEyebrow } from "./setup-steps";
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
+import { followPaneHeight } from "./auth-viewport";
 
 /** The longest display name, in characters: the input's maxlength, the validation and the hint all read this. */
 const DISPLAY_NAME_MAX = 64;
@@ -466,14 +467,16 @@ export function mountSetup(
   renderPane("none");
   renderFooter();
 
-  /** Keeps the card fitted to its pane; only deliberate pointer step changes glide. */
+  /**
+   * Keeps the card fitted to its pane. Deliberate pointer step changes and the pane's own content changes glide; a
+   * keyboard step and a re-flow from a new width take the new height at once (`followPaneHeight`, #1059).
+   */
   function fitViewport(viewport: HTMLElement, pane: HTMLElement, animate: boolean): void {
     viewport.style.transition = animate ? "" : "none";
     viewport.style.height = `${pane.offsetHeight}px`;
     if (!animate) void viewport.offsetHeight; // commit the jump before transitions resume
     viewport.style.transition = "";
     paneObserver?.disconnect();
-    paneObserver = new ResizeObserver(() => { viewport.style.height = `${pane.offsetHeight}px`; });
-    paneObserver.observe(pane);
+    paneObserver = followPaneHeight(viewport, pane);
   }
 }

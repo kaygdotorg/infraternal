@@ -6,6 +6,7 @@ import { startRecovery, getRecoveryStatus, replacePasskey, type RecoveryRequest 
 import { recoveryWords } from "./recovery-words";
 import { recoveryUiEnabled } from "./recovery-ui";
 import { swapCard } from "./auth-motion";
+import { followPaneHeight } from "./auth-viewport";
 import { loading } from "../../../packages/ui/src/countup";
 import { tick, springCheckbox } from "../../../packages/ui/src/tick";
 
@@ -106,11 +107,8 @@ export function mountRecovery(host: HTMLElement, back: () => void,
     button.querySelector<HTMLElement>("span")!.textContent = ["Start recovery", "Continue recovery", "Create passkey", "Open infraternal"][step]!;
     viewport.style.height = `${pane.offsetHeight}px`;
     paneObserver?.disconnect();
-    paneObserver = new ResizeObserver(() => {
-      if (!card.isConnected) { paneObserver?.disconnect(); return; }
-      viewport.style.height = `${pane.offsetHeight}px`;
-    });
-    paneObserver.observe(pane);
+    // A re-flow from a new width takes its height at once, so the pane's last line is never held under the footer (#1059).
+    paneObserver = followPaneHeight(viewport, pane, () => card.isConnected);
     renderedStep = step;
     update();
     scheduleStatus();

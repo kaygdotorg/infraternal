@@ -158,6 +158,20 @@ const settle = (page: Page) => page.evaluate(() => new Promise((done) => request
 const field = (page: Page) => page.getByLabel("Join link");
 /** The step's "Add it" button. */
 const addIt = (page: Page) => page.getByRole("button", { name: "Add it" });
+/**
+ * The space between the bottom of `above` and the top of the step's note, in CSS pixels. The card rises in
+ * (`auth-card-in`, 240 ms from scale 0.99 and 0.5rem lower), so this waits for every animation in the card to end, then
+ * reads both boxes in one evaluation, from the same frame.
+ */
+const noteGap = async (page: Page, above: string): Promise<number> => {
+  const card = page.locator(".auth-card");
+  await card.evaluate((element) => Promise.all(element.getAnimations({ subtree: true }).map((animation) => animation.finished.catch(() => undefined))));
+  return await card.evaluate((element, selector) => {
+    const note = element.querySelector("#own-device-note")!.getBoundingClientRect();
+    const box = element.querySelector(selector)!.getBoundingClientRect();
+    return note.top - box.bottom;
+  }, above);
+};
 
 test("the step asks the server nothing and takes only an exact join link for this page", async ({ page }) => {
   await installEngine(page);
@@ -165,6 +179,8 @@ test("the step asks the server nothing and takes only an exact join link for thi
   const asked = watchAuth(page);
   await expect(page.getByText(NOTE)).toBeVisible();
   await expect(addIt(page)).toBeDisabled();
+  // The note keeps a 6 px step under the field, and under the error that replaces it, never sitting on an edge (#1059).
+  await expect(noteGap(page, "#own-device-link")).resolves.toBeGreaterThanOrEqual(6 - 0.5);
   const origin = new URL(page.url()).origin;
   for (const wrong of [
     `${origin}/join${FRAGMENT}`,
@@ -176,6 +192,7 @@ test("the step asks the server nothing and takes only an exact join link for thi
     await field(page).fill(wrong);
     await expect(page.getByRole("alert")).toHaveText(NOT_A_LINK);
     await expect(addIt(page)).toBeDisabled();
+    await expect(noteGap(page, "#own-device-link-error")).resolves.toBeGreaterThanOrEqual(6 - 0.5);
   }
   // Whitespace around a link is no exact link either (contract §3, review P3).
   await field(page).fill(`  ${origin}/${FRAGMENT} `);
