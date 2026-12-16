@@ -411,6 +411,30 @@ struct Published {
     command_replaced: bool,
 }
 
+/// Whether a publish that ended in `outcome` put different bytes at the command's copy: an
+/// update did; an identical copy, kept or renewed in place of a non-conforming one, did not.
+#[cfg(all(feature = "release", machine_up, target_os = "linux"))]
+fn replaced(outcome: infraternal_plugin_release::cli_link::PublishOutcome) -> bool {
+    matches!(
+        outcome,
+        infraternal_plugin_release::cli_link::PublishOutcome::Updated { .. }
+    )
+}
+
+/// Whether a system install leaves a running server on an old unit or an old program, so it
+/// must say to restart it. `server` is the server unit's write: `None` when its file was
+/// byte-identical and not written, `Some(existed)` when it was written. A unit written fresh
+/// has no running server yet. Before seeding (`seeded` false) the server runs the command's
+/// copy (#1065), so a replaced copy (`command_replaced`) changes its program even when its
+/// unit is the same.
+#[cfg(target_os = "linux")]
+fn server_left_running_old(server: Option<bool>, seeded: bool, command_replaced: bool) -> bool {
+    match server {
+        Some(existed) => existed,
+        None => !seeded && command_replaced,
+    }
+}
+
 /// Carry out a [`FirewallPlan`] and say what it did ([`Published`]).
 ///
 /// A system plan first publishes the system command ([`command_first`]); a refused or failed
@@ -430,10 +454,7 @@ fn publish_planned_firewall(
             cli::publish_system_before(source, || carry_out_firewall(plan, systemctl))?;
         return Ok(Published {
             report,
-            command_replaced: matches!(
-                outcome,
-                infraternal_plugin_release::cli_link::PublishOutcome::Updated { .. }
-            ),
+            command_replaced: replaced(outcome),
         });
     }
     let _ = source;
@@ -864,6 +885,33 @@ fn unseeded_program() -> Result<PathBuf, InstallError> {
     {
         service_program().map_err(InstallError::Io)
     }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "release", machine_up))]
+thread_local! {
+    /// A scratch release image a Linux test on this thread substitutes for
+    /// [`units::ROOT_IMAGE`], with the test account standing in for root, in
+    /// [`hardened_command_source`] (#1065).
+    static TEST_ROOT_IMAGE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The binary a real system init publishes as the command's copy for `plan`: [`command_source`]
+/// with root's release image, [`units::ROOT_IMAGE`], held to root (#1065). A Linux test may
+/// substitute a scratch image owned by the test account.
+///
+/// # Errors
+/// As [`command_source`].
+#[cfg(all(feature = "release", machine_up, target_os = "linux"))]
+fn hardened_command_source(plan: &units::Plan) -> Result<PathBuf, InstallError> {
+    #[cfg(test)]
+    let (image, owner) = TEST_ROOT_IMAGE.with_borrow(Clone::clone).map_or_else(
+        || (PathBuf::from(units::ROOT_IMAGE), 0),
+        |image| (image, nix::unistd::geteuid().as_raw()),
+    );
+    #[cfg(not(test))]
+    let (image, owner) = (PathBuf::from(units::ROOT_IMAGE), 0);
+    command_source(plan, &image, owner)
 }
 
 /// The binary a system init publishes as the command's copy, for the unit set `plan`
@@ -1554,7 +1602,7 @@ fn install_hardened(
         .collect::<Vec<_>>();
 
     #[cfg(all(feature = "release", machine_up))]
-    let source = command_source(plan, Path::new(units::ROOT_IMAGE), 0)?;
+    let source = hardened_command_source(plan)?;
     #[cfg(not(all(feature = "release", machine_up)))]
     let source = service_program().map_err(InstallError::Io)?;
     let published = publish_planned_firewall(&firewall, &systemctl, &source)?;
@@ -1612,16 +1660,12 @@ fn install_hardened(
     // Both firewall steps already published the command's copy and its link, and the install
     // stopped if they couldn't (#1062, #1063); this only reports them.
     eprintln!("{}", link_note(false, &args.data));
-    // A server unit that was there before (rewritten, or byte-identical and so not in
-    // `writes`) belongs to a server that may be running. Before seeding it runs the command's
-    // copy (#1065), so a replaced copy changes its program without changing its unit.
-    let server_existed = !writes
+    let server_write = writes
         .iter()
-        .any(|(_, unit, existed)| !*existed && unit.name == units::SERVER_SERVICE);
-    let server_changed = writes
-        .iter()
-        .any(|(_, unit, existed)| *existed && unit.name == units::SERVER_SERVICE)
-        || (server_existed && !plan.helper && published.command_replaced);
+        .find(|(_, unit, _)| unit.name == units::SERVER_SERVICE)
+        .map(|(_, _, existed)| *existed);
+    let server_changed =
+        server_left_running_old(server_write, plan.helper, published.command_replaced);
     let mut message = format!(
         "Installed and enabled {} as {} with its socket units{}.\n",
         units::SERVER_SERVICE,
@@ -2688,6 +2732,94 @@ mod tests {
         };
         assert!(text.contains(&writable.display().to_string()), "{text}");
         assert!(text.contains("server init stopped before"), "{text}");
+    }
+
+    /// #1065: the source a real system init publishes is root's release once the plan is
+    /// seeded, never the binary init was started from, and that binary before seeding.
+    #[cfg(all(target_os = "linux", feature = "release", machine_up))]
+    #[test]
+    fn system_init_publishes_from_root_release_once_seeded() {
+        /// Clears the stand-in running binary and release image.
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::TEST_SERVICE_PROGRAM.set(None);
+                super::TEST_ROOT_IMAGE.set(None);
+            }
+        }
+        let (_release, image) = Fixture::new("hardened-1065", 0o755, 0o755);
+        let running = PathBuf::from("/opt/infraternal/older/infraternal");
+        super::TEST_SERVICE_PROGRAM.set(Some(running.clone()));
+        super::TEST_ROOT_IMAGE.set(Some(image.clone()));
+        let _restore = Restore;
+        let args = system_server_args();
+        let origin = "https://localhost:47361";
+        let seeded = hardened_plan(
+            &args,
+            origin,
+            units::Release {
+                seeded: true,
+                web: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            hardened_command_source(&seeded).unwrap(),
+            fs::canonicalize(&image).unwrap()
+        );
+        let unseeded = hardened_plan(
+            &args,
+            origin,
+            units::Release {
+                seeded: false,
+                web: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(hardened_command_source(&unseeded).unwrap(), running);
+    }
+
+    /// #1079: a seeded plan serves the releases' web build only when the release has one; a
+    /// plain `--web-root` folder is never served from a seeded release that has none.
+    #[cfg(all(target_os = "linux", feature = "release"))]
+    #[test]
+    fn a_seeded_plan_serves_the_release_web_build_only_when_there_is_one() {
+        let args = system_server_args();
+        let origin = "https://localhost:47361";
+        let plan = |web| {
+            hardened_plan(&args, origin, units::Release { seeded: true, web })
+                .unwrap()
+                .web
+        };
+        assert!(matches!(plan(true), Some(units::Web::Releases)));
+        assert!(plan(false).is_none());
+    }
+
+    /// #1065: a rerun says to restart the server when its unit changed, or when, before
+    /// seeding, the copy its unchanged unit runs was replaced; never for a fresh unit, and never
+    /// for a seeded server, which runs root's release, not the copy.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_restart_note_follows_the_unit_or_the_unseeded_copy() {
+        assert!(server_left_running_old(Some(true), true, false));
+        assert!(!server_left_running_old(Some(false), false, true));
+        assert!(server_left_running_old(None, false, true));
+        assert!(!server_left_running_old(None, false, false));
+        assert!(!server_left_running_old(None, true, true));
+    }
+
+    /// #1065: only a publish that put different bytes in place counts as replacing the copy.
+    #[cfg(all(target_os = "linux", feature = "release", machine_up))]
+    #[test]
+    fn only_an_updated_copy_counts_as_replaced() {
+        use infraternal_plugin_release::cli_link::PublishOutcome;
+        assert!(replaced(PublishOutcome::Updated {
+            previous_saved: true
+        }));
+        assert!(replaced(PublishOutcome::Updated {
+            previous_saved: false
+        }));
+        assert!(!replaced(PublishOutcome::Unchanged));
     }
 
     /// #1079 item 1: a first signed install plans its units from the release it is about to
