@@ -57,8 +57,12 @@ mod move_to_system;
     all(feature = "plugin-agent", target_os = "linux")
 ))]
 mod output;
-/// The HTTPS-only download words every command `up` prints starts with (#1080).
-#[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
+/// The HTTPS-only download words every command `up` and `server init` print start with
+/// (#1080, #1123).
+#[cfg(any(
+    all(machine_up, any(target_os = "linux", target_os = "macos")),
+    feature = "plugin-server"
+))]
 mod printed_curl;
 /// Whether `up` runs in a terminal the infraternal agent relays, also under sudo's scrubbed
 /// environment (#801 L1, #901 review r5 P1-1). Link mode asks it on Linux and on a Mac
@@ -86,6 +90,9 @@ mod server_control;
 /// Validation and prompting for `server init --public-origin` (#1053, Q12).
 #[cfg(feature = "plugin-server")]
 mod server_init_origin;
+/// What `server init` says about the system and the per-user server (#1123).
+#[cfg(feature = "plugin-server")]
+mod server_init_scope;
 /// Detects the login shell and builds safe PATH setup lines for Mac installs.
 #[cfg(any(target_os = "macos", test))]
 mod shell_path;
@@ -1881,7 +1888,7 @@ fn run_server(matches: &ArgMatches, json_output: bool) -> ExitCode {
                 "The server is not configured yet.",
                 json!({"listen": "127.0.0.1:7443", "public_origin": "https://localhost:7443"}),
             )
-            .with_next_step("infraternal server init"),
+            .with_next_step("infraternal server init --system"),
             json_output,
             Exit::Usage,
         );
@@ -2232,11 +2239,37 @@ fn run_server_init(matches: &ArgMatches, json_output: bool) -> ExitCode {
             json_output,
         );
     }
+    // Neither scope given: refuse before anything changes, root too, and name both kinds
+    // of server (#1123, owner ruling via orch 2026-12-16). Which program root may run decides
+    // the command printed: this one, or the release the installer puts in /opt/infraternal.
+    let root_only = || {
+        install::service_program()
+            .ok()
+            .filter(|program| install::check_root_service_program(program, 0).is_ok())
+    };
+    if !matches.get_flag("system") && !matches.get_flag("user") {
+        let steps = server_init_scope::no_scope(root_only().as_deref());
+        let result = CommandResult::new(
+            "server init",
+            CommandState::Failed,
+            server_init_scope::NO_SCOPE_HEADLINE,
+            failure_data("server init"),
+        );
+        let result = if json_output {
+            result.with_details(steps)
+        } else {
+            result.with_body(steps)
+        };
+        return emit(result, json_output, Exit::Usage);
+    }
     let scope = if matches.get_flag("system") {
         install_paths::Scope::System
     } else {
         install_paths::Scope::User
     };
+    if scope == install_paths::Scope::User && !json_output {
+        eprintln!("{}", server_init_scope::user_note(root_only().as_deref()));
+    }
     let environment = install_paths::Environment::detect();
     let name = matches
         .get_one::<String>("name")
@@ -2675,6 +2708,8 @@ fn server_setup_rows(listen: SocketAddr, origin: Option<&str>, data_dir: &str) -
     format!("{address}Listen on  {listen}\nData       {data_dir}")
 }
 
+/// The hidden legacy `server install`: it creates nothing and points at `server init
+/// --system --dry-run`, the scope a server devices use needs (#1123).
 #[cfg(feature = "plugin-server")]
 fn run_server_install_compat(_matches: &ArgMatches, json_output: bool) -> ExitCode {
     let result = CommandResult::new(
@@ -2683,7 +2718,7 @@ fn run_server_install_compat(_matches: &ArgMatches, json_output: bool) -> ExitCo
         "The legacy server install path is disabled and did not create a service.",
         json!({"service": "", "enabled": false, "dry_run": false}),
     )
-    .with_next_step("infraternal server init --dry-run");
+    .with_next_step("infraternal server init --system --dry-run");
     emit(result, json_output, Exit::Usage)
 }
 
@@ -2750,8 +2785,11 @@ fn install_server(
                 },
                 data,
             )
-            .with_next_step(if install_args.dry_run {
-                "infraternal server init --yes"
+            // A dry run's next step keeps its scope: init without one refuses (#1123).
+            .with_next_step(if install_args.dry_run && install_args.system {
+                "infraternal server init --system --yes"
+            } else if install_args.dry_run {
+                "infraternal server init --user --yes"
             } else {
                 "infraternal status"
             });

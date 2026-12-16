@@ -99,7 +99,21 @@ unknown command (D299). It appears again when it works.
 Only `infraternal server init` creates a persistent server service. It prints
 the installation plan with `--dry-run`. Applying setup asks for confirmation
 on a terminal; non-interactive use must pass `--yes`. The top-level help also
-lists `server init` as the first server-setup command. The legacy
+lists `server init` as the first server-setup command.
+
+`server init` needs `--system` or `--user` (#1123). With neither, it changes
+nothing, for root too, and says what each makes. `--system` (with `sudo`) makes
+the server devices use: it runs under its own account, answers on port 443
+with your certificate, and sets the server's computer up as a device. `--user`
+makes a per-user test server, which has no certificate, doesn't answer on port
+443 and doesn't set the computer up as a device; init says so before it asks to
+start it. Both print the `sudo ... server init --system` command from
+[Install the server](user/10-start/10-install.md#run-server-init). When the
+running program is in a folder an account other than root can change, root
+won't run it as a service, so they first print the installer command that puts
+the release in `/opt/infraternal`.
+
+The legacy
 `infraternal server install` path remains hidden from help and only prints
 migration guidance; it does not create or change a service.
 

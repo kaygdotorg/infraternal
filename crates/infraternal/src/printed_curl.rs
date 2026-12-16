@@ -1,4 +1,5 @@
-//! The download words every command `up` prints for a person starts with (#1080).
+//! The download words every command `up` and `server init` print for a person start with
+//! (#1080, #1123).
 //!
 //! `up` never runs `curl` itself here: it prints commands a person pastes into a shell when
 //! the install needs a fresh, checked copy of infraternal. Those commands download the
@@ -29,14 +30,17 @@ macro_rules! curl_https {
         "curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2"
     };
 }
-/// Tests elsewhere in the crate check printed lines against these words by name.
-#[cfg(test)]
+/// Other modules build printed commands from these words by name (the guide command `server
+/// init` prints when it is run without a scope), and tests check printed lines against them.
+/// Builds without the server plugin have neither user, so the export would go unused there.
+#[cfg(any(test, feature = "plugin-server"))]
 pub(crate) use curl_https;
 
 /// The printed command that saves the documented installer into the person's fresh folder
 /// `$fresh`. It saves to a file rather than piping into `sh`: a failed `curl | sh` hands `sh`
 /// nothing, which exits 0 and lets the commands after it run. Linux's `FRESH_COPY_COMMANDS`
-/// and the Mac's `REINSTALL_COMMANDS` both print this line.
+/// and the Mac's `REINSTALL_COMMANDS` both print this line, so only builds with `up` have it.
+#[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
 pub(crate) const INSTALLER_DOWNLOAD: &str = concat!(
     curl_https!(),
     r#" https://infraternal.com/install.sh -o "$fresh/install.sh""#
@@ -53,6 +57,7 @@ mod tests {
             curl_https!(),
             "curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2"
         );
+        #[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
         assert_eq!(
             super::INSTALLER_DOWNLOAD,
             r#"curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://infraternal.com/install.sh -o "$fresh/install.sh""#

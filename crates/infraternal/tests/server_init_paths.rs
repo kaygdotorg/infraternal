@@ -115,7 +115,15 @@ fn rerunning_init_on_an_existing_user_install_plans_the_move() {
     fs::write(custom.join("infraternal.sqlite"), "db").expect("old database");
     let custom = custom.to_str().expect("utf-8 path");
     let first = planned_unit(&machine.run(
-        &["--json", "server", "init", "--dry-run", "--data", custom],
+        &[
+            "--json",
+            "server",
+            "init",
+            "--user",
+            "--dry-run",
+            "--data",
+            custom,
+        ],
         &[],
     ));
     assert!(!first.contains("--web-root"), "{first}");
@@ -124,8 +132,8 @@ fn rerunning_init_on_an_existing_user_install_plans_the_move() {
     let standard = standard.to_str().expect("utf-8 path");
 
     for args in [
-        &["--json", "server", "init", "--dry-run"][..],
-        &["--json", "server", "init", "--dry-run", "--force"][..],
+        &["--json", "server", "init", "--user", "--dry-run"][..],
+        &["--json", "server", "init", "--user", "--dry-run", "--force"][..],
     ] {
         let output = machine.run(args, &[]);
         let plan = planned(&output);
@@ -136,11 +144,20 @@ fn rerunning_init_on_an_existing_user_install_plans_the_move() {
         assert_eq!(unit, first.replace(custom, standard), "{args:?}");
     }
     for args in [
-        &["--json", "server", "init", "--dry-run", "--data", custom][..],
         &[
             "--json",
             "server",
             "init",
+            "--user",
+            "--dry-run",
+            "--data",
+            custom,
+        ][..],
+        &[
+            "--json",
+            "server",
+            "init",
+            "--user",
             "--dry-run",
             "--force",
             "--data",
@@ -256,7 +273,8 @@ fn a_generated_system_unit_waits_for_network_online() {
         "{system}"
     );
 
-    let user = planned_unit(&machine.run(&["--json", "server", "init", "--dry-run"], &[]));
+    let user =
+        planned_unit(&machine.run(&["--json", "server", "init", "--user", "--dry-run"], &[]));
     assert!(user.contains("After=network.target\n"), "{user}");
     assert!(!user.contains("Wants=network-online.target"), "{user}");
 }
@@ -266,7 +284,10 @@ fn a_generated_system_unit_waits_for_network_online() {
 #[test]
 fn a_fresh_user_install_uses_the_xdg_state_default() {
     let machine = Machine::new("fresh-user");
-    let output = machine.run(&["server", "init", "--dry-run"], &[("XDG_STATE_HOME", "")]);
+    let output = machine.run(
+        &["server", "init", "--user", "--dry-run"],
+        &[("XDG_STATE_HOME", "")],
+    );
     assert!(output.status.success(), "{}", text(&output));
     let expected = machine.home().join(".local/state/infraternal");
     assert!(
@@ -276,7 +297,7 @@ fn a_fresh_user_install_uses_the_xdg_state_default() {
     );
     let state = machine.root.join("state");
     let output = machine.run(
-        &["server", "init", "--dry-run"],
+        &["server", "init", "--user", "--dry-run"],
         &[("XDG_STATE_HOME", state.to_str().expect("utf-8 path"))],
     );
     assert!(
@@ -295,7 +316,15 @@ fn a_relative_data_folder_is_refused_with_its_absolute_form() {
     let machine = Machine::new("relative");
     // JSON keeps the message on one line; the terminal output wraps long paths.
     let output = machine.run(
-        &["--json", "server", "init", "--dry-run", "--data", "data"],
+        &[
+            "--json",
+            "server",
+            "init",
+            "--user",
+            "--dry-run",
+            "--data",
+            "data",
+        ],
         &[],
     );
     assert!(!output.status.success());
@@ -321,4 +350,48 @@ fn a_system_install_without_root_is_refused() {
     assert!(!output.status.success());
     assert!(text(&output).contains("needs root"), "{}", text(&output));
     assert!(!Path::new(&machine.system_unit()).exists());
+}
+
+/// Neither `--system` nor `--user`: init refuses before it writes or asks anything, names
+/// both kinds of server and prints the guide's `--system` command (#1123); the test binary
+/// sits in the build folder, which root does not own, so the installer comes first.
+#[test]
+fn init_without_a_scope_is_refused_and_names_both_kinds() {
+    let machine = Machine::new("no-scope");
+    // The dry run first: should the refusal ever go, it stops the test before a real run.
+    for args in [
+        &["server", "init", "--dry-run"][..],
+        &["server", "init", "--yes"][..],
+        &["--json", "server", "init", "--yes"][..],
+    ] {
+        let output = machine.run(args, &[]);
+        let message = text(&output);
+        assert!(!output.status.success(), "{args:?}: {message}");
+        assert!(
+            message.contains("Choose the kind of server: --system or --user."),
+            "{args:?}: {message}"
+        );
+        assert!(
+            message.contains("sudo /opt/infraternal/infraternal server init --system"),
+            "{args:?}: {message}"
+        );
+        assert!(message.contains("install.sh | sh"), "{args:?}: {message}");
+    }
+    assert!(!machine.user_unit().exists());
+    assert!(!machine.system_unit().exists());
+    assert!(!machine.home().join(".local").exists());
+}
+
+/// `--user` still plans the per-user server, and says on stderr that it is a test server
+/// with no certificate, no port 443 and no device for this computer (#1123).
+#[test]
+fn a_user_install_says_it_is_a_test_server() {
+    let machine = Machine::new("user-note");
+    let output = machine.run(&["server", "init", "--user", "--dry-run"], &[]);
+    assert!(output.status.success(), "{}", text(&output));
+    let note = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        note.starts_with("This makes a per-user test server: it has no certificate, doesn't answer on port 443, and doesn't set this computer up as a device."),
+        "{note}"
+    );
 }

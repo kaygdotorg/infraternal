@@ -469,7 +469,7 @@ fn server_init_action() -> ActionDefinition {
                 .to_owned(),
         ],
     })
-    .with_example("server init --dry-run", "Preview server setup.")
+    .with_example("server init --system --dry-run", "Preview server setup.")
 }
 
 #[cfg(feature = "cli-plugin")]
