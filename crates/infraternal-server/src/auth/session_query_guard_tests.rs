@@ -328,7 +328,7 @@ fn scan_writes(files: &[(String, String)]) -> (Vec<String>, Vec<usize>, Vec<Stri
         files
             .iter()
             .find(|(path, _)| path == *wanted)
-            .map(|(_, src)| {
+            .map_or_default(|(_, src)| {
                 without_test_modules(lex(src))
                     .into_iter()
                     .filter_map(|piece| match piece {
@@ -337,7 +337,6 @@ fn scan_writes(files: &[(String, String)]) -> (Vec<String>, Vec<usize>, Vec<Stri
                     })
                     .collect::<String>()
             })
-            .unwrap_or_default()
     };
     let unpublished = SESSION_WRITES
         .iter()
