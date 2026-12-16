@@ -413,6 +413,8 @@ pub enum CliHandler {
     ServerRun,
     /// Create and start a server service.
     ServerInit,
+    /// Remove what a system `server init` made, as its record names it (#1064).
+    ServerUninstall,
     /// Explain the migration from the hidden legacy server install command.
     ServerInstallCompatibility,
     /// Read the one-time server setup token.

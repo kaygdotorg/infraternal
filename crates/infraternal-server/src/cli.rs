@@ -31,6 +31,7 @@ pub fn plugin() -> PluginDefinition {
         plugin
             .actions
             .extend(infraternal_plugin_release::descriptor::server_cli_actions());
+        plugin.actions.push(server_uninstall_action());
         plugin = plugin
             .with_group("server release", "Look at the server's releases.")
             .with_group(
@@ -470,6 +471,77 @@ fn server_init_action() -> ActionDefinition {
         ],
     })
     .with_example("server init --dry-run", "Preview server setup.")
+}
+
+/// Register `server uninstall` (#1064): remove what a system `server init` made, as init's
+/// record names it and only while it is still ours. It runs on the server host as root, so it
+/// has no hosted action; `crates/infraternal/src/install_uninstall.rs` carries it out.
+#[cfg(all(feature = "cli-plugin", feature = "release"))]
+fn server_uninstall_action() -> ActionDefinition {
+    ActionDefinition::new(
+        ["server", "uninstall"],
+        "Remove the system server's service, firewall role and command.",
+        "Use this as root on a server host set up with server init --system, to take the server's service away again.",
+        [
+            "It removes only what server init recorded in /var/lib/infraternal/server-install.json, and only while it is still init's: unit files with init's marker, the server's host firewall role, the infraternal command's copy in /usr/local/lib/infraternal and the /usr/local/bin/infraternal link to it.",
+            "A link someone pointed elsewhere, a file at the link's place and a hand-written unit stay; the result names each one and why.",
+            "The server's data, root's releases and the service accounts stay; remove them by hand when you no longer need them.",
+            "Run it with --dry-run first to see what would go; that changes nothing.",
+            "Confirm at the terminal by typing Remove, or pass --yes in a script.",
+        ],
+        JsonSchema::object(
+            [
+                (
+                    "dry_run".to_owned(),
+                    JsonSchema::boolean("Show what would be removed and change nothing."),
+                ),
+                (
+                    "yes".to_owned(),
+                    JsonSchema::boolean("Confirm removal without an interactive prompt."),
+                ),
+            ],
+            std::iter::empty(),
+        ),
+        JsonSchema::command_result_with(JsonSchema::object(
+            [
+                (
+                    "dry_run".to_owned(),
+                    JsonSchema::boolean("Whether nothing was changed."),
+                ),
+                (
+                    "removed".to_owned(),
+                    JsonSchema::array(
+                        JsonSchema::string("One thing removed, or that would be."),
+                        "What server uninstall removed, or would remove.",
+                    ),
+                ),
+                (
+                    "kept".to_owned(),
+                    JsonSchema::array(
+                        JsonSchema::string("One thing that stays, and why."),
+                        "What server uninstall found and left in place.",
+                    ),
+                ),
+            ],
+            ["dry_run".to_owned(), "removed".to_owned(), "kept".to_owned()],
+        )),
+        ActionContract::new(
+            ActionTarget::Global,
+            ActionEffect::Destructive,
+            "server.uninstall",
+            DryRun::Required,
+        ),
+    )
+    .with_cli_handler(CliHandler::ServerUninstall)
+    .with_safety(SafetyNotes {
+        destructive: true,
+        dry_run_first: true,
+        notes: vec![
+            "Without --dry-run, it stops and disables the server's units and removes the server's host firewall role, which can open input when no agent policy remains."
+                .to_owned(),
+        ],
+    })
+    .with_example("server uninstall --dry-run", "Show what would be removed.")
 }
 
 #[cfg(feature = "cli-plugin")]

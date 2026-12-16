@@ -883,11 +883,12 @@ enum EntryKind {
 /// `server init` never added the server's computer as a device (#1060). The tests check that
 /// this list names exactly what [`base_entry_allowed`] accepts, and that it covers each
 /// installer path the test names by hand (the ones `server init` writes there today).
-pub(super) const SERVER_BASE_ENTRIES: [&str; 5] = [
+pub(super) const SERVER_BASE_ENTRIES: [&str; 6] = [
     "server",
     "releases",
     "tls",
     "host-firewall-server.json",
+    "server-install.json",
     "join",
 ];
 
@@ -900,6 +901,8 @@ pub(super) const SERVER_BASE_ENTRIES: [&str; 5] = [
 /// - `releases/`: root's release folder, a root directory, 0755;
 /// - `tls/`: root's copies of the HTTPS files, a root directory in the server's group, 0750;
 /// - `host-firewall-server.json`: the server's firewall policy, a root file, 0600;
+/// - `server-install.json`: what `server init` made, for `server uninstall` (#1064), a root
+///   file, 0600;
 /// - `join/`: a pending join link's key (`up_link_helper.rs`), a root directory, 0700. The
 ///   installer moves its identity in; it never fixes one.
 ///
@@ -929,7 +932,9 @@ fn base_entry_allowed(
             mode == 0o700 && (root || owners.server.is_some_and(|(server, _)| uid == server))
         }
         (b"join", EntryKind::Directory) => mode == 0o700 && root,
-        (b"host-firewall-server.json", EntryKind::File) => mode == 0o600 && root,
+        (b"host-firewall-server.json" | b"server-install.json", EntryKind::File) => {
+            mode == 0o600 && root
+        }
         (b"releases", EntryKind::Directory) => mode == 0o755 && root,
         (b"tls", EntryKind::Directory) => {
             mode == 0o750 && root && owners.server.is_some_and(|(_, group)| gid == group)

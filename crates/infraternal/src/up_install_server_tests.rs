@@ -132,6 +132,7 @@ fn the_skipped_names_are_exactly_the_allowed_server_entries() {
         ("releases", Directory, 0, 0, 0o755),
         ("tls", Directory, 0, group, 0o750),
         (POLICY, File, 0, 0, 0o600),
+        ("server-install.json", File, 0, 0, 0o600),
         ("join", Directory, 0, 0, 0o700),
     ]
     .into_iter()
@@ -172,6 +173,14 @@ fn every_entry_server_init_writes_in_the_base_is_listed() {
             "{path}: {first} is not listed"
         );
     }
+    // The record `server uninstall` reads, which init writes in the base itself (#1064).
+    #[cfg(all(
+        feature = "plugin-server",
+        feature = "release",
+        machine_up,
+        target_os = "linux"
+    ))]
+    assert!(SERVER_BASE_ENTRIES.contains(&crate::install::uninstall::RECORD_NAME));
 }
 
 /// The base check reads the device from each entry itself: a real private `join` folder

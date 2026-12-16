@@ -647,6 +647,26 @@ fn dispatch_action(
                 run_unavailable(action, json_output)
             }
         }
+        CliHandler::ServerUninstall => {
+            #[cfg(all(
+                feature = "plugin-server",
+                feature = "release",
+                machine_up,
+                target_os = "linux"
+            ))]
+            {
+                run_server_uninstall(matches, json_output)
+            }
+            #[cfg(not(all(
+                feature = "plugin-server",
+                feature = "release",
+                machine_up,
+                target_os = "linux"
+            )))]
+            {
+                run_unavailable(action, json_output)
+            }
+        }
         CliHandler::ServerInstallCompatibility => {
             #[cfg(feature = "plugin-server")]
             {
@@ -2207,6 +2227,117 @@ fn host_firewall_policy(args: &ServerArgs) -> Result<Policy, String> {
         "host firewall policy needs valid rules and an explicit TCP admin path for sshd".to_owned()
     })?;
     Ok(policy)
+}
+
+/// `infraternal server uninstall [--dry-run] [--yes]` (#1064): remove what a system `server init`
+/// made, as its record names it ([`install::uninstall`]), and say what was removed and what stays.
+///
+/// It reviews like `infraternal uninstall`: a dry run, or a run with no `--yes` and no one at a
+/// terminal, only shows what would go; at a terminal it shows that and asks for the word
+/// `Remove` first.
+#[cfg(all(
+    feature = "plugin-server",
+    feature = "release",
+    machine_up,
+    target_os = "linux"
+))]
+fn run_server_uninstall(matches: &ArgMatches, json_output: bool) -> ExitCode {
+    use std::io::IsTerminal as _;
+    let yes = matches.get_flag("yes");
+    let review_only =
+        matches.get_flag("dry_run") || (!yes && (json_output || !std::io::stdin().is_terminal()));
+    let review = match install::uninstall::run(true) {
+        Ok(review) => uninstall_result(&review, true),
+        Err(error) => return uninstall_failure(&error, json_output),
+    };
+    if review_only {
+        return emit(
+            review.with_next_step("Run sudo infraternal server uninstall --yes to remove it."),
+            json_output,
+            Exit::Ok,
+        );
+    }
+    if !yes {
+        cli::output::print(&review, false, true);
+        let style =
+            infraternal_plugin_api::present::OutputStyle::detect(std::io::stderr().is_terminal());
+        if !uninstall::confirm(
+            &mut std::io::stdin().lock(),
+            &mut std::io::stderr().lock(),
+            style,
+        ) {
+            return emit(
+                CommandResult::new(
+                    "server uninstall",
+                    CommandState::Stopped,
+                    "Kept the server on this host.",
+                    serde_json::json!({"dry_run": true, "removed": [], "kept": []}),
+                ),
+                json_output,
+                Exit::Ok,
+            );
+        }
+    }
+    match install::uninstall::run(false) {
+        Ok(outcome) => emit(uninstall_result(&outcome, false), json_output, Exit::Ok),
+        Err(error) => uninstall_failure(&error, json_output),
+    }
+}
+
+/// The result `server uninstall` prints for `outcome`: one line per thing removed (or, in a
+/// review, that would be), one per thing kept and why, then what uninstall never removes.
+#[cfg(all(
+    feature = "plugin-server",
+    feature = "release",
+    machine_up,
+    target_os = "linux"
+))]
+fn uninstall_result(
+    outcome: &install::uninstall::Outcome,
+    review: bool,
+) -> CommandResult<serde_json::Value> {
+    let verb = if review { "Would remove" } else { "Removed" };
+    let body = outcome
+        .removed
+        .iter()
+        .map(|line| format!("{verb} {line}"))
+        .chain(outcome.kept.iter().map(|line| format!("Kept: {line}")))
+        .chain(std::iter::once(install::uninstall::left_in_place()))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let message = if review {
+        "Nothing was removed. Server uninstall would remove this:"
+    } else {
+        "Removed what server init made."
+    };
+    CommandResult::new(
+        "server uninstall",
+        CommandState::Ready,
+        message,
+        serde_json::json!({
+            "dry_run": review,
+            "removed": outcome.removed,
+            "kept": outcome.kept,
+        }),
+    )
+    .with_body(body)
+}
+
+/// The failure `server uninstall` prints for `error`, which already says what changed.
+#[cfg(all(
+    feature = "plugin-server",
+    feature = "release",
+    machine_up,
+    target_os = "linux"
+))]
+fn uninstall_failure(error: &install::InstallError, json_output: bool) -> ExitCode {
+    report_failure(
+        "server uninstall",
+        "Server uninstall stopped.",
+        error.to_string(),
+        json_output,
+    )
 }
 
 /// Plan or perform `server init`: choose absolute folders, confirm, then install the service.

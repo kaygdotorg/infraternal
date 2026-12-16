@@ -347,8 +347,8 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
 }
 
 /// Enter keeps the install. This is the only destructive confirmation; the word to type is
-/// shown in the failure color on a color terminal.
-fn confirm(
+/// shown in the failure color on a color terminal. `server uninstall` asks with it too (#1064).
+pub(crate) fn confirm(
     input: &mut impl io::BufRead,
     output: &mut impl Write,
     style: infraternal_plugin_api::present::OutputStyle,

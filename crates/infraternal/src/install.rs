@@ -76,6 +76,12 @@ pub(crate) mod units;
 #[path = "install_cli.rs"]
 pub(crate) mod cli;
 
+/// `server uninstall`: removes what a system `server init` made, as init's record names it and
+/// only while it is still ours (#1064).
+#[cfg(all(feature = "release", machine_up, target_os = "linux"))]
+#[path = "install_uninstall.rs"]
+pub(crate) mod uninstall;
+
 /// Install the unit and enable it, or print the exact operations in dry-run mode.
 pub fn install(args: &ServerArgs, options: &InstallArgs) -> Result<String, InstallError> {
     validate_name(&options.name)?;
@@ -1601,6 +1607,18 @@ fn install_hardened(
         })
         .collect::<Vec<_>>();
 
+    // Record what this run makes before the first change the record covers, so
+    // `server uninstall` can take it away even when a later step stops init (#1064).
+    #[cfg(all(feature = "release", machine_up))]
+    uninstall::record_init(
+        &uninstall::system_base(),
+        nix::unistd::geteuid().as_raw(),
+        &uninstall::Record {
+            units: rendered.iter().map(|unit| unit.name.to_owned()).collect(),
+            firewall: matches!(firewall, FirewallPlan::Install(_)),
+            command: true,
+        },
+    )?;
     #[cfg(all(feature = "release", machine_up))]
     let source = hardened_command_source(plan)?;
     #[cfg(not(all(feature = "release", machine_up)))]

@@ -1067,3 +1067,150 @@ fn the_loader_unit_runs_the_release_copy() {
         "{unit}"
     );
 }
+
+/// Publish twice with different bytes, so the copy, `infraternal.previous` and the link are
+/// all there, the way a server that was updated once leaves them (#1064).
+fn published_twice(machine: &Machine) {
+    machine.publish().unwrap();
+    machine.rewrite_binary(b"newer release");
+    machine.publish().unwrap();
+    assert!(machine.previous().is_file());
+}
+
+/// Plan and carry out the command's removal under `machine`'s root.
+fn take_away(machine: &Machine) -> (Vec<String>, Vec<String>) {
+    let mut removal = plan_removal(&machine.layout()).unwrap();
+    let removed = remove(&machine.layout(), &mut removal).unwrap();
+    (removed, removal.kept)
+}
+
+/// #1064: uninstall takes away the copy, `infraternal.previous`, the link to the copy and the
+/// emptied folder, and the dry-run lines name each of them first.
+#[test]
+fn uninstall_removes_the_copy_its_previous_the_link_and_the_folder() {
+    let machine = Machine::new(b"server image");
+    published_twice(&machine);
+    let planned = plan_removal(&machine.layout()).unwrap().planned();
+    assert_eq!(planned.len(), 4, "{planned:?}");
+    let (removed, kept) = take_away(&machine);
+    assert!(kept.is_empty(), "{kept:?}");
+    assert_eq!(removed.len(), 4, "{removed:?}");
+    assert!(fs::symlink_metadata(machine.link()).is_err());
+    assert!(!machine.lib().exists());
+    assert!(
+        machine.link().parent().unwrap().is_dir(),
+        "/usr/local/bin stays"
+    );
+}
+
+/// #1064: a copy a later server update published (a new inode with new bytes) still belongs
+/// to the server install and goes with it.
+#[test]
+fn uninstall_removes_a_copy_an_update_replaced() {
+    let machine = Machine::new(b"server image");
+    machine.publish().unwrap();
+    let staged = machine.lib().join("update-staging");
+    fs::write(&staged, b"the update's release").unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&staged, machine.active()).unwrap();
+    let (removed, kept) = take_away(&machine);
+    assert!(kept.is_empty(), "{kept:?}");
+    assert!(
+        removed.iter().any(|line| line.ends_with("/infraternal")),
+        "{removed:?}"
+    );
+    assert!(!machine.active().exists());
+}
+
+/// #1064: a link someone pointed at another program stays, and so does a file at the link's
+/// place; each is named with the reason, and its bytes or target are untouched.
+#[test]
+fn uninstall_keeps_a_repointed_link_and_a_file_at_the_link() {
+    let repointed = Machine::new(b"server image");
+    repointed.publish().unwrap();
+    fs::remove_file(repointed.link()).unwrap();
+    std::os::unix::fs::symlink("/opt/other/infraternal", repointed.link()).unwrap();
+    let (_, kept) = take_away(&repointed);
+    assert_eq!(
+        fs::read_link(repointed.link()).unwrap(),
+        Path::new("/opt/other/infraternal")
+    );
+    assert!(
+        kept.iter().any(|line| line.contains("is not a link to")),
+        "{kept:?}"
+    );
+    assert!(!repointed.active().exists(), "the copy itself still goes");
+
+    let file = Machine::new(b"server image");
+    file.publish().unwrap();
+    fs::remove_file(file.link()).unwrap();
+    fs::write(file.link(), b"someone else's command").unwrap();
+    let (_, kept) = take_away(&file);
+    assert_eq!(fs::read(file.link()).unwrap(), b"someone else's command");
+    assert!(kept.iter().any(|line| line.contains("stays")), "{kept:?}");
+}
+
+/// #1064: a copy that someone other than root could change isn't init's and stays, and the
+/// folder holding it, or any other file, stays too.
+#[test]
+fn uninstall_keeps_a_copy_others_can_change_and_a_folder_with_other_files() {
+    let machine = Machine::new(b"server image");
+    machine.publish().unwrap();
+    fs::set_permissions(machine.active(), fs::Permissions::from_mode(0o775)).unwrap();
+    fs::write(machine.lib().join("notes"), b"mine").unwrap();
+    let (removed, kept) = take_away(&machine);
+    assert!(machine.active().is_file());
+    assert!(machine.lib().join("notes").is_file());
+    assert!(
+        kept.iter()
+            .any(|line| line.contains("other files are still in it")),
+        "{kept:?}"
+    );
+    assert!(
+        kept.iter()
+            .any(|line| line.contains("not a file only root can change")),
+        "{kept:?}"
+    );
+    assert_eq!(removed, ["the link /usr/local/bin/infraternal"]);
+}
+
+/// #1064: a folder on the way that another account could change refuses before anything is
+/// removed.
+#[test]
+fn uninstall_refuses_an_untrusted_folder_before_any_change() {
+    let machine = Machine::new(b"server image");
+    machine.publish().unwrap();
+    fs::set_permissions(machine.lib(), fs::Permissions::from_mode(0o775)).unwrap();
+    let text = match plan_removal(&machine.layout()) {
+        Err(InstallError::Hardened(text)) => text,
+        other => panic!("expected the folder refusal, got {:?}", other.map(|_| ())),
+    };
+    assert!(text.contains("nothing was changed"), "{text}");
+    assert!(machine.active().is_file());
+    assert!(fs::symlink_metadata(machine.link()).is_ok());
+}
+
+/// #1064: a copy replaced after the check is a different inode, so it stays.
+#[test]
+fn uninstall_keeps_a_copy_replaced_after_the_check() {
+    let machine = Machine::new(b"server image");
+    machine.publish().unwrap();
+    let mut removal = plan_removal(&machine.layout()).unwrap();
+    let staged = machine.lib().join("late");
+    fs::write(&staged, b"put there after the check").unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&staged, machine.active()).unwrap();
+    remove(&machine.layout(), &mut removal).unwrap();
+    assert_eq!(
+        fs::read(machine.active()).unwrap(),
+        b"put there after the check"
+    );
+    assert!(
+        removal
+            .kept
+            .iter()
+            .any(|line| line.contains("changed after it was checked")),
+        "{:?}",
+        removal.kept
+    );
+}
