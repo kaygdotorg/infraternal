@@ -419,16 +419,9 @@ async fn the_service_can_cancel_an_open_move_at_startup() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     start_move(&f, NOW).await;
-    assert!(
-        server_move::cancel_open_move(&f.auth, NOW + 1)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !server_move::cancel_open_move(&f.auth, NOW + 1)
-            .await
-            .unwrap()
-    );
+    assert!(f.auth.cancel_open_move_at_start(NOW + 1).await.unwrap());
+    assert_eq!(&*f.auth.origin(), ORIGIN);
+    assert!(!f.auth.cancel_open_move_at_start(NOW + 1).await.unwrap());
     let again = Auth::new(f.auth.pool.clone(), "auth.example.test", ORIGIN)
         .await
         .unwrap();
@@ -1561,12 +1554,116 @@ async fn the_service_move_back_publishes_after_its_commit() {
     let f = fixture().await;
     start_move(&f, NOW).await;
     let events = f.auth.revocation_events(&f.user);
-    assert!(
-        server_move::cancel_open_move(&f.auth, NOW + 1)
-            .await
-            .unwrap()
-    );
+    assert!(f.auth.cancel_open_move_at_start(NOW + 1).await.unwrap());
     assert!(events.has_changed().unwrap());
+}
+
+/// How long [`drop_after_publish`] waits for one step before it fails by name. A fixed bound,
+/// far above a normal step and not derived from any product constant: a change that stops the
+/// publish or never finishes the unit must show as this test FAILED, not as a hung run that
+/// also holds `SERIAL` and stalls every other move test (#1042, r4 mutants).
+const STEP_LIMIT: Duration = Duration::from_secs(30);
+
+/// Drive `request` (a move start or end) until its commit has published, then drop it while
+/// the rest of its unit waits on the handoff codes, which this holds. Then check that the
+/// address lock is still held by that unit, let it finish (with the remote feature, until the
+/// move hook has run), and return how often the move hook was told (#1042).
+async fn drop_after_publish<T>(f: &Fixture, request: impl Future<Output = T>) -> usize {
+    let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // The unit releases the address lock just before it tells the hook, so taking the lock does
+    // not prove the hook ran: the hook also signals this, and the test waits for it.
+    #[cfg(feature = "remote")]
+    let hook_ran = Arc::new(tokio::sync::Notify::new());
+    #[cfg(feature = "remote")]
+    {
+        let (told, hook_ran) = (told.clone(), hook_ran.clone());
+        f.auth.on_move(Arc::new(move || {
+            told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            hook_ran.notify_one();
+        }));
+    }
+    let mut events = f.auth.revocation_events(&f.user);
+    let handoffs = f.auth.move_handoffs.lock().await;
+    let mut request = Box::pin(request);
+    let published = tokio::time::timeout(STEP_LIMIT, async {
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("the move finished while the test held the handoff codes"),
+            changed = events.changed() => changed.unwrap(),
+        }
+    })
+    .await;
+    assert!(
+        published.is_ok(),
+        "the move published no session end within {STEP_LIMIT:?}"
+    );
+    drop(request);
+    assert!(
+        f.auth.address_change.try_write().is_err(),
+        "a dropped move released the address lock before its addresses were settled"
+    );
+    drop(handoffs);
+    let settled = tokio::time::timeout(STEP_LIMIT, f.auth.address_change.write()).await;
+    assert!(
+        settled.is_ok(),
+        "the dropped move did not finish its unit within {STEP_LIMIT:?}"
+    );
+    drop(settled);
+    #[cfg(feature = "remote")]
+    {
+        let heard = tokio::time::timeout(STEP_LIMIT, hook_ran.notified()).await;
+        assert!(
+            heard.is_ok(),
+            "the dropped move did not tell the move hook within {STEP_LIMIT:?}"
+        );
+    }
+    told.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The addresses in memory are the ones a fresh start reads from the store.
+async fn memory_matches_store(f: &Fixture) {
+    let stored = Auth::new(f.auth.pool.clone(), "auth.example.test", ORIGIN)
+        .await
+        .unwrap();
+    assert_eq!(f.auth.origin(), stored.origin());
+    assert_eq!(
+        f.auth
+            .addresses()
+            .previous
+            .as_ref()
+            .map(|p| p.origin.clone()),
+        stored
+            .addresses()
+            .previous
+            .as_ref()
+            .map(|p| p.origin.clone())
+    );
+}
+
+/// A move start whose request is dropped after its commit still switches the addresses in
+/// memory and tells the move hook before it lets a passkey finish run (#1042 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_move_start_still_settles_its_addresses() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let told = drop_after_publish(&f, start_move(&f, NOW)).await;
+    assert_eq!(&*f.auth.origin(), NEW);
+    memory_matches_store(&f).await;
+    assert_eq!(told, usize::from(cfg!(feature = "remote")));
+}
+
+/// The same for an end: moving back with the request dropped after the commit leaves memory
+/// on the old address, like the store (#1042 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_move_end_still_settles_its_addresses() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    start_move(&f, NOW).await;
+    let told = drop_after_publish(&f, end_move(&f, server_move::Keep::Old, NOW + 1)).await;
+    assert_eq!(&*f.auth.origin(), ORIGIN);
+    assert!(f.auth.addresses().previous.is_none());
+    memory_matches_store(&f).await;
+    assert_eq!(told, usize::from(cfg!(feature = "remote")));
 }
 
 /// The p50 and the largest of `samples`, which it sorts.
