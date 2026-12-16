@@ -173,6 +173,22 @@ test.describe("iphone back", () => {
     await expectSetupStep(page, 1);
   });
 
+  test("going back to the passkey step by its dot from the keyboard keeps focus in the card", async ({ page }) => {
+    const token = await freshSetup(page);
+    await page.locator("#setup-token").fill(token);
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.locator("#setup-username").fill("steps_test");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("button", { name: "Create passkey" }).click();
+    await expect(page.getByRole("heading", { name: "Save your recovery key" })).toBeVisible();
+    await page.getByRole("button", { name: "Step 3, done" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("heading", { name: "Create your passkey" })).toBeVisible();
+    await expectSetupStep(page, 3);
+    // The pressed dot was redrawn; focus lands on the step's button, not the page.
+    await expect(page.locator("#setup-next")).toBeFocused();
+  });
+
   test("Not now on device connections ends setup with the welcome", async ({ page }) => {
     await walkTheWizard(page);
     await expectSetupStep(page, 5);

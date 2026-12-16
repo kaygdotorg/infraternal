@@ -172,6 +172,8 @@ export function mountSetup(
   }
 
   function moveTo(next: number, instant = false): void {
+    // Nothing moves while a step's work is in flight (token check, passkey, saving the recovery key).
+    if (state.busy) return;
     if (next < 0 || next >= SETUP_STEPS.length || next === index || next > index + 1) return;
     markMotion(instant);
     completedStep = index;
@@ -180,9 +182,13 @@ export function mountSetup(
     state.error = "";
     host.querySelector<HTMLElement>("#auth-error")!.textContent = "";
     showSetupLine("");
+    // A step dot that was pressed is redrawn, so focus would fall to the page. Steps with a field focus it themselves;
+    // the passkey step has none, so its button takes focus and the keyboard stays in the card.
+    const hadFocus = host.contains(document.activeElement);
     renderSteps(instant);
     renderPane(instant ? "none" : direction);
     renderFooter();
+    if (hadFocus && !host.contains(document.activeElement)) host.querySelector<HTMLButtonElement>("#setup-next")?.focus({ preventScroll: true });
   }
 
   function renderTokenStep(body: HTMLElement): void {
@@ -310,6 +316,8 @@ export function mountSetup(
     markMotion(true);
     state.busy = true;
     state.error = "";
+    // The finished dots stop going back while the passkey prompt is up.
+    renderSteps(true);
     renderPane("none");
     renderFooter();
     const count = host.querySelector<HTMLElement>("#setup-next .busy-count")!;
@@ -347,6 +355,7 @@ export function mountSetup(
       if (error instanceof AuthError && error.code === "setup_unfinished") { restartAfterExpiry(error.message); return; }
       state.error = safeAuthMessage(error);
       host.querySelector<HTMLElement>("#auth-error")!.textContent = "";
+      renderSteps(true);
       renderPane("none");
       renderFooter();
     }
@@ -421,6 +430,8 @@ export function mountSetup(
     if (!state.saved || state.busy || !state.finishRegistration) return;
     markMotion(true);
     state.busy = true;
+    // From here the account is being made: the finished dots stop going back.
+    renderSteps(true);
     renderFooter();
     const button = host.querySelector<HTMLButtonElement>("#setup-next")!;
     const waiting = loading(button.querySelector<HTMLElement>(".busy-count")!, 400);
@@ -435,6 +446,7 @@ export function mountSetup(
       waiting.done();
       state.busy = false;
       host.querySelector<HTMLElement>("#auth-error")!.textContent = safeAuthMessage(error);
+      renderSteps(true);
       renderFooter();
     }
   }
