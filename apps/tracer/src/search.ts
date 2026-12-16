@@ -45,6 +45,15 @@ class Mailbox {
     this.queued = undefined;
   }
 
+  /**
+   * Cancel the pending command only if it reads the catalogue (a window, a step or a count). A replacement shares this
+   * mailbox, and a newer query must not drop its `begin`, `append` or `commit`: the catalogue would stay unpublished.
+   */
+  dropQueuedQuery(): void {
+    const kind = this.queued?.command.kind;
+    if (kind === "window" || kind === "step" || kind === "count") this.dropQueued();
+  }
+
   /** End any active and pending calls, then release the worker and its linear memory. */
   close(): void {
     this.closed = true;
@@ -120,13 +129,23 @@ export function createSearchIndex(): SearchIndex {
   return new WorkerCatalogue();
 }
 
-/** Stage separately so an invalid replacement can release all of its memory at once. */
+/**
+ * One worker holds the published catalogue and stages its replacements (#1090). The Rust catalogue keeps the published
+ * snapshot until `commit`, so a search between replacements still reads the last one, and a rejected batch drops only the
+ * staging area. A worker is never started per replacement: each start fetches the worker, its loader and the WebAssembly in
+ * turn, one network round trip after another, and the palette replaces its catalogue on every open and every change of the
+ * sessions it lists. A separate staging worker per replacement was the earlier design; it let a failed replacement return its
+ * memory at once, but it made every replacement pay a full worker start (about 1.2 s at the test link's 300 ms round trip) and
+ * made every search wait for it. A rejected replacement is a caller error (a duplicate ID, an oversize field), so its memory
+ * staying with the worker until the next replacement or close is the cheaper side of that trade.
+ */
 class WorkerCatalogue implements SearchIndex {
-  private current = new Mailbox();
-  private staged: Mailbox | undefined;
+  private readonly mailbox = new Mailbox();
   private replacing: Promise<void> | undefined;
   private closed = false;
   private turn = 0;
+  /** Bumped by every replacement, so an older one stops at its next message. */
+  private generation = 0;
   private size = 0;
 
   /** Cancel previous searches and publish only a fully admitted replacement. */
@@ -134,9 +153,8 @@ class WorkerCatalogue implements SearchIndex {
     if (this.closed) return Promise.reject(new Error("search index is closed"));
     if (rows.length > MAX_ROWS) return Promise.reject(new Error("search catalogue is too large"));
     this.cancel();
-    this.staged?.close();
-    const stage = this.staged = new Mailbox();
-    const replacement = this.writeRows(rows, stage);
+    const generation = ++this.generation;
+    const replacement = this.writeRows(rows, generation);
     this.replacing = replacement;
     void replacement.finally(() => {
       if (this.replacing === replacement) this.replacing = undefined;
@@ -160,14 +178,14 @@ class WorkerCatalogue implements SearchIndex {
     if (this.replacing) await this.replacing.catch(() => undefined);
     if (turn !== this.turn) return undefined;
     try {
-      let result = await this.current.send({ kind: "window", text: query, ranked: options.order !== "source", offset, limit });
+      let result = await this.mailbox.send({ kind: "window", text: query, ranked: options.order !== "source", offset, limit });
       while (result && turn === this.turn) {
         if (typeof result.value === "object" && "ids" in result.value) {
           let count: Promise<number | undefined> | undefined;
           const { ids, more, total } = result.value;
           return { ids, more, count: () => count ??= this.count(turn, total) };
         }
-        result = await this.current.send({ kind: "step" });
+        result = await this.mailbox.send({ kind: "step" });
       }
     } catch (error) {
       if (turn === this.turn) throw error;
@@ -175,40 +193,40 @@ class WorkerCatalogue implements SearchIndex {
     return undefined;
   }
 
-  /** Stop scheduling work for the prior query and discard any queued message. */
+  /** Stop scheduling work for the prior query and discard its queued message. A replacement in progress continues. */
   cancel(): void {
     this.turn++;
-    this.current.dropQueued();
+    this.mailbox.dropQueuedQuery();
   }
 
-  /** Release the published and staged workers. */
+  /** Release the worker and its catalogue. */
   close(): void {
     if (this.closed) return;
     this.closed = true;
     this.cancel();
-    this.current.close();
-    this.staged?.close();
-    this.staged = undefined;
+    this.mailbox.close();
   }
 
-  /** A failed or superseded build frees the staging worker, leaving the live snapshot usable. */
-  private async writeRows(rows: readonly SearchRow[], stage: Mailbox): Promise<void> {
+  /**
+   * Stages the rows in the worker and publishes them. Every batch is encoded and checked before the first message, so an
+   * oversize field never reaches the worker. A newer replacement drops this one's queued message (the mailbox resolves it as
+   * superseded) or stops it at its next message, and the newer one's `begin` starts a fresh staging area.
+   */
+  private async writeRows(rows: readonly SearchRow[], generation: number): Promise<void> {
+    const encoded = [...batches(rows)];
+    const current = (): boolean => generation === this.generation;
     try {
-      if (!await stage.send({ kind: "begin" })) return;
-      for (const json of batches(rows)) {
-        if (!await stage.send({ kind: "append", json })) return;
+      if (!await this.mailbox.send({ kind: "begin" }) || !current()) return;
+      for (const json of encoded) {
+        if (!await this.mailbox.send({ kind: "append", json }) || !current()) return;
       }
-      const committed = await stage.send({ kind: "commit" });
-      if (this.staged !== stage) return;
-      if (typeof committed?.value !== "number") throw new Error("invalid search replacement reply");
+      const committed = await this.mailbox.send({ kind: "commit" });
+      if (!committed || !current()) return;
+      if (typeof committed.value !== "number") throw new Error("invalid search replacement reply");
       this.size = committed.value;
-      this.current.close();
-      this.current = stage;
     } catch (error) {
-      if (this.staged === stage) throw error;
-    } finally {
-      if (this.staged === stage) this.staged = undefined;
-      if (this.current !== stage) stage.close();
+      // Only the newest replacement reports: an older one's failure says nothing about the catalogue being published.
+      if (current()) throw error;
     }
   }
 
@@ -218,7 +236,7 @@ class WorkerCatalogue implements SearchIndex {
     let total = 0;
     try {
       for (let offset = 0; turn === this.turn && offset < this.size;) {
-        const reply = await this.current.send({ kind: "count", offset });
+        const reply = await this.mailbox.send({ kind: "count", offset });
         if (!reply || turn !== this.turn) return undefined;
         const value = reply.value;
         if (typeof value !== "object" || !("next" in value) || value.next <= offset || value.next > this.size) {
