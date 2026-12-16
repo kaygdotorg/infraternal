@@ -16,7 +16,23 @@
 //! - **Guess**: the older control-IP-plus-local-port address, kept last. It is still right for a
 //!   port-preserving NAT before the server has observed the node, and for older servers.
 //!
-//! The coordinator puts them in that order ([`order`]); a node that accepts the list
+//! Two more kinds came with #1085, so two devices behind carrier-grade NAT can still go direct:
+//!
+//! - **Global IPv6**: the node's own stable global unicast IPv6 address on its default IPv6 route,
+//!   with its mesh port ([`global_addresses`]). IPv6 needs no NAT, so two nodes that both have one
+//!   reach each other directly; both sides send at once (each walks when it applies the snapshot),
+//!   which opens stateful IPv6 firewalls the same way it opens an IPv4 NAT. A peer gets it only when
+//!   it has one of its own, because a node without IPv6 would spend a whole [`STEP`] on an address
+//!   it cannot send to. Temporary (privacy) addresses are never offered: they rotate, and they
+//!   exist so that remote sites cannot follow a host.
+//! - **Relay-reflexive**: the public address and port the node's home relay sees its mesh packets
+//!   come from (D196: "each node learns its public address from the server and relays"). The node
+//!   asks the relay itself and reports the answer; the coordinator keeps it only when its IP is one
+//!   the server saw for that node ([`valid_relay_reflexive`]), so a member cannot aim its peers at
+//!   a third party. It helps a node the server's mesh device has not observed yet.
+//!
+//! The coordinator puts them in the order LAN, global IPv6, server-reflexive, relay-reflexive,
+//! guess ([`order`]); a node that accepts the list
 //! ([`crate::dataplane::Peer::candidates`]) walks it with a [`Rotation`] until a packet comes back.
 //! Choices, and the alternatives rejected:
 //! - LAN addresses come from the default route, not from every interface: an interface list carries
@@ -43,6 +59,12 @@ pub struct NodeCandidates {
     pub reflexive: Option<SocketAddr>,
     /// The node's own private addresses with its listen port, at most [`MAX_LAN`].
     pub lan: Vec<SocketAddr>,
+    /// The node's stable global IPv6 address with its listen port ([`valid_global`]), offered
+    /// only to peers that have one too (#1085).
+    pub global: Option<SocketAddr>,
+    /// The public address and port the node's relay saw its mesh packets come from, kept only
+    /// when its IP matches one the server saw for the node ([`valid_relay_reflexive`], #1085).
+    pub relay_reflexive: Option<SocketAddr>,
 }
 
 impl NodeCandidates {
@@ -99,17 +121,29 @@ fn same_network(own: IpAddr, theirs: IpAddr) -> bool {
 ///
 /// LAN addresses come first, and only when both nodes sit behind one public address
 /// ([`NodeCandidates::same_site`]): a shared router that does not hairpin can only be crossed on
-/// the LAN, and the LAN is the shortest path anyway. Then the server-reflexive address, then the
-/// guess.
+/// the LAN, and the LAN is the shortest path anyway.
+///
+/// Then the peer's global IPv6 address, but only when the viewer reported one too: with IPv6 on
+/// both ends no NAT sits in the way, so it beats any IPv4 mapping, while a viewer without IPv6
+/// would lose a whole [`STEP`] on it. Then the server-reflexive address, the relay-reflexive one
+/// (usually the same and dropped as a duplicate), and the guess.
 #[must_use]
 pub fn order(viewer: &NodeCandidates, peer: &NodeCandidates) -> Vec<SocketAddr> {
-    let mut list = Vec::with_capacity(MAX_LAN + 2);
+    let mut list = Vec::with_capacity(MAX_LAN + 4);
     let lan: &[SocketAddr] = if viewer.same_site(peer) {
         &peer.lan
     } else {
         &[]
     };
-    for address in lan.iter().copied().chain(peer.reflexive).chain(peer.guess) {
+    let global = peer.global.filter(|_| viewer.global.is_some());
+    for address in lan
+        .iter()
+        .copied()
+        .chain(global)
+        .chain(peer.reflexive)
+        .chain(peer.relay_reflexive)
+        .chain(peer.guess)
+    {
         if !list.contains(&address) {
             list.push(address);
         }
@@ -200,6 +234,136 @@ pub fn lan_addresses(port: u16, exclude: &[IpAddr]) -> Vec<SocketAddr> {
         })
         .collect();
     valid_lan(&found)
+}
+
+/// Whether `ip` is a global unicast IPv6 address a peer anywhere can send to: inside `2000::/3`,
+/// and not a 6to4 (`2002::/16`) or Teredo (`2001::/32`) address. Those two carry IPv6 over IPv4
+/// through public relay routers we do not run, so they are no better than the IPv4 candidates.
+/// Unique local, link-local, loopback and multicast addresses all sit outside `2000::/3`.
+#[must_use]
+pub const fn is_global_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    (segments[0] & 0xe000) == 0x2000
+        && segments[0] != 0x2002
+        && !(segments[0] == 0x2001 && segments[1] == 0)
+}
+
+/// Keep the one global IPv6 candidate a node may publish: the first reported address that is
+/// sendable and [`is_global_ipv6`]. An IPv4-mapped address is IPv4 and does not count.
+///
+/// The coordinator applies this to what a node reports (#1085), so a node can offer its peers at
+/// most one public IPv6 address and never an IPv4 one under this name. Like the server-reflexive
+/// address it is a public coordinate, so the Access policy filter for private scopes does not
+/// apply to it.
+#[must_use]
+pub fn valid_global(reported: &[SocketAddr]) -> Option<SocketAddr> {
+    reported.iter().find_map(|address| {
+        crate::policy::discovery::usable_address(*address)
+            .ok()
+            .filter(|address| matches!(address.ip(), IpAddr::V6(ip) if is_global_ipv6(ip)))
+    })
+}
+
+/// Keep a relay-reflexive address a node reported (#1085) only when the server can vouch for its
+/// IP: a sendable, public IPv4 address whose IP equals the node's control connection source
+/// (`guess`) or the address the server's mesh device saw (`reflexive`).
+///
+/// The node learns it by asking its relay, which today always runs on the server's machine
+/// (D402 Q4 slice 1), so an honest answer carries the same public IP the server already sees and
+/// only the port is new. Without this check a member could make every peer send handshakes to any
+/// host on the internet. A relay on another machine behind a NAT that maps per destination IP
+/// would be refused here; that needs the relay itself to report, which is later work.
+#[must_use]
+pub fn valid_relay_reflexive(
+    reported: Option<SocketAddr>,
+    guess: Option<SocketAddr>,
+    reflexive: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    let address = crate::policy::discovery::usable_address(reported?).ok()?;
+    let vouched = |known: Option<SocketAddr>| {
+        known.is_some_and(|known| known.ip().to_canonical() == address.ip())
+    };
+    (address.is_ipv4() && !is_private_scope(address.ip()) && (vouched(guess) || vouched(reflexive)))
+        .then_some(address)
+}
+
+/// `/proc/net/if_inet6` flags that make an address unfit to publish: temporary (privacy, `0x01`),
+/// failed duplicate detection (`0x08`), deprecated (`0x20`) and still tentative (`0x40`). The
+/// kernel prints the low byte of the address flags, which holds all four.
+const UNSTABLE_IPV6: u8 = 0x01 | 0x08 | 0x20 | 0x40;
+
+/// One `/proc/net/if_inet6` row as [`stable_global`] reads it: address, flags and interface
+/// name. The scope column is not needed: [`is_global_ipv6`] only passes global-scope addresses.
+type IfInet6Row<'a> = (std::net::Ipv6Addr, u8, &'a str);
+
+/// Parse one `/proc/net/if_inet6` line: 32 hex digits of address, then the interface index,
+/// prefix length, scope and flags in hex, then the interface name. `None` for anything else.
+fn if_inet6_row(line: &str) -> Option<IfInet6Row<'_>> {
+    let mut fields = line.split_whitespace();
+    let address = u128::from_str_radix(fields.next()?, 16).ok()?;
+    let mut fields = fields.skip(3);
+    let flags = u8::from_str_radix(fields.next()?, 16).ok()?;
+    Some((address.into(), flags, fields.next()?))
+}
+
+/// The stable global IPv6 address to publish, read from a `/proc/net/if_inet6` table.
+///
+/// `source` is the address the kernel picks for the default IPv6 route. With privacy extensions
+/// on it is a temporary address, so this looks up its interface and takes a stable global
+/// address on that same interface instead: `source` itself when it is stable, otherwise the lowest
+/// one, so repeated reads agree. Only the default route's interface counts, for the same reason
+/// as [`lan_addresses`]: other interfaces carry container bridges and VPN addresses. Rows the
+/// table cannot parse are skipped.
+#[must_use]
+pub fn stable_global(table: &str, source: std::net::Ipv6Addr) -> Option<std::net::Ipv6Addr> {
+    let rows: Vec<IfInet6Row<'_>> = table.lines().filter_map(if_inet6_row).collect();
+    let interface = rows.iter().find(|row| row.0 == source)?.2;
+    rows.iter()
+        .filter(|row| row.2 == interface && row.1 & UNSTABLE_IPV6 == 0 && is_global_ipv6(row.0))
+        .map(|row| row.0)
+        .min_by_key(|address| (*address != source, *address))
+}
+
+/// This node's global IPv6 candidate (#1085): a stable global address on the default IPv6
+/// route's interface ([`stable_global`]), with the mesh `port`, or nothing. `exclude` holds the
+/// node's own mesh addresses.
+///
+/// Linux reads the address flags from `/proc/net/if_inet6`. Other systems offer nothing yet:
+/// without the flags a temporary address cannot be told from a stable one, and publishing a
+/// privacy address is what this must never do.
+#[cfg(feature = "engine")]
+#[must_use]
+pub fn global_addresses(port: u16, exclude: &[IpAddr]) -> Vec<SocketAddr> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::net::{Ipv6Addr, UdpSocket};
+        let source = || {
+            let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+            socket
+                .connect((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 9))
+                .ok()?;
+            match socket.local_addr().ok()?.ip() {
+                IpAddr::V6(ip) => Some(ip),
+                IpAddr::V4(_) => None,
+            }
+        };
+        let Some(source) = source() else {
+            return Vec::new();
+        };
+        let Ok(table) = std::fs::read_to_string("/proc/net/if_inet6") else {
+            return Vec::new();
+        };
+        stable_global(&table, source)
+            .filter(|ip| !exclude.contains(&IpAddr::V6(*ip)))
+            .map(|ip| SocketAddr::new(ip.into(), port))
+            .into_iter()
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (port, exclude);
+        Vec::new()
+    }
 }
 
 /// How long one candidate gets before the next: one `WireGuard` handshake retry interval
@@ -422,7 +586,215 @@ mod tests {
             guess: Some(at(guess)),
             reflexive: reflexive.map(at),
             lan: lan.iter().map(|address| at(address)).collect(),
+            ..NodeCandidates::default()
         }
+    }
+
+    /// A fixture node behind carrier-grade NAT that also has global IPv6 `global` (#1085).
+    fn dual(reflexive: &str, global: Option<&str>) -> NodeCandidates {
+        NodeCandidates {
+            global: global.map(at),
+            ..node(reflexive, Some(reflexive), &[])
+        }
+    }
+
+    /// #1085: two nodes that both have global IPv6 try each other's IPv6 address first, before
+    /// any IPv4 mapping, so a pair behind two carrier NATs goes direct with no traversal at all.
+    #[test]
+    fn both_sides_with_global_ipv6_try_it_first() {
+        let viewer = dual("198.51.100.22:30254", Some("[2001:db8:22::5]:10254"));
+        let peer = dual("198.51.100.21:30254", Some("[2001:db8:21::7]:10254"));
+        assert_eq!(
+            order(&viewer, &peer),
+            [at("[2001:db8:21::7]:10254"), at("198.51.100.21:30254")]
+        );
+    }
+
+    /// #1085: a viewer without IPv6 never gets the peer's IPv6 address, so it loses no step on
+    /// an address it cannot send to; a peer without one changes nothing for a viewer that has one.
+    #[test]
+    fn global_ipv6_goes_only_to_viewers_that_have_it() {
+        let peer = dual("198.51.100.21:30254", Some("[2001:db8:21::7]:10254"));
+        let v4_only = dual("198.51.100.22:30254", None);
+        assert_eq!(order(&v4_only, &peer), [at("198.51.100.21:30254")]);
+        let viewer = dual("198.51.100.22:30254", Some("[2001:db8:22::5]:10254"));
+        let v4_peer = dual("198.51.100.21:30254", None);
+        assert_eq!(order(&viewer, &v4_peer), [at("198.51.100.21:30254")]);
+    }
+
+    /// #1085: a shared site's LAN address still comes first; the global address comes next.
+    #[test]
+    fn lan_comes_before_global_ipv6() {
+        let peer = NodeCandidates {
+            global: Some(at("[2001:db8:21::7]:10254")),
+            ..node(
+                "198.51.100.21:10254",
+                Some("198.51.100.21:10255"),
+                &["10.9.0.3:10254"],
+            )
+        };
+        let neighbour = NodeCandidates {
+            global: Some(at("[2001:db8:21::8]:10254")),
+            ..node("198.51.100.21:10254", Some("198.51.100.21:10254"), &[])
+        };
+        assert_eq!(
+            order(&neighbour, &peer),
+            [
+                at("10.9.0.3:10254"),
+                at("[2001:db8:21::7]:10254"),
+                at("198.51.100.21:10255"),
+                at("198.51.100.21:10254"),
+            ]
+        );
+    }
+
+    /// #1085: the relay-reflexive address sits after the server-reflexive one and before the
+    /// guess; when both observers saw the same mapping it appears once.
+    #[test]
+    fn relay_reflexive_comes_after_server_reflexive_and_once() {
+        let viewer = node("198.51.100.22:10254", None, &[]);
+        let mut peer = node("198.51.100.21:10254", Some("198.51.100.21:30254"), &[]);
+        peer.relay_reflexive = Some(at("198.51.100.21:30999"));
+        assert_eq!(
+            order(&viewer, &peer),
+            [
+                at("198.51.100.21:30254"),
+                at("198.51.100.21:30999"),
+                at("198.51.100.21:10254"),
+            ]
+        );
+        peer.relay_reflexive = peer.reflexive;
+        assert_eq!(
+            order(&viewer, &peer),
+            [at("198.51.100.21:30254"), at("198.51.100.21:10254")]
+        );
+        let unobserved = NodeCandidates {
+            relay_reflexive: Some(at("198.51.100.21:30999")),
+            ..node("198.51.100.21:10254", None, &[])
+        };
+        assert_eq!(
+            order(&viewer, &unobserved),
+            [at("198.51.100.21:30999"), at("198.51.100.21:10254")],
+            "a relay observation helps a node the server has not observed yet"
+        );
+    }
+
+    /// #1085: only global unicast IPv6 counts; ULA, link-local, mapped IPv4, 6to4 and Teredo do
+    /// not, and only the first good one is kept.
+    #[test]
+    fn only_one_global_unicast_ipv6_address_is_published() {
+        let reported = [
+            at("203.0.113.4:10254"),
+            at("[::ffff:203.0.113.4]:10254"),
+            at("[fd00::2]:10254"),
+            at("[fe80::2]:10254"),
+            at("[2002:cb00:7104::1]:10254"),
+            at("[2001:0:4136:e378::1]:10254"),
+            at("[ff02::1]:10254"),
+            at("[2001:db8:21::7]:0"),
+            at("[2001:db8:21::7]:10254"),
+            at("[2a01:db8::9]:10254"),
+        ];
+        assert_eq!(valid_global(&reported), Some(at("[2001:db8:21::7]:10254")));
+        assert_eq!(valid_global(&reported[..8]), None);
+        assert!(is_global_ipv6("2400:cb00::1".parse().unwrap()));
+        assert!(is_global_ipv6("3fff::1".parse().unwrap()));
+        assert!(!is_global_ipv6("4000::1".parse().unwrap()));
+        assert!(!is_global_ipv6("1fff::1".parse().unwrap()));
+    }
+
+    /// #1085: a relay-reflexive address is kept only when its IP is one the server saw for the
+    /// node, so a member cannot aim its peers at a third party; private and IPv6 answers are
+    /// refused.
+    #[test]
+    fn relay_reflexive_must_match_an_ip_the_server_saw() {
+        let guess = Some(at("198.51.100.21:10254"));
+        let reflexive = Some(at("198.51.100.23:30254"));
+        let check = |reported: &str| valid_relay_reflexive(Some(at(reported)), guess, reflexive);
+        assert_eq!(
+            check("198.51.100.21:41000"),
+            Some(at("198.51.100.21:41000"))
+        );
+        assert_eq!(
+            check("198.51.100.23:41000"),
+            Some(at("198.51.100.23:41000"))
+        );
+        assert_eq!(
+            check("[::ffff:198.51.100.21]:41000"),
+            Some(at("198.51.100.21:41000"))
+        );
+        assert_eq!(check("203.0.113.9:41000"), None, "a third party");
+        assert_eq!(check("198.51.100.21:0"), None);
+        assert_eq!(
+            valid_relay_reflexive(Some(at("10.0.0.5:41000")), Some(at("10.0.0.5:10254")), None),
+            None,
+            "a private address is never published as public"
+        );
+        assert_eq!(
+            valid_relay_reflexive(
+                Some(at("[2001:db8::5]:41000")),
+                Some(at("[2001:db8::5]:10254")),
+                None
+            ),
+            None
+        );
+        assert_eq!(valid_relay_reflexive(None, guess, reflexive), None);
+        assert_eq!(
+            valid_relay_reflexive(Some(at("198.51.100.21:41000")), None, None),
+            None,
+            "nothing vouches before the server has seen the node"
+        );
+    }
+
+    /// A `/proc/net/if_inet6` table from a host with privacy extensions on `wlan0`: a temporary
+    /// address (flags `01`), a deprecated one (`20`), a tentative one (`40`), a stable one (`00`),
+    /// a unique local and a link-local one, plus a container bridge with its own global address.
+    const IF_INET6: &str = "\
+20010db8002100000000000000000099 03 40 00 01    wlan0
+20010db80021000000000000000000aa 03 40 00 20    wlan0
+20010db80021000000000000000000bb 03 40 00 40    wlan0
+20010db8002100000000000000000007 03 40 00 00    wlan0
+20010db8002100000000000000000009 03 40 00 80    wlan0
+fd000000000000000000000000000002 03 40 00 00    wlan0
+fe800000000000000000000000000001 03 40 20 80    wlan0
+20010db8009900000000000000000001 04 40 00 80  docker0
+00000000000000000000000000000001 01 80 10 80       lo
+garbage
+";
+
+    /// #1085: the stable address on the default route's interface is published, never a
+    /// temporary, deprecated or tentative one, nor one from another interface.
+    #[test]
+    fn the_stable_global_address_of_the_default_interface_is_chosen() {
+        let ip = |text: &str| text.parse::<std::net::Ipv6Addr>().unwrap();
+        assert_eq!(
+            stable_global(IF_INET6, ip("2001:db8:21::99")),
+            Some(ip("2001:db8:21::7")),
+            "a temporary source is swapped for the lowest stable address"
+        );
+        assert_eq!(
+            stable_global(IF_INET6, ip("2001:db8:21::9")),
+            Some(ip("2001:db8:21::9")),
+            "a stable source is kept"
+        );
+        assert_eq!(
+            stable_global(IF_INET6, ip("2001:db8:99::1")),
+            Some(ip("2001:db8:99::1")),
+            "the bridge is its own interface"
+        );
+        assert_eq!(stable_global(IF_INET6, ip("2001:db8:77::1")), None);
+        let only_unstable = "\
+20010db8002100000000000000000099 03 40 00 01    wlan0
+20010db80021000000000000000000aa 03 40 00 20    wlan0
+20010db80021000000000000000000bb 03 40 00 40    wlan0
+20010db80021000000000000000000cc 03 40 00 08    wlan0
+fd000000000000000000000000000002 03 40 00 00    wlan0
+";
+        assert_eq!(
+            stable_global(only_unstable, ip("2001:db8:21::99")),
+            None,
+            "no stable global address means no candidate"
+        );
     }
 
     /// Behind a port-translating NAT the reflexive address comes before the stale guess.

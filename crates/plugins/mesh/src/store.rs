@@ -3222,6 +3222,8 @@ fn stored_candidates(
         guess: address("endpoint")?,
         reflexive: address("reflexive_endpoint")?,
         lan: stored_addresses(row, "lan_endpoints")?,
+        global: None,
+        relay_reflexive: None,
     })
 }
 /// A JSON array of addresses in `column` of a `mesh_nodes` row; empty when the column is NULL.
