@@ -151,6 +151,10 @@
   overflow-wrap: anywhere;
   line-height: 1.5;
 }
+/* One part of the command (a word, or a path segment: packages/ui copy-command.ts) moves to the next line whole, so a
+   line breaks only at a space or after a `/`, never at a hyphen inside `setup-token` (#1059). `max-width` lets a part
+   longer than the row still wrap inside itself (`anywhere`, above) instead of being clipped. */
+.auth-command code > span { display: inline-block; max-width: 100%; }
 .auth-command .icon-action { align-self: flex-start; flex: none; min-width: 2.75rem; min-height: 2.75rem; }
 .auth-hint { min-height: 1em; margin: 0.375rem 0 0.875rem; color: var(--fg-3); font-size: var(--ui-size-eyebrow); }
 .recovery-word-label { margin-top: 1.125rem; }
