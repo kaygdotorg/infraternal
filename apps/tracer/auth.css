@@ -285,6 +285,9 @@
    approval's way back, with the touch target's height; the expired notice keeps the field's label off its box. */
 #own-device-later, #device-connections-later { display: block; margin: 0.5rem auto 0; min-width: 2.75rem; min-height: 2.75rem; }
 #own-device-notice { margin: 0 0 1.25rem; }
+/* The note under the join link field (or under its error) keeps the 6 px step a field's hint has on the token step
+   (.auth-hint), so it never sits on the field's edge (TASTE "Nothing touches anything", #1059). */
+#own-device-note { margin-top: 0.375rem; }
 /* The passkey step's error sits between the lede, which already ends in its own gap, and "Confirm with passkey": it
    keeps one step of the 4 px scale under it, so the box never touches the button (TASTE "Nothing touches anything").
    The auth screen loads before the shell's tokens, so the token carries its value as the fallback. */

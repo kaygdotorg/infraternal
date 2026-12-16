@@ -158,6 +158,12 @@ const settle = (page: Page) => page.evaluate(() => new Promise((done) => request
 const field = (page: Page) => page.getByLabel("Join link");
 /** The step's "Add it" button. */
 const addIt = (page: Page) => page.getByRole("button", { name: "Add it" });
+/** The space between the bottom of `above` and the top of the step's note, in CSS pixels. */
+const noteGap = async (page: Page, above: string): Promise<number> => {
+  const top = (await page.locator("#own-device-note").boundingBox())!.y;
+  const box = (await page.locator(above).boundingBox())!;
+  return top - (box.y + box.height);
+};
 
 test("the step asks the server nothing and takes only an exact join link for this page", async ({ page }) => {
   await installEngine(page);
@@ -165,6 +171,8 @@ test("the step asks the server nothing and takes only an exact join link for thi
   const asked = watchAuth(page);
   await expect(page.getByText(NOTE)).toBeVisible();
   await expect(addIt(page)).toBeDisabled();
+  // The note keeps a 6 px step under the field, and under the error that replaces it, never sitting on an edge (#1059).
+  await expect(noteGap(page, "#own-device-link")).resolves.toBeGreaterThanOrEqual(6 - 0.5);
   const origin = new URL(page.url()).origin;
   for (const wrong of [
     `${origin}/join${FRAGMENT}`,
@@ -176,6 +184,7 @@ test("the step asks the server nothing and takes only an exact join link for thi
     await field(page).fill(wrong);
     await expect(page.getByRole("alert")).toHaveText(NOT_A_LINK);
     await expect(addIt(page)).toBeDisabled();
+    await expect(noteGap(page, "#own-device-link-error")).resolves.toBeGreaterThanOrEqual(6 - 0.5);
   }
   // Whitespace around a link is no exact link either (contract §3, review P3).
   await field(page).fill(`  ${origin}/${FRAGMENT} `);
