@@ -526,20 +526,40 @@ struct PendingOpen {
     /// The coordinator ended the session, or this device answered the call at
     /// [`OPEN_BOUND`]: the shell the open makes is ended at once and no link is made.
     cancelled: bool,
+    /// How far the open has got, shared with its task, so a refusal settled here can say where
+    /// it stopped (#1096).
+    progress: Arc<OpenProgress>,
+    /// When the call arrived.
+    started: tokio::time::Instant,
+    /// The bound this open was given ([`open_bound`]).
+    bound: Duration,
+    /// The stage the open had reached, and how long it had run, when `terminal.end` cancelled
+    /// it ([`Peers::cancel_open`]); `None` if it was not cancelled that way.
+    ended_at: Option<(OpenStage, Duration)>,
 }
 
 /// What one task of [`Peers`]'s open set reports.
 enum OpenStep {
     /// A shell open finished, with the prepared link (boxed, as in [`Begin::Shell`]) or the
     /// reason it was refused, and, for a shell that opened, its shim as read back from its
-    /// rendezvous (`None` when that read failed).
+    /// rendezvous or why that failed (`None` when no read-back was tried).
     Done {
         session: Uuid,
         opened: Result<Box<Prepared>, BrowserPeerRefusal>,
-        observed: Option<crate::sessions::Session>,
+        observed: Option<Result<crate::sessions::Session, ReadBackMiss>>,
     },
     /// A cancelled open's shell was ended (or there was none to end).
     Ended,
+}
+
+/// Why a new shell could not be read back. [`Peers::finish`] logs it only when the open is
+/// answered for that reason: an open the coordinator already ended logs that cause instead,
+/// so each refusal gets one line naming its cause (#1096).
+enum ReadBackMiss {
+    /// The read failed, with its kind (it names no path or account).
+    Failed(io::ErrorKind),
+    /// The open's bound passed while the shell was being read back.
+    PastBound,
 }
 
 /// The browser links of one leg-B connection. Dropping it ends every link.
@@ -685,16 +705,25 @@ impl Peers {
     /// finishes, [`Peers::finish`] ends the shell it made. A launch that never binds its socket
     /// is bounded by the launch's own deadline, whose drop kills and reaps it.
     ///
-    /// Every `resource_unavailable` this answers on its own (the bound passed, or the new shell
-    /// could not be read back) is logged with the [`OpenStage`] the open had reached and the
-    /// time it took, so a slow host reads apart from a failing one (#1096, #562).
+    /// Every `resource_unavailable` an open gets is logged once, where it is answered
+    /// ([`Peers::next_message`] at the bound, [`Peers::finish`] otherwise), with its one cause
+    /// and the [`OpenStage`] the open had reached, so a slow host reads apart from a failing
+    /// one (#1096, #562). The task itself logs nothing: only the answering side knows whether
+    /// the coordinator ended the session first, which then is the cause.
     fn spawn_open(&mut self, call: u32, prepared: Box<Prepared>) {
         let session = prepared.grant.session;
+        let started = tokio::time::Instant::now();
+        let bound = open_bound();
+        let progress = Arc::new(OpenProgress::new());
         self.pending_opens.insert(
             session,
             PendingOpen {
                 call: Some(call),
                 cancelled: false,
+                progress: Arc::clone(&progress),
+                started,
+                bound,
+                ended_at: None,
             },
         );
         let host = Arc::clone(&self.host);
@@ -703,11 +732,8 @@ impl Peers {
         let task = self.opens.spawn(async move {
             // One deadline for the open and its read-back, so the answer still leaves within
             // `OPEN_BOUND`, ahead of the coordinator's own bound.
-            let bound = open_bound();
-            let started = tokio::time::Instant::now();
             let deadline = started + bound;
-            let progress = OpenProgress::new();
-            let open = open_shell(Arc::clone(&host), prepared, &progress);
+            let open = open_shell(host, prepared, &progress);
             tokio::pin!(open);
             let finished = tokio::select! {
                 opened = &mut open => Some(opened),
@@ -718,39 +744,27 @@ impl Peers {
                 // bound, so the loop can list it in the census before the answer (see
                 // `Peers::opened`). A shell that cannot be read back is not answered as
                 // opened: [`Peers::finish`] ends it, because a shell the census never lists
-                // would have its row closed as gone while it still ran. Either miss is
-                // logged here, since the answer alone reads like a busy device (#1096).
+                // would have its row closed as gone while it still ran. A miss goes back with
+                // its cause, which `Peers::finish` logs if it is why the open is refused.
                 let observed = if opened.is_ok() {
                     progress.reach(OpenStage::ReadBack);
-                    match tokio::time::timeout_at(
-                        deadline,
-                        crate::sessions::observe(rendezvous, session.into_bytes()),
+                    Some(
+                        match tokio::time::timeout_at(
+                            deadline,
+                            crate::sessions::observe(rendezvous, session.into_bytes()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(observed)) => Ok(observed),
+                            Ok(Err(error)) => Err(ReadBackMiss::Failed(error.kind())),
+                            Err(_) => Err(ReadBackMiss::PastBound),
+                        },
                     )
-                    .await
-                    {
-                        Ok(Ok(observed)) => Some(observed),
-                        Ok(Err(error)) => {
-                            log_refused_open(
-                                &host,
-                                &format!(
-                                    "the new shell could not be read back ({:?}) after {} ms",
-                                    error.kind(),
-                                    started.elapsed().as_millis()
-                                ),
-                            );
-                            None
-                        }
-                        Err(_) => {
-                            log_refused_open(&host, &past_bound(&progress, started, bound));
-                            None
-                        }
-                    }
                 } else {
                     None
                 };
                 (opened, observed)
             } else {
-                log_refused_open(&host, &past_bound(&progress, started, bound));
                 // Room is reserved: at most `MAX_LINKS` opens are pending.
                 let _ = expired.send(session).await;
                 // The open is already answered and its shell will be ended: no read-back.
@@ -772,6 +786,8 @@ impl Peers {
     pub(crate) fn cancel_open(&mut self, session: Uuid) -> bool {
         if let Some(pending) = self.pending_opens.get_mut(&session) {
             pending.cancelled = true;
+            // Where the open was when it was ended, for the line its answer logs (#1096).
+            pending.ended_at = Some((pending.progress.stage().0, pending.started.elapsed()));
             true
         } else {
             false
@@ -792,6 +808,13 @@ impl Peers {
                         && let Some(call) = pending.call.take()
                     {
                         pending.cancelled = true;
+                        // Answered here, so logged here: the bound, unless the coordinator had
+                        // already ended the session, which is then the cause (#1096).
+                        let why = pending.ended_at.map_or_else(
+                            || past_bound(&pending.progress, pending.started, pending.bound),
+                            |(stage, after)| ended_while_opening(stage, after),
+                        );
+                        log_refused_open(&self.host, &why);
                         return Some(Message::Result(
                             0,
                             call,
@@ -818,7 +841,7 @@ impl Peers {
         &mut self,
         joined: Result<(tokio::task::Id, OpenStep), tokio::task::JoinError>,
     ) -> Option<Message> {
-        let (session, opened, observed) = match joined {
+        let (session, opened, observed, failed) = match joined {
             Ok((
                 id,
                 OpenStep::Done {
@@ -828,7 +851,7 @@ impl Peers {
                 },
             )) => {
                 self.open_tasks.remove(&id);
-                (session, opened, observed)
+                (session, opened, observed, None)
             }
             Ok((_, OpenStep::Ended)) => return None,
             // A task that failed may have started a shell before it did: end it to be sure.
@@ -836,21 +859,54 @@ impl Peers {
                 self.open_tasks.remove(&error.id())?,
                 Err(BrowserPeerRefusal::ResourceUnavailable),
                 None,
+                Some(if error.is_panic() {
+                    "panicked"
+                } else {
+                    "was stopped"
+                }),
             ),
         };
         let pending = self.pending_opens.remove(&session)?;
+        // Every refusal answered here is logged here, once, with its one cause: a failed task,
+        // then an open `terminal.end` cancelled, then (below) a shell that could not be read
+        // back. An open already answered at the bound was logged then (#562, #1096).
+        if pending.call.is_some() {
+            if let Some(how) = failed {
+                log_refused_open(
+                    &self.host,
+                    &format!(
+                        "the open task {how} at {} after {} ms",
+                        pending.progress.stage().0.name(),
+                        pending.started.elapsed().as_millis()
+                    ),
+                );
+            } else if let Some((stage, after)) = pending.ended_at {
+                log_refused_open(&self.host, &ended_while_opening(stage, after));
+            }
+        }
         let refused = |call: u32, refusal: BrowserPeerRefusal| {
             Message::Result(0, call, false, refusal.json())
         };
         match opened {
             Ok(prepared) if !pending.cancelled => match (pending.call, observed) {
-                (Some(call), Some(observed)) => {
+                (Some(call), Some(Ok(observed))) => {
                     self.opened.push(observed);
                     Some(Message::Result(0, call, true, self.link(*prepared)))
                 }
                 // The shell started but could not be read back in time: the census could not
                 // list it, so it is ended and the open refused as a busy device's would be.
-                (Some(call), None) => {
+                (Some(call), missed) => {
+                    // Otherwise the bound passed while reading back (no read-back at all
+                    // cannot reach here: only the bound skips it, and that takes the call).
+                    let why = if let Some(Err(ReadBackMiss::Failed(kind))) = missed {
+                        format!(
+                            "the new shell could not be read back ({kind:?}) after {} ms",
+                            pending.started.elapsed().as_millis()
+                        )
+                    } else {
+                        past_bound(&pending.progress, pending.started, pending.bound)
+                    };
+                    log_refused_open(&self.host, &why);
                     self.end_shell(session);
                     Some(refused(call, BrowserPeerRefusal::ResourceUnavailable))
                 }
@@ -1001,6 +1057,16 @@ fn log_refused_open(host: &Host, why: &str) {
         .push(why.to_owned());
     #[cfg(not(test))]
     let _ = host;
+}
+
+/// Why an open `terminal.end` cancelled was refused: the stage it had reached and how long it
+/// had run when the coordinator ended the session.
+fn ended_while_opening(stage: OpenStage, after: Duration) -> String {
+    format!(
+        "the session was ended while its shell opened, at {} after {} ms",
+        stage.name(),
+        after.as_millis()
+    )
 }
 
 /// Why an open that `bound` cut short, started at `started`, was refused: the stage it had

@@ -1005,6 +1005,97 @@ async fn ending_a_session_still_opening_ends_its_shell() {
     assert!(peers.pending_opens.is_empty());
 }
 
+/// `terminal.end` for a session whose shell is starting cancels the open, and the answer it
+/// gets is logged with that cause and the stage the open had reached (#562, #1096). The
+/// stand-in leaves no shim, so the read-back after it also fails; that is a consequence of the
+/// cancel, not a second cause, and is not logged.
+#[tokio::test]
+async fn a_session_ended_while_its_shell_opens_logs_the_cause_and_stage() {
+    let scratch = Scratch::new();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::clone(&release);
+    let mut peers = stubbed(&scratch, move |_| {
+        let gate = Arc::clone(&gate);
+        Box::pin(async move {
+            gate.notified().await;
+            Ok(())
+        })
+    });
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), SESSION);
+    assert!(peers.open_call(9, &browser.grant()).is_none());
+    // The open task runs up to its (stand-in) shell start before the session is ended.
+    tokio::task::yield_now().await;
+    assert!(peers.cancel_open(SESSION));
+    release.notify_one();
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!((call, ok), (9, false));
+    assert_eq!(refusal(&answer), "resource_unavailable");
+    let lines = logged(&peers);
+    let [line] = lines.as_slice() else {
+        panic!("one reason is logged: {lines:?}");
+    };
+    assert!(
+        line.starts_with("the session was ended while its shell opened, at spawn after ")
+            && line.ends_with(" ms"),
+        "{line}"
+    );
+}
+
+/// A session ended while its shell start hangs is still answered at the bound, and that
+/// answer names the end as its cause, not the bound (#1096).
+#[tokio::test(start_paused = true)]
+async fn a_session_ended_before_the_bound_logs_the_end_not_the_bound() {
+    let scratch = Scratch::new();
+    let mut peers = stubbed(&scratch, stuck);
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), SESSION);
+    assert!(peers.open_call(12, &browser.grant()).is_none());
+    tokio::task::yield_now().await;
+    assert!(peers.cancel_open(SESSION));
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!((call, ok), (12, false));
+    assert_eq!(refusal(&answer), "resource_unavailable");
+    let lines = logged(&peers);
+    let [line] = lines.as_slice() else {
+        panic!("one reason is logged: {lines:?}");
+    };
+    assert!(
+        line.starts_with("the session was ended while its shell opened, at spawn after ")
+            && line.ends_with(" ms"),
+        "{line}"
+    );
+}
+
+/// A stand-in shell opener whose task fails (panics) while it starts the shell.
+fn panicking(_: Uuid) -> Opening {
+    Box::pin(async {
+        let outcome: io::Result<()> = Ok(());
+        assert!(outcome.is_err(), "the stand-in opener fails its task");
+        outcome
+    })
+}
+
+/// An open whose task panics is answered `resource_unavailable`, and the device logs that the
+/// task failed and the stage it had reached; the panic text itself is never logged (#562,
+/// #1096).
+#[tokio::test]
+async fn a_panicked_open_task_logs_the_cause_and_stage() {
+    let scratch = Scratch::new();
+    let mut peers = stubbed(&scratch, panicking);
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), SESSION);
+    assert!(peers.open_call(10, &browser.grant()).is_none());
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!((call, ok), (10, false));
+    assert_eq!(refusal(&answer), "resource_unavailable");
+    let lines = logged(&peers);
+    let [line] = lines.as_slice() else {
+        panic!("one reason is logged: {lines:?}");
+    };
+    assert!(
+        line.starts_with("the open task panicked at spawn after ") && line.ends_with(" ms"),
+        "{line}"
+    );
+}
+
 /// A second open of a session that is still opening is refused, so two shells never race for
 /// one session id.
 #[tokio::test]
