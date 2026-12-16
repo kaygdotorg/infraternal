@@ -1,5 +1,6 @@
 //! The session-end publisher (`session_ends.rs`, #1042): it publishes only after a commit that
-//! succeeded, and a repeated account carries no session hint.
+//! succeeded, a repeated account carries no session hint, and recovery's completion wakes the
+//! person's sockets on the revocation channel without a store read.
 //!
 //! The per-path tests live next to their paths: the move's in `server_move_tests.rs`, the
 //! setup purge's in `setup_pending_tests.rs`.
@@ -71,4 +72,23 @@ async fn an_empty_end_publishes_nothing() {
         .await
         .unwrap();
     assert!(!events.has_changed().unwrap());
+}
+
+/// Recovery's completion deletes every session of the person. Its commit publishes on the
+/// revocation channel (#1042 checked this path: it was not a gap), so a socket of the person
+/// learns it without reading the store.
+#[tokio::test]
+async fn recovery_completion_publishes_on_the_revocation_channel() {
+    let f = fixture().await;
+    let (token, ready) = f
+        .auth
+        .recovery_start_with_session(&f.user, f.words.clone(), Some(&f.session), NOW)
+        .await
+        .unwrap();
+    let events = f.auth.revocation_events(&f.user);
+    let start = f.auth.legacy_ready(&token, ready).await.unwrap();
+    assert!(!events.has_changed().unwrap());
+    finish_replacement(&f, &start, &Software::new(), ready).await;
+    assert!(events.has_changed().unwrap());
+    assert!(f.auth.session(&f.session, ready).await.is_err());
 }
