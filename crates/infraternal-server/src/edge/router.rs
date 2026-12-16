@@ -466,8 +466,7 @@ impl RefusalLog {
     /// Records one refusal, decided where this is called. `name` is the requested name when there was one; it has
     /// passed the `ClientHello` reader's host name check, so it holds only letters, digits, `-` and `.`.
     ///
-    /// Returns the counts it summarised, when this call wrote the summary. When another connection is checking the
-    /// period at the same moment, this one leaves the summary to it rather than wait.
+    /// Returns the counts it summarised, when this call wrote the summary (see [`RefusalLog::summarise`]).
     fn note(&self, refused: Refused, name: Option<&str>) -> Option<[u64; Refused::KINDS]> {
         tracing::debug!(
             reason = refused.as_str(),
@@ -477,6 +476,17 @@ impl RefusalLog {
         if let Some(count) = self.counts.get(refused.kind()) {
             count.fetch_add(1, AtomicOrdering::Relaxed);
         }
+        self.summarise()
+    }
+
+    /// Writes the summary when the period allows and some refusal was counted since the last one, and returns the
+    /// counts it wrote. When another connection is checking the period at the same moment, this one leaves the
+    /// summary to it rather than wait.
+    ///
+    /// The counters are taken while the period lock is held, and a summary with nothing in it is neither written
+    /// nor stamped: another connection's summary may already have taken this refusal's count (always possible with
+    /// a zero period, and after a long stall with any period), and an empty line would tell the operator nothing.
+    fn summarise(&self) -> Option<[u64; Refused::KINDS]> {
         let now = Instant::now();
         let Ok(mut last) = self.last_summary.try_lock() else {
             return None;
@@ -484,13 +494,16 @@ impl RefusalLog {
         if last.is_some_and(|at| now.saturating_duration_since(at) < self.every) {
             return None;
         }
-        *last = Some(now);
-        drop(last);
         let taken: [u64; Refused::KINDS] = std::array::from_fn(|kind| {
             self.counts
                 .get(kind)
                 .map_or(0, |count| count.swap(0, AtomicOrdering::Relaxed))
         });
+        if taken.iter().all(|&count| count == 0) {
+            return None;
+        }
+        *last = Some(now);
+        drop(last);
         tracing::info!(
             refusals = %RefusalCounts(taken),
             "edge refused connections since the last summary"

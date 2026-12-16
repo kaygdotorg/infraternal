@@ -797,6 +797,25 @@ async fn refusals_are_summarised_at_most_once_a_period() {
     assert_eq!(log.note(Refused::Busy, None), None);
 }
 
+/// A summary always says something: with a zero period every refusal is summarised as it comes, and a summary that
+/// finds no refusal since the last one (another connection took it first) writes nothing.
+#[test]
+fn a_summary_with_no_refusals_in_it_is_not_written() {
+    let log = RefusalLog::new(Duration::ZERO);
+    let first = log
+        .note(Refused::Busy, None)
+        .expect("a zero period summarises every refusal");
+    assert_eq!(first[Refused::Busy.kind()], 1);
+    assert_eq!(first.iter().sum::<u64>(), 1);
+    // As if this were a second connection whose refusal the first summary already took.
+    assert_eq!(log.summarise(), None);
+    let second = log
+        .note(Refused::NotTls, None)
+        .expect("the next refusal is summarised");
+    assert_eq!(second[Refused::NotTls.kind()], 1);
+    assert_eq!(second.iter().sum::<u64>(), 1);
+}
+
 /// Every refusal kind has its own counter and its own summary name.
 #[test]
 fn every_refusal_kind_is_counted_apart() {
