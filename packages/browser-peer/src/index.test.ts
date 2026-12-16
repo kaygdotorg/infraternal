@@ -29,6 +29,24 @@ const nodeIdentity = new Uint8Array(1984);
 /** The host ID that goes with {@link nodeIdentity} in a roster entry. */
 const nodeHostId = new Uint8Array(16);
 
+/** Counter that makes each {@link freshOpen} import a distinct module instance. */
+let freshCopies = 0;
+
+/**
+ * `openMeshPeerSocket` from a fresh copy of `./index`, whose WASM module has not been loaded yet.
+ *
+ * The module caches its loaded WASM for the life of the process, and bun runs every test file of
+ * a row in one process. Once any earlier file (open-order.test.ts, for one) has loaded the real
+ * module, the shared copy never fetches it again, so a test that needs a WASM request in flight
+ * would have nothing to abort. Which file runs first depends on the host (#988). Tests about
+ * aborting that request use this copy so they always start from an unloaded module.
+ */
+async function freshOpen(): Promise<typeof openMeshPeerSocket> {
+  freshCopies += 1;
+  const copy = (await import(`./index.ts?fresh=${freshCopies}`)) as typeof import("./index");
+  return copy.openMeshPeerSocket;
+}
+
 describe("browser-peer hardening (#580)", () => {
   test("MAX_MESSAGE_BYTES matches the 4 MiB protocol limit", () => {
     expect(MAX_MESSAGE_BYTES).toBe(4 * 1024 * 1024);
@@ -142,6 +160,7 @@ describe("browser-peer hardening (#580)", () => {
   });
 
   test("openMeshPeerSocket aborts a stalled WASM fetch under the shared timeoutMs deadline", async () => {
+    const openMeshPeerSocket = await freshOpen();
     let observedAbort = false;
     const stalledFetch: typeof fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
       new Promise<Response>((_resolve, reject) => {
@@ -165,6 +184,7 @@ describe("browser-peer hardening (#580)", () => {
   });
 
   test("openMeshPeerSocket aborts immediately when external AbortSignal fires during WASM fetch", async () => {
+    const openMeshPeerSocket = await freshOpen();
     const controller = new AbortController();
     let observedAbort = false;
     const stalledFetch: typeof fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
@@ -190,6 +210,7 @@ describe("browser-peer hardening (#580)", () => {
   });
 
   test("openMeshPeerSocket ends at once with a pin check's own error, aborting the requests in flight (#580 review P2.7)", async () => {
+    const openMeshPeerSocket = await freshOpen();
     const stop = new Error("roster stop");
     let observedAbort = false;
     const stalledFetch: typeof fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
