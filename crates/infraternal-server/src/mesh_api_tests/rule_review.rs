@@ -26,6 +26,47 @@ async fn mark_server_device(fixture: &Fixture) -> String {
     host
 }
 
+/// #1116: a login rule for "the server" reaches only the server's own terminal, before and after a
+/// device carries the server agent mark; the preview names that device, or says the server is
+/// waiting for its own device.
+#[tokio::test]
+async fn rule_review_login_rule_for_the_server_names_but_never_reaches_the_servers_device() {
+    let fixture = Fixture::new().await;
+    let service = &fixture.service;
+    let other = host_for(&fixture.pool, 7).await;
+    let change = json!({"change":{"operation":"login_add","rule":{
+        "subject":MEMBER,"account_kind":"named","account":"deploy","host":"server"}}});
+    let hosts = |impact: &serde_json::Value| -> Vec<String> {
+        impact["pairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| pair["host"]["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let waiting = call(service, OWNER, "mesh.rule.preview", change.clone(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(hosts(&waiting), ["server"]);
+    assert_eq!(waiting["server_device"]["state"], "waiting");
+    assert_eq!(
+        waiting["server_device"]["message"],
+        "Waiting for the server's own device."
+    );
+    let own = mark_server_device(&fixture).await;
+    let added = call(service, OWNER, "mesh.rule.preview", change, NOW)
+        .await
+        .unwrap();
+    assert_eq!(hosts(&added), ["server"]);
+    assert!(!hosts(&added).contains(&other));
+    assert_eq!(added["server_device"], json!({"state":"added","id":own}));
+    for pair in added["pairs"].as_array().unwrap() {
+        assert_eq!(pair["before"]["accounts"], json!([]), "{pair}");
+        assert_eq!(pair["after"]["accounts"], json!(["deploy"]), "{pair}");
+    }
+    fixture.cleanup().await;
+}
+
 /// Examples 27, 30, 31 and 33 under D425. Adding an explicit port rule
 /// preserves the open starter. Replacing the starter reveals the port limit.
 #[tokio::test]

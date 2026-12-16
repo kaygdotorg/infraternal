@@ -109,6 +109,20 @@ pub(super) async fn preview_login(
     if subject.is_some() && people.is_empty() {
         return Err(MeshApiError::NotFound);
     }
+    // The server's own device (#1116), named on the page so a person can see which device is the
+    // server's. Rules for "the server" still mean only the server's own terminal: carrying them to
+    // that device would reach accounts the unprivileged terminal never could (owner decision
+    // pending). `None` while no device carries the mark.
+    let marked: Option<Vec<u8>> = sqlx::query_scalar(concat!(
+        "SELECT ",
+        infraternal_plugin_api::marked_server_device_sql!()
+    ))
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_sql_error)?;
+    let marked: Option<[u8; 16]> = marked
+        .map(|id| id.try_into().map_err(|_| MeshApiError::Storage))
+        .transpose()?;
     let mut hosts = Vec::new();
     if matches!(rule.hosts, Hosts::All | Hosts::Host(HostRef::Embedded)) {
         let matches: bool =
@@ -148,7 +162,7 @@ pub(super) async fn preview_login(
          WHERE action IN ('mesh-ssh.login-rule-add','mesh-ssh.login-rule-remove','mesh-ssh.names-match')",
     ).fetch_one(&mut **tx).await.map_err(map_sql_error)?;
     let stamp = snapshot_stamp(&format!(
-        "{revision}:{login_revision}:{rules:?}:{people:?}:{hosts:?}:{removed:?}:{draft_rule:?}"
+        "{revision}:{login_revision}:{rules:?}:{people:?}:{hosts:?}:{marked:?}:{removed:?}:{draft_rule:?}"
     ));
     let offset = review_offset(cursor, stamp)?;
     let mut index = BTreeMap::<_, Vec<Rule>>::new();
@@ -213,6 +227,12 @@ pub(super) async fn preview_login(
         next += 1;
     }
     let mut page = impact_page(stamp, now, "login", &pairs, (next < total).then_some(next));
+    // Which device is the server's own (#1116), or a waiting state until the owner adds the
+    // server's computer as a device. Rules for the server do not reach it (see above).
+    page["server_device"] = marked.map_or_else(
+        || json!({"state":"waiting","message":"Waiting for the server's own device."}),
+        |id| json!({"state":"added","id":uuid::Uuid::from_bytes(id).to_string()}),
+    );
     if let Some(draft) = draft_rule.as_ref()
         && let Some((&id, _)) = rules.iter().find(|(_, rule)| *rule == draft)
     {
