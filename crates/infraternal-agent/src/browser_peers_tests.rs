@@ -1361,3 +1361,35 @@ fn a_lone_terminal_frame_is_sent_from_its_own_buffer() {
     assert!(overflow.is_none());
     assert_eq!(message.as_ptr(), at, "the queued buffer is the message");
 }
+
+/// A shipped build (no `test-only-fd-browser-peers`) answers an open within the 8 s bound,
+/// whatever the environment says: its `open_bound` is a `const fn` with no env read (#961).
+#[cfg(not(feature = "test-only-fd-browser-peers"))]
+#[test]
+fn a_shipped_build_keeps_the_eight_second_open_bound() {
+    assert_eq!(open_bound(), Duration::from_secs(8));
+    assert_eq!(open_bound(), OPEN_BOUND);
+}
+
+/// A test build takes only a whole number of milliseconds from 1 up to ten minutes; anything
+/// else falls back to the shipped 8 s bound, so the environment can never make the wait
+/// unbounded or zero (#961).
+#[test]
+fn a_test_open_bound_is_parsed_with_a_hard_ceiling() {
+    assert_eq!(test_open_bound(Some("120000")), Duration::from_secs(120));
+    assert_eq!(test_open_bound(Some("1")), Duration::from_millis(1));
+    assert_eq!(test_open_bound(Some(" 600000 ")), TEST_OPEN_BOUND_MAX);
+    for refused in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("-5"),
+        Some("8s"),
+        Some("1e9"),
+        Some("600001"),
+        Some("18446744073709551615"),
+        Some("99999999999999999999999"),
+    ] {
+        assert_eq!(test_open_bound(refused), OPEN_BOUND, "{refused:?}");
+    }
+}

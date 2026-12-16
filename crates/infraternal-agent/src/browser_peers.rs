@@ -115,6 +115,54 @@ pub const MAX_PQ_IN_FLIGHT: usize = 2;
 /// first and leaves a shell it does not know about. The open keeps running past it and its
 /// shell is then ended ([`Peers::next_message`]).
 const OPEN_BOUND: Duration = Duration::from_secs(8);
+
+/// The bound [`Peers::spawn_open`] gives one open: [`OPEN_BOUND`] in every shipped build.
+///
+/// A build without the `test-only-fd-browser-peers` feature has this `const fn` and reads no
+/// environment at all; the assertion below pins it to 8 s. The feature is for debug test builds
+/// only: `lib.rs` refuses to compile it without debug assertions, and the "test-only features
+/// absent" gate row checks that no shipped feature set turns it on.
+#[cfg(not(feature = "test-only-fd-browser-peers"))]
+const fn open_bound() -> Duration {
+    OPEN_BOUND
+}
+#[cfg(not(feature = "test-only-fd-browser-peers"))]
+const _: () = assert!(open_bound().as_secs() == 8 && open_bound().subsec_nanos() == 0);
+
+/// The bound one open gets in a `test-only-fd-browser-peers` build: [`OPEN_BOUND`] unless
+/// `INFRATERNAL_TEST_OPEN_BOUND_MS` names a valid one (see [`test_open_bound`]).
+///
+/// Those builds serve the stand-in browser oracles, which have no coordinator whose 10 s bound
+/// the answer must beat. On a loaded build host a cold first shell (scope, exec, shim, login
+/// shell) took longer than 8 s, so an oracle's very first open was refused before it tested
+/// anything (#961, #880). The oracles still check every refusal they mean to provoke; only the
+/// wait for a slow shell gets longer. Same seam as the manager probe budget (#355).
+#[cfg(feature = "test-only-fd-browser-peers")]
+fn open_bound() -> Duration {
+    test_open_bound(
+        std::env::var("INFRATERNAL_TEST_OPEN_BOUND_MS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The longest open bound a test build takes from the environment (#961).
+#[cfg(any(test, feature = "test-only-fd-browser-peers"))]
+const TEST_OPEN_BOUND_MAX: Duration = Duration::from_secs(600);
+
+/// Read a test build's open bound from `value`, in milliseconds.
+///
+/// Anything that is not a whole number from 1 to [`TEST_OPEN_BOUND_MAX`] (absent, empty,
+/// negative, garbage, zero or too large) gives [`OPEN_BOUND`], never an unbounded or
+/// zero wait.
+#[cfg(any(test, feature = "test-only-fd-browser-peers"))]
+fn test_open_bound(value: Option<&str>) -> Duration {
+    value
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .filter(|bound| !bound.is_zero() && *bound <= TEST_OPEN_BOUND_MAX)
+        .unwrap_or(OPEN_BOUND)
+}
 /// Time a link has for its post-quantum hello after it opened.
 const HELLO_TIME: Duration = Duration::from_secs(10);
 /// Terminal frames queued between the terminal relay and the tunnel, per link.
@@ -655,7 +703,7 @@ impl Peers {
         let task = self.opens.spawn(async move {
             // One deadline for the open and its read-back, so the answer still leaves within
             // `OPEN_BOUND`, ahead of the coordinator's own bound.
-            let bound = OPEN_BOUND;
+            let bound = open_bound();
             let started = tokio::time::Instant::now();
             let deadline = started + bound;
             let progress = OpenProgress::new();
