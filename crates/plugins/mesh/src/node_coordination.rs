@@ -12,18 +12,78 @@ type ServerListener = Option<(
     Box<dyn infraternal_plugin_api::server_path::ListenerLease>,
 )>;
 
-/// Keep a working listener until its replacement is actually bound.
+/// Keep a working listener until its replacement is actually bound. Returns whether a listener
+/// is open on `address` now.
 async fn update_listener(
     channel: &dyn NodeChannel,
     address: std::net::IpAddr,
     listener: &mut ServerListener,
-) {
+) -> bool {
     if listener
         .as_ref()
-        .is_none_or(|(current, _)| *current != address)
-        && let Ok(Some(lease)) = channel.listen_server(address).await
+        .is_some_and(|(current, _)| *current == address)
     {
+        return true;
+    }
+    if let Ok(Some(lease)) = channel.listen_server(address).await {
         *listener = Some((address, lease));
+        return true;
+    }
+    false
+}
+
+/// The first wait before the server node's worker tries its listener again.
+const LISTENER_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest wait between listener attempts.
+const LISTENER_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Retries the server node's device link listener on its mesh address while the role holds (#1116).
+///
+/// The role can arrive before the address is usable: the server's own device is told it is the
+/// server before its tunnel has the mesh address, or the port is briefly taken. Without a retry
+/// nothing would wake the worker again until an unrelated change, and devices could never move
+/// their links onto the mesh. The wait doubles from [`LISTENER_RETRY_FIRST`] up to
+/// [`LISTENER_RETRY_MAX`]. One warning is logged when attempts start failing and one line when
+/// the listener opens or the role ends, never one per attempt.
+#[derive(Default)]
+struct ListenerRetry {
+    /// The current wait, while attempts fail.
+    delay: Option<std::time::Duration>,
+    /// When the worker tries again.
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl ListenerRetry {
+    /// Record one attempt to open the listener on `address`.
+    fn attempted(&mut self, address: std::net::IpAddr, open: bool) {
+        if open {
+            if self.delay.take().is_some() {
+                tracing::info!(%address, "mesh: the server's device link listener is open");
+            }
+            self.deadline = None;
+            return;
+        }
+        let delay = match self.delay {
+            None => {
+                tracing::warn!(
+                    %address,
+                    "mesh: the server's device link listener could not open on its mesh address; \
+                     retrying"
+                );
+                LISTENER_RETRY_FIRST
+            }
+            Some(delay) => delay.saturating_mul(2).min(LISTENER_RETRY_MAX),
+        };
+        self.delay = Some(delay);
+        self.deadline = Some(tokio::time::Instant::now() + delay);
+    }
+
+    /// The role ended: stop retrying.
+    fn stop(&mut self) {
+        if self.delay.take().is_some() {
+            tracing::info!("mesh: no longer the server node; the listener retry stopped");
+        }
+        self.deadline = None;
     }
 }
 /// Whether `config` names its own node as the mesh's server node: the server computer's own
@@ -645,6 +705,7 @@ pub async fn run(
     // send the list again.
     let mut agent_restarts = channel.agent_restarts();
     let mut listener: ServerListener = None;
+    let mut listener_retry = ListenerRetry::default();
     let mut attach_retry: Option<std::time::Duration> = None;
     // Retry an ambiguous probe without weakening the identity request.
     let mut identity_retry: Option<tokio::time::Instant> = None;
@@ -1054,11 +1115,14 @@ pub async fn run(
         if binding.is_none() {
             // Local off and membership removal own listener teardown too.
             listener = None;
+            listener_retry.stop();
             peer_route = None;
         } else if let Some(config) = &serving {
             let address = std::net::IpAddr::V4(config.addresses.ipv4);
-            update_listener(channel.as_ref(), address, &mut listener).await;
+            let open = update_listener(channel.as_ref(), address, &mut listener).await;
+            listener_retry.attempted(address, open);
         } else if installed.is_some() {
+            listener_retry.stop();
             // A delivered snapshot names another server node: the role moved, so the listener
             // goes. While nothing is installed (a retried delivery) it stays, so links that moved
             // onto the mesh are not cut by a transient failure.
@@ -1151,6 +1215,7 @@ pub async fn run(
                 }
             },
             () = sleep_until_optional(config_retry) => { config_retry = None; }
+            () = sleep_until_optional(listener_retry.deadline) => { listener_retry.deadline = None; }
             () = sleep_optional(rotation_wait) => {}
             () = sleep_optional(attach_retry) => {
                 attach_retry = None;
@@ -1283,6 +1348,12 @@ mod tests {
         path_capable: AtomicBool,
         leases: Arc<AtomicUsize>,
         refuse_listener: AtomicBool,
+        /// When set, refuse every listener attempt that follows the previous one sooner than this,
+        /// and open on the first attempt after such a quiet gap. Only a timer, never the burst of
+        /// wakes that delivering a role causes, can make that attempt (#1116).
+        listen_after_quiet: Mutex<Option<std::time::Duration>>,
+        /// When each listener attempt was made, refused or not.
+        listen_attempts: Mutex<Vec<tokio::time::Instant>>,
         listened: tokio::sync::Notify,
         notices: Mutex<Option<tokio::sync::watch::Sender<()>>>,
         enabled: AtomicBool,
@@ -1348,6 +1419,8 @@ mod tests {
                 path_capable: AtomicBool::new(server),
                 leases: Arc::default(),
                 refuse_listener: AtomicBool::new(false),
+                listen_after_quiet: Mutex::new(None),
+                listen_attempts: Mutex::new(Vec::new()),
                 listened: tokio::sync::Notify::new(),
                 notices: Mutex::new(Some(notices)),
                 enabled: AtomicBool::new(true),
@@ -1483,6 +1556,18 @@ mod tests {
         ) -> PluginOperation<'_, Option<Box<dyn infraternal_plugin_api::server_path::ListenerLease>>>
         {
             Box::pin(async move {
+                let now = tokio::time::Instant::now();
+                let previous = {
+                    let mut attempts = self.listen_attempts.lock().unwrap();
+                    let previous = attempts.last().copied();
+                    attempts.push(now);
+                    previous
+                };
+                if let Some(quiet) = *self.listen_after_quiet.lock().unwrap()
+                    && previous.is_none_or(|previous| now.duration_since(previous) < quiet)
+                {
+                    return Err("Listener refused.");
+                }
                 if self.refuse_listener.load(Ordering::Acquire) {
                     return Err("Listener refused.");
                 }
@@ -2263,6 +2348,8 @@ mod tests {
         assert_eq!(channel.leases.load(Ordering::Acquire), 0);
     }
 
+    /// A refused listener replacement keeps the current lease: the old listener stays open until
+    /// a new one binds, so links on the mesh are never cut by a failed move.
     #[tokio::test]
     async fn refused_listener_replacement_preserves_the_current_lease() {
         let channel = Channel::with_server(true);
@@ -2281,6 +2368,61 @@ mod tests {
         assert_eq!(channel.leases.load(Ordering::Acquire), 1);
         drop(listener);
         assert_eq!(channel.leases.load(Ordering::Acquire), 0);
+    }
+
+    /// #1116: the server role can arrive before its mesh address takes a listener. The worker
+    /// retries on its own, with nothing else changing, and opens the listener once it can.
+    ///
+    /// Delivering the role wakes the worker several times in quick succession, and each wake
+    /// tries the listener again. So the channel refuses every attempt that comes within 900 ms of
+    /// the one before, and opens only after a quiet gap: only the retry timer makes that attempt.
+    /// The bound is a fixed literal above the longest backoff, never derived from the retry
+    /// constants, so a changed constant cannot move it.
+    #[tokio::test]
+    async fn the_server_listener_opens_when_its_address_becomes_usable_after_the_role() {
+        const QUIET: std::time::Duration = std::time::Duration::from_millis(900);
+        let service = service().await;
+        let channel = Channel::with_server(true);
+        *channel.listen_after_quiet.lock().unwrap() = Some(QUIET);
+        let task = tokio::spawn(run(
+            service.dataplane(),
+            service,
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        channel.wait().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(40),
+            channel.listened.notified(),
+        )
+        .await
+        .expect("the server listener was not retried after its first attempts were refused");
+        assert_eq!(channel.leases.load(Ordering::Acquire), 1);
+        let attempts = channel.listen_attempts.lock().unwrap().clone();
+        let [.., before, opened] = attempts[..] else {
+            panic!("the listener opened without a refused attempt first: {attempts:?}");
+        };
+        assert!(opened.duration_since(before) >= QUIET, "{attempts:?}");
+        task.abort();
+    }
+
+    /// The retry's wait doubles from one second and stops at thirty; the role ending stops it.
+    #[test]
+    fn the_listener_retry_backs_off_within_bounds() {
+        let address = std::net::Ipv4Addr::new(100, 64, 0, 1).into();
+        let mut retry = ListenerRetry::default();
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            retry.attempted(address, false);
+            waits.push(retry.delay.unwrap().as_secs());
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
+        assert!(retry.deadline.is_some());
+        retry.attempted(address, true);
+        assert!(retry.delay.is_none() && retry.deadline.is_none());
+        retry.attempted(address, false);
+        retry.stop();
+        assert!(retry.delay.is_none() && retry.deadline.is_none());
     }
 
     /// The server's listener lives only while its worker has applied an enabled configuration.
