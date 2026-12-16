@@ -12,7 +12,12 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from agent_fixture import exact, integer, varint
+from agent_fixture import HANG, exact, integer, varint
+
+# An answer slower than this is noted in the node's stderr log with its action and time (#1002).
+# The note only measures; nothing fails on it. A node's plugin calls run on one worker thread, and
+# on a shared build host one fsync on that thread has waited past 60 s for the disk journal.
+SLOW_ANSWER = 10.0
 
 
 def thread_switches(pid: int) -> dict[int, int]:
@@ -47,7 +52,10 @@ class BinaryNode:
         """
         self.state = Path(state_path) if state_path else Path(tempfile.mkdtemp(prefix="node-", dir=scratch))
         self.sock, peer = socket.socketpair()
-        self.sock.settimeout(60)
+        # A hang guard, not a speed check (#1002). Each node action can wait on the node's own
+        # fsync, and on a busy shared disk that alone took longer than the former 60 s; the
+        # stuck report in `read` says where a node that never answers was waiting.
+        self.sock.settimeout(HANG)
         env = os.environ.copy()
         prefix = [] if namespace_pid is None else [shutil.which("nsenter"), "-t", str(namespace_pid), "-n"]
         command = prefix + [shutil.which("bash"), "-c", 'leg_b_fd=$1; if [ "$leg_b_fd" != 3 ]; then exec 3<&"$leg_b_fd"; exec {leg_b_fd}<&-; fi; shift; exec "$@"',
@@ -133,15 +141,24 @@ class BinaryNode:
         self.log.write(("\n".join(lines) + "\n").encode())
         self.log.flush()
 
+    def note_if_slow(self, action, seconds):
+        """Append one line to the node's stderr log when `action` took longer than SLOW_ANSWER, so
+        a run that passes still records how long the node's disk made it wait (#1002)."""
+        if seconds > SLOW_ANSWER:
+            self.log.write(f"slow answer (#1002): {action} took {seconds * 1000:.0f} ms\n".encode())
+            self.log.flush()
+
     def call(self, action, value):
         """Send one authenticated action and preserve a short refusal reason for the proof log."""
         self.call_id += 1
+        started = time.monotonic()
         encoded = action.encode()
         self.send(0x30, struct.pack("<I", self.call_id) + varint(len(encoded)) + encoded + json.dumps(value, separators=(",", ":")).encode())
         while True:
             stream, kind, body = self.read()
             if (stream, kind) == (0, 0x31):
                 assert struct.unpack("<I", body[:4])[0] == self.call_id
+                self.note_if_slow(action, time.monotonic() - started)
                 if body[4] != 1:
                     detail = body[5:].decode("utf-8", "replace")[:256]
                     raise RuntimeError(f"Mesh node action {action!r} refused: {detail}")
