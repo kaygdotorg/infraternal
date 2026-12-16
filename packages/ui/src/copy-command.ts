@@ -17,14 +17,15 @@ interface CopyCommandOptions {
 
 /**
  * Splits `command` into the parts a line may break between, in order: runs of whitespace as they are, and the words
- * between them, each word cut after every `/` it contains. Joining the parts gives back `command` exactly.
+ * between them, each word cut after every run of `/` it contains. A run stays whole, so `https://` is never cut
+ * inside its `://`. Joining the parts gives back `command` exactly.
  *
  * ```ts
  * commandParts("cd /srv/a && x") // ["cd", " ", "/", "srv/", "a", " ", "&&", " ", "x"]
  * ```
  */
 export function commandParts(command: string): string[] {
-  return command.split(/(\s+)/).filter((part) => part !== "").flatMap((part) => /^\s/.test(part) ? [part] : part.split(/(?<=\/)(?=.)/));
+  return command.split(/(\s+)/).filter((part) => part !== "").flatMap((part) => /^\s/.test(part) ? [part] : part.split(/(?<=\/)(?=[^/])/));
 }
 
 /** Create a command row and return its elements for the host view to place and label. */

@@ -20,3 +20,16 @@ test("runs of whitespace and a trailing slash survive the split", () => {
   expect(commandParts("a  b/")).toEqual(["a", "  ", "b/"]);
   expect(commandParts("").join("")).toBe("");
 });
+
+test("a URL's scheme stays whole: the line may break after a path's slash, never inside ://", () => {
+  const command = "curl -fsSL https://git.kayg.org/install.sh | sh";
+  const parts = commandParts(command);
+  expect(parts).toContain("https://");
+  expect(parts.slice(4, 7)).toEqual(["https://", "git.kayg.org/", "install.sh"]);
+  expect(parts.join("")).toBe(command);
+});
+
+test("a run of slashes is one part with the segment before it", () => {
+  expect(commandParts("a//b///c/")).toEqual(["a//", "b///", "c/"]);
+  expect(commandParts("//srv").join("")).toBe("//srv");
+});
