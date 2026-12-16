@@ -61,6 +61,8 @@ type KeyInitialization = ();
 /// How the embedded infraternal agent starts in each install scope (D436, #892).
 #[cfg(any(target_os = "linux", test))]
 mod embedded_start;
+/// The client address a trusted reverse proxy reports in `X-Forwarded-For` (#1129).
+mod forwarded;
 /// The `--listen` socket and the plain-HTTP serve loop (D436, #892).
 mod listen;
 #[cfg(test)]
@@ -1716,14 +1718,13 @@ async fn source_admission(
             .iter()
             .any(|network| network.contains(peer))
     {
-        match request.headers().get("x-forwarded-for") {
-            Some(value) => match value.to_str().ok().and_then(|value| value.parse().ok()) {
-                Some(address) => address,
-                None => {
-                    return (StatusCode::BAD_REQUEST, "invalid forwarded address").into_response();
-                }
-            },
-            None => peer,
+        // The proxy's own entry is the last one; see `forwarded` (#1129).
+        match forwarded::client_address(request.headers(), &policy.trusted_proxies) {
+            Ok(Some(address)) => address,
+            Ok(None) => peer,
+            Err(forwarded::InvalidForwarded) => {
+                return (StatusCode::BAD_REQUEST, "invalid forwarded address").into_response();
+            }
         }
     } else {
         peer
