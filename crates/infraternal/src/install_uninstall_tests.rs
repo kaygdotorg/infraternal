@@ -1,4 +1,4 @@
-//! `server uninstall` against a scratch root (#1064): the record decides what may go, a
+//! `uninstall --server` against a scratch root (#1064): the record decides what may go, a
 //! hand-written or masked unit and someone else's link stay, a dry run and a refusal change
 //! nothing, a file replaced after its check stays, a failed step is finished by a rerun, an
 //! infraternal agent beside the server keeps the command it uses, and the record goes last.
@@ -415,7 +415,7 @@ fn a_record_replaced_during_the_run_stays() {
     assert!(scratch.record_path().is_file());
     assert!(mentions(
         &outcome.kept,
-        "changed while server uninstall ran"
+        "changed while uninstall --server ran"
     ));
 }
 
@@ -463,7 +463,7 @@ fn an_infraternal_agent_beside_the_server_keeps_the_command_until_it_is_gone() {
     ));
     assert!(mentions(
         &outcome.kept,
-        "Run sudo infraternal server uninstall again"
+        "Run sudo infraternal uninstall --server again"
     ));
     assert_eq!(
         scratch.read_record().unwrap().unwrap(),
@@ -481,6 +481,64 @@ fn an_infraternal_agent_beside_the_server_keeps_the_command_until_it_is_gone() {
     assert!(fs::symlink_metadata(scratch.link()).is_err());
     assert!(!scratch.record_path().exists());
     assert!(outcome.kept.is_empty(), "{:?}", outcome.kept);
+}
+
+/// `command_waits` says when the copy stays only for the infraternal agent, in a dry run and in
+/// a real run, and never otherwise; `uninstall --all`'s review reads it to say the copy goes
+/// too (#1126).
+#[test]
+fn the_outcome_says_when_the_command_waits_for_the_infraternal_agent() {
+    let scratch = Scratch::new();
+    scratch.publish();
+    scratch.write_unit(SERVER_UNIT);
+    scratch.record(&[SERVER_UNIT], false, true);
+    assert!(!scratch.uninstall(true).0.unwrap().command_waits);
+
+    fs::write(scratch.unit(AGENT_UNIT), b"[Service]\n").unwrap();
+    assert!(scratch.uninstall(true).0.unwrap().command_waits);
+    assert!(scratch.uninstall(false).0.unwrap().command_waits);
+
+    fs::remove_file(scratch.unit(AGENT_UNIT)).unwrap();
+    let last = scratch.uninstall(false).0.unwrap();
+    assert!(!last.command_waits);
+    assert!(!scratch.copy().exists());
+}
+
+/// `uninstall --all` on a device with the server and an infraternal agent beside it (#1126):
+/// the infraternal agent goes first, so the one server step finds nothing using the copy and
+/// takes the server's units, the copy, the link and the record in the same pass.
+#[test]
+fn all_removes_the_command_in_one_pass_after_the_infraternal_agent() {
+    let scratch = Scratch::new();
+    scratch.publish();
+    scratch.write_unit(SERVER_UNIT);
+    fs::write(scratch.unit(AGENT_UNIT), b"[Service]\n").unwrap();
+    scratch.record(&[SERVER_UNIT], true, true);
+
+    let log = std::cell::RefCell::new(Vec::new());
+    let mut agent_step = || -> Result<&'static str, &'static str> {
+        // The copy is there while the infraternal agent goes: the server step didn't run yet.
+        log.borrow_mut()
+            .push(format!("agent copy={}", scratch.copy().is_file()));
+        fs::remove_file(scratch.unit(AGENT_UNIT)).map_err(|_| "agent unit")?;
+        Ok("removed")
+    };
+    let mut server_step = || {
+        log.borrow_mut()
+            .push(format!("server copy={}", scratch.copy().is_file()));
+        scratch.uninstall(false).0
+    };
+    let agent: crate::uninstall::scope::AgentStep<'_, &'static str> = &mut agent_step;
+    let server: crate::uninstall::scope::ServerStep<'_, Outcome, InstallError> = &mut server_step;
+    let done = crate::uninstall::scope::remove_all(Some(agent), Some(server)).unwrap();
+    assert_eq!(log.into_inner(), ["agent copy=true", "server copy=true"]);
+    let outcome = done.server.unwrap();
+    assert!(mentions(&outcome.removed, ACTIVE), "{:?}", outcome.removed);
+    assert!(!outcome.command_waits);
+    assert!(!scratch.unit(SERVER_UNIT).exists());
+    assert!(!scratch.copy().exists());
+    assert!(fs::symlink_metadata(scratch.link()).is_err());
+    assert!(!scratch.record_path().exists());
 }
 
 /// The host firewall unit still loading an infraternal agent's policy with the copy after the

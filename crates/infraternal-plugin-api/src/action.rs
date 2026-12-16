@@ -407,14 +407,13 @@ pub enum CliHandler {
     Up,
     /// Run the elevated half of `up` without placing credentials in process arguments.
     UpSystem,
-    /// Preview and remove the locally installed infraternal agent.
+    /// `uninstall --agent | --server | --all`: remove the infraternal agent, what a system
+    /// `server init` recorded, or both; with no scope, list what is installed (#1126).
     Uninstall,
     /// Run the configured server in the foreground.
     ServerRun,
     /// Create and start a server service.
     ServerInit,
-    /// Remove what a system `server init` made, as its record names it (#1064).
-    ServerUninstall,
     /// Explain the migration from the hidden legacy server install command.
     ServerInstallCompatibility,
     /// Read the one-time server setup token.

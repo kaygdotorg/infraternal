@@ -173,7 +173,7 @@ fn every_entry_server_init_writes_in_the_base_is_listed() {
             "{path}: {first} is not listed"
         );
     }
-    // The record `server uninstall` reads, which init writes in the base itself (#1064).
+    // The record `uninstall --server` reads, which init writes in the base itself (#1064).
     #[cfg(all(
         feature = "plugin-server",
         feature = "release",

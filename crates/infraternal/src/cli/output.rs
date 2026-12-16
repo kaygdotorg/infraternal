@@ -2007,10 +2007,19 @@ mod tests {
                 "features": [{"name": "mesh", "state": "disabled"}]
             }),
             "server setup-token" => json!({"token": "synthetic-test-value"}),
-            "server uninstall" => json!({
-                "dry_run": true,
-                "removed": ["/etc/systemd/system/infraternal-server.service"],
-                "kept": ["/usr/local/bin/infraternal stays: it is not a link to the copy"]
+            "uninstall" => json!({
+                "dry_run": false,
+                "agent": {"host_id": "0123456789abcdef0123456789abcdef", "server_retired": true},
+                "server": {
+                    "dry_run": false,
+                    "removed": [
+                        "/etc/systemd/system/infraternal-server.service",
+                        "/usr/local/lib/infraternal/infraternal"
+                    ],
+                    "kept": []
+                },
+                "installed": {"server": true, "user_server": false, "agent_system": true, "agent_user": false},
+                "commands": ["sudo infraternal uninstall --all"]
             }),
             "publish" => json!({
                 "message": "1 published service.",

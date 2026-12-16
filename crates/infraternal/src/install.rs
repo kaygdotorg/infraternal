@@ -76,7 +76,7 @@ pub(crate) mod units;
 #[path = "install_cli.rs"]
 pub(crate) mod cli;
 
-/// `server uninstall`: removes what a system `server init` made, as init's record names it and
+/// `uninstall --server`: removes what a system `server init` made, as init's record names it and
 /// only while it is still ours (#1064).
 #[cfg(all(feature = "release", machine_up, target_os = "linux"))]
 #[path = "install_uninstall.rs"]
@@ -1608,7 +1608,7 @@ fn install_hardened(
         .collect::<Vec<_>>();
 
     // Record what this run makes before the first change the record covers, so
-    // `server uninstall` can take it away even when a later step stops init (#1064).
+    // `uninstall --server` can take it away even when a later step stops init (#1064).
     #[cfg(all(feature = "release", machine_up))]
     uninstall::record_init(
         &uninstall::system_base(),

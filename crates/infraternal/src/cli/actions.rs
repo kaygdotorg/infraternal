@@ -1320,7 +1320,9 @@ fn up_action() -> ActionDefinition {
     action
 }
 
-/// Describe the removal preview and the explicit opt-in used by scripts.
+/// Describe `uninstall` with its scope (#1126, D552): `--agent`, `--server` or `--all`, the
+/// removal preview and the explicit opt-in used by scripts. With no scope it lists what is
+/// installed and exits non-zero. `server uninstall` is gone (D548).
 #[cfg(machine_up)]
 fn uninstall_action() -> ActionDefinition {
     let lines = |description| {
@@ -1392,23 +1394,95 @@ fn uninstall_action() -> ActionDefinition {
                     [],
                 ),
             ),
+            (
+                "dry_run".to_owned(),
+                JsonSchema::boolean("uninstall --server and --all: whether nothing was changed."),
+            ),
+            (
+                "removed".to_owned(),
+                lines("uninstall --server: what was removed, or would be."),
+            ),
+            (
+                "kept".to_owned(),
+                lines("uninstall --server: what was found and left in place, and why."),
+            ),
+            (
+                "server".to_owned(),
+                server_step("uninstall --all: the server step."),
+            ),
+            (
+                "agent".to_owned(),
+                JsonSchema::any(
+                    "uninstall --all: the infraternal agent step, with the fields of uninstall --agent.",
+                ),
+            ),
+            (
+                "installed".to_owned(),
+                JsonSchema::object(
+                    [
+                        (
+                            "server".to_owned(),
+                            JsonSchema::boolean(
+                                "A server set up with server init --system is recorded.",
+                            ),
+                        ),
+                        (
+                            "user_server".to_owned(),
+                            JsonSchema::boolean(
+                                "A per-user server runs for this account; uninstall --server doesn't remove it.",
+                            ),
+                        ),
+                        (
+                            "agent_system".to_owned(),
+                            JsonSchema::boolean(
+                                "The infraternal agent's system service is installed.",
+                            ),
+                        ),
+                        (
+                            "agent_user".to_owned(),
+                            JsonSchema::boolean(
+                                "This account's own infraternal agent service is installed.",
+                            ),
+                        ),
+                    ],
+                    [],
+                ),
+            ),
+            (
+                "commands".to_owned(),
+                lines("uninstall with no scope: the exact command for each choice found here."),
+            ),
         ],
         [],
     );
     ActionDefinition::new(
         ["uninstall"],
-        "Remove infraternal from this host.",
-        "Review and remove this host's installed infraternal agent.",
+        "Remove the infraternal agent, the server, or both.",
+        "Choose what to remove with --agent, --server or --all; with none, uninstall lists what is installed here and the command for each, changes nothing and exits non-zero.",
         [
-            "Review which service, files and network resources will be removed.",
-            "Confirm interactively, or pass --yes to confirm in a script.",
-            "Use --keep-state to save the enrollment and keep your sign-in keys.",
+            "--agent removes the infraternal agent: its service, files and network resources. Add --system for the system service in a script, and --keep-state to save the enrollment and keep your sign-in keys.",
+            "--server, as root, removes only what server init --system recorded in /var/lib/infraternal/server-install.json and is still init's: its unit files, the server's host firewall role, and the infraternal command's copy and link unless an infraternal agent still uses them. The server's data, releases and service accounts stay.",
+            "--all, as root, removes the infraternal agent's system service first, while the server can still confirm it, then the server, the command copy included.",
+            "Run it with --dry-run first to see what would go; that changes nothing.",
+            "Confirm at the terminal by typing Remove, or pass --yes in a script.",
         ],
         JsonSchema::object(
             [
                 (
+                    "agent".to_owned(),
+                    JsonSchema::boolean("Remove the infraternal agent installed on this device."),
+                ),
+                (
+                    "server".to_owned(),
+                    JsonSchema::boolean("Remove what server init --system made, as its record names it."),
+                ),
+                (
+                    "all".to_owned(),
+                    JsonSchema::boolean("Remove the infraternal agent's system service, then the server."),
+                ),
+                (
                     "system".to_owned(),
-                    JsonSchema::boolean("Select the system installation."),
+                    JsonSchema::boolean("With --agent: select the system installation."),
                 ),
                 (
                     "keep_state".to_owned(),
@@ -1439,8 +1513,47 @@ fn uninstall_action() -> ActionDefinition {
     .with_safety(infraternal_plugin_api::SafetyNotes {
         destructive: true,
         dry_run_first: true,
-        notes: Vec::new(),
+        notes: vec![
+            "Without --dry-run, --server and --all stop and disable the server's units and remove the server's host firewall role, which can open input when no infraternal agent policy remains."
+                .to_owned(),
+        ],
     })
+    .with_example("uninstall", "List what is installed here, changing nothing.")
+    .with_example("uninstall --agent --dry-run", "Show what removing the infraternal agent would remove.")
+    .with_example("uninstall --server --dry-run", "Show what removing the server would remove.")
+}
+
+/// The JSON one `uninstall --server` step reports inside `uninstall --all`'s result.
+#[cfg(machine_up)]
+fn server_step(description: &str) -> JsonSchema {
+    let lines = |description: &str| {
+        JsonSchema::array(
+            JsonSchema::string("A line of uninstall output."),
+            description,
+        )
+    };
+    JsonSchema::object(
+        [
+            (
+                "dry_run".to_owned(),
+                JsonSchema::boolean("Whether nothing was changed."),
+            ),
+            (
+                "removed".to_owned(),
+                lines("What was removed, or would be."),
+            ),
+            (
+                "kept".to_owned(),
+                lines("What was found and left in place, and why."),
+            ),
+        ],
+        [
+            "dry_run".to_owned(),
+            "removed".to_owned(),
+            "kept".to_owned(),
+        ],
+    )
+    .with_description(description)
 }
 
 /// `infraternal permissions`: the macOS permissions this Mac's install uses, and on a terminal a

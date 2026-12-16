@@ -60,6 +60,10 @@ pub fn build(registry: &ActionRegistry) -> Command {
     root
 }
 
+/// The id `uninstall --server` is parsed under: the shared global `--server <ORIGIN>`'s own id,
+/// so the global is never added to `uninstall` beside it (#1126).
+pub const UNINSTALL_SERVER_ID: &str = "server_override";
+
 /// Use plain-language common labels while keeping the registered descriptions and options.
 pub fn build_for_terminal(registry: &ActionRegistry) -> Command {
     use std::io::{self, IsTerminal as _};
@@ -239,6 +243,15 @@ fn build_node(node: &CommandNode<'_>, inherited: &[Arg]) -> Command {
             );
             if action.command == ["remove-host"] && name == "host" {
                 argument = argument.requires("server_override");
+            }
+            // `uninstall --server` is a scope flag (#1126, D552). It takes the shared global's
+            // id, so clap doesn't add the global `--server <ORIGIN>` to this subcommand (it
+            // skips a global whose id the subcommand already has) and the two `--server`s never
+            // meet. A root `--server <ORIGIN>` before `uninstall` still copies its text into
+            // this id; `uninstall::scope::choose` reads the flag with `try_get_one` and refuses
+            // that.
+            if action.command == ["uninstall"] && name == "server" {
+                argument = argument.id(UNINSTALL_SERVER_ID);
             }
             if let Some(required) = action.cli_requires.get(name) {
                 argument = argument.requires(required.clone());
