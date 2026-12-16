@@ -318,6 +318,32 @@ impl Stage {
     }
 }
 
+/// Where a relay stands with the server agent mark: the owner's choice to record the host as
+/// the infraternal agent on this server, and whether it was written (#901, #1106). One state
+/// rather than two flags, so "written" can never be set without "asked".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerAgent {
+    /// The approver did not ask for the mark.
+    NotAsked,
+    /// The owner asked for the mark; it is not written yet. A request in this state either
+    /// commits with the mark written ([`Self::Marked`]) or ends with [`SERVER_AGENT_UNMARKED`].
+    Asked,
+    /// The approval row and the mark were written together, in one transaction, with the commit.
+    Marked,
+}
+
+impl ServerAgent {
+    /// The state for a tap that asked for the mark (`asked`) or not.
+    fn chosen(asked: bool) -> Self {
+        if asked { Self::Asked } else { Self::NotAsked }
+    }
+
+    /// Whether the owner asked for the mark, written yet or not.
+    fn asked(self) -> bool {
+        self != Self::NotAsked
+    }
+}
+
 /// One request's relay: who approved it, the answer the host should see, and where it stands.
 pub(super) struct Relay {
     /// The approving person, bound by their passkey tap.
@@ -328,8 +354,9 @@ pub(super) struct Relay {
     credential: String,
     /// How the approver reached the request, for the audit record.
     via: &'static str,
-    /// Whether the owner asked to record this committed host as the infraternal agent on this server (#901).
-    own_device: bool,
+    /// Whether the owner asked to record this committed host as the infraternal agent on this
+    /// server, and whether that mark was written with it (#901, #1106).
+    server_agent: ServerAgent,
     /// The request's poll-token hash: the host's wake key.
     poll_hash: String,
     /// The host's offer with its full identity key, as the server stored them. The keeper
@@ -353,11 +380,6 @@ pub(super) struct Relay {
     /// commit for a host with a row frees its place, a key replacement too, but a key
     /// replacement is no re-join.
     rejoined: bool,
-    /// Set once the approval row and the server agent mark were written together for an
-    /// approval that asked for the mark (#901, #1106). Until then the approver's status does not
-    /// show the commit ([`status`]); an approval whose mark could not be written ends instead
-    /// ([`SERVER_AGENT_UNMARKED`]), so this is never false on a commit the approver reads.
-    server_agent_marked: bool,
     /// What the keeper made of each answer, by number, once a proof for it was ordered. Every
     /// decided answer keeps its own, not only the latest, so a retried proof for any older
     /// answer still reads what became of it (`stale`), never another answer's outcome
@@ -598,7 +620,7 @@ fn status(relay: &Relay) -> Value {
     if relay.rejoined && matches!(relay.stage, Stage::Committed(_)) {
         value["rejoined"] = json!(true);
     }
-    if relay.server_agent_marked && committed {
+    if relay.server_agent == ServerAgent::Marked && committed {
         value["server_agent_marked"] = json!(true);
     }
     if let Stage::Ended(reason) = relay.stage {
@@ -662,7 +684,7 @@ impl Auth {
                 relay.poll_hash.clone(),
                 proposal,
                 Arc::clone(&relay.offer),
-                relay.own_device,
+                relay.server_agent.asked(),
             )
         };
         let signature = decode_sized(subject_sig, SIGNATURE_BYTES, SIGNATURE_BYTES)?;
@@ -754,16 +776,19 @@ impl Auth {
                 relay.session_hash = session_hash;
                 credential.clone_into(&mut relay.credential);
                 relay.via = via;
-                relay.own_device = own_device;
+                relay.server_agent = ServerAgent::chosen(own_device);
                 Ok(())
             } else if relay.session_hash == session_hash {
                 // Once an answer is with the keeper, the mark it was checked for is the one it
                 // is written with: a tap that asks otherwise then is refused, never applied to
                 // a commit that was not checked for it (#1106).
-                if relay.own_device != own_device && mark_is_fixed(&relay.stage) {
-                    return Err(Error::Denied);
+                // A tap that asks the same keeps the state, so a mark already written stays.
+                if relay.server_agent.asked() != own_device {
+                    if mark_is_fixed(&relay.stage) {
+                        return Err(Error::Denied);
+                    }
+                    relay.server_agent = ServerAgent::chosen(own_device);
                 }
-                relay.own_device = own_device;
                 Ok(())
             } else {
                 Err(Error::Denied)
@@ -783,7 +808,7 @@ impl Auth {
                 session_hash: hash(session_token),
                 credential: credential.to_owned(),
                 via,
-                own_device,
+                server_agent: ServerAgent::chosen(own_device),
                 poll_hash: row.get("token_hash"),
                 offer,
                 expires: row.get("expires"),
@@ -797,7 +822,6 @@ impl Auth {
                 // Over for its approver from the start, so it holds none of their places.
                 released: refused,
                 rejoined: false,
-                server_agent_marked: false,
                 outcomes: Vec::new(),
             },
         )
@@ -1289,7 +1313,12 @@ impl Auth {
             // Read from the proposal before the keeper takes it: whether this change adds the
             // host's record (§9 re-join when the server has its row) or replaces its key.
             let adds = matches!(proposal.operation(), Operation::AddMachine(_));
-            (proposal, Arc::clone(&relay.offer), adds, relay.own_device)
+            (
+                proposal,
+                Arc::clone(&relay.offer),
+                adds,
+                relay.server_agent.asked(),
+            )
         };
         // Ordered and recorded in its own task: a caller that goes away (a closed connection
         // drops this future) must never leave the answer reserved, or a change the keeper
@@ -1394,7 +1423,9 @@ impl Auth {
                 relay.released = known;
                 relay.rejoined = known && adds;
                 // Reached with the mark asked for only once it was written above.
-                relay.server_agent_marked = mark;
+                if mark {
+                    relay.server_agent = ServerAgent::Marked;
+                }
                 LinkSubjectReply::Committed
             }
             LinkOrder::Stale if relay.sent <= MAX_RESIGNS => {

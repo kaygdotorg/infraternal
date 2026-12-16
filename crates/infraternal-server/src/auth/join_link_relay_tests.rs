@@ -6,7 +6,8 @@
 
 use super::{
     ANCHOR_REFUSED, ANCHOR_REFUSED_NO_ADDRESS, COMMITTED_GRACE, FINALIZE_GRACE, LinkRelays,
-    MAX_LINK_RELAYS, MAX_RELAYS_PER_APPROVER, Relay, Stage, anchor_refused_text, with_way_out,
+    MAX_LINK_RELAYS, MAX_RELAYS_PER_APPROVER, Relay, ServerAgent, Stage, anchor_refused_text,
+    with_way_out,
 };
 use crate::auth::Error;
 use infraternal_roster::{CompositeKey, InstallMode, InstallationId, join_link::HostOffer};
@@ -20,7 +21,7 @@ fn relay(offer: &Arc<HostOffer>, approver: &str, poll_hash: &str, expires: i64) 
         session_hash: "session".to_owned(),
         credential: "passkey".to_owned(),
         via: "link",
-        own_device: false,
+        server_agent: ServerAgent::NotAsked,
         poll_hash: poll_hash.to_owned(),
         offer: Arc::clone(offer),
         expires,
@@ -29,7 +30,6 @@ fn relay(offer: &Arc<HostOffer>, approver: &str, poll_hash: &str, expires: i64) 
         stage: Stage::Approved,
         released: false,
         rejoined: false,
-        server_agent_marked: None,
         outcomes: Vec::new(),
     }
 }

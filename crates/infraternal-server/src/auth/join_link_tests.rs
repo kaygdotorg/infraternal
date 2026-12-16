@@ -2573,12 +2573,12 @@ async fn a_mark_moved_before_the_write_refuses_a_key_replacement() {
     let elsewhere = Uuid::new_v4();
     let pause = std::sync::Arc::new(crate::auth::RecoveryPause::default());
     *f.auth.link_approve_pause.lock().await = Some(pause.clone());
-    let pool = f.auth.pool.clone();
+    let database = f.auth.pool.clone();
     let ((poll, code, reply), ()) = tokio::join!(replace_key(&mut f, &approver, &marked), async {
         pause.verified.notified().await;
         sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
             .bind(elsewhere.as_bytes().as_slice())
-            .execute(&pool)
+            .execute(&database)
             .await
             .unwrap();
         pause.resume.notify_one();
