@@ -50,6 +50,7 @@ pub(super) fn units(
                     masked: false,
                     query_error: None,
                     details_need_root: true,
+                    missing_program: None,
                 });
             }
             let words = arguments(&plist)?;
@@ -66,6 +67,7 @@ pub(super) fn units(
                 masked: false,
                 query_error: None,
                 details_need_root: false,
+                missing_program: None,
             })
         })
     })

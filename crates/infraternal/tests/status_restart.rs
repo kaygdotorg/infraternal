@@ -3,6 +3,8 @@
 use nix::sys::time::TimeValLike;
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
+/// Every manager state of both roles in both scopes reads the same in text and JSON: its
+/// label, exit code, last exit or signal while restarting, and the right `journalctl` scope.
 #[test]
 fn service_states_are_truthful_in_text_and_json() {
     let root = std::env::var_os("CARGO_TARGET_DIR")
@@ -115,9 +117,13 @@ fn service_states_are_truthful_in_text_and_json() {
             };
             fs::create_dir_all(&units).unwrap();
             fs::create_dir_all(home.join("bin")).unwrap();
+            // The unit's program is one this fixture makes, so whether it exists never
+            // depends on the computer running the test: a missing server program adds its
+            // own note to the row (#1123), which the test below checks.
+            let program = present_program(&home);
             fs::write(
                 units.join(format!("infraternal-{role}.service")),
-                format!("[Service]\nExecStart=/usr/bin/infraternal {role}\n"),
+                format!("[Service]\nExecStart={} {role}\n", program.display()),
             )
             .unwrap();
             let manager = home.join("bin/systemctl");
@@ -221,4 +227,77 @@ fn service_states_are_truthful_in_text_and_json() {
         }
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+/// Makes `<home>/program/infraternal` and returns its path: a unit naming it names a program
+/// that exists. `status` only asks whether the file is there; it never runs it.
+fn present_program(home: &std::path::Path) -> std::path::PathBuf {
+    let folder = home.join("program");
+    fs::create_dir_all(&folder).unwrap();
+    let program = folder.join("infraternal");
+    fs::write(&program, "").unwrap();
+    program
+}
+
+/// A failed system server unit whose program is gone says so in its row, next to its last
+/// exit, and `status` names the fix (#1123). The row is read from the JSON, where the detail
+/// is one string: the text table wraps a long detail at the column width.
+#[test]
+fn a_server_unit_whose_program_is_gone_says_so() {
+    let home = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(
+            || {
+                std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+                    .join(".cache/codex-scratch/status-crash-loop-237/target")
+            },
+            std::path::PathBuf::from,
+        )
+        .join(format!("status-missing-program-{}", std::process::id()));
+    let system = home.join("system");
+    let config = home.join("config");
+    fs::create_dir_all(&system).unwrap();
+    fs::create_dir_all(home.join("bin")).unwrap();
+    let gone = home.join("program/gone");
+    fs::write(
+        system.join("infraternal-server.service"),
+        format!("[Service]\nExecStart={} server\n", gone.display()),
+    )
+    .unwrap();
+    let manager = home.join("bin/systemctl");
+    fs::write(
+        &manager,
+        "#!/bin/sh\ntest \"$1\" = show || exit 1\nprintf '%s\\n' ActiveState=failed SubState=failed MainPID=0 Result=exit-code NRestarts=0 ExecMainStartTimestampMonotonic=1 ExecMainCode=1 ExecMainStatus=1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&manager, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_infraternal"))
+        .args(["status", "--json"])
+        .env_clear()
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("INFRATERNAL_TEST_SYSTEMD_SYSTEM_UNIT_DIR", &system)
+        .env("PATH", home.join("bin"))
+        .env("INFRATERNAL_TEST_MANAGER_QUERY_BUDGET_MS", "120000")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let note = format!("its program {} is missing", gone.display());
+    let details: Vec<&str> = envelope["data"]["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|component| component["state_detail"].as_str())
+        .filter(|detail| detail.contains(&note))
+        .collect();
+    assert_eq!(details.len(), 1, "{text}");
+    assert_eq!(envelope["state"], "failed", "{text}");
+    assert!(
+        text.contains(&format!(
+            "The server service starts {}, which is missing.",
+            gone.display()
+        )),
+        "{text}"
+    );
+    fs::remove_dir_all(home).unwrap();
 }

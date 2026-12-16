@@ -77,6 +77,10 @@ changes cannot shorten that window. Historical restart counts on a stable
 process do not change its Running state. Repeated starts without a comparable
 monotonic timestamp remain Unknown. Queries use raw properties available to
 older systemd clients, without requiring a timestamp-format option.
+A server service whose `ExecStart` program is missing (for example after the
+downloaded program was moved) says so in its row, with the path, and the first
+next step says how to fix it: move the program back, or run `server init`
+again in the same scope from the copy it should run (#1123).
 
 Without a server credential, `status` reads local state. With `--server` or one
 unambiguous stored server credential, it reads that server's status instead.
