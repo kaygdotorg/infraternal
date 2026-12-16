@@ -141,7 +141,7 @@ Open `https://<domain>` in a browser on your own device. Enter the setup code an
 
 Setup then goes straight on to **Set up device connections**: "Confirm with your passkey so this server can connect to your devices, starting with the computer it runs on." Select **Confirm with passkey** and confirm with the passkey you just made. Until this is done, the server can't add any device, not even its own computer. If you choose **Not now** instead, setup ends there. You can do the step later from the command palette or from Settings → Devices, and if you press Enter in step 5 before then, `server init` asks you to finish "Set up device connections" in the browser first.
 
-The next page, **Add your server's computer**, tells you to go back to the terminal and press Enter.
+The next page, **Add your server's computer**, tells you to go back to the terminal and press Enter, then bring the link it shows back to this page. Keep this page open for step 5.
 
 ## 5. Approve the server's own device
 
@@ -149,7 +149,17 @@ Return to the terminal running `server init`. It is waiting at:
 
 > When setup asks for this computer, press Enter here.
 
-Press Enter. It shows a one-time join link and QR code. Open the link in the browser where you are signed in and approve it with your passkey. `server init` ends with "This computer is now a device of this server; you'll find it in Devices."
+Press Enter. It shows a one-time join link and QR code. Then:
+
+1. Copy the link from the terminal.
+2. In the browser where you are signed in, go back to the **Add your server's computer** page and paste the link into the **Join link** field.
+3. Select **Add it**. The next page, **Add** followed by your server's name, asks you to approve it.
+4. Select **Approve** and confirm with your passkey.
+5. When the page says your server "is a device now", select **Open infraternal**.
+
+`server init` ends with "This computer is now a device of this server; you'll find it in Devices."
+
+Paste the link into the **Add your server's computer** page rather than opening it in a new tab: that page adds the computer as the infraternal agent on your server. If you already opened the link in a new tab, the approval page shows a box, **This is the infraternal agent on your server**. Tick it before you select **Approve**.
 
 ## 6. Add a second device
 
@@ -171,4 +181,4 @@ Macs can join from the next release.
 
 ---
 
-Behind this page: D291, D477, D532, D537, D544, #1053, #1055, #1057 and #1073.
+Behind this page: D291, D477, D532, D537, D544, #901, #1053, #1055, #1057 and #1073.
