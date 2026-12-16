@@ -2422,6 +2422,7 @@ fn run_server_init(matches: &ArgMatches, json_output: bool) -> ExitCode {
         yes,
         dry_run,
         args.listen,
+        args.public_origin.as_deref(),
         &match &relocation {
             Some(relocation) => format!(
                 "{} (moved from {})",
@@ -2618,12 +2619,14 @@ fn relocation_json(
 /// Ask before creating the service on a terminal; `--yes` and `--dry-run` skip it.
 ///
 /// `data_dir` is the text shown for the data folder, which names the old
-/// folder too when init is about to move it.
+/// folder too when init is about to move it. `origin` is the server's web address as init
+/// will use it, so an address typed as a bare name shows with the `https://` it gained (#1122).
 #[cfg(feature = "plugin-server")]
 fn confirm_server_setup(
     yes: bool,
     dry_run: bool,
     listen: SocketAddr,
+    origin: Option<&str>,
     data_dir: &str,
     scope: &str,
 ) -> Result<(), String> {
@@ -2634,7 +2637,7 @@ fn confirm_server_setup(
         return Err("pass --yes in non-interactive mode, or use --dry-run first".to_owned());
     }
     let options = cli::output::RenderOptions::detect(io::stdout().is_terminal());
-    let description = format!("Listen on  {listen}\nData       {data_dir}");
+    let description = server_setup_rows(listen, origin, data_dir);
     let panel = infraternal_plugin_api::present::panel(
         &description,
         0,
@@ -2662,6 +2665,14 @@ fn confirm_server_setup(
     } else {
         Err("setup was cancelled; no server service was created".to_owned())
     }
+}
+
+/// The rows of [`confirm_server_setup`]'s table: the web address when there is one, then
+/// where the server listens and keeps its data, labels padded to one column.
+#[cfg(feature = "plugin-server")]
+fn server_setup_rows(listen: SocketAddr, origin: Option<&str>, data_dir: &str) -> String {
+    let address = origin.map_or_else(String::new, |origin| format!("Address    {origin}\n"));
+    format!("{address}Listen on  {listen}\nData       {data_dir}")
 }
 
 #[cfg(feature = "plugin-server")]
@@ -3872,6 +3883,27 @@ mod adopt_skip_tests {
         assert_eq!(
             super::WEB_FILES_COMMAND,
             infraternal_server::web_files::COMMAND
+        );
+    }
+}
+
+#[cfg(all(test, feature = "plugin-server"))]
+mod server_setup_rows_tests {
+    //! The table `server init` shows before it asks to start the service (#1122).
+
+    use super::server_setup_rows;
+
+    /// The address shows first, as init will use it; without one the table has two rows.
+    #[test]
+    fn the_table_shows_the_address_init_uses() {
+        let listen = std::net::SocketAddr::from(([127, 0, 0, 1], 7443));
+        assert_eq!(
+            server_setup_rows(listen, Some("https://ssh.home.example.org"), "/data"),
+            "Address    https://ssh.home.example.org\nListen on  127.0.0.1:7443\nData       /data"
+        );
+        assert_eq!(
+            server_setup_rows(listen, None, "/data"),
+            "Listen on  127.0.0.1:7443\nData       /data"
         );
     }
 }

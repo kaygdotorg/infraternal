@@ -238,7 +238,10 @@ the address people open in their browser and that devices join. With it,
 `server init --system` ends by setting up the server's own computer as a
 device: it shows that computer's join link on the terminal and waits for you to
 approve it in the browser. On an interactive terminal with no `--public-origin`, `server init` prompts for
-the address and re-asks on a bad answer; `--json`, `--dry-run`, and `--yes`
+the address and re-asks on a bad answer. A bare domain name, such as
+`ssh.home.example.org`, is taken as `https://ssh.home.example.org`: the prompt
+says so, and the confirmation table shows the address init uses; `http://`, an
+IP address, a port without `https://` and a path are refused. `--json`, `--dry-run`, and `--yes`
 never prompt. In a non-interactive run (or with `--yes`) without
 `--public-origin`, the server still installs, the server's own computer is left
 out, and `server init` ends with "This computer was not set up as a device: the
