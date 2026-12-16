@@ -53,7 +53,10 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -140,6 +143,77 @@ fn fits_link_queue(datagrams: usize) -> bool {
 /// first of every batch after the first.
 fn paces_before(index: usize) -> bool {
     index > 0 && index.is_multiple_of(PACE_BATCH)
+}
+
+/// Frames one [`Outbox`] may hold before the bridge waits for its writer: far more than any
+/// oracle sends in one burst (the resume oracle's paste is 441 datagrams).
+///
+/// The bounded queue is what keeps the bridge reading while a write waits. The device reads its
+/// `--fd` link only while its own queue toward this side has room (the `control_ready` gate on
+/// the leg-B read in the agent's daemon loop). A bridge that writes inline stops reading while
+/// its write waits. When the oracle pastes into the tunnel while the shell's output fills the
+/// other way, each side then waits for the other to read, for good (#1094: the resume oracle
+/// after its restart, on a loaded or paused agent).
+const OUTBOX_FRAMES: usize = 1 << 16;
+
+/// One direction of a bridge's output, written by its own task.
+///
+/// [`Bridge`] queues every frame here instead of writing it, so its single loop never stops
+/// reading the agent and the oracle while a write waits for the other side (see
+/// [`OUTBOX_FRAMES`]). Frames leave in the order they were queued. When the writer fails (the
+/// other side closed), it says so on the test's captured output and every later
+/// [`Outbox::send`] fails with `BrokenPipe`.
+struct Outbox {
+    /// Where the bridge queues frames.
+    frames: mpsc::Sender<Vec<u8>>,
+    /// Frames queued so far.
+    queued: u64,
+    /// Frames the writer task has written so far.
+    written: Arc<AtomicU64>,
+    /// Which side this writes to, for the captured output.
+    name: &'static str,
+}
+
+impl Outbox {
+    /// Start the writer task for `half`. Call it from inside the bridge's runtime.
+    fn start(mut half: OwnedWriteHalf, name: &'static str) -> Self {
+        let (frames, mut queue) = mpsc::channel::<Vec<u8>>(OUTBOX_FRAMES);
+        let written = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&written);
+        tokio::spawn(async move {
+            while let Some(frame) = queue.recv().await {
+                if let Err(error) = half.write_all(&frame).await {
+                    eprintln!("fd-browser-peer: writing to the {name} failed: {error}");
+                    return;
+                }
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        Self {
+            frames,
+            queued: 0,
+            written,
+            name,
+        }
+    }
+
+    /// Queue one whole frame for writing.
+    async fn send(&mut self, frame: Vec<u8>) -> io::Result<()> {
+        self.queued += 1;
+        self.frames
+            .send(frame)
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+
+    /// One line for the test's captured output: how far the writer got.
+    fn summary(&self) -> String {
+        let written = self.written.load(Ordering::Relaxed);
+        format!(
+            "{written} of {} frames queued for the {} were written",
+            self.queued, self.name
+        )
+    }
 }
 
 /// Which link a key belongs to: (client id, oracle stream, session).
@@ -459,9 +533,11 @@ struct Bridge {
     /// The host id bound into every link's transcript; any value both ends agree on.
     host: Uuid,
     agent_in: Reader,
-    agent_out: OwnedWriteHalf,
+    /// Frames for the agent's leg B, written by their own task.
+    agent_out: Outbox,
     plain_in: Reader,
-    plain_out: OwnedWriteHalf,
+    /// Frames for the oracle's plain connection, written by their own task.
+    plain_out: Outbox,
     next_call: u32,
     /// The device's browser identity key, read from `browser_peer.identity` once per agent.
     identity: Option<Vec<u8>>,
@@ -496,6 +572,11 @@ impl Drop for Bridge {
         for (stream, dropped) in &self.unlinked {
             eprintln!("fd-browser-peer: {dropped} oracle frames on stream {stream} had no link");
         }
+        eprintln!(
+            "fd-browser-peer: at bridge end, {}; {}",
+            self.agent_out.summary(),
+            self.plain_out.summary()
+        );
         if self.stray > 0 {
             eprintln!(
                 "fd-browser-peer: {} device datagrams named no known link",
@@ -510,6 +591,10 @@ impl Bridge {
     fn new(agent: UnixStream, plain: UnixStream, client: [u8; 16]) -> Self {
         let (agent_read, agent_out) = agent.into_split();
         let (plain_read, plain_out) = plain.into_split();
+        let (agent_out, plain_out) = (
+            Outbox::start(agent_out, "agent"),
+            Outbox::start(plain_out, "oracle"),
+        );
         Self {
             client,
             person: Uuid::from_bytes(client),
@@ -584,7 +669,7 @@ impl Bridge {
             }
         }
         if raw.stream == 0 {
-            return self.agent_out.write_all(&raw.wire).await;
+            return self.agent_out.send(raw.wire.clone()).await;
         }
         if raw.kind == KIND_ATTACH {
             let decoded = decode_muxed_frame(&raw.wire).map_err(io::Error::other)?;
@@ -903,7 +988,7 @@ impl Bridge {
             &mut wire,
         )
         .map_err(io::Error::other)?;
-        self.agent_out.write_all(&wire).await?;
+        self.agent_out.send(wire).await?;
         tokio::time::timeout(HANG, async {
             loop {
                 let raw = self.agent_in.next().await?;
@@ -964,7 +1049,7 @@ impl Bridge {
             let bytes = bytes.to_vec();
             return self.link_datagram(number, &bytes).await;
         }
-        self.plain_out.write_all(&raw.wire).await
+        self.plain_out.send(raw.wire.clone()).await
     }
 
     /// A datagram for link `number`: decrypt it and hand the oracle the terminal frames inside.
@@ -1034,9 +1119,7 @@ impl Bridge {
         self.links.insert(stream, link);
         for frame in frames {
             if frame.stream != 0 {
-                self.plain_out
-                    .write_all(&restream(&frame.wire, stream)?)
-                    .await?;
+                self.plain_out.send(restream(&frame.wire, stream)?).await?;
             }
         }
         Ok(())
@@ -1074,7 +1157,7 @@ impl Bridge {
             &mut wire,
         )
         .map_err(io::Error::other)?;
-        self.agent_out.write_all(&wire).await
+        self.agent_out.send(wire).await
     }
 
     /// Tell the agent a link ended, as the coordinator does when its browser leaves.
@@ -1088,7 +1171,7 @@ impl Bridge {
         let mut wire = Vec::new();
         encode_muxed_frame_into(0, &Frame::Result { call_id, ok, json }, &mut wire)
             .map_err(io::Error::other)?;
-        self.plain_out.write_all(&wire).await
+        self.plain_out.send(wire).await
     }
 }
 
