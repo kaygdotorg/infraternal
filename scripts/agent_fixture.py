@@ -486,7 +486,11 @@ class Binary:
                 self.process(frame=(stream, kind, body))
             else:
                 assert stream == self.stream or stream in self.retired, (stream, kind)
-        assert (stream, kind) == (0, 0x31) and body[4] == 1, body
+        if body[4] != 1:
+            # A refusal such as resource_unavailable names its cause only on the agent's stderr
+            # (#562), so the failure carries it (#1094).
+            raise AssertionError(f'terminal.open refused: {bytes(body)!r}; infraternal agent '
+                                 f'stderr so far:\n{self.stderr.text()}')
         self.id = uuid.UUID(json.loads(body[5:])['session_id'])
         self.benchmark_scope()
         self.prepare_shell()

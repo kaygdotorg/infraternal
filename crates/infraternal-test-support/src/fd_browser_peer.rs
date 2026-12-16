@@ -610,7 +610,9 @@ impl Bridge {
                     "rows": 24,
                     "grant": {"accounts": [user]},
                 }))?;
+                let started = tokio::time::Instant::now();
                 let (ok, answer) = self.call("terminal.login.prepare", &prepare).await?;
+                timed("terminal.login.prepare", ok, started);
                 if !ok {
                     return self.answer(call_id, false, &answer).await;
                 }
@@ -625,7 +627,9 @@ impl Bridge {
         let session = Uuid::new_v4();
         let key = Arc::new(LocalKey::generate_native().map_err(io::Error::other)?);
         let grant = self.grant(&key, session, true, person, account.as_deref(), Some(login));
+        let started = tokio::time::Instant::now();
         let (ok, answer) = self.call("browser_peer.open", &grant).await?;
+        timed("browser_peer.open", ok, started);
         if !ok {
             let reason = serde_json::from_slice::<serde_json::Value>(&answer)
                 .ok()
@@ -964,6 +968,19 @@ impl Bridge {
             .map_err(io::Error::other)?;
         self.plain_out.write_all(&wire).await
     }
+}
+
+/// Print how long the device took to answer `action` for an oracle's `terminal.open`, and
+/// whether it agreed, to the test's captured output.
+///
+/// The device answers a shell it could not start within its own bound (`OPEN_BOUND` in the
+/// agent's `browser_peers`) as `resource_unavailable`. That answer looks the same as a real
+/// shortage, so these lines show how close a loaded host came to the bound. Run a test with
+/// `--nocapture` to collect them from passing runs too (#1094).
+fn timed(action: &str, ok: bool, started: tokio::time::Instant) {
+    let millis = started.elapsed().as_millis();
+    let outcome = if ok { "ok" } else { "refused" };
+    eprintln!("fd-browser-peer: {action} {outcome} in {millis} ms");
 }
 
 /// The process-wide key table, tolerating a test that panicked while holding it.
