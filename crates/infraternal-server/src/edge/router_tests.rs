@@ -978,6 +978,29 @@ fn accept_errors_are_sorted_by_what_the_loop_does_next() {
     }
 }
 
+/// On Linux, the network errors accept passes on from a pending connection are that connection's trouble: the loop
+/// accepts the next one at once, without a pause and without ending.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_network_errors_from_a_pending_connection_are_retried_at_once() {
+    use nix::libc;
+    for code in [
+        libc::EPROTO,
+        libc::ENETDOWN,
+        libc::ENETUNREACH,
+        libc::EHOSTUNREACH,
+        libc::EHOSTDOWN,
+        libc::ENOPROTOOPT,
+        libc::EOPNOTSUPP,
+        libc::ENONET,
+        libc::ETIMEDOUT,
+        libc::EPERM,
+    ] {
+        let error = io::Error::from_raw_os_error(code);
+        assert_eq!(AcceptFailure::of(&error), AcceptFailure::Retry, "{error}");
+    }
+}
+
 /// Accept failures warn at most once a period, and the next warning counts every failure since the last.
 #[tokio::test(start_paused = true)]
 async fn accept_failures_warn_at_most_once_a_period() {

@@ -502,8 +502,9 @@ impl RefusalLog {
 /// What the accept loop does after a failed accept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AcceptFailure {
-    /// One connection's own trouble (aborted or reset before it was accepted), or an interrupted call: accept the
-    /// next connection at once. Pausing here would let any client slow the loop down by aborting connections.
+    /// One connection's own trouble (aborted or reset before it was accepted, or, on Linux, a network error that
+    /// accept passes on from the pending connection), or an interrupted call: accept the next connection at once.
+    /// Pausing here would let any client slow the loop down by aborting connections.
     Retry,
     /// The process is out of descriptors (its own or the system's), socket buffers or memory: warn (at most once per
     /// [`ACCEPT_WARN_EVERY`]), pause for [`ACCEPT_BACKOFF`] and accept again. The loop never ends for these.
@@ -520,7 +521,8 @@ impl AcceptFailure {
             io::ErrorKind::ConnectionAborted
                 | io::ErrorKind::ConnectionReset
                 | io::ErrorKind::Interrupted
-        ) {
+        ) || pending_connection_error(error)
+        {
             return Self::Retry;
         }
         let short = error.kind() == io::ErrorKind::OutOfMemory
@@ -532,6 +534,37 @@ impl AcceptFailure {
             );
         if short { Self::Pause } else { Self::Fatal }
     }
+}
+
+/// Whether `error` is one Linux's accept passes on from the pending connection or the network under it, on a
+/// listener that is still healthy: accept(2) says to treat these like a try-again and accept the next connection.
+///
+/// The constants come through `nix`, which is a direct dependency and re-exports the C library's values for the
+/// target; no number is written here by hand.
+#[cfg(target_os = "linux")]
+fn pending_connection_error(error: &io::Error) -> bool {
+    use nix::libc;
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EPROTO
+                | libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::EHOSTDOWN
+                | libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+                | libc::ENONET
+                | libc::ETIMEDOUT
+                | libc::EPERM
+        )
+    )
+}
+
+/// Other systems' accept does not pass on the pending connection's network errors, so none count here.
+#[cfg(not(target_os = "linux"))]
+fn pending_connection_error(_error: &io::Error) -> bool {
+    false
 }
 
 /// Counts accept failures and warns about them at most once per period.
