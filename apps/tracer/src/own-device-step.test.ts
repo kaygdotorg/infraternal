@@ -150,11 +150,14 @@ test("setup's approval asks the server to record the infraternal agent on your s
 test("the step asks the server nothing, so it can't approve, suggest or preselect a join the server lists (§7.2)", () => {
   for (const source of [STEP, LINK_SOURCE]) {
     const imports = [...source.matchAll(/^import .* from "(.+)";$/gm)].map((match) => match[1]);
-    expect(imports.every((path) => ["./own-device-link", "./join-link", "./auth-marks"].includes(path!))).toBe(true);
+    expect(imports.every((path) => ["./own-device-link", "./join-link", "./auth-marks", "./setup-steps"].includes(path!))).toBe(true);
     for (const call of ["fetch(", "post(", "XMLHttpRequest", "WebSocket", "device-inspect", "link-status", "pending"]) {
       expect(source.includes(call)).toBe(false);
     }
   }
+  // The setup step row (#1105) only draws: it imports nothing but the shared tick, so it can't ask the server either.
+  const steps = readFileSync(join(import.meta.dir, "setup-steps.ts"), "utf8");
+  expect([...steps.matchAll(/^import .* from "(.+)";$/gm)].map((match) => match[1])).toEqual(["../../../packages/ui/src/tick"]);
   // The link is taken from the person (the field, or a fragment opened in this tab) and from nowhere else.
   expect(STEP).toContain("readStepLink(field.value, location.origin)");
   expect(STEP).toContain("takeStrictJoinFragment(location, history)");

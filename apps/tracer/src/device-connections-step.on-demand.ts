@@ -20,6 +20,7 @@
  */
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
 import { deviceConnectionsTitle } from "./canvas/addhost/authority-run.on-demand";
+import { DEVICE_CONNECTIONS_STEP, renderLaterSetupSteps, setupStepsMarkup, type SetupArrival } from "./setup-steps";
 
 /** The card's title: the same words the terminal sends the person to look for. */
 export const DEVICE_CONNECTIONS_TITLE = "Set up device connections";
@@ -63,12 +64,14 @@ export interface DeviceConnectionsStepHooks {
  * Draw the card in `host` as `view` (by default ready, for a fresh server). A press of "Confirm with passkey" runs
  * `hooks.confirm`; while it runs both buttons are off, so a second press can't start a second ceremony. Returns a
  * function that ends the card: after it no press does anything, and a ceremony still running calls neither `done` nor
- * shows its error.
+ * shows its error. The card is step 5 of setup's six (#1105): `arrival` says the recovery key was just saved, so its
+ * tick in the step row draws on.
  */
-export function mountDeviceConnectionsStep(host: HTMLElement, hooks: DeviceConnectionsStepHooks, view: DeviceConnectionsView = { kind: "ready", initialized: false }): () => void {
+export function mountDeviceConnectionsStep(host: HTMLElement, hooks: DeviceConnectionsStepHooks, view: DeviceConnectionsView = { kind: "ready", initialized: false }, arrival?: SetupArrival): () => void {
   host.innerHTML = `<section class="auth-screen" aria-label="${DEVICE_CONNECTIONS_TITLE}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-connections-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
+      ${setupStepsMarkup(DEVICE_CONNECTIONS_STEP)}
       <h1 id="device-connections-title"></h1>
       <p class="auth-lede" id="device-connections-body"></p>
       <p class="auth-error-line" id="device-connections-error" role="alert" hidden></p>
@@ -76,6 +79,7 @@ export function mountDeviceConnectionsStep(host: HTMLElement, hooks: DeviceConne
       <button class="auth-text-button" id="device-connections-later" type="button">Not now</button>
     </section>
   </section>`;
+  renderLaterSetupSteps(host, DEVICE_CONNECTIONS_STEP, arrival);
   // Until the server answers, the title is the one the terminal names. A server whose device connections exist and
   // are locked after a restart has nothing to set up, so its card says "Unlock device connections".
   host.querySelector<HTMLElement>("#device-connections-title")!.textContent = view.kind === "ready" ? deviceConnectionsTitle(view.initialized) : DEVICE_CONNECTIONS_TITLE;

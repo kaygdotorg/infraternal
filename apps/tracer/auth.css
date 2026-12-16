@@ -180,6 +180,10 @@
   cursor: pointer;
 }
 .auth-dot:disabled { cursor: default; }
+/* A finished step that goes back is a touch target of 44 px: the dot stays 24 px and an invisible square around it takes
+   the press. Six steps leave the dots 53 px apart on a 375 px phone, so the squares never overlap there (#1105). */
+.auth-dot { position: relative; }
+.auth-dot:not(:disabled)::before { position: absolute; inset: calc((1.5rem - max(2.75rem, 44px)) / 2); content: ""; }
 .auth-steps .is-current .auth-dot { border-color: var(--fg); background: var(--fg); color: var(--on-fg); }
 .auth-steps .is-done .auth-dot { border-color: var(--edge); color: var(--fg); }
 .auth-step-bar { position: relative; height: 1px; flex: 1; overflow: hidden; margin: 0 0.5rem; background: var(--line); }

@@ -1,5 +1,5 @@
 /**
- * The first-run setup wizard (token, name, passkey, recovery key). It is shown once per server, so it loads on demand:
+ * The first-run setup wizard (token, name, passkey, recovery key): steps 1 to 4 of setup's six (#1105). It is shown once per server, so it loads on demand:
  * the sign-in card that every later visit needs stays in the first-screen chunk (D188, #247).
  *
  * The setup finishes only with the server's roster genesis (D26 amended 2026-12-12): until then the new account can
@@ -13,7 +13,7 @@ import { AuthError, checkSetupToken, pressOwnerSetup, registerOwner, watchOwnerS
 import { safeAuthMessage, deviceName, validUsername } from "./onboarding";
 import { createCopyCommand } from "../../../packages/ui/src/copy-command";
 import { loading, type Loading } from "../../../packages/ui/src/countup";
-import { tick } from "../../../packages/ui/src/tick";
+import { renderSetupSteps, setupEyebrow } from "./setup-steps";
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
 
 /** The longest display name, in characters: the input's maxlength, the validation and the hint all read this. */
@@ -21,7 +21,10 @@ const DISPLAY_NAME_MAX = 64;
 /** Shown under the username field from the start, so the rule is known before the first wrong key. */
 const USERNAME_RULE = "Use 2–32 lowercase letters, digits, _ or -.";
 
-/** The four setup steps with their title and the sentence under it, in order. */
+/**
+ * The wizard's four steps with their title and the sentence under it, in order. Setup goes on past them with two more
+ * cards of its own (`setup-steps.ts`), so the step row and the "step N of 6" line count six.
+ */
 const SETUP_STEPS = [
   { title: "Make this server yours", lede: "Claim it with a one-time token from the server." },
   { title: "Who are you?", lede: "Your username labels your passkey and the audit log. Your display name is what the app shows." },
@@ -109,26 +112,14 @@ export function mountSetup(
   }
 
   function renderSteps(instant = false): void {
-    const steps = host.querySelector<HTMLOListElement>("#setup-steps")!;
-    steps.innerHTML = SETUP_STEPS.map((_, i) => {
-      const done = i < index;
-      const active = i === index;
-      return `<li class="${done ? "is-done" : active ? "is-current" : ""}">
-        <button class="auth-dot" data-goto="${i}" data-tip="${done ? `Go back to step ${i + 1}` : `Step ${i + 1}`}" ${done && !state.busy ? "" : "disabled"} aria-label="Step ${i + 1}${done ? ", done" : ""}" ${active ? 'aria-current="step"' : ""}>${done ? `<span class="tick-host" data-completed="${i}"></span>` : `<span>${i + 1}</span>`}</button>
-        ${i < SETUP_STEPS.length - 1 ? "<span class=\"auth-step-bar\"></span>" : ""}</li>`;
-    }).join("");
-    steps.querySelectorAll<HTMLElement>(".tick-host").forEach((element) => {
-      const step = Number(element.dataset.completed);
-      const check = tick(element, step !== completedStep);
-      if (step === completedStep) {
-        if (instant) check.set(true, true);
-        else requestAnimationFrame(() => check.set(true));
-      }
+    // The row counts all six setup steps (#1105); this card holds the first four, and only finished ones go back.
+    renderSetupSteps(host.querySelector<HTMLOListElement>("#setup-steps")!, {
+      current: index,
+      ...(completedStep >= 0 ? { justDone: completedStep } : {}),
+      instant,
+      ...(state.busy ? {} : { goBack: (step: number, instantBack: boolean) => moveTo(step, instantBack) }),
     });
     completedStep = -1;
-    steps.querySelectorAll<HTMLButtonElement>("[data-goto]").forEach((button) => {
-      button.addEventListener("click", (event) => moveTo(Number(button.dataset.goto), event.detail === 0));
-    });
   }
 
   function renderPane(direction: "forward" | "back" | "none"): void {
@@ -137,7 +128,7 @@ export function mountSetup(
     const pane = document.createElement("div");
     pane.className = "auth-pane";
     pane.dataset.direction = direction;
-    pane.innerHTML = `<p class="auth-eyebrow">step ${index + 1} of ${SETUP_STEPS.length}</p><h1 id="setup-title"></h1><p class="auth-lede"></p><div class="auth-pane-body" id="setup-body"></div>`;
+    pane.innerHTML = `<p class="auth-eyebrow">${setupEyebrow(index)}</p><h1 id="setup-title"></h1><p class="auth-lede"></p><div class="auth-pane-body" id="setup-body"></div>`;
     pane.querySelector<HTMLElement>("#setup-title")!.textContent = title;
     pane.querySelector<HTMLElement>(".auth-lede")!.textContent = lede;
     viewport.replaceChildren(pane);

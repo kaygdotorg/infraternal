@@ -13,6 +13,7 @@
 import { expect, test, type Page } from "playwright/test";
 import { reachOwnDeviceStep } from "./helpers/owner-setup";
 import { tracerEvidencePath } from "./evidence-path";
+import { expectSetupStep } from "./helpers/setup-steps";
 
 /** The request's user code. */
 const CODE = "AbCdEfGhIjKlMnOp";
@@ -193,13 +194,18 @@ test("the step asks the server nothing and takes only an exact join link for thi
 test("a pasted link goes to the approval screen, and an approved device ends setup with its name", async ({ page }) => {
   await installEngine(page);
   await setUpToStep(page);
+  await expectSetupStep(page, 6);
   await joinRoutes(page);
   await field(page).fill(`${new URL(page.url()).origin}/${FRAGMENT}`);
   await addIt(page).click();
   await expect(page.getByRole("heading", { name: `Add ${DEVICE}` })).toBeVisible();
+  // Setup's approval is still its last step (#1105).
+  await expectSetupStep(page, 6);
   // The field's text is gone with the step; the approval still needs its own passkey tap.
   await page.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("heading", { name: `${DEVICE} is a device now` })).toBeVisible();
+  // All six steps are done, and the card says no "step N of 6" (#1105).
+  await expectSetupStep(page, 7);
   // The setup approval carries own_device:true so the server records the infraternal agent on your server (#901).
   expect(approvalFinishes.get(page)?.at(-1)).toMatchObject({ code: CODE, own_device: true });
   // A fresh device's commit carries no "rejoined", so the card never says it is back.
@@ -615,16 +621,22 @@ for (const profile of [
     await field(page).fill(`${origin}/${FRAGMENT}`);
     await addIt(page).click();
     await expect(page.getByRole("status").filter({ hasText: EXPIRED })).toBeVisible();
+    // Back from the terminal with a fresh link to bring: still step 6 of 6 (#1105).
+    await expectSetupStep(page, 6);
     await shot("expired");
     await page.unroute("**/auth/device-inspect");
     await joinRoutes(page);
     await field(page).fill(`${origin}/${FRAGMENT}`);
     await addIt(page).click();
     await expect(page.getByRole("heading", { name: `Add ${DEVICE}` })).toBeVisible();
+    await expectSetupStep(page, 6);
     await shot("approval");
+    await page.screenshot({ path: tracerEvidencePath("setup-steps", `6b-approval-${profile.name}.png`), animations: "disabled" });
     await page.getByRole("button", { name: "Approve", exact: true }).click();
     await expect(page.getByRole("heading", { name: `${DEVICE} is a device now` })).toBeVisible();
+    await expectSetupStep(page, 7);
     await shot("added");
+    await page.screenshot({ path: tracerEvidencePath("setup-steps", `6c-device-added-${profile.name}.png`), animations: "disabled" });
     await context.close();
   });
 }

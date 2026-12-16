@@ -53,6 +53,7 @@ import { loading, type Loading } from "../../../packages/ui/src/countup";
 import { createKeyValueList } from "../../../packages/ui/src/kv-list";
 import { springCheckbox } from "../../../packages/ui/src/tick";
 import { BRAND_MARK } from "./auth-marks";
+import { OWN_DEVICE_STEP, renderLaterSetupSteps, setupStepsMarkup } from "./setup-steps";
 
 /** What was approved, kept so the success screen can be drawn again when the page resumes. */
 export type Approved =
@@ -714,6 +715,7 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
   host.innerHTML = `<section class="auth-screen" aria-label="Add device approval">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
+      ${hooks.ownDevice === true ? setupStepsMarkup(OWN_DEVICE_STEP) : ""}
       <h1 id="device-approval-title" class="device-approval-title"></h1>
       <p class="auth-lede" id="device-approval-lede"></p>
       <div class="device-approval-kv" id="device-approval-facts"></div>
@@ -723,6 +725,8 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
       ${BACK}
     </section>
   </section>`;
+  // Setup's last step brings its link here: the card keeps setup's step row, still on step 6 of 6 (#1105).
+  if (hooks.ownDevice === true) renderLaterSetupSteps(host, OWN_DEVICE_STEP);
   const { name } = approval.request;
   const [title, lede] = approval.operation === "replace"
     ? [`New keys for ${name}`, `${name} asked to use new keys. It keeps its access.`]

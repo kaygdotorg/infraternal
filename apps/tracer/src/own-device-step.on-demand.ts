@@ -24,6 +24,7 @@
 import { readStepLink, type StepLink } from "./own-device-link";
 import { JOIN_LINK_LIFETIME_MS, JOIN_LINK_NOT_CLEARED, clearJoinFragment, joinFragmentKind, takeStrictJoinFragment, type JoinLink } from "./join-link";
 import { BRAND_MARK } from "./auth-marks";
+import { OWN_DEVICE_STEP, SETUP_STEP_COUNT, renderLaterSetupSteps, setupStepsMarkup, type SetupArrival } from "./setup-steps";
 
 /** The step's title. */
 export const OWN_DEVICE_TITLE = "Add your server's computer";
@@ -69,11 +70,16 @@ export interface OwnDeviceStepHooks {
   stopped(): void;
 }
 
-/** Draw the step in `host`. Returns a function that removes its listeners; the page calls it when it moves on. */
-export function mountOwnDeviceStep(host: HTMLElement, hooks: OwnDeviceStepHooks, notice?: OwnDeviceNotice): () => void {
+/**
+ * Draw the step in `host`. Returns a function that removes its listeners; the page calls it when it moves on. The card
+ * is step 6 of setup's six (#1105); `arrival` says the step before was just finished, so its tick draws on. The card
+ * drawn again after the person went back to the terminal (a cancelled approval, an expired link) has none.
+ */
+export function mountOwnDeviceStep(host: HTMLElement, hooks: OwnDeviceStepHooks, notice?: OwnDeviceNotice, arrival?: SetupArrival): () => void {
   host.innerHTML = `<section class="auth-screen" aria-label="${OWN_DEVICE_TITLE}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="own-device-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
+      ${setupStepsMarkup(OWN_DEVICE_STEP)}
       <h1 id="own-device-title"></h1>
       <p class="auth-lede" id="own-device-body"></p>
       <p class="auth-error-line" id="own-device-notice" role="status" hidden></p>
@@ -90,6 +96,7 @@ export function mountOwnDeviceStep(host: HTMLElement, hooks: OwnDeviceStepHooks,
     element.textContent = value;
     return element;
   };
+  renderLaterSetupSteps(host, OWN_DEVICE_STEP, arrival);
   text("own-device-title", OWN_DEVICE_TITLE);
   text("own-device-body", OWN_DEVICE_BODY);
   text("own-device-note", OWN_DEVICE_NOTE);
@@ -245,16 +252,18 @@ export function mountOwnDeviceStep(host: HTMLElement, hooks: OwnDeviceStepHooks,
  * "<device> is a device now", after the approval screen saw the device's change commit, or "<device> is back on your
  * devices" when `rejoined` says the device was already enrolled and came back (#801 slice c). Both are a success, and
  * both go on with "Open infraternal". `device` is the name the device sent, shown only after its tag checked; it is
- * only ever set as text.
+ * only ever set as text. Its step row shows all six setup steps done, the last tick drawing on (#1105).
  */
 export function mountOwnDeviceAdded(host: HTMLElement, device: string, finish: (instant: boolean) => void, rejoined = false): void {
   host.innerHTML = `<section class="auth-screen" aria-label="${rejoined ? "Device back" : "Device added"}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="own-device-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
+      ${setupStepsMarkup(SETUP_STEP_COUNT)}
       <h1 id="own-device-title"></h1>
       <button class="auth-primary auth-login" id="own-device-open" type="button"><span>Open infraternal</span></button>
     </section>
   </section>`;
+  renderLaterSetupSteps(host, SETUP_STEP_COUNT, { instant: false });
   host.querySelector<HTMLElement>("#own-device-title")!.textContent = rejoined ? ownDeviceBack(device) : ownDeviceAdded(device);
   host.querySelector<HTMLButtonElement>("#own-device-open")!.addEventListener("click", (event) => finish(event.detail === 0), { once: true });
 }
