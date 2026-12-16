@@ -626,6 +626,13 @@ impl RelayReflexive {
     fn take_change(&mut self) -> bool {
         std::mem::take(&mut self.changed)
     }
+
+    /// The address for a candidate reply, resetting the change mark: the reply already tells
+    /// the coordinator, so a `mesh.changed` for the same address would only make it ask again.
+    fn take_for_reply(&mut self) -> Option<SocketAddr> {
+        self.changed = false;
+        self.address
+    }
 }
 
 /// Ask relay `relay` of `paths` once which public address it sees for this node's mesh port, and
@@ -1586,13 +1593,15 @@ impl RelayManager {
 
     /// What this node's relay last saw as its mesh port's public address, for the candidate
     /// reply (#1085). `None` before any relay answered, after a failed answer and after the mesh
-    /// stopped.
+    /// stopped. Reading it takes the change mark too, under the same lock, so the reply is the
+    /// news and no `mesh.changed` follows for it; an answer that lands after the read marks a
+    /// change again.
     #[cfg(target_os = "linux")]
-    pub(super) fn relay_reflexive(&self) -> Option<SocketAddr> {
-        lock(&self.state).reflexive.address
+    pub(super) fn take_relay_reflexive(&self) -> Option<SocketAddr> {
+        lock(&self.state).reflexive.take_for_reply()
     }
 
-    /// Whether [`Self::relay_reflexive`] changed since the last call, so the node tells the
+    /// Whether the relay-reflexive address changed since the last call, so the node tells the
     /// coordinator (`mesh.changed`) and it asks for candidates again (#1085).
     #[cfg(target_os = "linux")]
     pub(super) fn take_reflexive_change(&self) -> bool {
@@ -3146,6 +3155,34 @@ mod tests {
         assert_eq!(lock(&manager.state).reflexive.address, None);
         assert!(manager.take_reflexive_change());
         assert!(!manager.take_reflexive_change());
+    }
+
+    /// #1085: a candidate reply that carries the relay's answer takes its change mark, so the
+    /// coordinator is not told the same address again; an answer after the reply is news again.
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn a_candidate_reply_takes_the_relay_change_mark() {
+        let manager = bare_manager();
+        let answer = |address: &str| {
+            let mut state = lock(&manager.state);
+            let attempt = state.reflexive.begin();
+            state
+                .reflexive
+                .observed(attempt, 0, &Ok(address.parse().unwrap()));
+        };
+        answer("198.51.100.21:41000");
+        assert_eq!(
+            manager.take_relay_reflexive(),
+            Some("198.51.100.21:41000".parse().unwrap())
+        );
+        assert!(!manager.take_reflexive_change(), "the reply was the news");
+        answer("198.51.100.21:41007");
+        assert!(manager.take_reflexive_change());
+        assert_eq!(
+            manager.take_relay_reflexive(),
+            Some("198.51.100.21:41007".parse().unwrap()),
+            "reading again still answers"
+        );
     }
 
     /// Give `state` a pair that waits for a carrier, so the paths have a reason to start.

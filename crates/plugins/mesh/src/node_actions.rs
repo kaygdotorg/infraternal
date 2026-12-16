@@ -1841,11 +1841,13 @@ impl AgentPlugin for MeshNodePlugin {
                     let identity =
                         startup_result(node.ensure(), &mut self.ensure_failed, "activate")?;
                     // The relay observation exists only where the probe can leave from the mesh port.
+                    // It is read (and its change mark taken) only for a reply that carries it.
                     #[cfg(all(feature = "relay", target_os = "linux"))]
                     let relay_reflexive = self
                         .relays
                         .as_ref()
-                        .and_then(|relays| relays.relay_reflexive());
+                        .filter(|_| candidates && identity.is_some())
+                        .and_then(|relays| relays.take_relay_reflexive());
                     #[cfg(not(all(feature = "relay", target_os = "linux")))]
                     let relay_reflexive = None;
                     let reported = match (&identity, candidates) {
