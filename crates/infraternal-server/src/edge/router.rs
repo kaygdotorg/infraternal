@@ -19,9 +19,11 @@
 //! 5. **Splice.** [`Handoff::splice`] copies both directions until both are done. An end of stream on one side is
 //!    passed on as a write shutdown to the other, and the other direction keeps flowing (half-close).
 //!
-//! Every refusal is logged once, where it is decided, with the rule that refused it and at most the requested name
-//! (which the parser has already checked is a plain DNS host name). No client address and no other client bytes are
-//! logged.
+//! Every refusal is logged once at debug level, where it is decided, with the rule that refused it and at most the
+//! requested name (which the parser has already checked is a plain DNS host name). No client address and no other
+//! client bytes are logged. At info level the edge writes at most one summary per [`Limits::refusal_summary_every`]
+//! while refusals happen: counts per reason, nothing a client chose, so a flood of refused connections cannot flood
+//! the log.
 //!
 //! # Not yet
 //!
@@ -37,13 +39,17 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
+    time::Instant,
     time::timeout,
 };
 
@@ -76,6 +82,12 @@ pub const MAX_PEEKING: usize = 256;
 /// home router, while one network can never hold more than a sixteenth of the pool.
 pub const MAX_PEEKING_PER_SOURCE: usize = 16;
 
+/// The shortest time between two info-level summaries of refused connections.
+///
+/// Each refusal is a debug line; the summary is what an operator normally sees. A minute is often enough to notice
+/// a flood or a misrouted name while it happens, and rare enough that a flood adds about one line a minute.
+pub const REFUSAL_SUMMARY_EVERY: Duration = Duration::from_mins(1);
+
 /// The ALPN protocol of the ACME TLS-ALPN-01 challenge (RFC 8737). The certificate authority offers it alone.
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
@@ -90,6 +102,8 @@ pub struct Limits {
     pub peek_deadline: Duration,
     /// The deadline for connecting to the service and replaying the hello ([`CONNECT_DEADLINE`]).
     pub connect_deadline: Duration,
+    /// The shortest time between two refusal summaries ([`REFUSAL_SUMMARY_EVERY`]).
+    pub refusal_summary_every: Duration,
 }
 
 impl Default for Limits {
@@ -99,6 +113,7 @@ impl Default for Limits {
             peeking_per_source: MAX_PEEKING_PER_SOURCE,
             peek_deadline: PEEK_DEADLINE,
             connect_deadline: CONNECT_DEADLINE,
+            refusal_summary_every: REFUSAL_SUMMARY_EVERY,
         }
     }
 }
@@ -300,16 +315,116 @@ impl Refused {
             Self::ServiceTimedOut => "local service did not answer in time",
         }
     }
+
+    /// How many kinds of refusal the summary counts apart. Every rule of the `ClientHello` reader counts as one
+    /// kind, `malformed`.
+    const KINDS: usize = 10;
+
+    /// The summary's name for each kind, in [`Refused::kind`] order.
+    const KIND_NAMES: [&'static str; Self::KINDS] = [
+        "busy",
+        "source_busy",
+        "deadline",
+        "closed",
+        "read_failed",
+        "not_tls",
+        "malformed",
+        "no_route",
+        "service_unreachable",
+        "service_timed_out",
+    ];
+
+    /// This refusal's place in [`Refused::KIND_NAMES`] and in the counters.
+    fn kind(self) -> usize {
+        match self {
+            Self::Busy => 0,
+            Self::SourceBusy => 1,
+            Self::Deadline => 2,
+            Self::Closed => 3,
+            Self::ReadFailed => 4,
+            Self::NotTls => 5,
+            Self::Malformed(_) => 6,
+            Self::NoRoute => 7,
+            Self::ServiceUnreachable => 8,
+            Self::ServiceTimedOut => 9,
+        }
+    }
 }
 
-/// Logs one refusal. `name` is the requested name when there was one; it has passed the `ClientHello` reader's host
-/// name check, so it holds only letters, digits, `-` and `.`.
-fn log_refusal(refused: Refused, name: Option<&str>) {
-    tracing::info!(
-        reason = refused.as_str(),
-        name = name.unwrap_or("-"),
-        "edge refused a connection"
-    );
+/// Refusal counts per kind, written as `busy=3 not_tls=1` with the kinds that are zero left out.
+struct RefusalCounts([u64; Refused::KINDS]);
+
+impl std::fmt::Display for RefusalCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut first = true;
+        for (name, count) in Refused::KIND_NAMES.iter().zip(self.0) {
+            if count == 0 {
+                continue;
+            }
+            if !first {
+                f.write_str(" ")?;
+            }
+            first = false;
+            write!(f, "{name}={count}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The edge's refusal log: one debug line per refusal, and at most one info summary per period.
+struct RefusalLog {
+    /// Refusals per kind since the last summary.
+    counts: [AtomicU64; Refused::KINDS],
+    /// When the last summary was written; `None` before the first, so the first refusal is summarised at once.
+    last_summary: Mutex<Option<Instant>>,
+    /// The shortest time between two summaries.
+    every: Duration,
+}
+
+impl RefusalLog {
+    /// An empty log that summarises at most once per `every`.
+    fn new(every: Duration) -> Self {
+        Self {
+            counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            last_summary: Mutex::new(None),
+            every,
+        }
+    }
+
+    /// Records one refusal, decided where this is called. `name` is the requested name when there was one; it has
+    /// passed the `ClientHello` reader's host name check, so it holds only letters, digits, `-` and `.`.
+    ///
+    /// Returns the counts it summarised, when this call wrote the summary. When another connection is checking the
+    /// period at the same moment, this one leaves the summary to it rather than wait.
+    fn note(&self, refused: Refused, name: Option<&str>) -> Option<[u64; Refused::KINDS]> {
+        tracing::debug!(
+            reason = refused.as_str(),
+            name = name.unwrap_or("-"),
+            "edge refused a connection"
+        );
+        if let Some(count) = self.counts.get(refused.kind()) {
+            count.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        let now = Instant::now();
+        let Ok(mut last) = self.last_summary.try_lock() else {
+            return None;
+        };
+        if last.is_some_and(|at| now.saturating_duration_since(at) < self.every) {
+            return None;
+        }
+        *last = Some(now);
+        drop(last);
+        let taken: [u64; Refused::KINDS] = std::array::from_fn(|kind| {
+            self.counts
+                .get(kind)
+                .map_or(0, |count| count.swap(0, AtomicOrdering::Relaxed))
+        });
+        tracing::info!(
+            refusals = %RefusalCounts(taken),
+            "edge refused connections since the last summary"
+        );
+        Some(taken)
+    }
 }
 
 /// The client network a peeking slot is counted against: an IPv4 address, or the /64 of an IPv6 address (one
@@ -375,6 +490,8 @@ pub struct Router {
     /// Buffer pairs not in use. A pair is taken with a slot and returned when the slot is, so the pool never holds
     /// more than [`Limits::peeking`] pairs; it grows only up to the most connections ever peeking at once.
     pool: Mutex<Vec<Buffers>>,
+    /// Counts and logs refusals.
+    refusals: RefusalLog,
 }
 
 impl Router {
@@ -392,6 +509,7 @@ impl Router {
             peeking: Arc::new(Semaphore::new(limits.peeking)),
             sources: Mutex::new(HashMap::with_capacity(limits.peeking)),
             pool: Mutex::new(Vec::with_capacity(limits.peeking)),
+            refusals: RefusalLog::new(limits.refusal_summary_every),
         })
     }
 
@@ -409,7 +527,7 @@ impl Router {
     /// Either way the refusal is logged and the caller just drops the socket.
     pub fn admit(self: &Arc<Self>, peer: IpAddr) -> Result<Admission, Refused> {
         let Ok(permit) = Arc::clone(&self.peeking).try_acquire_owned() else {
-            log_refusal(Refused::Busy, None);
+            self.refusals.note(Refused::Busy, None);
             return Err(Refused::Busy);
         };
         let source = Source::of(peer);
@@ -418,7 +536,7 @@ impl Router {
             let held = sources.entry(source).or_insert(0);
             if *held >= self.limits.peeking_per_source {
                 drop(sources);
-                log_refusal(Refused::SourceBusy, None);
+                self.refusals.note(Refused::SourceBusy, None);
                 return Err(Refused::SourceBusy);
             }
             *held = held.saturating_add(1);
@@ -534,11 +652,11 @@ impl Admission {
         let buffers = self.buffers.insert(self.router.take_buffers());
         let Ok(answer) = timeout(
             limits.peek_deadline,
-            read_hello(&mut client, buffers, &self.router.routes),
+            read_hello(&mut client, buffers, &self.router),
         )
         .await
         else {
-            log_refusal(Refused::Deadline, None);
+            self.router.refusals.note(Refused::Deadline, None);
             return Err(Refused::Deadline);
         };
         let (filled, route) = answer?;
@@ -551,11 +669,11 @@ impl Admission {
         {
             Ok(Ok(target)) => target,
             Ok(Err(_)) => {
-                log_refusal(Refused::ServiceUnreachable, None);
+                self.router.refusals.note(Refused::ServiceUnreachable, None);
                 return Err(Refused::ServiceUnreachable);
             }
             Err(_) => {
-                log_refusal(Refused::ServiceTimedOut, None);
+                self.router.refusals.note(Refused::ServiceTimedOut, None);
                 return Err(Refused::ServiceTimedOut);
             }
         };
@@ -576,7 +694,7 @@ impl Admission {
 async fn read_hello<R: AsyncRead + Unpin>(
     client: &mut R,
     buffers: &mut Buffers,
-    routes: &Routes,
+    router: &Router,
 ) -> Result<(usize, Route), Refused> {
     let mut filled = 0_usize;
     let mut needed = 1_usize;
@@ -587,17 +705,19 @@ async fn read_hello<R: AsyncRead + Unpin>(
             .filter(|room| !room.is_empty())
         else {
             // The parser never asks for more than `MAX_PEEK` bytes, which is the buffer's size.
-            log_refusal(Refused::Malformed(Malformed::TooLarge), None);
+            router
+                .refusals
+                .note(Refused::Malformed(Malformed::TooLarge), None);
             return Err(Refused::Malformed(Malformed::TooLarge));
         };
         let read = match client.read(room).await {
             Ok(0) => {
-                log_refusal(Refused::Closed, None);
+                router.refusals.note(Refused::Closed, None);
                 return Err(Refused::Closed);
             }
             Ok(read) => read,
             Err(_) => {
-                log_refusal(Refused::ReadFailed, None);
+                router.refusals.note(Refused::ReadFailed, None);
                 return Err(Refused::ReadFailed);
             }
         };
@@ -616,16 +736,16 @@ async fn read_hello<R: AsyncRead + Unpin>(
                 continue;
             }
             Peek::Parsed(hello) => {
-                if let Some(route) = routes.pick(&hello) {
+                if let Some(route) = router.routes.pick(&hello) {
                     return Ok((filled, route));
                 }
-                log_refusal(Refused::NoRoute, hello.server_name);
+                router.refusals.note(Refused::NoRoute, hello.server_name);
                 return Err(Refused::NoRoute);
             }
             Peek::NotTls => Refused::NotTls,
             Peek::Malformed(reason) => Refused::Malformed(reason),
         };
-        log_refusal(refused, None);
+        router.refusals.note(refused, None);
         return Err(refused);
     }
 }

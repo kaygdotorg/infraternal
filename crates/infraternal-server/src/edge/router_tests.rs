@@ -671,9 +671,9 @@ impl AsyncRead for Drip<'_> {
 #[tokio::test]
 async fn a_dripped_hello_is_parsed_only_when_enough_bytes_arrived() {
     let sites = Sites::bind().await;
-    let routes = sites.routes(Fallback::Refuse);
+    let router = Router::new(sites.routes(Fallback::Refuse), Limits::default());
     let mut buffers = Buffers::new();
-    let (filled, route) = read_hello(&mut Drip(CHROMIUM), &mut buffers, &routes)
+    let (filled, route) = read_hello(&mut Drip(CHROMIUM), &mut buffers, &router)
         .await
         .unwrap();
     assert_eq!(filled, CHROMIUM.len());
@@ -745,4 +745,57 @@ async fn a_service_that_never_accepts_is_refused_at_the_connect_deadline() {
     let (mut client, answer) = send(&router, CHROMIUM).await;
     assert_eq!(answer.err(), Some(Refused::ServiceTimedOut));
     assert_closed(&mut client).await;
+}
+
+/// Refusals are counted per kind and summarised at most once a period: the first at once, the next only after the
+/// period has passed, with every refusal since the last summary counted.
+#[tokio::test(start_paused = true)]
+async fn refusals_are_summarised_at_most_once_a_period() {
+    let log = RefusalLog::new(Duration::from_secs(60));
+    let first = log
+        .note(Refused::Busy, None)
+        .expect("the first refusal is summarised at once");
+    assert_eq!(first[Refused::Busy.kind()], 1);
+    assert_eq!(first.iter().sum::<u64>(), 1);
+    assert_eq!(log.note(Refused::NotTls, None), None);
+    assert_eq!(log.note(Refused::NoRoute, Some("else.example.org")), None);
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(log.note(Refused::NotTls, None), None);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let second = log
+        .note(Refused::Malformed(Malformed::TooLarge), None)
+        .expect("a full period later the next refusal is summarised");
+    assert_eq!(second[Refused::NotTls.kind()], 2);
+    assert_eq!(second[Refused::NoRoute.kind()], 1);
+    assert_eq!(second[Refused::Malformed(Malformed::BadAlpn).kind()], 1);
+    assert_eq!(
+        second[Refused::Busy.kind()],
+        0,
+        "the first summary emptied the counters"
+    );
+    assert_eq!(second.iter().sum::<u64>(), 4);
+    assert_eq!(
+        RefusalCounts(second).to_string(),
+        "not_tls=2 malformed=1 no_route=1"
+    );
+    assert_eq!(log.note(Refused::Busy, None), None);
+}
+
+/// Every refusal kind has its own counter and its own summary name.
+#[test]
+fn every_refusal_kind_is_counted_apart() {
+    let all = [
+        Refused::Busy,
+        Refused::SourceBusy,
+        Refused::Deadline,
+        Refused::Closed,
+        Refused::ReadFailed,
+        Refused::NotTls,
+        Refused::Malformed(Malformed::TooLarge),
+        Refused::NoRoute,
+        Refused::ServiceUnreachable,
+        Refused::ServiceTimedOut,
+    ];
+    let kinds: Vec<usize> = all.into_iter().map(Refused::kind).collect();
+    assert_eq!(kinds, (0..Refused::KINDS).collect::<Vec<_>>());
 }
