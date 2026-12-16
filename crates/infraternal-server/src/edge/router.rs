@@ -600,10 +600,19 @@ impl AcceptLog {
         }
     }
 
-    /// Counts one failure and warns when the period allows, with every failure since the last warning. Returns how
-    /// many failures the warning reported, when this call wrote one.
+    /// Counts one failure and warns when the period allows (see [`AcceptLog::warn`]). Returns how many failures the
+    /// warning reported, when this call wrote one.
     fn note(&self, error: &io::Error) -> Option<u64> {
         self.failures.fetch_add(1, AtomicOrdering::Relaxed);
+        self.warn(error)
+    }
+
+    /// Warns about `error` with every failure since the last warning, when the period allows and there was one.
+    ///
+    /// The count is taken while the period lock is held, and a warning that would report no failure is neither
+    /// written nor stamped: another call may already have reported this failure (after a stall longer than the
+    /// period), and `failures=0` would only mislead.
+    fn warn(&self, error: &io::Error) -> Option<u64> {
         let now = Instant::now();
         let Ok(mut last) = self.last_warning.try_lock() else {
             return None;
@@ -611,9 +620,12 @@ impl AcceptLog {
         if last.is_some_and(|at| now.saturating_duration_since(at) < self.every) {
             return None;
         }
+        let failures = self.failures.swap(0, AtomicOrdering::Relaxed);
+        if failures == 0 {
+            return None;
+        }
         *last = Some(now);
         drop(last);
-        let failures = self.failures.swap(0, AtomicOrdering::Relaxed);
         tracing::warn!(
             error = %error,
             failures,

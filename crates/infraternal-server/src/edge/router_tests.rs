@@ -1020,6 +1020,17 @@ fn linux_network_errors_from_a_pending_connection_are_retried_at_once() {
     }
 }
 
+/// An accept warning always counts something: with a zero period every failure is reported as it comes, and a
+/// warning that finds no failure since the last one (another call reported it first) writes nothing.
+#[test]
+fn an_accept_warning_with_no_failures_in_it_is_not_written() {
+    let log = AcceptLog::new(Duration::ZERO);
+    let error = io::Error::from_raw_os_error(nix::libc::EMFILE);
+    assert_eq!(log.note(&error), Some(1));
+    assert_eq!(log.warn(&error), None);
+    assert_eq!(log.note(&error), Some(1));
+}
+
 /// Accept failures warn at most once a period, and the next warning counts every failure since the last.
 #[tokio::test(start_paused = true)]
 async fn accept_failures_warn_at_most_once_a_period() {
