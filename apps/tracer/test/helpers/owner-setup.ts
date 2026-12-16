@@ -35,6 +35,12 @@ const MAX_CONTINUE_PRESSES = 2;
 /** How often the helper looks at the card again while it waits, in milliseconds. */
 const POLL_MS = 250;
 
+/**
+ * How long one press on the device connections card may wait for its button to be still and enabled, in
+ * milliseconds. The card's entry animation is 240 ms; past this the press is dropped and the next pass looks again.
+ */
+const CLICK_MS = 2_000;
+
 /** Pages that already log their setup lines, so attaching twice does not print every line twice. */
 const logged = new WeakSet<Page>();
 
@@ -107,8 +113,13 @@ async function waitPastSetup(page: Page, timeoutMs: number, stopAtStep: boolean)
       continue;
     }
     if (await connectionsLater.isVisible()) {
-      // A ceremony in flight turns both buttons off; the next pass looks again once it has ended.
-      if (await connectionsLater.isEnabled()) await (stopAtStep ? connectionsConfirm : connectionsLater).click();
+      // The helper checks the button it is about to press, never its neighbour: while the page asks the server whether
+      // device connections need the passkey, the card shows "Checking device connections" with Confirm off and Not now
+      // on, and a ceremony in flight turns both off (#1112). The click is bounded too, because the card is drawn
+      // again when the answer arrives: a press aimed at the old button looks again on the next pass instead of
+      // waiting out the test.
+      const target = stopAtStep ? connectionsConfirm : connectionsLater;
+      if (await target.isEnabled({ timeout: POLL_MS }).catch(() => false)) await target.click({ timeout: CLICK_MS }).catch(() => undefined);
       // sleep: the passkey ceremony ends on the authenticator's own timing, with nothing the helper can await here.
       await page.waitForTimeout(POLL_MS);
       continue;
