@@ -127,6 +127,15 @@ pub const MAX_ACTIVE_PER_SOURCE: usize = 64;
 /// a flood or a misrouted name while it happens, and rare enough that a flood adds about one line a minute.
 pub const REFUSAL_SUMMARY_EVERY: Duration = Duration::from_mins(1);
 
+/// How long the accept loop pauses after the process ran short of descriptors or memory, before accepting again.
+///
+/// Retrying at once would spin on the same error; a tenth of a second lets closing connections give back what the
+/// next accept needs, and still accepts again quickly once they have.
+pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// The shortest time between two warnings about accept failures. Failures in between are counted into the next.
+pub const ACCEPT_WARN_EVERY: Duration = Duration::from_mins(1);
+
 /// The ALPN protocol of the ACME TLS-ALPN-01 challenge (RFC 8737). The certificate authority offers it alone.
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
@@ -485,6 +494,84 @@ impl RefusalLog {
     }
 }
 
+/// What the accept loop does after a failed accept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptFailure {
+    /// One connection's own trouble (aborted or reset before it was accepted), or an interrupted call: accept the
+    /// next connection at once. Pausing here would let any client slow the loop down by aborting connections.
+    Retry,
+    /// The process is out of descriptors (its own or the system's), socket buffers or memory: warn (at most once per
+    /// [`ACCEPT_WARN_EVERY`]), pause for [`ACCEPT_BACKOFF`] and accept again. The loop never ends for these.
+    Pause,
+    /// Anything else means the listener itself is broken: the loop ends with the error.
+    Fatal,
+}
+
+impl AcceptFailure {
+    /// Sorts an accept error into what the loop does next.
+    fn of(error: &io::Error) -> Self {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::Interrupted
+        ) {
+            return Self::Retry;
+        }
+        let short = error.kind() == io::ErrorKind::OutOfMemory
+            || matches!(
+                error.raw_os_error(),
+                Some(
+                    nix::libc::EMFILE | nix::libc::ENFILE | nix::libc::ENOBUFS | nix::libc::ENOMEM
+                )
+            );
+        if short { Self::Pause } else { Self::Fatal }
+    }
+}
+
+/// Counts accept failures and warns about them at most once per period.
+struct AcceptLog {
+    /// Failures since the last warning.
+    failures: AtomicU64,
+    /// When the last warning was written; `None` before the first, so the first failure is reported at once.
+    last_warning: Mutex<Option<Instant>>,
+    /// The shortest time between two warnings.
+    every: Duration,
+}
+
+impl AcceptLog {
+    /// An empty log that warns at most once per `every`.
+    fn new(every: Duration) -> Self {
+        Self {
+            failures: AtomicU64::new(0),
+            last_warning: Mutex::new(None),
+            every,
+        }
+    }
+
+    /// Counts one failure and warns when the period allows, with every failure since the last warning. Returns how
+    /// many failures the warning reported, when this call wrote one.
+    fn note(&self, error: &io::Error) -> Option<u64> {
+        self.failures.fetch_add(1, AtomicOrdering::Relaxed);
+        let now = Instant::now();
+        let Ok(mut last) = self.last_warning.try_lock() else {
+            return None;
+        };
+        if last.is_some_and(|at| now.saturating_duration_since(at) < self.every) {
+            return None;
+        }
+        *last = Some(now);
+        drop(last);
+        let failures = self.failures.swap(0, AtomicOrdering::Relaxed);
+        tracing::warn!(
+            error = %error,
+            failures,
+            "edge could not accept connections; pausing before accepting again"
+        );
+        Some(failures)
+    }
+}
+
 /// The client network a peeking slot is counted against: an IPv4 address, or the /64 of an IPv6 address (one
 /// subscriber usually holds a whole /64). An IPv4 address mapped into IPv6 counts as the IPv4 address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -661,6 +748,8 @@ pub struct Router {
     pool: Mutex<Vec<Buffers>>,
     /// Counts and logs refusals.
     refusals: RefusalLog,
+    /// Counts and logs accept failures.
+    accept_failures: AcceptLog,
 }
 
 impl Router {
@@ -683,6 +772,7 @@ impl Router {
             active: Bucket::new(limits.active, limits.active_per_source, limits.peeking),
             pool: Mutex::new(Vec::with_capacity(limits.peeking)),
             refusals: RefusalLog::new(limits.refusal_summary_every),
+            accept_failures: AcceptLog::new(ACCEPT_WARN_EVERY),
         })
     }
 
@@ -738,26 +828,28 @@ impl Router {
         }
     }
 
-    /// Accepts connections on `listener` until accepting fails for a reason other than one connection's own, and
-    /// passes each admitted connection on in its own task.
+    /// Accepts connections on `listener` and passes each admitted connection on in its own task, until the
+    /// listener itself breaks.
+    ///
+    /// Running out of descriptors or memory does not end the loop: it warns (rate-limited), pauses for
+    /// [`ACCEPT_BACKOFF`] and accepts again. A connection aborted or reset before it was accepted is skipped at once.
     ///
     /// # Errors
     ///
-    /// The accept error that ended the loop (for example running out of file descriptors, which retrying at once
-    /// would only spin on). A connection that was reset or aborted before it was accepted is skipped.
+    /// The accept error that ended the loop, one that says the listener is broken (see [`AcceptFailure`]).
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(accepted) => accepted,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
+                Err(error) => match AcceptFailure::of(&error) {
+                    AcceptFailure::Retry => continue,
+                    AcceptFailure::Pause => {
+                        self.accept_failures.note(&error);
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        continue;
+                    }
+                    AcceptFailure::Fatal => return Err(error),
+                },
             };
             let Ok(admission) = self.admit(peer.ip()) else {
                 continue;

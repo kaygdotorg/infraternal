@@ -874,3 +874,50 @@ async fn a_client_that_never_ends_its_side_is_cut_at_the_drain_deadline() {
     assert_eq!(router.active.total.available_permits(), limits.active);
     drop(client);
 }
+
+/// Accept errors sort into retry at once (one connection's trouble), pause and retry (the process is short of
+/// descriptors or memory) and stop (anything else, a broken listener).
+#[test]
+fn accept_errors_are_sorted_by_what_the_loop_does_next() {
+    for kind in [
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::Interrupted,
+    ] {
+        assert_eq!(
+            AcceptFailure::of(&kind.into()),
+            AcceptFailure::Retry,
+            "{kind:?}"
+        );
+    }
+    for code in [
+        nix::libc::EMFILE,
+        nix::libc::ENFILE,
+        nix::libc::ENOBUFS,
+        nix::libc::ENOMEM,
+    ] {
+        let error = io::Error::from_raw_os_error(code);
+        assert_eq!(AcceptFailure::of(&error), AcceptFailure::Pause, "{error}");
+    }
+    assert_eq!(
+        AcceptFailure::of(&io::ErrorKind::OutOfMemory.into()),
+        AcceptFailure::Pause
+    );
+    for code in [nix::libc::EBADF, nix::libc::EINVAL, nix::libc::ENOTSOCK] {
+        let error = io::Error::from_raw_os_error(code);
+        assert_eq!(AcceptFailure::of(&error), AcceptFailure::Fatal, "{error}");
+    }
+}
+
+/// Accept failures warn at most once a period, and the next warning counts every failure since the last.
+#[tokio::test(start_paused = true)]
+async fn accept_failures_warn_at_most_once_a_period() {
+    let log = AcceptLog::new(Duration::from_secs(60));
+    let error = io::Error::from_raw_os_error(nix::libc::EMFILE);
+    assert_eq!(log.note(&error), Some(1));
+    assert_eq!(log.note(&error), None);
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(log.note(&error), None);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(log.note(&error), Some(3));
+}
