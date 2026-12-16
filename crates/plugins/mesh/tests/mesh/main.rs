@@ -146,6 +146,8 @@ mod review_route_scope;
 mod review_shutdown_budget;
 /// Abrupt-stop proofs for disabled intent, teardown and route retirement.
 mod review_shutdown_restart;
+/// The server node is the server's own device, by the server agent mark, on the real schema.
+mod server_device_mark;
 /// Owner authorization, preview revision and fresh-passkey checks on the real schema.
 mod settings;
 /// Original-service admission after mesh SSH destination-port translation.
