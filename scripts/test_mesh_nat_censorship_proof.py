@@ -217,5 +217,65 @@ class Functional(unittest.TestCase):
         self.assertEqual(self.judge("one-sided", direct, True), 1)
 
 
+class Ipv6AndRelayReflexive(unittest.TestCase):
+    """#1085: global IPv6 behind stateful firewalls, and the relay's view of each node."""
+
+    def test_ipv6_profiles_cover_both_sides_and_one_side(self):
+        """One profile gives both nodes IPv6, one only A; both sit behind carrier NAT for IPv4."""
+        both = proof.scenario_named("ipv6-both-behind-cgnat")
+        one = proof.scenario_named("ipv6-one-side-behind-cgnat")
+        self.assertEqual(both.ipv6, ("A", "B"))
+        self.assertEqual(one.ipv6, ("A",))
+        for scenario in (both, one):
+            self.assertEqual(scenario.side_a, (proof.CGNAT,))
+            self.assertEqual(scenario.side_b, (proof.CGNAT,))
+
+    def test_the_ipv6_firewall_lets_out_everything_and_in_only_replies(self):
+        """New inbound IPv6 is dropped; replies, LAN traffic and ICMPv6 pass."""
+        program = proof.render_ipv6_firewall(router(proof.CGNAT))
+        self.assertIn("table ip6 j536v6", program)
+        lines = [line.strip() for line in program.splitlines()]
+        established = lines.index("ct state established,related accept")
+        drop = lines.index('iifname "wan" drop')
+        self.assertLess(established, drop, "replies must pass before the drop")
+        self.assertIn('iifname "lan" accept', lines)
+        self.assertNotIn("nat", program.replace("j536v6", ""))
+
+    def test_path_family_reads_the_engine_endpoint(self):
+        """Only B's own global address counts as IPv6."""
+        view = {"rows": [{"engine_endpoint": "198.51.100.10:10254"},
+                         {"engine_endpoint": "[2001:db8:2::2]:10254"}]}
+        self.assertEqual(proof.path_family(view, "2001:db8:2::2"), "ipv6")
+        self.assertEqual(proof.path_family(view, None), "ipv4")
+        v4 = {"rows": [{"engine_endpoint": "198.51.100.22:30254"}]}
+        self.assertEqual(proof.path_family(v4, "2001:db8:2::2"), "ipv4")
+
+    def test_candidate_failures_name_each_broken_row(self):
+        """IPv6 rows must take the right family; relay rows must report their own public IP."""
+        quiet = contextlib.redirect_stdout(io.StringIO())
+        good = [
+            {"coordinator_model": "product", "scenario": "ipv6-both-behind-cgnat",
+             "direct": True, "path_family": "ipv6"},
+            {"coordinator_model": "product", "scenario": "ipv6-one-side-behind-cgnat",
+             "direct": True, "path_family": "ipv4"},
+            {"coordinator_model": "relay", "scenario": "symmetric-both",
+             "relay_reflexive": ["198.51.100.21:41000", "198.51.100.22:52000"],
+             "public_addresses": ["198.51.100.21", "198.51.100.22"]},
+        ]
+        with quiet:
+            self.assertEqual(proof.candidate_failures(good), [])
+        bad = [
+            {**good[0], "path_family": "ipv4"},
+            {**good[1], "path_family": "ipv6"},
+            {**good[0], "direct": False},
+            {**good[2], "relay_reflexive": ["198.51.100.21:41000", None]},
+            {**good[2], "relay_reflexive": ["198.51.100.99:41000", "198.51.100.22:52000"]},
+            {**good[2], "relay_reflexive": ["198.51.100.21:41000"]},
+        ]
+        with contextlib.redirect_stdout(io.StringIO()):
+            for row in bad:
+                self.assertEqual(len(proof.candidate_failures([row])), 1, row)
+
+
 if __name__ == "__main__":
     unittest.main()
