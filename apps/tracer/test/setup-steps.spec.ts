@@ -65,13 +65,13 @@ async function expectRowFits(page: Page): Promise<void> {
 }
 
 /**
- * Starts a first-time setup on a fresh test double whose device connections still need setting up, with a virtual
- * passkey that supports PRF, and returns the setup token.
+ * Starts a first-time setup on a fresh test double whose device connections are `ca` (by default still to be set up),
+ * with a virtual passkey that supports PRF, and returns the setup token.
  */
-async function freshSetup(page: Page): Promise<string> {
+async function freshSetup(page: Page, ca = { locked: true, initialized: false }): Promise<string> {
   const context = page.context();
   await context.request.post("/__mock/reset");
-  await context.request.post("/__mock/ca", { data: { locked: true, initialized: false } });
+  await context.request.post("/__mock/ca", { data: ca });
   const setup = await (await context.request.get("/__mock/setup-token")).json() as { setup_token: string };
   const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable");
@@ -187,6 +187,28 @@ test.describe("iphone back", () => {
     await expectSetupStep(page, 3);
     // The pressed dot was redrawn; focus lands on the step's button, not the page.
     await expect(page.locator("#setup-next")).toBeFocused();
+  });
+
+  test("a server with nothing to set up skips device connections and counts step 5 done", async ({ page }) => {
+    const token = await freshSetup(page, { locked: false, initialized: true });
+    await page.locator("#setup-token").fill(token);
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.locator("#setup-username").fill("steps_skip");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("button", { name: "Create passkey" }).click();
+    await expect(page.getByRole("heading", { name: "Save your recovery key" })).toBeVisible();
+    await page.locator(".auth-check").click();
+    await page.getByRole("button", { name: "Open infraternal" }).click();
+    const later = page.locator("#own-device-later");
+    await expect.poll(async () => {
+      if (await later.isVisible()) return true;
+      const again = page.getByRole("button", { name: "Continue", exact: true });
+      if (await again.isVisible() && await again.isEnabled()) await again.click();
+      return false;
+    }, { timeout: 60_000 }).toBe(true);
+    await expect(page.getByRole("heading", { name: "Set up device connections" })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Add your server's computer" })).toBeVisible();
+    await expectSetupStep(page, 6);
   });
 
   test("Not now on device connections ends setup with the welcome", async ({ page }) => {
