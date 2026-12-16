@@ -178,7 +178,8 @@ pub(crate) enum Web {
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     /// The binary every unit runs: [`ROOT_IMAGE`] once releases are seeded, otherwise the
-    /// root-owned running binary.
+    /// published command copy, `/usr/local/lib/infraternal/infraternal` (#1065), or the
+    /// root-owned running binary in a build without the release layout.
     pub(crate) program: PathBuf,
     /// The server's words after the program, starting with `server`, exactly as `ExecStart`
     /// passes them (already pointing `--web-root` and the TLS files at the set's paths).

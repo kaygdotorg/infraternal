@@ -245,7 +245,8 @@ fn held(folder: &Folder) -> Held<'_> {
 /// Publish `binary` as the system command's copy under `layout` and point the `PATH` link at
 /// it, or fail with everything it replaced put back.
 ///
-/// Production passes the running binary (`service_program`), [`Layout::system`] and
+/// Production passes the binary `command_source` picks (the running binary, or the seeded
+/// release the server runs, #1065), [`Layout::system`] and
 /// [`system_steps`]; tests pass a scratch layout and may pass a sync that fails. See the
 /// module docs for the checks and the order of the steps. When putting things back fails too,
 /// the sentence says so and names what could not be put back.
@@ -348,22 +349,28 @@ fn open_image(lib: &Folder, stat: FileStat) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
-/// Publish the running binary as the system command for real ([`publish`] with
-/// [`Layout::system`]), then run `then`: the host firewall step and everything after it.
-/// A refused or failed publish returns before `then` runs (#1062, #1063).
+/// Publish `binary` as the system command for real ([`publish`] with [`Layout::system`]), then
+/// run `then`: the host firewall step and everything after it. A refused or failed publish
+/// returns before `then` runs (#1062, #1063).
+///
+/// `binary` is the running binary, or on a seeded server the release it runs (#1065, chosen
+/// by `command_source` in `install.rs`).
+///
+/// Returns what the publish did, beside `then`'s value.
 ///
 /// # Errors
 /// The publish's refusal, or `then`'s own error.
 pub(crate) fn publish_system_before<T>(
+    binary: &Path,
     then: impl FnOnce() -> Result<T, InstallError>,
-) -> Result<T, InstallError> {
-    let binary = super::service_program().map_err(InstallError::Io)?;
-    publish_before(&binary, &Layout::system(), &system_steps(), then)
+) -> Result<(PublishOutcome, T), InstallError> {
+    publish_before(binary, &Layout::system(), &system_steps(), then)
 }
 
 /// Publish `binary` under `layout` with `steps`, then run `then`; a refused or failed publish
 /// returns before `then` runs. [`publish_system_before`] is the production call; tests pass
-/// scratch layouts and steps.
+/// scratch layouts and steps. Returns what the publish did, beside `then`'s value: a copy
+/// that was replaced means a running server's program changed on disk (#1065).
 ///
 /// # Errors
 /// The publish's refusal, or `then`'s own error.
@@ -372,18 +379,19 @@ pub(crate) fn publish_before<T>(
     layout: &Layout<'_>,
     steps: &Steps<'_>,
     then: impl FnOnce() -> Result<T, InstallError>,
-) -> Result<T, InstallError> {
-    publish(binary, layout, steps)?;
-    then()
+) -> Result<(PublishOutcome, T), InstallError> {
+    let outcome = publish(binary, layout, steps)?;
+    Ok((outcome, then()?))
 }
 
 /// The one sentence a finished system install prints about its command: the publish already
-/// happened before the firewall step, so this only says where the command is.
-pub(crate) fn report(binary: &Path) -> String {
+/// happened before the firewall step, so this only says where the command is. It names no
+/// source: on a seeded server the copy comes from root's release, not the running binary
+/// (#1065).
+pub(crate) fn report() -> String {
     format!(
-        "{SYSTEM_PATH_LINK} links to {}, the copy of {} that root runs.",
-        active_path().display(),
-        binary.display()
+        "{SYSTEM_PATH_LINK} links to {}, the copy of the server's program that root runs.",
+        active_path().display()
     )
 }
 

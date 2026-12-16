@@ -182,7 +182,8 @@ pub fn install(args: &ServerArgs, options: &InstallArgs) -> Result<String, Insta
             Ok((firewall, selinux))
         },
         |(firewall, selinux)| {
-            let report = publish_planned_firewall(firewall, &systemctl)?;
+            let source = service_program().map_err(InstallError::Io)?;
+            let report = publish_planned_firewall(firewall, &systemctl, &source)?.report;
             apply_planned_selinux(selinux.as_ref())?;
             Ok(report)
         },
@@ -230,7 +231,7 @@ pub struct MoveInstall {
 impl MoveInstall {
     /// Publish the policy before the migration can switch `ExecStart`.
     pub fn publish(&self) -> std::io::Result<()> {
-        publish_planned_firewall(&self.firewall, &self.systemctl)
+        publish_planned_firewall(&self.firewall, &self.systemctl, &service_program()?)
             .map(drop)
             .map_err(std::io::Error::other)
     }
@@ -396,20 +397,46 @@ fn command_first(plan: &FirewallPlan) -> bool {
     )
 }
 
-/// Carry out a [`FirewallPlan`]; returns the removal report when the server role was cleared.
+/// What [`publish_planned_firewall`] did.
+struct Published {
+    /// The removal report, when the server role was cleared.
+    report: Option<String>,
+    /// Whether the system command's copy was replaced by different bytes. On an unseeded
+    /// system server every unit runs that copy (#1065), so a running server then keeps the
+    /// old program until it restarts.
+    command_replaced: bool,
+}
+
+/// Carry out a [`FirewallPlan`] and say what it did ([`Published`]).
 ///
 /// A system plan first publishes the system command ([`command_first`]); a refused or failed
 /// publish stops here, before the firewall and every unit.
+///
+/// `source` is the binary published as the command's copy: the running binary, except on a
+/// seeded system server ([`command_source`]).
 #[cfg_attr(not(target_os = "linux"), allow(clippy::unnecessary_wraps))]
 fn publish_planned_firewall(
     plan: &FirewallPlan,
     systemctl: &Path,
-) -> Result<Option<String>, InstallError> {
+    source: &Path,
+) -> Result<Published, InstallError> {
     #[cfg(all(feature = "release", machine_up, target_os = "linux"))]
     if command_first(plan) {
-        return cli::publish_system_before(|| carry_out_firewall(plan, systemctl));
+        let (outcome, report) =
+            cli::publish_system_before(source, || carry_out_firewall(plan, systemctl))?;
+        return Ok(Published {
+            report,
+            command_replaced: matches!(
+                outcome,
+                infraternal_plugin_release::cli_link::PublishOutcome::Updated { .. }
+            ),
+        });
     }
-    carry_out_firewall(plan, systemctl)
+    let _ = source;
+    Ok(Published {
+        report: carry_out_firewall(plan, systemctl)?,
+        command_replaced: false,
+    })
 }
 
 /// The firewall half of [`publish_planned_firewall`], once the system command is in place.
@@ -806,6 +833,64 @@ fn render_firewall_unit() -> Result<String, InstallError> {
     crate::host_firewall_unit::server_unit(program).ok_or(InstallError::Invalid)
 }
 
+/// The program every unit of a system server runs while root's release folder is not seeded
+/// (a dev or unsigned build): the same published copy the command on `PATH` links to and the
+/// host firewall's boot unit runs, so the whole install runs one program path (J719 P2, #1065).
+///
+/// Init publishes that copy before it writes any unit (`publish_planned_firewall`), so no unit
+/// ever names a copy that isn't there. Naming the binary init was started from instead (for
+/// example `/opt/infraternal/infraternal`) left the service on that file while the command and
+/// the firewall unit ran the copy, and the two drifted apart once the file was replaced. A
+/// build without the release layout publishes no copy, so its units run the root-owned running
+/// binary, which `main` already checked.
+#[cfg(target_os = "linux")]
+#[cfg_attr(
+    all(feature = "release", machine_up),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "only a build without the copy can fail"
+    )
+)]
+fn unseeded_program() -> Result<PathBuf, InstallError> {
+    #[cfg(all(feature = "release", machine_up))]
+    {
+        Ok(infraternal_plugin_release::cli_link::CliPaths::system().active())
+    }
+    #[cfg(not(all(feature = "release", machine_up)))]
+    {
+        service_program().map_err(InstallError::Io)
+    }
+}
+
+/// The binary a system init publishes as the command's copy, for the unit set `plan`
+/// (#1065, the #1062 r2 P2).
+///
+/// Once root's release folder is seeded (`plan.helper`), the copy is taken from the release the
+/// server runs, `image` (production: [`units::ROOT_IMAGE`]), held to the root-only rule of
+/// [`crate::trusted_program::trusted_program`] for `owner`. Taking the running binary there
+/// would, after a server update, put the older unpacked build init was started from back on
+/// `PATH` and in the firewall unit while the server ran the update. Refusing such a rerun was
+/// the other choice; it would make an operator hunt for the matching build to change a flag.
+/// Before seeding, the copy is the running binary, the only build there is.
+///
+/// # Errors
+/// The running binary can't be found, or the seeded release's image is missing or could be
+/// changed by an account other than `owner` (root): a sentence that says init stopped.
+#[cfg(all(feature = "release", machine_up, target_os = "linux"))]
+fn command_source(plan: &units::Plan, image: &Path, owner: u32) -> Result<PathBuf, InstallError> {
+    if !plan.helper {
+        return service_program().map_err(InstallError::Io);
+    }
+    crate::trusted_program::trusted_program(&[image], owner).map_err(|_| {
+        InstallError::Hardened(format!(
+            "{} is missing or an account other than root can change it, so it can't be \
+             published as the `infraternal` command; server init stopped before changing the \
+             host firewall or any unit.",
+            image.display()
+        ))
+    })
+}
+
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
     /// A scratch program a Linux test on this thread stands in for [`service_program`], so
@@ -840,13 +925,14 @@ fn system_unit_dir() -> PathBuf {
     PathBuf::from(units::UNIT_DIR)
 }
 
-/// The running binary: the program the server unit runs, and what a per-user install links
-/// on `PATH` (J719 P2).
+/// The running binary: the program a per-user server unit runs, and what such an install
+/// links on `PATH` (J719 P2).
 ///
-/// The server unit runs it where it is. A Linux system install publishes a copy of it as the
-/// command on `PATH` and the host firewall's boot unit runs that copy (`cli`, #1062, #1063);
-/// every other install links its `PATH` command straight to this path, so the link can never
-/// be left pointing at a binary the service no longer uses.
+/// A Linux system install publishes a copy of it as the command on `PATH`, and every unit it
+/// writes runs that copy or, once seeded, root's release ([`unseeded_program`], `cli`, #1062,
+/// #1063, #1065); every other install runs it where it is and links its `PATH` command straight
+/// to this path, so the link can never be left pointing at a binary the service no longer
+/// uses.
 /// It is canonicalised so neither the unit nor the link records a symlink:
 /// on macOS the running path may be the PATH link itself, and a link to
 /// itself would loop. On Linux `current_exe` is already the resolved
@@ -988,7 +1074,7 @@ fn link_note(user: bool, data: &Path) -> String {
         // link straight to this binary read as an install `up` didn't make (#1062).
         #[cfg(all(feature = "release", machine_up, target_os = "linux"))]
         if matches!(scope, super::install_paths::Scope::System) {
-            return Ok(cli::report(&binary));
+            return Ok(cli::report());
         }
         if let Ok(Some(link)) = super::install_paths::path_link(scope, &environment)
             && keep_combined_link(user, data, &link)
@@ -1001,29 +1087,26 @@ fn link_note(user: bool, data: &Path) -> String {
     });
     let note = result
         .unwrap_or_else(|error| format!("Could not set up the `infraternal` command: {error}"));
-    // A system server's link names the published copy, never this binary (#1062).
-    let link_uses_copy = cfg!(all(feature = "release", machine_up, target_os = "linux")) && !user;
+    // A system server's link and every unit name the published copy or root's release, never
+    // this binary (#1062, #1065), so where this binary sits doesn't matter once init is done.
+    if cfg!(all(feature = "release", machine_up, target_os = "linux")) && !user {
+        return note;
+    }
     match service_program() {
-        Ok(binary) => temporary_note(note, &binary, link_uses_copy),
+        Ok(binary) => temporary_note(note, &binary),
         Err(_) => note,
     }
 }
 
-/// `note`, with a warning when `binary`, which the service runs, is in the temporary folder,
-/// where it may vanish. The link is named too unless it uses the published copy instead
-/// (`link_uses_copy`), which is not in the temporary folder.
-fn temporary_note(note: String, binary: &Path, link_uses_copy: bool) -> String {
+/// `note`, with a warning when `binary`, which the service and the link use, is in the
+/// temporary folder, where it may vanish.
+fn temporary_note(note: String, binary: &Path) -> String {
     if !in_temporary_folder(binary) {
         return note;
     }
-    let users = if link_uses_copy {
-        "the service uses"
-    } else {
-        "the service and the link use"
-    };
     format!(
-        "{note} Note: {users} {}, which is in the temporary folder; move the binary somewhere \
-         permanent and run init again from there.",
+        "{note} Note: the service and the link use {}, which is in the temporary folder; move \
+         the binary somewhere permanent and run init again from there.",
         binary.display()
     )
 }
@@ -1357,6 +1440,12 @@ fn install_hardened(
                  signed leaves automatic updates off.\n",
             );
         }
+        // The copy comes from root's release once it is seeded (#1065); a real run proves
+        // that release before it publishes, so the plan only names it.
+        #[cfg(all(feature = "release", machine_up))]
+        if set.plan.helper {
+            return Ok(plan_text + &cli::plan(Path::new(units::ROOT_IMAGE)));
+        }
         return Ok(plan_text + &link_plan(false, &args.data)?);
     }
 
@@ -1447,7 +1536,11 @@ fn install_hardened(
         })
         .collect::<Vec<_>>();
 
-    publish_planned_firewall(&firewall, &systemctl)?;
+    #[cfg(all(feature = "release", machine_up))]
+    let source = command_source(plan, Path::new(units::ROOT_IMAGE), 0)?;
+    #[cfg(not(all(feature = "release", machine_up)))]
+    let source = service_program().map_err(InstallError::Io)?;
+    let published = publish_planned_firewall(&firewall, &systemctl, &source)?;
     apply_planned_selinux(selinux.as_ref())?;
 
     for name in stale {
@@ -1502,9 +1595,16 @@ fn install_hardened(
     // Both firewall steps already published the command's copy and its link, and the install
     // stopped if they couldn't (#1062, #1063); this only reports them.
     eprintln!("{}", link_note(false, &args.data));
+    // A server unit that was there before (rewritten, or byte-identical and so not in
+    // `writes`) belongs to a server that may be running. Before seeding it runs the command's
+    // copy (#1065), so a replaced copy changes its program without changing its unit.
+    let server_existed = !writes
+        .iter()
+        .any(|(_, unit, existed)| !*existed && unit.name == units::SERVER_SERVICE);
     let server_changed = writes
         .iter()
-        .any(|(_, unit, existed)| *existed && unit.name == units::SERVER_SERVICE);
+        .any(|(_, unit, existed)| *existed && unit.name == units::SERVER_SERVICE)
+        || (server_existed && !plan.helper && published.command_replaced);
     let mut message = format!(
         "Installed and enabled {} as {} with its socket units{}.\n",
         units::SERVER_SERVICE,
@@ -1518,8 +1618,8 @@ fn install_hardened(
     if server_changed && restart.is_empty() {
         let _ = writeln!(
             message,
-            "The server keeps running its old settings until systemctl restart {} (its CA then \
-             needs a passkey unlock).",
+            "The server keeps running its old settings or program until systemctl restart {} \
+             (its CA then needs a passkey unlock).",
             units::SERVER_SERVICE
         );
     }
@@ -1689,9 +1789,10 @@ fn seed_from_this_build(
 ///
 /// Once root's release folder is seeded (`record` says so), every unit runs
 /// [`units::ROOT_IMAGE`], the release helper is installed, and the app file server serves the
-/// releases. Before that (dev and unsigned builds), the units run the root-owned running
-/// binary, there is no helper, and a `--web-root` is served as one fixed folder; `main`
-/// already checked both are root's and made the folder canonical. The server is pointed at
+/// releases. Before that (dev and unsigned builds), the units run the published command copy
+/// ([`unseeded_program`], #1065), there is no helper, and a `--web-root` is served as one fixed
+/// folder; `main` already checked the running binary the copy comes from and the folder are
+/// root's, and made the folder canonical. The server is pointed at
 /// the app file server's socket instead of a folder, and at the root copies of its TLS files.
 #[cfg(target_os = "linux")]
 fn hardened_plan(
@@ -1712,7 +1813,7 @@ fn hardened_plan(
     let program = if helper {
         PathBuf::from(units::ROOT_IMAGE)
     } else {
-        service_program().map_err(InstallError::Io)?
+        unseeded_program()?
     };
     let web = if helper && record.current_web() {
         Some(units::Web::Releases)
@@ -2414,17 +2515,15 @@ mod tests {
         assert_eq!(fs::read_dir(&units).unwrap().count(), 1);
     }
 
-    /// The temporary-folder warning names the link only when the link uses this binary: a
-    /// system server's link names the published copy, so only the service is named (#1062).
+    /// The temporary-folder warning names the binary the service and the link use, and is
+    /// left out for a binary outside the temporary folder. A system server never gets it: its
+    /// units and link use the published copy or root's release (#1062, #1065).
     #[test]
-    fn the_temporary_folder_note_names_the_link_only_when_it_uses_the_binary() {
+    fn the_temporary_folder_note_names_a_binary_in_the_temporary_folder() {
         let binary = fs::canonicalize(env::temp_dir())
             .unwrap()
             .join("unpacked/infraternal");
-        let system = temporary_note("Linked.".to_owned(), &binary, true);
-        assert!(system.contains("Note: the service uses "), "{system}");
-        assert!(!system.contains("link use"), "{system}");
-        let user = temporary_note("Linked.".to_owned(), &binary, false);
+        let user = temporary_note("Linked.".to_owned(), &binary);
         assert!(
             user.contains("Note: the service and the link use "),
             "{user}"
@@ -2432,11 +2531,128 @@ mod tests {
         assert_eq!(
             temporary_note(
                 "Linked.".to_owned(),
-                Path::new("/opt/infraternal/infraternal"),
-                true
+                Path::new("/opt/infraternal/infraternal")
             ),
             "Linked."
         );
+    }
+
+    /// The server arguments of a plain system init on the system data folder, for tests that
+    /// plan or run one against scratch folders.
+    #[cfg(all(target_os = "linux", feature = "release", machine_up))]
+    fn system_server_args() -> ServerArgs {
+        ServerArgs {
+            remote: super::super::remote_server::Options::default(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
+            data: PathBuf::from(units::SERVER_DATA),
+            public_origin: Some("https://localhost:47361".to_owned()),
+            passkey_domain: None,
+            web_root: None,
+            tls_cert: None,
+            tls_key: None,
+            behind_proxy: false,
+            trusted_proxies: Vec::new(),
+            host_firewall_listen_interface: None,
+            host_firewall_remote_interface: None,
+            host_firewall_remote_sources: Vec::new(),
+            host_firewall_accept_interfaces: Vec::new(),
+            host_firewall_allow: Vec::new(),
+            host_firewall_off: false,
+        }
+    }
+
+    /// #1065: before root's release folder is seeded, every unit of a system server runs the
+    /// published command copy, the one the `PATH` link and the firewall unit name, never the
+    /// binary init was started from; once seeded, every unit runs root's release.
+    #[cfg(all(target_os = "linux", feature = "release", machine_up))]
+    #[test]
+    fn every_system_unit_runs_the_published_copy_until_seeded() {
+        use infraternal_plugin_release::cli_link::CliPaths;
+        let scratch = env::temp_dir().join(format!("init-1065-{}", uuid::Uuid::new_v4().simple()));
+        let releases = scratch.join("releases");
+        fs::create_dir_all(releases.join("current")).unwrap();
+        let record = units::RootRecord {
+            record: releases.join("installed.json"),
+            image: releases.join("current/infraternal"),
+            web: releases.join("current/web"),
+            owner: me(),
+        };
+        let args = system_server_args();
+        let copy = CliPaths::system().active();
+        let unseeded = hardened_plan(&args, "https://localhost:47361", &record).unwrap();
+        assert_eq!(unseeded.program, copy);
+        let rendered = units::render(&unseeded).unwrap();
+        let mut programs = 0;
+        for unit in &rendered {
+            for line in unit
+                .text
+                .lines()
+                .filter(|line| line.starts_with("ExecStart"))
+            {
+                let command = line.split_once('=').unwrap().1;
+                assert!(
+                    command.starts_with(copy.to_str().unwrap()),
+                    "{}: {line}",
+                    unit.name
+                );
+                programs += 1;
+            }
+        }
+        assert!(programs > 0, "the server unit has an ExecStart");
+        fs::write(&record.record, b"{}").unwrap();
+        fs::write(&record.image, b"image").unwrap();
+        let seeded = hardened_plan(&args, "https://localhost:47361", &record).unwrap();
+        assert_eq!(seeded.program, Path::new(units::ROOT_IMAGE));
+        fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// #1065 (the #1062 r2 P2): a seeded server publishes its command from the release it
+    /// runs, never from the older build init was started from, and only when root alone can
+    /// change that release; an unseeded one publishes the running binary.
+    #[cfg(all(target_os = "linux", feature = "release", machine_up))]
+    #[test]
+    fn a_seeded_server_publishes_its_command_from_its_release() {
+        /// Clears the stand-in running binary.
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::TEST_SERVICE_PROGRAM.set(None);
+            }
+        }
+        let (_release, image) = Fixture::new("seeded-1065", 0o755, 0o755);
+        let running = PathBuf::from("/opt/infraternal/older/infraternal");
+        super::TEST_SERVICE_PROGRAM.set(Some(running.clone()));
+        let _restore = Restore;
+        let mut plan = hardened_plan(
+            &system_server_args(),
+            "https://localhost:47361",
+            &units::RootRecord {
+                record: image.with_file_name("none.json"),
+                image: image.clone(),
+                web: image.with_file_name("web"),
+                owner: me(),
+            },
+        )
+        .unwrap();
+        assert!(!plan.helper);
+        assert_eq!(command_source(&plan, &image, me()).unwrap(), running);
+        plan.helper = true;
+        assert_eq!(
+            command_source(&plan, &image, me()).unwrap(),
+            fs::canonicalize(&image).unwrap()
+        );
+        let missing = image.with_file_name("gone");
+        assert!(matches!(
+            command_source(&plan, &missing, me()),
+            Err(InstallError::Hardened(_))
+        ));
+        let (_writable, writable) = Fixture::new("seeded-1065-writable", 0o775, 0o755);
+        let text = match command_source(&plan, &writable, me()) {
+            Err(InstallError::Hardened(text)) => text,
+            other => panic!("expected the untrusted release refusal, got {other:?}"),
+        };
+        assert!(text.contains(&writable.display().to_string()), "{text}");
+        assert!(text.contains("server init stopped before"), "{text}");
     }
 
     /// Whether a dry-run plan's last line is one of [`link_plan`]'s answers.
