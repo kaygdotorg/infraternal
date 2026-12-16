@@ -1954,6 +1954,11 @@ async fn start_approval(server: &Url, body: &[u8]) -> Result<DeviceApproval, Fai
     Ok(approval)
 }
 
+/// What [`check_server`] reached when no ready infraternal server answered (#1123).
+#[path = "up_reached.rs"]
+mod reached;
+use reached::Reached;
+
 /// The longest `/healthz` reply [`check_server`] reads.
 const HEALTH_BYTES: usize = 1024;
 
@@ -1964,24 +1969,31 @@ const HEALTH_BYTES: usize = 1024;
 /// only then learn that the address was wrong, which ended in a rollback. Now one bounded
 /// `/healthz` request over the join's own TLS path decides it up front: a network failure or
 /// timeout is [`Failure::Unreachable`], a certificate that cannot be trusted is
-/// [`Failure::Certificate`], and any other answer is judged by [`health_answer`]. The
-/// macOS app's address check uses the same request.
+/// [`Failure::Certificate`], and any other answer is judged by [`health_answer`]. On a
+/// failure it first prints what it reached ([`Reached::describe`]). The macOS app's address
+/// check uses the same request.
 async fn check_server(server: &Url) -> Result<(), Failure> {
     #[cfg(all(test, target_os = "linux"))]
     if let Some(answer) = TEST_SERVER_CHECK.get() {
         return answer;
     }
-    let reply = match tokio::time::timeout(
+    let reached = match tokio::time::timeout(
         REQUEST_TIMEOUT,
         crate::remote::get_health(server, HEALTH_BYTES),
     )
     .await
     {
-        Ok(Ok(reply)) => reply,
-        Ok(Err(crate::remote::ClientFailure::TlsHandshake)) => return Err(Failure::Certificate),
-        Ok(Err(_)) | Err(_) => return Err(Failure::Unreachable),
+        Ok(Ok(reply)) => match health_answer(reply.status, &reply.body) {
+            Err(Failure::NotInfraternal) => Reached::Answer(reply.status),
+            answer => return answer,
+        },
+        Ok(Err(failure)) => Reached::of_client(failure),
+        Err(_) => Reached::NoAnswer,
     };
-    health_answer(reply.status, &reply.body)
+    // What answered goes on the line above the result, so the person knows what to fix:
+    // nothing on the port, another name's certificate, plain HTTP, another site (#1123).
+    eprintln!("infraternal up: {}", reached.describe(server));
+    Err(reached.failure())
 }
 
 /// Judge a `/healthz` reply: `200 {"status":"ok"}` is a ready infraternal server.

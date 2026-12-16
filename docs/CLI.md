@@ -82,6 +82,16 @@ downloaded program was moved) says so in its row, with the path, and the first
 next step says how to fix it: move the program back, or run `server init`
 again in the same scope from the copy it should run (#1123).
 
+Before `infraternal up` asks for anything, it checks the server's address with
+one `/healthz` request. When no ready infraternal server answers, the line above
+the result says what the request reached: a name that didn't resolve, a refused
+connection (nothing on the port), no answer, a certificate for another name, an
+untrusted or expired certificate, something that isn't TLS, a connection closed
+during the handshake, TLS with no complete HTTP answer, or another web
+service's HTTP answer with its status code. When this device can't set up its
+own TLS check, it says the problem is local and that the server wasn't
+contacted (#1123). The result, its exit code and its JSON stay the same.
+
 Without a server credential, `status` reads local state. With `--server` or one
 unambiguous stored server credential, it reads that server's status instead.
 Local checks give each unit an independent observation and query deadline; a

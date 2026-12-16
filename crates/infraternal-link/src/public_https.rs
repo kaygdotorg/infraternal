@@ -118,6 +118,58 @@ pub async fn connect(connector: &Connector, host: &str, socket: TcpStream) -> io
     connector.connect(name, socket).await
 }
 
+/// What a TLS handshake that [`connect`] refused ran into, so a caller can tell a person what
+/// answered at the address instead of only that TLS failed (#1123).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandshakeProblem {
+    /// The certificate is valid, but for another name: another service, or a proxy that ends
+    /// TLS itself, answered.
+    WrongName,
+    /// The certificate's issuer is not one this computer trusts.
+    UntrustedIssuer,
+    /// The certificate has expired or is not valid yet.
+    OutOfDate,
+    /// What answered doesn't speak TLS, such as plain HTTP on an HTTPS port.
+    NotTls,
+    /// The other end closed the connection during the handshake.
+    Closed,
+    /// Any other refusal.
+    Other,
+}
+
+/// Classify the error [`connect`] returned. The TLS adapter wraps the TLS library's error in
+/// the `io::Error` it returns, so this reads it back; an error without one is a socket error.
+#[must_use]
+pub fn handshake_problem(error: &io::Error) -> HandshakeProblem {
+    use rustls::{CertificateError as Certificate, Error};
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Error>())
+    {
+        Some(Error::InvalidCertificate(
+            Certificate::NotValidForName | Certificate::NotValidForNameContext { .. },
+        )) => HandshakeProblem::WrongName,
+        Some(Error::InvalidCertificate(Certificate::UnknownIssuer)) => {
+            HandshakeProblem::UntrustedIssuer
+        }
+        Some(Error::InvalidCertificate(
+            Certificate::Expired
+            | Certificate::ExpiredContext { .. }
+            | Certificate::NotValidYet
+            | Certificate::NotValidYetContext { .. },
+        )) => HandshakeProblem::OutOfDate,
+        Some(Error::InvalidMessage(_) | Error::PeerSentOversizedRecord) => HandshakeProblem::NotTls,
+        None if matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+        ) =>
+        {
+            HandshakeProblem::Closed
+        }
+        _ => HandshakeProblem::Other,
+    }
+}
+
 /// Describe a verified connection that did not negotiate the required hybrid.
 #[must_use]
 pub fn notice(connection: &ClientConnection) -> Option<&'static str> {
@@ -250,5 +302,57 @@ mod tests {
         if infraternal_plugin_api::tls_roots::first_present().is_some() {
             assert!(!super::system_roots().unwrap().is_empty());
         }
+    }
+
+    /// Each refusal the TLS adapter returns reads as what answered (#1123); the adapter
+    /// wraps the TLS error as `InvalidData`, which this builds the same way.
+    #[test]
+    fn a_handshake_refusal_names_what_answered() {
+        use super::{HandshakeProblem, handshake_problem};
+        use rustls::{CertificateError, Error};
+        use std::io;
+        let wrapped = |error: Error| io::Error::new(io::ErrorKind::InvalidData, error);
+        for (error, expected) in [
+            (
+                Error::InvalidCertificate(CertificateError::NotValidForName),
+                HandshakeProblem::WrongName,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::UnknownIssuer),
+                HandshakeProblem::UntrustedIssuer,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::Expired),
+                HandshakeProblem::OutOfDate,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::NotValidYet),
+                HandshakeProblem::OutOfDate,
+            ),
+            (Error::PeerSentOversizedRecord, HandshakeProblem::NotTls),
+            (
+                Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType),
+                HandshakeProblem::NotTls,
+            ),
+            (Error::DecryptError, HandshakeProblem::Other),
+        ] {
+            assert_eq!(
+                handshake_problem(&wrapped(error.clone())),
+                expected,
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            handshake_problem(&io::Error::from(io::ErrorKind::UnexpectedEof)),
+            HandshakeProblem::Closed
+        );
+        assert_eq!(
+            handshake_problem(&io::Error::from(io::ErrorKind::ConnectionReset)),
+            HandshakeProblem::Closed
+        );
+        assert_eq!(
+            handshake_problem(&io::Error::other("bad name")),
+            HandshakeProblem::Other
+        );
     }
 }

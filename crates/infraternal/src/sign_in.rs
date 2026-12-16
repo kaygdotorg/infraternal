@@ -571,7 +571,7 @@ impl From<crate::remote::ClientFailure> for NetworkFailure {
             crate::remote::ClientFailure::Connect(..)
             | crate::remote::ClientFailure::SocketOption(..) => Self::Connect,
             crate::remote::ClientFailure::TlsConfiguration
-            | crate::remote::ClientFailure::TlsHandshake => Self::Tls,
+            | crate::remote::ClientFailure::TlsHandshake(_) => Self::Tls,
             crate::remote::ClientFailure::HttpHandshake => Self::Response,
             crate::remote::ClientFailure::Request => Self::Request,
             crate::remote::ClientFailure::ResponseBody => Self::ResponseBody,
