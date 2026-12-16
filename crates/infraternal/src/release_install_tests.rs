@@ -1034,20 +1034,25 @@ fn seed_refuses_a_writable_source_folder() {
 }
 
 /// The check before a system init's first change passes a signed release and makes nothing,
-/// not even `releases/` (#1066).
+/// not even `releases/` (#1066), and says whether the release carries a web build, which
+/// decides the app file server's units init checks before its first change (#1079).
 #[test]
 fn check_seed_passes_a_signed_release_and_changes_nothing() {
     let fixture = SeedFixture::new();
     fixture.fill(NEW, SourceWeb::Archive, &fixture.signer, None);
-    assert_eq!(fixture.check(None), Ok(SeedPlan::Seed));
+    assert_eq!(fixture.check(None), Ok(SeedPlan::Seed { web: true }));
     let unpacked = SeedFixture::new();
     unpacked.fill(NEW, SourceWeb::Unpacked, &unpacked.signer, None);
     assert_eq!(
         unpacked.check(Some(unpacked.source.join(web::FOLDER))),
-        Ok(SeedPlan::Seed)
+        Ok(SeedPlan::Seed { web: true })
     );
+    let bare = SeedFixture::new();
+    bare.fill(NEW, SourceWeb::None, &bare.signer, None);
+    assert_eq!(bare.check(None), Ok(SeedPlan::Seed { web: false }));
     assert!(!fixture.releases().exists());
     assert!(!unpacked.releases().exists());
+    assert!(!bare.releases().exists());
 }
 
 /// One failing signed-release case: the text the refusal names and how to spoil the source.

@@ -787,7 +787,12 @@ pub(crate) enum SeedPlan {
     /// `installed.json` is already there: [`seed`] only reads it.
     Already,
     /// The folder is a signed release that passed every check: [`seed`] installs it.
-    Seed,
+    Seed {
+        /// Whether the release carries a web build (its archive, or the unpacked copy its
+        /// signed list names), so `current/web` will exist once it is seeded. `server init`
+        /// plans the app file server's units from this before seeding (#1079).
+        web: bool,
+    },
     /// The folder has no `SHA256SUMS`: a dev or unsigned build. Nothing is seeded or trusted
     /// from it, and updates stay off.
     Unsigned,
@@ -868,7 +873,9 @@ pub(crate) fn check_seed(
         if signed != version {
             return Err("the web build was checked against a different version".to_owned());
         }
-    } else if web::listed(&sums) {
+        return Ok(SeedPlan::Seed { web: true });
+    }
+    if web::listed(&sums) {
         let Some(web) = &source.web else {
             return Err(
                 "the signed list names a web build, but neither its archive nor an unpacked \
@@ -882,8 +889,9 @@ pub(crate) fn check_seed(
                 web.display()
             )
         })?;
+        return Ok(SeedPlan::Seed { web: true });
     }
-    Ok(SeedPlan::Seed)
+    Ok(SeedPlan::Seed { web: false })
 }
 
 /// The most bytes [`seed`] copies out of an unpacked web build. A real build is a few MB.

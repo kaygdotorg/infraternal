@@ -1393,8 +1393,11 @@ fn render_unit(
 /// Install the unprivileged system server's unit set (D436, #892), or print the plan.
 ///
 /// The order keeps every refusal ahead of every change:
-/// 1. Decide the plan and render every unit ([`hardened_plan`], [`units::render`]).
-/// 2. Refuse a different unit file that `server init` did not write, unless `--force`.
+/// 1. Decide the plan and render every unit ([`hardened_plan`], [`units::render`]), planned
+///    from the release this install ends with: on a first signed install, the one about to be
+///    seeded (`planned_release`, #1079).
+/// 2. Refuse a different unit file that `server init` did not write, unless `--force`; the
+///    release helper's and the app file server's names included, before any change.
 /// 3. Look at the data folder without changing it: a root server's data or a folder of another
 ///    account is refused ([`units::folder_step`]); the server is installed fresh only.
 /// 4. Run the host firewall's checks, and on a first install check the release folder this
@@ -1431,7 +1434,7 @@ fn install_hardened(
         )));
     }
     if options.dry_run {
-        let set = unit_set(args, options, origin)?;
+        let set = unit_set(args, options, origin, units::RootRecord::system().release())?;
         let mut plan_text = hardened_dry_run(args, &set.rendered, &set.stale, &set.plan)?;
         if !set.plan.helper {
             plan_text.push_str(
@@ -1453,11 +1456,20 @@ fn install_hardened(
     // read-only preflight (#1066) and the firewall plan with the system command's preflight
     // (#1062) come before the base folder, the accounts, ownership and release seeding below.
     #[cfg(feature = "release")]
-    let seed_plan = match check_this_build(args)? {
+    let seed_plan = check_this_build(args)?;
+    // The unit set this install ends with, planned from the release it installs: on a first
+    // signed install that release is not seeded yet, and a hand-written unit at the release
+    // helper's or the app file server's name is refused here, before any change (#1079).
+    #[cfg(feature = "release")]
+    let release = planned_release(seed_plan, &units::RootRecord::system());
+    #[cfg(not(feature = "release"))]
+    let release = units::RootRecord::system().release();
+    let _ = unit_set(args, options, origin, release)?;
+    #[cfg(feature = "release")]
+    let seed_plan = match seed_plan {
         crate::release_install::SeedPlan::Already => None,
         plan => Some(plan),
     };
-    let _ = unit_set(args, options, origin)?;
     let firewall = plan_firewall(args, options)?;
     let base = open_base(Path::new(units::BASE))?;
     let (folder, found) = inspect_server_folder(&base)?;
@@ -1519,8 +1531,9 @@ fn install_hardened(
         notes.push(seed_from_this_build(args, plan)?);
     }
     own_server_folder(&base, step, folder, server)?;
-    // Seeding changes the program, the web source and the helper.
-    let set = unit_set(args, options, origin)?;
+    // Seeding changes the program, the web source and the helper. The record now says what
+    // the check above planned from the release, so the same names are written.
+    let set = unit_set(args, options, origin, units::RootRecord::system().release())?;
     #[cfg(not(feature = "release"))]
     if !set.plan.helper {
         notes.push("Updates stay off: this build has no release support.".to_owned());
@@ -1644,16 +1657,17 @@ struct UnitSet {
     stale: Vec<&'static str>,
 }
 
-/// Work out the unit set for `args` from root's release record as it is now, and check that
-/// every file it writes may be replaced: a unit `server init` did not write is refused unless
-/// `--force`.
+/// Work out the unit set for `args` from `release`, what root's release folder holds or is
+/// about to hold, and check that every file it writes may be replaced: a unit `server init`
+/// did not write is refused unless `--force`.
 #[cfg(target_os = "linux")]
 fn unit_set(
     args: &ServerArgs,
     options: &InstallArgs,
     origin: &str,
+    release: units::Release,
 ) -> Result<UnitSet, InstallError> {
-    let plan = hardened_plan(args, origin, &units::RootRecord::system())?;
+    let plan = hardened_plan(args, origin, release)?;
     let rendered = units::render(&plan)?;
     let unit_dir = system_unit_dir();
     let mut writes = Vec::new();
@@ -1735,6 +1749,22 @@ fn check_this_build(args: &ServerArgs) -> Result<crate::release_install::SeedPla
     })
 }
 
+/// The release the unit set of this install is planned from (#1079): the one about to be
+/// seeded when `seed` is [`crate::release_install::SeedPlan::Seed`], otherwise what `record`
+/// says now (already seeded, or an unsigned build that stays unseeded).
+#[cfg(all(target_os = "linux", feature = "release"))]
+fn planned_release(
+    seed: crate::release_install::SeedPlan,
+    record: &units::RootRecord,
+) -> units::Release {
+    match seed {
+        crate::release_install::SeedPlan::Seed { web } => units::Release { seeded: true, web },
+        crate::release_install::SeedPlan::Already | crate::release_install::SeedPlan::Unsigned => {
+            record.release()
+        }
+    }
+}
+
 /// A test-only [`crate::release_install::Layout`] built from `TEST_SEED_BASE` with `root_uid`
 /// set to an account other than the current effective UID, so unit tests exercising
 /// [`seed_from_this_build`] never touch `/var/lib/infraternal` or the real `infraternal-server`
@@ -1787,7 +1817,8 @@ fn seed_from_this_build(
 
 /// Decide the unit set for `args` (see [`units::Plan`]).
 ///
-/// Once root's release folder is seeded (`record` says so), every unit runs
+/// Once root's release folder is seeded (`release` says so, read from the record or, on a
+/// first signed install, from the release about to be seeded), every unit runs
 /// [`units::ROOT_IMAGE`], the release helper is installed, and the app file server serves the
 /// releases. Before that (dev and unsigned builds), the units run the published command copy
 /// ([`unseeded_program`], #1065), there is no helper, and a `--web-root` is served as one fixed
@@ -1798,7 +1829,7 @@ fn seed_from_this_build(
 fn hardened_plan(
     args: &ServerArgs,
     origin: &str,
-    record: &units::RootRecord,
+    release: units::Release,
 ) -> Result<units::Plan, InstallError> {
     // The unprivileged server keeps its CA in `<data>/ca` (plan r2 N2).
     if let Some(folder) = &args.remote.remote_ca_dir
@@ -1809,13 +1840,13 @@ fn hardened_plan(
             units::SERVER_DATA
         )));
     }
-    let helper = record.seeded();
+    let helper = release.seeded;
     let program = if helper {
         PathBuf::from(units::ROOT_IMAGE)
     } else {
         unseeded_program()?
     };
-    let web = if helper && record.current_web() {
+    let web = if helper && release.web {
         Some(units::Web::Releases)
     } else {
         args.web_root
@@ -2432,8 +2463,10 @@ mod tests {
             super::seed_from_this_build(&args, crate::release_install::SeedPlan::Unsigned).unwrap(),
             super::UNSIGNED_NOTE
         );
-        let text = match super::seed_from_this_build(&args, crate::release_install::SeedPlan::Seed)
-        {
+        let text = match super::seed_from_this_build(
+            &args,
+            crate::release_install::SeedPlan::Seed { web: false },
+        ) {
             Err(InstallError::Hardened(text)) => text,
             other => panic!("expected signed branch to attempt seeding, got {other:?}"),
         };
@@ -2539,7 +2572,7 @@ mod tests {
 
     /// The server arguments of a plain system init on the system data folder, for tests that
     /// plan or run one against scratch folders.
-    #[cfg(all(target_os = "linux", feature = "release", machine_up))]
+    #[cfg(all(target_os = "linux", feature = "release"))]
     fn system_server_args() -> ServerArgs {
         ServerArgs {
             remote: super::super::remote_server::Options::default(),
@@ -2579,7 +2612,7 @@ mod tests {
         };
         let args = system_server_args();
         let copy = CliPaths::system().active();
-        let unseeded = hardened_plan(&args, "https://localhost:47361", &record).unwrap();
+        let unseeded = hardened_plan(&args, "https://localhost:47361", record.release()).unwrap();
         assert_eq!(unseeded.program, copy);
         let rendered = units::render(&unseeded).unwrap();
         let mut programs = 0;
@@ -2601,7 +2634,7 @@ mod tests {
         assert!(programs > 0, "the server unit has an ExecStart");
         fs::write(&record.record, b"{}").unwrap();
         fs::write(&record.image, b"image").unwrap();
-        let seeded = hardened_plan(&args, "https://localhost:47361", &record).unwrap();
+        let seeded = hardened_plan(&args, "https://localhost:47361", record.release()).unwrap();
         assert_eq!(seeded.program, Path::new(units::ROOT_IMAGE));
         fs::remove_dir_all(&scratch).unwrap();
     }
@@ -2626,11 +2659,9 @@ mod tests {
         let mut plan = hardened_plan(
             &system_server_args(),
             "https://localhost:47361",
-            &units::RootRecord {
-                record: image.with_file_name("none.json"),
-                image: image.clone(),
-                web: image.with_file_name("web"),
-                owner: me(),
+            units::Release {
+                seeded: false,
+                web: false,
             },
         )
         .unwrap();
@@ -2653,6 +2684,107 @@ mod tests {
         };
         assert!(text.contains(&writable.display().to_string()), "{text}");
         assert!(text.contains("server init stopped before"), "{text}");
+    }
+
+    /// #1079 item 1: a first signed install plans its units from the release it is about to
+    /// seed, never from the record, which isn't there yet; a rerun and an unsigned build read
+    /// the record as it is.
+    #[cfg(all(target_os = "linux", feature = "release"))]
+    #[test]
+    fn the_unit_set_is_planned_from_the_release_being_installed() {
+        use crate::release_install::SeedPlan;
+        let scratch = env::temp_dir().join(format!("init-1079-{}", uuid::Uuid::new_v4().simple()));
+        let releases = scratch.join("releases");
+        fs::create_dir_all(releases.join("current/web")).unwrap();
+        let record = units::RootRecord {
+            record: releases.join("installed.json"),
+            image: releases.join("current/infraternal"),
+            web: releases.join("current/web"),
+            owner: me(),
+        };
+        let unseeded = units::Release {
+            seeded: false,
+            web: false,
+        };
+        for web in [true, false] {
+            assert_eq!(
+                planned_release(SeedPlan::Seed { web }, &record),
+                units::Release { seeded: true, web }
+            );
+        }
+        assert_eq!(planned_release(SeedPlan::Unsigned, &record), unseeded);
+        assert_eq!(planned_release(SeedPlan::Already, &record), unseeded);
+        fs::write(&record.record, b"{}").unwrap();
+        fs::write(&record.image, b"image").unwrap();
+        assert_eq!(
+            planned_release(SeedPlan::Already, &record),
+            units::Release {
+                seeded: true,
+                web: true
+            }
+        );
+        fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// #1079 item 1: the check for hand-written units covers the release helper's and the app
+    /// file server's names whenever the planned release has them, so a first signed install
+    /// refuses such a file before any change; an unseeded plan has neither name to check.
+    #[cfg(all(target_os = "linux", feature = "release"))]
+    #[test]
+    fn a_hand_written_helper_or_web_unit_is_refused_by_the_planned_set() {
+        /// Restores the thread-local unit folder and removes the scratch folder.
+        struct Restore {
+            /// Scratch folder removed on drop.
+            root: PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::TEST_UNIT_DIR.set(None);
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+        let root = env::temp_dir().join(format!("init-1079u-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&root).unwrap();
+        super::TEST_UNIT_DIR.set(Some(root.clone()));
+        let _restore = Restore { root: root.clone() };
+        let args = system_server_args();
+        let options = InstallArgs {
+            system: true,
+            user: false,
+            dry_run: false,
+            force: false,
+            name: units::SERVER_NAME.to_owned(),
+        };
+        let origin = "https://localhost:47361";
+        let seeded = units::Release {
+            seeded: true,
+            web: true,
+        };
+        let unseeded = units::Release {
+            seeded: false,
+            web: false,
+        };
+        for name in [
+            units::RELEASE_SERVICE,
+            units::RELEASE_PATH,
+            units::WEB_SERVICE,
+        ] {
+            let hand = root.join(name);
+            fs::write(&hand, "[Service]\nExecStart=/usr/bin/mine\n").unwrap();
+            assert!(
+                matches!(
+                    unit_set(&args, &options, origin, seeded),
+                    Err(InstallError::ExistingUnit)
+                ),
+                "{name} was not refused"
+            );
+            assert!(
+                unit_set(&args, &options, origin, unseeded).is_ok(),
+                "{name}: an unseeded plan has no such unit"
+            );
+            fs::remove_file(&hand).unwrap();
+        }
+        assert!(unit_set(&args, &options, origin, seeded).is_ok());
     }
 
     /// Whether a dry-run plan's last line is one of [`link_plan`]'s answers.
