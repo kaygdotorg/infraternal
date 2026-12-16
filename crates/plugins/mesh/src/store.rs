@@ -2032,9 +2032,10 @@ impl Store {
     /// filtered to one global unicast one; and the address its relay saw. `None` means the node refused the probe
     /// (an older build), which stores "unsupported" and no addresses.
     ///
-    /// The relay-reflexive address is stored as reported, once it is a sendable address, and checked against the
-    /// node's control and server-reflexive IPs every time the row is loaded ([`stored_candidates`]): either may
-    /// change after this write, and the check must follow them.
+    /// The relay-reflexive address is stored as reported and checked only when the row is loaded
+    /// ([`stored_candidates`]): the check compares it with the node's control and server-reflexive IPs, either of
+    /// which may change after this write, so it must run on the current values. The global address is checked
+    /// once, here.
     ///
     /// Writes, and advances the revision, only when something changed. Returns whether it did.
     /// # Errors
@@ -2054,10 +2055,7 @@ impl Store {
             .map_err(|_| "Mesh identity invalid.")?;
         let global = crate::candidates::valid_global(reported.global.as_slice())
             .map(|address| address.to_string());
-        let relay = reported
-            .relay_reflexive
-            .and_then(|address| crate::policy::discovery::usable_address(address).ok())
-            .map(|address| address.to_string());
+        let relay = reported.relay_reflexive.map(|address| address.to_string());
         let id = i64::try_from(node.0).map_err(|_| "Mesh identity invalid.")?;
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool)
             .await
@@ -3242,7 +3240,7 @@ fn stored_candidates(
         guess,
         reflexive,
         lan: stored_addresses(row, "lan_endpoints")?,
-        global: crate::candidates::valid_global(address("global_endpoint")?.as_slice()),
+        global: address("global_endpoint")?,
         // Checked on every load, so a node whose control or reflexive IP moved stops publishing it (#1085).
         relay_reflexive: crate::candidates::valid_relay_reflexive(
             address("relay_reflexive_endpoint")?,

@@ -761,7 +761,8 @@ mod tests {
 
     /// A `/proc/net/if_inet6` table from a host with privacy extensions on `wlan0`: a temporary
     /// address (flags `01`), a deprecated one (`20`), a tentative one (`40`), a stable one (`00`),
-    /// a unique local and a link-local one, plus a container bridge with its own global address.
+    /// a unique local and a link-local one, plus a container bridge with two global addresses, one
+    /// of them lower than every `wlan0` address.
     const IF_INET6: &str = "\
 20010db8002100000000000000000099 03 40 00 01    wlan0
 20010db80021000000000000000000aa 03 40 00 20    wlan0
@@ -771,6 +772,7 @@ mod tests {
 fd000000000000000000000000000002 03 40 00 00    wlan0
 fe800000000000000000000000000001 03 40 20 80    wlan0
 20010db8009900000000000000000001 04 40 00 80  docker0
+20010db8000100000000000000000001 04 40 00 80  docker0
 00000000000000000000000000000001 01 80 10 80       lo
 garbage
 ";
