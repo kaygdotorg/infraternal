@@ -2122,6 +2122,40 @@ async fn owner_can_move_server_agent_mark_to_a_new_host() {
     );
 }
 
+/// The mesh revision, which every mesh reader keys its cached view on.
+async fn mesh_revision(auth: &Auth) -> i64 {
+    sqlx::query_scalar("SELECT revision FROM mesh_state WHERE singleton=1")
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap()
+}
+
+/// Moving the server agent mark tells the mesh at once and moves the mesh revision, so the old
+/// server node gives up the role without waiting for the new host to connect (#1116). An
+/// approval without the mark tells nothing.
+#[tokio::test]
+async fn moving_the_server_agent_mark_wakes_the_mesh_and_moves_its_revision() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (mut f, mut approver) = keeper_fixture().await;
+    let told = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = told.clone();
+    f.auth.on_server_agent_mark(std::sync::Arc::new(move || {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }));
+    let unmarked = mesh_revision(&f.auth).await;
+    join_host_with_own_device(&mut f, &mut approver, &Host::new("srv-01"), true).await;
+    assert_eq!(told.load(Ordering::Acquire), 1);
+    let first = mesh_revision(&f.auth).await;
+    assert!(first > unmarked, "{unmarked} -> {first}");
+    join_host_with_own_device(&mut f, &mut approver, &Host::new("worker-01"), false).await;
+    assert_eq!(told.load(Ordering::Acquire), 1);
+    let before_move = mesh_revision(&f.auth).await;
+    join_host_with_own_device(&mut f, &mut approver, &Host::new("srv-02"), true).await;
+    assert_eq!(told.load(Ordering::Acquire), 2);
+    let moved = mesh_revision(&f.auth).await;
+    assert!(moved > before_move, "{before_move} -> {moved}");
+}
+
 /// A same-session second tap replaces the relay's `own_device` flag, so a first Inbox tap
 /// (false) followed by setup's tap (true) still records the host after commit (#901).
 #[tokio::test]

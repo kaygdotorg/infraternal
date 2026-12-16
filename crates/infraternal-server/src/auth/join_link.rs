@@ -1661,7 +1661,27 @@ impl Auth {
         // The host is not woken here: the caller wakes it once the relay records the commit
         // ([`Self::link_order_proof`]). Woken now, a host would redeem while an approval with
         // the mark still holds its reservation, before anyone may see the commit (#1106).
-        self.commit_device_inbox(tx, false, None).await
+        self.commit_device_inbox(tx, false, None).await?;
+        // The mesh is told, though: its server node follows the mark, and the old one must give
+        // up the role now, not when the new host first connects, which may be never (#1116).
+        // Telling it reveals nothing to the host.
+        if mark && adds {
+            self.server_agent_marked();
+        }
+        Ok(())
+    }
+
+    /// Install the hook told after an approval moved the server agent mark (the runtime wakes
+    /// the mesh, #1116). Set once; later calls are ignored.
+    pub(crate) fn on_server_agent_mark(&self, observer: super::SessionObserver) {
+        let _ = self.server_agent_observer.set(observer);
+    }
+
+    /// Tell the hook that the server agent mark moved.
+    fn server_agent_marked(&self) {
+        if let Some(observer) = self.server_agent_observer.get() {
+            observer();
+        }
     }
 }
 

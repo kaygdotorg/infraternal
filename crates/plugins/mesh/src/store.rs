@@ -3904,3 +3904,69 @@ mod candidate_tests {
         }
     }
 }
+
+/// A moved or cleared server agent mark is never served from a cached view (#1116).
+#[cfg(test)]
+mod mark_cache_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// Whether the rule read in a fresh transaction still names `node` as the server node.
+    async fn rules_name_server(store: &Store, node: NodeId) -> bool {
+        let mut tx = store.fixture_pool().begin().await.unwrap();
+        let revision: i64 = sqlx::query_scalar("SELECT revision FROM mesh_state WHERE singleton=1")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        let revision = u64::try_from(revision).unwrap();
+        match store.rule_snapshot(&mut tx, revision).await {
+            Ok(snapshot) => {
+                snapshot.config(node).ok().and_then(|config| config.server) == Some(node)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The server node's views are cached, and then the mark leaves it, moved to a device that
+    /// has not connected yet or cleared. Neither the worker read (`config`) nor the rule read
+    /// (`rule_snapshot`) serves the cached view that names the old node as the server node: the
+    /// mesh waits. Each write of the mark moves the mesh revision in its own transaction (a
+    /// migration trigger), so no cached view outlives it.
+    #[tokio::test]
+    async fn a_moved_or_cleared_mark_is_never_served_from_the_cache() {
+        for clear in [false, true] {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap();
+            sqlx::migrate!("../../infraternal-server/migrations")
+                .run(&pool)
+                .await
+                .unwrap();
+            let store = crate::api::MeshService::new(pool.clone()).dataplane();
+            let (old, _) =
+                crate::server_device_fixture::attach(&store, PublicKey([1; 32]), None, None)
+                    .await
+                    .unwrap();
+            assert_eq!(store.config(old).await.unwrap().server, Some(old));
+            assert!(rules_name_server(&store, old).await);
+            if clear {
+                sqlx::query("UPDATE server_settings SET server_agent_host_id=NULL WHERE id=1")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            } else {
+                crate::server_device_fixture::mark_device(
+                    &pool,
+                    "00000000-0000-4000-8000-0000000000b2",
+                )
+                .await
+                .unwrap();
+            }
+            assert!(store.config(old).await.is_err(), "clear={clear}");
+            assert!(store.server_device().waiting(), "clear={clear}");
+            assert!(!rules_name_server(&store, old).await, "clear={clear}");
+        }
+    }
+}
