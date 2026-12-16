@@ -93,6 +93,306 @@ const ENDING: &[(&str, &str)] = &[
     ),
 ];
 
+/// What a statement that deletes or rewrites `sessions` does to live authority (#1042).
+///
+/// A live socket keeps its sign-in's authority between store reads and learns that it ended
+/// only from the revocation channel. So every statement that can end or narrow a live session
+/// must be committed by code that publishes on that channel after the commit.
+#[derive(Debug)]
+enum SessionWrite {
+    /// Ends or narrows live sessions. The file (under `crates`) must contain the publisher:
+    /// the code that commits this statement and then publishes the revocation.
+    Ends(&'static str, &'static str),
+    /// Grants, extends or marks a session; nothing live loses authority.
+    Keeps,
+    /// Touches only rows that never back a live socket: pending (`unlocked=0`), already
+    /// expired, or brand new in the same transaction.
+    NotLive,
+}
+
+/// The shared helper that commits session ends and publishes them (`auth/session_ends.rs`).
+const COMMIT_ENDS: &str = "commit_session_ends(";
+
+/// Every production statement that deletes or updates `sessions`, as (file, a piece of its
+/// SQL, what it does to live authority). When several pieces of one file match a statement,
+/// the longest one names it. Every such statement must be listed, and every entry must match
+/// one statement, so a new delete path cannot land without saying who publishes for it.
+const SESSION_WRITES: &[(&str, &str, SessionWrite)] = &[
+    // Sign-out of one session publishes inside its own completion task.
+    (
+        "infraternal-server/src/auth/sessions.rs",
+        "DELETE FROM sessions WHERE token_hash=? AND (?2 IS NULL OR user_id=?2) RETURNING user_id",
+        SessionWrite::Ends(
+            "infraternal-server/src/auth/sessions.rs",
+            "revocations.publish(&user, Some(session_hash))",
+        ),
+    ),
+    // A pending sign-in that expired, or one refused at unlock: never live.
+    (
+        "infraternal-server/src/auth/sessions.rs",
+        "DELETE FROM sessions WHERE token_hash=? AND unlocked=0 AND expires<=?",
+        SessionWrite::NotLive,
+    ),
+    (
+        "infraternal-server/src/auth/sessions.rs",
+        "DELETE FROM sessions WHERE token_hash=? AND unlocked=0",
+        SessionWrite::NotLive,
+    ),
+    // Sliding and explicit renewal only move a deadline later; unlock grants.
+    (
+        "infraternal-server/src/auth/sessions.rs",
+        "UPDATE sessions SET expires=CASE WHEN unlocked=1 THEN ? ELSE expires END",
+        SessionWrite::Keeps,
+    ),
+    (
+        "infraternal-server/src/auth/sessions.rs",
+        "UPDATE sessions SET expires=unixepoch()+?1",
+        SessionWrite::Keeps,
+    ),
+    (
+        "infraternal-server/src/auth/sessions.rs",
+        "UPDATE sessions SET expires=CASE WHEN unlocked=0 THEN ? ELSE expires END,unlocked=1",
+        SessionWrite::Keeps,
+    ),
+    // Spending a tap narrows what the next request may do, not whether the session is live.
+    (
+        "infraternal-server/src/auth/action_tap.rs",
+        "UPDATE sessions SET tap_spent=1",
+        SessionWrite::Keeps,
+    ),
+    (
+        "infraternal-server/src/remote_removal.rs",
+        "UPDATE sessions SET fresh=MAX(?,unixepoch()),tap_action=NULL,tap_spent=1",
+        SessionWrite::Keeps,
+    ),
+    // Console sign-in: expired pending grants, the pending grant's rename, its unlock.
+    (
+        "infraternal-server/src/auth/native_sign_in.rs",
+        "DELETE FROM sessions WHERE token_hash>='native:'",
+        SessionWrite::NotLive,
+    ),
+    (
+        "infraternal-server/src/auth/native_sign_in.rs",
+        "UPDATE sessions SET token_hash=?,expires=MAX(?,unixepoch())+60",
+        SessionWrite::NotLive,
+    ),
+    (
+        "infraternal-server/src/auth/native_sign_in.rs",
+        "UPDATE sessions SET token_hash=?,unlocked=1",
+        SessionWrite::Keeps,
+    ),
+    // Console revoke and host removal publish each ended Console sign-in.
+    (
+        "infraternal-server/src/auth/native_sign_in.rs",
+        "DELETE FROM sessions WHERE native_console=1 AND login_sequence=?",
+        SessionWrite::Ends(
+            "infraternal-server/src/auth/native_sign_in.rs",
+            "revocations.publish(&owner, Some(target))",
+        ),
+    ),
+    (
+        "infraternal-server/src/auth/native_sign_in.rs",
+        "DELETE FROM sessions WHERE host_id=? AND native_console=1",
+        SessionWrite::Ends(
+            "infraternal-server/src/auth/native_sign_in.rs",
+            "self.revocations.publish(&owner, hint)",
+        ),
+    ),
+    // Removing a person publishes after its commit.
+    (
+        "infraternal-server/src/auth/people_removal.rs",
+        "DELETE FROM sessions WHERE user_id=?",
+        SessionWrite::Ends(
+            "infraternal-server/src/auth/people_removal.rs",
+            "wake.publish(",
+        ),
+    ),
+    // Recovery's completion is committed by registration with the revocation channel.
+    (
+        "infraternal-server/src/auth/recovery.rs",
+        "DELETE FROM sessions WHERE user_id=?",
+        SessionWrite::Ends(
+            WEBAUTHN,
+            ".commit(tx, user, Some(self.revocations.clone()))",
+        ),
+    ),
+    // Registration: the new session's setup stamp, its tap, its pending unlock.
+    (
+        WEBAUTHN,
+        "UPDATE sessions SET address=? WHERE token_hash=?",
+        SessionWrite::NotLive,
+    ),
+    (
+        WEBAUTHN,
+        "UPDATE sessions SET tap_action=?",
+        SessionWrite::Keeps,
+    ),
+    (
+        WEBAUTHN,
+        "UPDATE sessions SET unlocked=0,expires=?",
+        SessionWrite::NotLive,
+    ),
+    // The move: its start stamps every session out of authority, its end deletes one
+    // address's sessions, its handoff deletes the old session. All commit through the helper.
+    (
+        MOVE,
+        "UPDATE sessions SET address=? WHERE address IS NULL",
+        SessionWrite::Ends(MOVE, COMMIT_ENDS),
+    ),
+    (
+        MOVE,
+        "DELETE FROM sessions WHERE address=?",
+        SessionWrite::Ends(MOVE, COMMIT_ENDS),
+    ),
+    (
+        MOVE,
+        "DELETE FROM sessions WHERE address IS NULL",
+        SessionWrite::Ends(MOVE, COMMIT_ENDS),
+    ),
+    (
+        MOVE,
+        "DELETE FROM sessions WHERE token_hash=? AND address=? AND unlocked=1",
+        SessionWrite::Ends(MOVE, COMMIT_ENDS),
+    ),
+    // Moving back makes old sessions current again; the handoff unlocks its new session.
+    (
+        MOVE,
+        "UPDATE sessions SET address=NULL WHERE address=?",
+        SessionWrite::Keeps,
+    ),
+    (
+        MOVE,
+        "UPDATE sessions SET unlocked=1,fresh=?,expires=?",
+        SessionWrite::Keeps,
+    ),
+    // Setup: purging a pending account commits through the helper; the finish unstamps.
+    (
+        SETUP,
+        "DELETE FROM sessions WHERE user_id=?",
+        SessionWrite::Ends(SETUP, COMMIT_ENDS),
+    ),
+    (
+        SETUP,
+        "UPDATE sessions SET address=NULL WHERE user_id=? AND address=?",
+        SessionWrite::Keeps,
+    ),
+];
+
+/// Whether `sql` deletes from or updates the `sessions` table (any schema, any conflict
+/// action). Inserts are not writes that end anything.
+fn writes_sessions(sql: &str) -> bool {
+    let words: Vec<String> = sql
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect();
+    words.iter().enumerate().any(|(at, word)| {
+        if word != "SESSIONS" {
+            return false;
+        }
+        // `main.sessions` splits into `MAIN`, `SESSIONS`; step over the schema.
+        let at = if at > 0 && matches!(words[at - 1].as_str(), "MAIN" | "TEMP") {
+            at - 1
+        } else {
+            at
+        };
+        let before = |back: usize| at.checked_sub(back).map_or("", |i| words[i].as_str());
+        (before(1) == "FROM" && before(2) == "DELETE")
+            || before(1) == "UPDATE"
+            || (before(2) == "OR" && before(3) == "UPDATE")
+    })
+}
+
+/// The production statements that write `sessions` without a [`SESSION_WRITES`] entry, the
+/// match count of each entry, and the `Ends` entries whose publisher is missing from its file.
+fn scan_writes(files: &[(String, String)]) -> (Vec<String>, Vec<usize>, Vec<String>) {
+    let mut unlisted = Vec::new();
+    let mut matched = vec![0; SESSION_WRITES.len()];
+    for (file, src) in files {
+        for (_, sql) in statements(&without_test_modules(lex(src))) {
+            if !writes_sessions(&sql) {
+                continue;
+            }
+            let entry = SESSION_WRITES
+                .iter()
+                .enumerate()
+                .filter(|(_, (path, piece, _))| path == file && sql.contains(piece))
+                .max_by_key(|(_, (_, piece, _))| piece.len());
+            match entry {
+                Some((index, _)) => matched[index] += 1,
+                None => unlisted.push(format!("{file}: {}", sql.trim())),
+            }
+        }
+    }
+    let code_of = |wanted: &&str| {
+        files
+            .iter()
+            .find(|(path, _)| path == *wanted)
+            .map(|(_, src)| {
+                without_test_modules(lex(src))
+                    .into_iter()
+                    .filter_map(|piece| match piece {
+                        Piece::Code(code) => Some(code),
+                        Piece::Str(_) => None,
+                    })
+                    .collect::<String>()
+            })
+            .unwrap_or_default()
+    };
+    let unpublished = SESSION_WRITES
+        .iter()
+        .filter_map(|(path, piece, write)| match write {
+            SessionWrite::Ends(publisher, marker) if !code_of(publisher).contains(*marker) => Some(
+                format!("{path}: {piece:?} names {publisher}: {marker:?}, not found"),
+            ),
+            _ => None,
+        })
+        .collect();
+    (unlisted, matched, unpublished)
+}
+
+/// Every production statement that deletes or updates `sessions` is classified, and each one
+/// that ends live sessions names a publisher that is really there (#1042). Together with the
+/// per-path tests in `session_ends_tests.rs`, a new delete path cannot skip the revocation.
+#[test]
+fn every_session_end_is_listed_with_its_publisher() {
+    let files = workspace_sources();
+    let (unlisted, matched, unpublished) = scan_writes(&files);
+    assert!(
+        unlisted.is_empty(),
+        "these statements delete or update `sessions` but are not in SESSION_WRITES (#1042); \
+         classify each, and commit any that ends a live session through \
+         Auth::commit_session_ends:\n{}",
+        unlisted.join("\n")
+    );
+    for ((path, piece, _), count) in SESSION_WRITES.iter().zip(matched) {
+        assert_eq!(
+            count, 1,
+            "SESSION_WRITES entry {path}: {piece:?} must match one statement"
+        );
+    }
+    assert!(unpublished.is_empty(), "{}", unpublished.join("\n"));
+}
+
+/// The write scanner: it sees deletes and updates in any spelling, not reads or inserts, and
+/// it flags an unlisted delete.
+#[test]
+fn the_write_scanner_flags_what_it_should() {
+    assert!(writes_sessions("DELETE FROM sessions WHERE user_id=?"));
+    assert!(writes_sessions("delete from main.sessions"));
+    assert!(writes_sessions("UPDATE OR IGNORE sessions SET x=1"));
+    assert!(writes_sessions("UPDATE sessions SET address=?"));
+    assert!(!writes_sessions("SELECT 1 FROM sessions"));
+    assert!(!writes_sessions("INSERT INTO sessions VALUES(?)"));
+    assert!(!writes_sessions("DELETE FROM terminal_sessions"));
+    assert!(!writes_sessions("UPDATE terminal_sessions SET closed_at=1"));
+    let files = vec![(
+        "x.rs".to_owned(),
+        r#"fn f() { q("DELETE FROM sessions WHERE device=?"); }"#.to_owned(),
+    )];
+    assert_eq!(scan_writes(&files).0.len(), 1);
+}
+
 /// The move's own code, which stamps and reads the old address's sessions.
 const MOVE: &str = "infraternal-server/src/auth/server_move.rs";
 
@@ -437,10 +737,8 @@ fn scan(files: &[(String, String)]) -> (Vec<String>, Vec<usize>) {
     (missing, allowed)
 }
 
-/// Every statement on `sessions` in the workspace goes through `primary_address!`, except the
-/// move's own, and the allowlist names only statements that still exist.
-#[test]
-fn every_session_query_excludes_old_address_sessions() {
+/// Every non-test source file of every workspace crate, as (path under `crates`, contents).
+fn workspace_sources() -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the server crate sits in crates/")
@@ -451,7 +749,7 @@ fn every_session_query_excludes_old_address_sessions() {
     for src in &crates {
         sources(&root, src, &mut paths);
     }
-    let files: Vec<(String, String)> = paths
+    paths
         .iter()
         .map(|path| {
             (
@@ -459,7 +757,14 @@ fn every_session_query_excludes_old_address_sessions() {
                 std::fs::read_to_string(root.join(path)).expect("read source"),
             )
         })
-        .collect();
+        .collect()
+}
+
+/// Every statement on `sessions` in the workspace goes through `primary_address!`, except the
+/// move's own, and the allowlist names only statements that still exist.
+#[test]
+fn every_session_query_excludes_old_address_sessions() {
+    let files = workspace_sources();
     assert!(
         [
             "infraternal-server/src/auth/sessions.rs",
