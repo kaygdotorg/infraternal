@@ -19,8 +19,9 @@ import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 import { expectSetupStep } from "./helpers/setup-steps";
 
-/** The two sizes the row is checked at: an iPhone (touch) and a desktop window. */
+/** The sizes the row is checked at: the smallest phone width (320 px), an iPhone (touch) and a desktop window. */
 const SIZES = [
+  { name: "iphone-320", viewport: { width: 320, height: 568 }, deviceScaleFactor: 2, hasTouch: true },
   { name: "iphone", viewport: { width: 393, height: 852 }, deviceScaleFactor: 3, hasTouch: true },
   { name: "desktop", viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, hasTouch: false },
 ] as const;
@@ -44,16 +45,23 @@ async function expectRowFits(page: Page): Promise<void> {
   expect(row.x).toBeGreaterThanOrEqual(card.x);
   expect(row.x + row.width).toBeLessThanOrEqual(card.x + card.width + 0.5);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  // The press area is the dot's ::before square, read from its own used size, centred on the dot.
   const targets = await page.locator(".auth-card ol.auth-steps .auth-dot:not(:disabled)").evaluateAll((dots) => dots.map((dot) => {
     const area = getComputedStyle(dot, "::before");
     const box = dot.getBoundingClientRect();
-    // The press area is the dot's ::before square, set out around the 24 px dot by negative insets.
-    return { width: box.width - 2 * parseFloat(area.left), height: box.height - 2 * parseFloat(area.top) };
+    return { width: parseFloat(area.width), height: parseFloat(area.height), centre: box.left + box.width / 2 };
   }));
   for (const target of targets) {
     expect(target.width).toBeGreaterThanOrEqual(TOUCH);
     expect(target.height).toBeGreaterThanOrEqual(TOUCH);
   }
+  // Neighbouring press squares never overlap: their centres sit at least one square apart.
+  for (let i = 1; i < targets.length; i += 1) {
+    expect(targets[i]!.centre - targets[i - 1]!.centre).toBeGreaterThanOrEqual((targets[i]!.width + targets[i - 1]!.width) / 2);
+  }
+  // The bars between dots stay visible lines, not specks.
+  const bars = await page.locator(".auth-card ol.auth-steps .auth-step-bar").evaluateAll((list) => list.map((bar) => bar.getBoundingClientRect().width));
+  for (const width of bars) expect(width).toBeGreaterThanOrEqual(8);
 }
 
 /**
