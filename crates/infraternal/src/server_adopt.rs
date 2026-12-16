@@ -1137,14 +1137,17 @@ fn adopt_unprivileged(
             data: json!({"changed": false, "dry_run": true, "version": running}),
         }),
         RootState::HalfFlipped => {
-            let changed = crate::release_install::reconcile_half_flip(&releases, running).map_err(
-                |error| {
-                    Refusal::failed(
-                        format!("Root's release record could not be rewritten: {error}."),
-                        "Fix the cause and run it again; the current link is already right.",
-                    )
-                },
-            )?;
+            let changed = crate::release_install::reconcile_half_flip(
+                &releases,
+                &crate::release_install::Hooks::production(),
+                running,
+            )
+            .map_err(|error| {
+                Refusal::failed(
+                    format!("Root's release record could not be rewritten: {error}."),
+                    "Fix the cause and run it again; the current link is already right.",
+                )
+            })?;
             Ok(Report {
                 message: format!(
                     "Finished a stopped rollback: root's release record now names {running} as \

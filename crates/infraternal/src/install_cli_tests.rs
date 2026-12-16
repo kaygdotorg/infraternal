@@ -986,7 +986,8 @@ fn publish_with_firewall(
                 Ok(arguments.first() != Some(&"is-enabled"))
             },
         )
-    });
+    })
+    .map(drop);
     FirewallRun {
         copy_seen: copy_seen.into_inner(),
         calls,

@@ -662,9 +662,18 @@ impl<'a> Releases<'a> {
 /// `current = running` with no `previous` and no trial, which is what the rollback
 /// would have written. Returns whether it changed anything. The root CLI's rollback and
 /// `server update adopt` (slice H) call this with the lock held.
+///
+/// When it changes the record it also republishes the CLI copy from `running`, the release
+/// the link already starts ([`publish_cli_link`], `hooks`): the units run `current`, and the
+/// command on `PATH` must hold the same bytes (#1065). The rollback that stopped half way may
+/// have died before its own publish. A failed publish only warns, as after a commit.
 /// # Errors
 /// The record or the link cannot be read, or the new record cannot be written.
-pub(crate) fn reconcile_half_flip(releases: &Releases<'_>, running: &str) -> io::Result<bool> {
+pub(crate) fn reconcile_half_flip(
+    releases: &Releases<'_>,
+    hooks: &Hooks,
+    running: &str,
+) -> io::Result<bool> {
     let installed = match releases.installed() {
         Ok(installed) => installed,
         Err(Failure::Refused(reason) | Failure::Failed(reason)) => {
@@ -681,6 +690,7 @@ pub(crate) fn reconcile_half_flip(releases: &Releases<'_>, running: &str) -> io:
         trial: None,
         channel: installed.channel,
     })?;
+    publish_cli_or_warn(releases, hooks, running);
     Ok(true)
 }
 
@@ -787,7 +797,12 @@ pub(crate) enum SeedPlan {
     /// `installed.json` is already there: [`seed`] only reads it.
     Already,
     /// The folder is a signed release that passed every check: [`seed`] installs it.
-    Seed,
+    Seed {
+        /// Whether the release carries a web build (its archive, or the unpacked copy its
+        /// signed list names), so `current/web` will exist once it is seeded. `server init`
+        /// plans the app file server's units from this before seeding (#1079).
+        web: bool,
+    },
     /// The folder has no `SHA256SUMS`: a dev or unsigned build. Nothing is seeded or trusted
     /// from it, and updates stay off.
     Unsigned,
@@ -868,7 +883,9 @@ pub(crate) fn check_seed(
         if signed != version {
             return Err("the web build was checked against a different version".to_owned());
         }
-    } else if web::listed(&sums) {
+        return Ok(SeedPlan::Seed { web: true });
+    }
+    if web::listed(&sums) {
         let Some(web) = &source.web else {
             return Err(
                 "the signed list names a web build, but neither its archive nor an unpacked \
@@ -882,8 +899,9 @@ pub(crate) fn check_seed(
                 web.display()
             )
         })?;
+        return Ok(SeedPlan::Seed { web: true });
     }
-    Ok(SeedPlan::Seed)
+    Ok(SeedPlan::Seed { web: false })
 }
 
 /// The most bytes [`seed`] copies out of an unpacked web build. A real build is a few MB.
@@ -1407,15 +1425,26 @@ fn commit(releases: &Releases<'_>, hooks: &Hooks, version: &str) -> Result<Strin
 /// (plan r7 J1).
 fn after_commit(releases: &Releases<'_>, hooks: &Hooks, installed: &Installed) {
     let reloaded = reload_web(hooks);
-    if let Err(error) = publish_cli_link(releases, hooks, &installed.current) {
-        say(format_args!("warning: could not publish the CLI: {error}"));
-    }
+    publish_cli_or_warn(releases, hooks, &installed.current);
     if reloaded {
         releases.prune(installed);
     } else {
         say(format_args!(
             "the app file server did not reload; not pruning"
         ));
+    }
+}
+
+/// [`publish_cli_link`] for `version`, the release `current` now names, after a switch that
+/// can't be undone: a failure only warns, and the next commit, roll back or reconcile publishes
+/// again.
+///
+/// Every switch of `current` calls this (commit, an already-committed retry, a root roll back
+/// whether or not its record followed, and [`reconcile_half_flip`]), so the command on `PATH`
+/// holds the bytes the units start (#1065). Staging and aborting a trial never move `current`.
+fn publish_cli_or_warn(releases: &Releases<'_>, hooks: &Hooks, version: &str) {
+    if let Err(error) = publish_cli_link(releases, hooks, version) {
+        say(format_args!("warning: could not publish the CLI: {error}"));
     }
 }
 
@@ -1657,7 +1686,7 @@ pub(crate) fn rollback_running(
         .filter(|version| release_version::channel(version).is_some())
         .ok_or_else(|| "the server did not say which release it runs".to_owned())?
         .to_owned();
-    match reconcile_half_flip(releases, &running) {
+    match reconcile_half_flip(releases, hooks, &running) {
         Ok(true) => say(format_args!(
             "finished an earlier roll back to {running} that had stopped half way"
         )),
@@ -1695,9 +1724,15 @@ pub(crate) fn rollback_running(
             return Err(reason);
         }
     };
+    // The server froze its input at READY and waits for GO, so nothing slow runs before it:
+    // the command's publish (a lock that another publisher may hold, a hash, a copy and two
+    // syncs) comes after, on both paths.
     send_server_line(stream, GO, None);
     if let Some(installed) = &installed {
         after_commit(releases, hooks, installed);
+    } else {
+        // The link already starts the target, so the command follows it now (#1065).
+        publish_cli_or_warn(releases, hooks, &target);
     }
     let from = running;
     let to = target;

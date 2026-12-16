@@ -178,7 +178,8 @@ pub(crate) enum Web {
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     /// The binary every unit runs: [`ROOT_IMAGE`] once releases are seeded, otherwise the
-    /// root-owned running binary.
+    /// published command copy, `/usr/local/lib/infraternal/infraternal` (#1065), or the
+    /// root-owned running binary in a build without the release layout.
     pub(crate) program: PathBuf,
     /// The server's words after the program, starting with `server`, exactly as `ExecStart`
     /// passes them (already pointing `--web-root` and the TLS files at the set's paths).
@@ -249,6 +250,32 @@ impl RootRecord {
     pub(crate) fn current_web(&self) -> bool {
         std::fs::metadata(&self.web).is_ok_and(|metadata| metadata.is_dir())
     }
+
+    /// What the record says now, as the unit set reads it ([`Release`]).
+    pub(crate) fn release(&self) -> Release {
+        let seeded = self.seeded();
+        Release {
+            seeded,
+            web: seeded && self.current_web(),
+        }
+    }
+}
+
+/// What root's release folder holds, or will hold once `server init` seeds it: the two facts
+/// the unit set depends on (#1079).
+///
+/// A rerun reads it from the record ([`RootRecord::release`]). A first signed install reads it
+/// from the release it is about to seed, so its check for hand-written units covers the
+/// release helper's and the app file server's names before anything changes, not only after
+/// seeding, when accounts, the base and the data folder have already changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Release {
+    /// Root's release folder is seeded: every unit runs [`ROOT_IMAGE`] and the release helper
+    /// is installed.
+    pub(crate) seeded: bool,
+    /// The `current` release carries a web build, served by the app file server
+    /// ([`Web::Releases`]). Only meaningful when `seeded`.
+    pub(crate) web: bool,
 }
 
 /// The server's `--tls-cert` and `--tls-key` in the set: the copies in [`TLS_DIR`].

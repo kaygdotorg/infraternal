@@ -726,10 +726,10 @@ fn half_flipped_rollback_is_reconciled() {
     // The rollback flipped `current` back to OLD and died before writing the record.
     let releases = Releases::open_locked(&fixture.layout).unwrap();
     assert!(
-        !reconcile_half_flip(&releases, NEW).unwrap(),
+        !reconcile_half_flip(&releases, &fixture.hooks(), NEW).unwrap(),
         "running NEW: link disagrees"
     );
-    assert!(reconcile_half_flip(&releases, OLD).unwrap());
+    assert!(reconcile_half_flip(&releases, &fixture.hooks(), OLD).unwrap());
     assert_eq!(
         fixture.installed(),
         Installed {
@@ -740,7 +740,7 @@ fn half_flipped_rollback_is_reconciled() {
         }
     );
     assert!(
-        !reconcile_half_flip(&releases, OLD).unwrap(),
+        !reconcile_half_flip(&releases, &fixture.hooks(), OLD).unwrap(),
         "already consistent"
     );
 }
@@ -1034,20 +1034,25 @@ fn seed_refuses_a_writable_source_folder() {
 }
 
 /// The check before a system init's first change passes a signed release and makes nothing,
-/// not even `releases/` (#1066).
+/// not even `releases/` (#1066), and says whether the release carries a web build, which
+/// decides the app file server's units init checks before its first change (#1079).
 #[test]
 fn check_seed_passes_a_signed_release_and_changes_nothing() {
     let fixture = SeedFixture::new();
     fixture.fill(NEW, SourceWeb::Archive, &fixture.signer, None);
-    assert_eq!(fixture.check(None), Ok(SeedPlan::Seed));
+    assert_eq!(fixture.check(None), Ok(SeedPlan::Seed { web: true }));
     let unpacked = SeedFixture::new();
     unpacked.fill(NEW, SourceWeb::Unpacked, &unpacked.signer, None);
     assert_eq!(
         unpacked.check(Some(unpacked.source.join(web::FOLDER))),
-        Ok(SeedPlan::Seed)
+        Ok(SeedPlan::Seed { web: true })
     );
+    let bare = SeedFixture::new();
+    bare.fill(NEW, SourceWeb::None, &bare.signer, None);
+    assert_eq!(bare.check(None), Ok(SeedPlan::Seed { web: false }));
     assert!(!fixture.releases().exists());
     assert!(!unpacked.releases().exists());
+    assert!(!bare.releases().exists());
 }
 
 /// One failing signed-release case: the text the refusal names and how to spoil the source.
@@ -1320,7 +1325,7 @@ fn rollback_handshake_killed_between_renames_still_goes() {
         NEW,
         "the record did not follow"
     );
-    assert!(reconcile_half_flip(&releases, OLD).unwrap());
+    assert!(reconcile_half_flip(&releases, &fixture.hooks(), OLD).unwrap());
     assert_eq!(fixture.installed().current, OLD);
 }
 
@@ -1498,4 +1503,182 @@ fn production_hooks_use_real_cli_labeller_and_check() {
         check_err.to_string().contains("SELinux label"),
         "{check_err}"
     );
+}
+
+/// The bytes the OLD release's image holds in the #1065 switch tests: different from every
+/// signed image, so a CLI copy that kept the wrong release shows.
+const OLD_IMAGE_BYTES: &[u8] = b"the old release, not the signed bytes\n";
+
+/// Give `fixture` scratch CLI paths and make OLD's image differ from NEW's (#1065).
+fn with_cli(fixture: &mut Fixture) -> CliPaths {
+    let paths = CliPaths {
+        lib_dir: fixture.scratch.join("usr/local/lib/infraternal"),
+        path_link: fixture.scratch.join("usr/local/bin/infraternal"),
+    };
+    fixture.layout.cli = Some(paths.clone());
+    file(
+        &fixture.releases().join(OLD).join(IMAGE),
+        OLD_IMAGE_BYTES,
+        0o755,
+    );
+    paths
+}
+
+/// Publish `version` as the CLI copy, the way an earlier switch left it.
+fn publish_cli_as(fixture: &Fixture, version: &str) {
+    let releases = Releases::open_locked(&fixture.layout).unwrap();
+    publish_cli_link(&releases, &fixture.hooks(), version).unwrap();
+}
+
+/// The CLI copy and the link on `PATH` hold the bytes of the release `current` names, the
+/// one every unit starts (#1065).
+fn assert_cli_follows_current(fixture: &Fixture, paths: &CliPaths) {
+    let current = fixture.releases().join(fixture.linked()).join(IMAGE);
+    let started = std::fs::read(current).unwrap();
+    assert_eq!(std::fs::read(paths.active()).unwrap(), started);
+    assert_eq!(std::fs::read(&paths.path_link).unwrap(), started);
+    assert_eq!(
+        std::fs::read_link(&paths.path_link).unwrap(),
+        paths.active()
+    );
+}
+
+/// #1065: a commit moves the CLI copy to the committed release, and so does a commit retried
+/// after it was killed between its flip and its record.
+#[test]
+fn commit_switches_the_cli_copy_to_the_committed_release() {
+    let mut fixture = Fixture::new();
+    let paths = with_cli(&mut fixture);
+    publish_cli_as(&fixture, OLD);
+    assert_cli_follows_current(&fixture, &paths);
+    fixture.stage(NEW);
+    assert_eq!(fixture.send("stage", NEW), Ran::Answered(Verdict::Done));
+    fixture.stop_at.set(Some(Step::Flipped));
+    assert_eq!(fixture.send("commit", NEW), Ran::Interrupted);
+    assert_eq!(fixture.linked(), NEW);
+    assert_eq!(fixture.run(), Ran::Answered(Verdict::Done));
+    assert_eq!(fixture.installed().current, NEW);
+    assert_cli_follows_current(&fixture, &paths);
+}
+
+/// #1065: staging a trial moves neither `current` nor the CLI copy; the server tries the
+/// release from its own folder, and the units keep starting `current`.
+#[test]
+fn staging_a_trial_leaves_current_and_the_cli_copy_alone() {
+    let mut fixture = Fixture::new();
+    let paths = with_cli(&mut fixture);
+    publish_cli_as(&fixture, OLD);
+    fixture.stage(NEW);
+    assert_eq!(fixture.send("stage", NEW), Ran::Answered(Verdict::Done));
+    assert_eq!(fixture.linked(), OLD);
+    assert_cli_follows_current(&fixture, &paths);
+    assert_eq!(fixture.send("abort", NEW), Ran::Answered(Verdict::Done));
+    assert_eq!(fixture.linked(), OLD);
+    assert_cli_follows_current(&fixture, &paths);
+}
+
+/// #1065: root's roll back of a running server moves the CLI copy to the release it goes
+/// back to.
+#[test]
+fn rollback_switches_the_cli_copy_to_the_release_it_goes_back_to() {
+    let mut fixture = committed_new();
+    let paths = with_cli(&mut fixture);
+    publish_cli_as(&fixture, NEW);
+    let (mut cli, server) = UnixStream::pair().unwrap();
+    let played = ready_server(server);
+    let releases = Releases::open_locked(&fixture.layout).unwrap();
+    rollback_running(
+        &releases,
+        &fixture.hooks(),
+        &mut cli,
+        Instant::now() + ROLLBACK_LIMIT,
+    )
+    .unwrap();
+    drop(releases);
+    assert_eq!(played.join().unwrap()[1], "GO");
+    assert_eq!(fixture.installed().current, OLD);
+    assert_cli_follows_current(&fixture, &paths);
+}
+
+/// #1065: a roll back whose record could not follow its link still moves the CLI copy, since
+/// the link already starts the release it went back to.
+#[test]
+fn a_rollback_whose_record_lags_still_switches_the_cli_copy() {
+    let mut fixture = committed_new();
+    let paths = with_cli(&mut fixture);
+    publish_cli_as(&fixture, NEW);
+    fixture.stop_at.set(Some(Step::RolledBack));
+    let (mut cli, server) = UnixStream::pair().unwrap();
+    let played = ready_server(server);
+    let releases = Releases::open_locked(&fixture.layout).unwrap();
+    rollback_running(
+        &releases,
+        &fixture.hooks(),
+        &mut cli,
+        Instant::now() + ROLLBACK_LIMIT,
+    )
+    .unwrap();
+    drop(releases);
+    assert_eq!(played.join().unwrap()[1], "GO");
+    assert_eq!(fixture.linked(), OLD);
+    assert_eq!(
+        fixture.installed().current,
+        NEW,
+        "the record did not follow"
+    );
+    assert_cli_follows_current(&fixture, &paths);
+}
+
+/// #1065 review P2-1: the server freezes its input from READY until GO, so a roll back whose
+/// record lags publishes the command only after GO. The label hook runs inside that publish
+/// and waits for the server side to have read GO; a publish before GO would never see it.
+#[test]
+fn a_lagging_rollback_publishes_the_cli_copy_after_go() {
+    let (went, gone) = std::sync::mpsc::channel::<()>();
+    let mut fixture = committed_new();
+    let paths = with_cli(&mut fixture);
+    publish_cli_as(&fixture, NEW);
+    fixture.stop_at.set(Some(Step::RolledBack));
+    let (mut cli, server) = UnixStream::pair().unwrap();
+    let played = std::thread::spawn(move || {
+        let lines = ready_server(server).join().unwrap();
+        if lines[1] == "GO" {
+            went.send(()).unwrap();
+        }
+        lines
+    });
+    let labelled = Rc::new(Cell::new(0_u32));
+    let seen = Rc::clone(&labelled);
+    let mut hooks = fixture.hooks();
+    hooks.label_cli = Box::new(move |_| {
+        seen.set(seen.get() + 1);
+        gone.recv_timeout(ROLLBACK_LIMIT)
+            .map_err(|_| io::Error::other("the command was published before GO"))
+    });
+    let releases = Releases::open_locked(&fixture.layout).unwrap();
+    rollback_running(&releases, &hooks, &mut cli, Instant::now() + ROLLBACK_LIMIT).unwrap();
+    drop(releases);
+    assert_eq!(played.join().unwrap()[1], "GO");
+    assert_eq!(
+        labelled.get(),
+        1,
+        "the publish staged and labelled one copy"
+    );
+    assert_cli_follows_current(&fixture, &paths);
+}
+
+/// #1065: finishing a roll back that stopped half way republishes the CLI copy from the
+/// release the link starts, in case the roll back died before its own publish.
+#[test]
+fn reconciling_a_half_flip_switches_the_cli_copy() {
+    let mut fixture = committed_new();
+    let paths = with_cli(&mut fixture);
+    publish_cli_as(&fixture, NEW);
+    std::fs::remove_file(fixture.releases().join(CURRENT_LINK)).unwrap();
+    symlink(OLD, fixture.releases().join(CURRENT_LINK)).unwrap();
+    let releases = Releases::open_locked(&fixture.layout).unwrap();
+    assert!(reconcile_half_flip(&releases, &fixture.hooks(), OLD).unwrap());
+    drop(releases);
+    assert_eq!(fixture.installed().current, OLD);
+    assert_cli_follows_current(&fixture, &paths);
 }
