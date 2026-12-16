@@ -18,6 +18,33 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_CHECKSUM_BYTES: u64 = 64 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 16 * 1024;
 
+/// The options [`CurlTransport`] gives `curl` before the size limit and the address (#1080):
+/// - `-q` first, so no `.curlrc` can add options;
+/// - `--proto =https` and `--proto-redir =https`: HTTPS only, for the address and for every
+///   redirect. curl's default lets a redirect go to plain HTTP or FTP; `--proto-redir` alone
+///   would leave the first address open, and `--proto` alone is spelled out next to it so
+///   neither silently depends on the other;
+/// - `--tlsv1.2`: no TLS older than 1.2, which curl only makes the floor by itself from 8.16;
+/// - at most 3 redirects, 15 s to connect and 300 s in all.
+pub(crate) const CURL_OPTIONS: [&str; 16] = [
+    "-q",
+    "--fail",
+    "--location",
+    "--silent",
+    "--show-error",
+    "--proto",
+    "=https",
+    "--proto-redir",
+    "=https",
+    "--tlsv1.2",
+    "--max-redirs",
+    "3",
+    "--connect-timeout",
+    "15",
+    "--max-time",
+    "300",
+];
+
 /// A bounded streaming transport for release metadata and component bytes.
 pub trait ComponentTransport {
     /// Copy one response body to the supplied sink, refusing data beyond its signed limit.
@@ -43,24 +70,8 @@ impl ComponentTransport for CurlTransport {
         let mut child = Command::new("curl")
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .args([
-                "-q",
-                "--fail",
-                "--location",
-                "--silent",
-                "--show-error",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-redirs",
-                "3",
-                "--connect-timeout",
-                "15",
-                "--max-time",
-                "300",
-                "--max-filesize",
-            ])
+            .args(CURL_OPTIONS)
+            .arg("--max-filesize")
             .arg(limit.to_string())
             .arg("--url")
             .arg(url.as_str())
