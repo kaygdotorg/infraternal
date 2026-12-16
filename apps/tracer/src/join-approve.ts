@@ -49,23 +49,25 @@ export type JoinApproveResult =
   /**
    * The device's change committed and this tab's roster shows it. `rejoined` is set when an add brought back a
    * device the server already had a row for (its commit carried `"rejoined": true`): the screen then says it is back
-   * rather than new. `serverAgentSkipped` is set when the owner asked for the device to be the infraternal agent on your server
-   * but the server's commit guard did not write the mark (#901).
+   * rather than new. When the owner asked for the device to be the infraternal agent on your server, a result is done
+   * only with that mark written: the server adds the device together with the mark or not at all (#901, #1106).
    */
-  | { done: true; operation: ApprovedOperation; rejoined?: true; serverAgentSkipped?: true }
+  | { done: true; operation: ApprovedOperation; rejoined?: true }
   /** It didn't, and why. */
   | { done: false; reason: JoinApproveFailure };
 
 /**
  * Why an approval stopped:
  * - `kept-changing`: the roster moved more than {@link MAX_RESIGNS} times;
+ * - `server-agent-unmarked`: the owner asked for the device to be the infraternal agent on your server and the server
+ *   couldn't record that with it, so it refused the device (#1106);
  * - `ended`: the request expired, the server let it go, or it answered something this page can't believe;
  * - `refused`: the keeper refused the device's change;
  * - `anchor-refused`: the server ended an anchor-only answer (#801 L1 slice c r3, join-link-wire §5): a device already
  *   in the roster can't be trusted again from a link, and is removed and set up again instead;
  * - `cancelled`: the person left the page.
  */
-export type JoinApproveFailure = "kept-changing" | "ended" | "refused" | "anchor-refused" | "cancelled";
+export type JoinApproveFailure = "kept-changing" | "ended" | "refused" | "anchor-refused" | "server-agent-unmarked" | "cancelled";
 
 /**
  * The way out for a device the roster already has, byte for byte the server's `anchor_refused_text` (slice c r3e, final
@@ -106,7 +108,10 @@ export interface LinkStatus {
   reason?: string;
   /** On `committed` only: the change brought back a device the server already had a row for (join-link-wire §5, §9). */
   rejoined?: true;
-  /** On `committed` only, when the owner asked for it: whether the server wrote the infraternal-agent-on-your-server mark (#901). */
+  /**
+   * On `committed` only, when the owner asked for it: the server wrote the infraternal-agent-on-your-server mark with the
+   * device (#901). The server sends only `true` (#1106); anything else on a commit the owner asked a mark for fails closed.
+   */
   server_agent_marked?: boolean;
 }
 
@@ -314,16 +319,15 @@ export async function approveJoinLink(engine: JoinEngine, transport: LinkTranspo
           if (!await deviceIsLive(engine, signer, request)) return { done: false, reason: "ended" };
           // The confirming head's save can finish after the deadline: past it, nothing is reported done (#801).
           stillLive(request);
+          // Asked for the mark, a commit counts only with an explicit `true`: the server adds the device together with
+          // the mark or refuses it, so a commit without it is never shown as success (#901, #1106).
+          if (request.ownDevice === true && status.server_agent_marked !== true) return { done: false, reason: "server-agent-unmarked" };
           // A commit for a device the server already had a row for (§9) says so with `rejoined`; the success view then
           // says the device is back. Its absence (a fresh device) is the ordinary success (#801 L1 slice c r3c).
-          // Asked for the mark, anything but an explicit `true` means it was not written: the server
-          // always reports the outcome with the commit, so a missing field is never read as a written mark (#901).
-          const skipped = request.ownDevice === true && status.server_agent_marked !== true;
           return {
             done: true,
             operation: request.operation,
             ...(status.rejoined === true ? { rejoined: true as const } : {}),
-            ...(skipped ? { serverAgentSkipped: true as const } : {}),
           };
         }
         case "stale":
@@ -335,7 +339,8 @@ export async function approveJoinLink(engine: JoinEngine, transport: LinkTranspo
           const reason: JoinApproveFailure = status.reason === "roster_kept_changing" ? "kept-changing"
             : status.reason === "refused" ? "refused"
               : status.reason === "anchor_refused" ? "anchor-refused"
-                : "ended";
+                : status.reason === "server_agent_unmarked" ? "server-agent-unmarked"
+                  : "ended";
           // The server's `message` is never read: the page says its own sentence from its own origin (#801).
           return { done: false, reason };
         }

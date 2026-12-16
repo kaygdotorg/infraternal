@@ -2161,15 +2161,16 @@ async fn a_second_same_session_tap_uses_the_new_own_device_flag() {
     );
 }
 
-/// A revoked or foreign-owned `remote_hosts` row never receives the server agent mark, and the
-/// previous live mark stays (#901).
+/// The owner approving, as the infraternal agent on this server, a host whose ID has a revoked
+/// or someone else's `remote_hosts` row is refused before the roster changes: nothing is added
+/// and the previous live mark stays (#901, #1106).
 #[tokio::test]
-async fn own_device_mark_skips_revoked_and_foreign_host_rows() {
+async fn own_device_approval_of_a_revoked_or_foreign_host_is_refused() {
     let (mut f, mut approver) = keeper_fixture().await;
     let first = Host::new("srv-01");
     join_host_with_own_device(&mut f, &mut approver, &first, true).await;
-    let old_mark = first.id.as_bytes().to_vec();
-    assert_eq!(server_agent_host_id(&f.auth).await, Some(old_mark.clone()));
+    let old_mark = Some(first.id.as_bytes().to_vec());
+    assert_eq!(server_agent_host_id(&f.auth).await, old_mark);
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
         .execute(&f.auth.pool)
         .await
@@ -2189,18 +2190,103 @@ async fn own_device_mark_skips_revoked_and_foreign_host_rows() {
         .execute(&f.auth.pool)
         .await
         .unwrap();
-        join_host_with_own_device(&mut f, &mut approver, &host, true).await;
+        let (poll, code) = own_device_add(&mut f, &approver, &host).await;
         assert_eq!(
-            server_agent_host_id(&f.auth).await,
-            Some(old_mark.clone()),
-            "{case} row moved the server agent mark"
+            f.auth
+                .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+                .await
+                .unwrap(),
+            LinkSubjectReply::Refused,
+            "{case}"
         );
+        assert_unmarked_refusal(&f, &poll, &code, old_mark.clone()).await;
+        assert_roster_untouched(&f, &approver).await;
     }
 }
 
+/// The server agent mark names the server's own infraternal agent, which runs only as a host,
+/// so it never lands on a phone or tablet row (#1106, #1116): an own-device approval whose
+/// host ID is the owner's live, approved phone is refused before the roster changes, and the
+/// old mark stays.
+#[tokio::test]
+async fn own_device_approval_of_the_owners_phone_row_is_refused() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let first = Host::new("srv-01");
+    join_host_with_own_device(&mut f, &mut approver, &first, true).await;
+    let old_mark = Some(first.id.as_bytes().to_vec());
+    let phone = Host::new("phone");
+    sqlx::query(
+        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved) \
+         VALUES(?,?,'device',NULL,1,1)",
+    )
+    .bind(phone.id.as_bytes().as_slice())
+    .bind(&f.user)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let (poll, code) = own_device_add(&mut f, &approver, &phone).await;
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&phone, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Refused
+    );
+    assert_unmarked_refusal(&f, &poll, &code, old_mark).await;
+    assert_roster_untouched(&f, &approver).await;
+}
+
+/// Tap `host`'s join request as the owner with `own_device` set and answer it with an
+/// `AddMachine` on the approver's view; the host's proof is left to the caller. Returns the
+/// request's poll token and code.
+async fn own_device_add(f: &mut Fixture, approver: &Approver, host: &Host) -> (String, String) {
+    let (poll, code) = start(f, host, true).await;
+    tap_with_own_device(f, &code, true).await.unwrap();
+    f.auth
+        .link_propose(&f.session, add_answer(approver, host, &code), NOW)
+        .await
+        .unwrap();
+    (poll, code)
+}
+
+/// Check that the owner's own-device approval of the request `code` was refused with nothing
+/// half-done left behind (#1106): the request row is not approved, so the host can't collect a
+/// certificate; the host's wait ends without a commit; the mark is still `mark`; and the
+/// approver reads `ended` with `server_agent_unmarked`, never `committed`.
+async fn assert_unmarked_refusal(f: &Fixture, poll: &str, code: &str, mark: Option<Vec<u8>>) {
+    assert!(!f.auth.device_join_approved(poll, NOW).await.unwrap());
+    assert_eq!(
+        f.auth.link_wait(poll, 1, NOW, None).await.unwrap(),
+        LinkWait::Ended
+    );
+    assert_eq!(server_agent_host_id(&f.auth).await, mark);
+    let status = f
+        .auth
+        .link_status(&f.session, code, NOW, None)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "ended");
+    assert_eq!(status["reason"], "server_agent_unmarked");
+    assert!(status.get("server_agent_marked").is_none());
+}
+
+/// Check that the keeper's head is still the approver's newest view: no change was ordered.
+async fn assert_roster_untouched(f: &Fixture, approver: &Approver) {
+    let keeper = f.auth.join_keeper.get().unwrap();
+    assert_eq!(
+        keeper.checkpoint_at(&approver.pin(), None).await.unwrap(),
+        crate::auth::join_keys::PinCheck::Head
+    );
+}
+
 /// Replace the key of `host`, already in the roster, through a join link the owner taps with
-/// `own_device` set, and see the keeper commit it. Returns the request's code for a status read.
-async fn replace_key(f: &mut Fixture, approver: &Approver, host: &Host) -> String {
+/// `own_device` set, and send the host's proof. Returns the request's poll token and code for
+/// the caller's reads, and what the proof was told.
+async fn replace_key(
+    f: &mut Fixture,
+    approver: &Approver,
+    host: &Host,
+) -> (String, String, LinkSubjectReply) {
     let again = reinstalled(host);
     let view = approver.view();
     let (poll, code) = start(f, &again, true).await;
@@ -2226,59 +2312,31 @@ async fn replace_key(f: &mut Fixture, approver: &Approver, host: &Host) -> Strin
     };
     f.auth.link_propose(&f.session, answer, NOW).await.unwrap();
     let proof = prove_possession(&approver.genesis_pin.deployment, &operation, &again.key).unwrap();
-    assert_eq!(
-        f.auth
-            .link_subject(&poll, 1, &B64.encode(&proof.0[..]), NOW)
-            .await
-            .unwrap(),
-        LinkSubjectReply::Committed
-    );
-    code
+    let reply = f
+        .auth
+        .link_subject(&poll, 1, &B64.encode(&proof.0[..]), NOW)
+        .await
+        .unwrap();
+    (poll, code, reply)
 }
 
-/// A key replacement approval with `own_device` never writes the server agent mark; only an
-/// `AddMachine` commit can set or move it (#901).
+/// A key replacement keeps the installation ID, so it never moves the server agent mark. The
+/// owner approving one as the infraternal agent on this server, for a host the mark does not
+/// name, is refused before the roster changes: the key stays and the mark stays (#901, #1106).
 #[tokio::test]
-async fn own_device_on_key_replacement_leaves_the_server_agent_mark() {
+async fn own_device_key_replacement_of_an_unmarked_host_is_refused() {
     let (mut f, mut approver) = keeper_fixture().await;
     let marked = Host::new("srv-01");
     join_host_with_own_device(&mut f, &mut approver, &marked, true).await;
-    let old_mark = marked.id.as_bytes().to_vec();
+    let old_mark = Some(marked.id.as_bytes().to_vec());
     let host = Host::new("build-01");
-    let (poll, code) = start(&f, &host, true).await;
-    tap_with_own_device(&mut f, &code, false).await.unwrap();
-    f.auth
-        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
-        .await
-        .unwrap();
-    assert_eq!(
-        f.auth
-            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
-            .await
-            .unwrap(),
-        LinkSubjectReply::Committed
-    );
-    let LinkWait::Committed { change } = f.auth.link_wait(&poll, 1, NOW, None).await.unwrap()
-    else {
-        panic!("the host saw no commit");
-    };
-    approver.changes.push(B64.decode(change).unwrap());
+    join_host_with_own_device(&mut f, &mut approver, &host, false).await;
     enroll(&f, &host, false).await;
 
-    let code = replace_key(&mut f, &approver, &host).await;
-    assert_eq!(
-        server_agent_host_id(&f.auth).await,
-        Some(old_mark),
-        "a ReplaceMachineKey commit changed the server agent mark"
-    );
-    // The owner asked for the mark and it was not written, so the status says so with `false`.
-    let status = f
-        .auth
-        .link_status(&f.session, &code, NOW, None)
-        .await
-        .unwrap();
-    assert_eq!(status["state"], "committed");
-    assert_eq!(status["server_agent_marked"], false);
+    let (poll, code, reply) = replace_key(&mut f, &approver, &host).await;
+    assert_eq!(reply, LinkSubjectReply::Refused);
+    assert_unmarked_refusal(&f, &poll, &code, old_mark).await;
+    assert_roster_untouched(&f, &approver).await;
 }
 
 /// The host join review reports whether the signed-in session is the server owner, which the
@@ -2310,28 +2368,18 @@ async fn host_review_reports_owner_status() {
     assert_eq!(review["owner"], false);
 }
 
-/// When the mark guard skips a revoked or foreign row, the committed status reports that the
-/// server agent mark was not written (#901).
+/// An owner approval with the mark whose request row is no longer waiting for an approval (it
+/// was approved some other way, so this one could never be recorded) is refused before the
+/// roster changes, not ordered and then left without its mark (#1106).
 #[tokio::test]
-async fn skipped_server_agent_mark_is_reported_in_status() {
-    let (mut f, mut approver) = keeper_fixture().await;
-    let first = Host::new("srv-01");
-    join_host_with_own_device(&mut f, &mut approver, &first, true).await;
-    let old_mark = first.id.as_bytes().to_vec();
-    let host = Host::with_id(Uuid::new_v4(), "target");
-    sqlx::query(
-        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,revoked_at) \
-         VALUES(?,?,'rootless',1000,1,2)",
-    )
-    .bind(host.id.as_bytes().as_slice())
-    .bind(&f.user)
-    .execute(&f.auth.pool)
-    .await
-    .unwrap();
-    let (poll, code) = start(&f, &host, true).await;
-    tap_with_own_device(&mut f, &code, true).await.unwrap();
-    f.auth
-        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
+async fn own_device_approval_of_a_row_no_longer_waiting_is_refused() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("srv-01");
+    let (poll, code) = own_device_add(&mut f, &approver, &host).await;
+    sqlx::query("UPDATE approvals SET user_id=? WHERE code_hash=?")
+        .bind(&f.user)
+        .bind(crate::auth::hash(&code))
+        .execute(&f.auth.pool)
         .await
         .unwrap();
     assert_eq!(
@@ -2339,21 +2387,17 @@ async fn skipped_server_agent_mark_is_reported_in_status() {
             .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
             .await
             .unwrap(),
-        LinkSubjectReply::Committed
+        LinkSubjectReply::Refused
     );
-    let LinkWait::Committed { change } = f.auth.link_wait(&poll, 1, NOW, None).await.unwrap()
-    else {
-        panic!("the host saw no commit");
-    };
-    approver.changes.push(B64.decode(change).unwrap());
-    assert_eq!(server_agent_host_id(&f.auth).await, Some(old_mark));
+    assert_eq!(server_agent_host_id(&f.auth).await, None);
     let status = f
         .auth
         .link_status(&f.session, &code, NOW, None)
         .await
         .unwrap();
-    assert_eq!(status["state"], "committed");
-    assert_eq!(status["server_agent_marked"], false);
+    assert_eq!(status["state"], "ended");
+    assert_eq!(status["reason"], "server_agent_unmarked");
+    assert_roster_untouched(&f, &approver).await;
 }
 
 /// While a committed join that asked for the server agent mark is still writing its approval,
@@ -2400,14 +2444,100 @@ async fn committed_status_waits_for_the_server_agent_mark() {
     );
 }
 
-/// A live host of the owner whose removal cleanup is still unconfirmed never receives the
-/// server agent mark: the old mark stays and the approver is told it was not written (#901).
+/// Once a marked approval is committed, a tap from the approver's session changes nothing
+/// (#1106): asking for the mark again or no longer is refused, and the approver still reads
+/// `committed` with `server_agent_marked`, the mark that was written with the row.
 #[tokio::test]
-async fn own_device_mark_skips_a_host_pending_removal_cleanup() {
+async fn a_tap_after_a_marked_commit_keeps_it_marked() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("srv-01");
+    let (poll, code) = own_device_add(&mut f, &approver, &host).await;
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    for own_device in [true, false] {
+        assert!(
+            tap_with_own_device(&mut f, &code, own_device)
+                .await
+                .is_err(),
+            "own_device={own_device}"
+        );
+        let status = f
+            .auth
+            .link_status(&f.session, &code, NOW, None)
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "committed", "own_device={own_device}");
+        assert_eq!(
+            status["server_agent_marked"], true,
+            "own_device={own_device}"
+        );
+    }
+    assert_eq!(
+        server_agent_host_id(&f.auth).await,
+        Some(host.id.as_bytes().to_vec())
+    );
+}
+
+/// An approval with the server agent mark approves its row before its relay records the
+/// commit, and nothing may tell the host about it in between (#1106): the write wakes no one,
+/// and a host that redeems in that moment anyway (its own poll found the row approved) leaves
+/// the relay for the proof to record. The proof then reads `Committed` and the approver
+/// `committed` with the mark, never a refusal for a device the roster and the server both added.
+#[tokio::test]
+async fn a_redeem_before_the_commit_is_recorded_keeps_the_marked_approval() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("srv-01");
+    let (poll, code) = own_device_add(&mut f, &approver, &host).await;
+    let host_wakes = f
+        .auth
+        .join_approval_changes
+        .subscribe(&crate::auth::hash(&poll));
+    let pause = std::sync::Arc::new(crate::auth::RecoveryPause::default());
+    *f.auth.link_record_pause.lock().await = Some(pause.clone());
+    let signature = subject_sig(&host, &approver);
+    let (proved, woken_early) =
+        tokio::join!(f.auth.link_subject(&poll, 1, &signature, NOW), async {
+            pause.verified.notified().await;
+            // The row and the mark are written; the relay still holds the reservation.
+            assert!(f.auth.device_join_approved(&poll, NOW).await.unwrap());
+            assert_eq!(
+                server_agent_host_id(&f.auth).await,
+                Some(host.id.as_bytes().to_vec())
+            );
+            let woken_early = host_wakes.has_changed().unwrap();
+            f.auth.link_forget(&poll, NOW).await;
+            pause.resume.notify_one();
+            woken_early
+        });
+    assert!(
+        !woken_early,
+        "the approval write woke the host before the commit was recorded"
+    );
+    assert_eq!(proved.unwrap(), LinkSubjectReply::Committed);
+    assert!(host_wakes.has_changed().unwrap());
+    let status = f
+        .auth
+        .link_status(&f.session, &code, NOW, None)
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "committed");
+    assert_eq!(status["server_agent_marked"], true);
+}
+
+/// A live host of the owner whose removal cleanup is still unconfirmed never receives the
+/// server agent mark: the owner's approval of it as the infraternal agent on this server is
+/// refused before the roster changes, and the old mark stays (#901, #1106).
+#[tokio::test]
+async fn own_device_approval_of_a_host_pending_removal_cleanup_is_refused() {
     let (mut f, mut approver) = keeper_fixture().await;
     let first = Host::new("srv-01");
     join_host_with_own_device(&mut f, &mut approver, &first, true).await;
-    let old_mark = first.id.as_bytes().to_vec();
+    let old_mark = Some(first.id.as_bytes().to_vec());
     let host = Host::with_id(Uuid::new_v4(), "target");
     sqlx::query(
         "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) \
@@ -2418,33 +2548,27 @@ async fn own_device_mark_skips_a_host_pending_removal_cleanup() {
     .execute(&f.auth.pool)
     .await
     .unwrap();
+    pending_cleanup(&f, &host).await;
+    let (poll, code) = own_device_add(&mut f, &approver, &host).await;
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Refused
+    );
+    assert_unmarked_refusal(&f, &poll, &code, old_mark).await;
+    assert_roster_untouched(&f, &approver).await;
+}
+
+/// Record an unconfirmed removal cleanup for `host`, as removing a device leaves one.
+async fn pending_cleanup(f: &Fixture, host: &Host) {
     sqlx::query("INSERT INTO remote_login_cleanup(host_id,person_id,confirmed) VALUES(?,?,0)")
         .bind(host.id.as_bytes().as_slice())
         .bind(&f.user)
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    let (poll, code) = start(&f, &host, true).await;
-    tap_with_own_device(&mut f, &code, true).await.unwrap();
-    f.auth
-        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
-        .await
-        .unwrap();
-    assert_eq!(
-        f.auth
-            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
-            .await
-            .unwrap(),
-        LinkSubjectReply::Committed
-    );
-    assert_eq!(server_agent_host_id(&f.auth).await, Some(old_mark));
-    let status = f
-        .auth
-        .link_status(&f.session, &code, NOW, None)
-        .await
-        .unwrap();
-    assert_eq!(status["state"], "committed");
-    assert_eq!(status["server_agent_marked"], false);
 }
 
 /// Replacing the key of the host that already carries the server agent mark, with `own_device`
@@ -2459,7 +2583,8 @@ async fn key_replacement_of_the_marked_host_reports_it_marked() {
     assert_eq!(server_agent_host_id(&f.auth).await, mark);
     enroll(&f, &marked, false).await;
 
-    let code = replace_key(&mut f, &approver, &marked).await;
+    let (_, code, reply) = replace_key(&mut f, &approver, &marked).await;
+    assert_eq!(reply, LinkSubjectReply::Committed);
     assert_eq!(server_agent_host_id(&f.auth).await, mark);
     let status = f
         .auth
@@ -2468,4 +2593,143 @@ async fn key_replacement_of_the_marked_host_reports_it_marked() {
         .unwrap();
     assert_eq!(status["state"], "committed");
     assert_eq!(status["server_agent_marked"], true);
+}
+
+/// The failing write (#1106): the owner approves a new host as the infraternal agent on this
+/// server, the keeper commits it, and then writing the mark fails. The approval row and the mark
+/// roll back together, so nothing is added: the row stays unapproved (no certificate), the host
+/// never sees the commit, and the approver reads the refusal instead of a device added without
+/// its mark.
+#[tokio::test]
+async fn a_failed_mark_write_after_the_commit_adds_nothing() {
+    let (mut f, approver) = keeper_fixture().await;
+    sqlx::query(
+        "CREATE TRIGGER fail_mark BEFORE UPDATE OF server_agent_host_id ON server_settings \
+         BEGIN SELECT RAISE(ABORT,'the disk is full'); END",
+    )
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let host = Host::new("srv-01");
+    let (poll, code) = own_device_add(&mut f, &approver, &host).await;
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Refused
+    );
+    assert_unmarked_refusal(&f, &poll, &code, None).await;
+    // A retried proof for the same answer reads the same refusal, never a commit.
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Refused
+    );
+}
+
+/// The write applies the mark's rules again inside its own transaction: a revoked row for the
+/// host recorded after the check but before the write refuses the approval, and the row stays
+/// unapproved with the mark unset (#1106). A new host has no row at the check, so only the
+/// write can see this one.
+#[tokio::test]
+async fn a_host_revoked_before_the_write_refuses_the_mark() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("srv-01");
+    let (poll, code) = own_device_add(&mut f, &approver, &host).await;
+    let pause = std::sync::Arc::new(crate::auth::RecoveryPause::default());
+    *f.auth.link_approve_pause.lock().await = Some(pause.clone());
+    let signature = subject_sig(&host, &approver);
+    let (proved, ()) = tokio::join!(f.auth.link_subject(&poll, 1, &signature, NOW), async {
+        pause.verified.notified().await;
+        sqlx::query(
+            "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,revoked_at) \
+             VALUES(?,?,'rootless',1000,1,2)",
+        )
+        .bind(host.id.as_bytes().as_slice())
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+        pause.resume.notify_one();
+    });
+    assert_eq!(proved.unwrap(), LinkSubjectReply::Refused);
+    assert_unmarked_refusal(&f, &poll, &code, None).await;
+}
+
+/// The write refuses when it can't set the mark at all: with no server settings row the
+/// update changes nothing, and the approval rolls back rather than adding the host unmarked
+/// (#1106).
+#[tokio::test]
+async fn a_mark_update_that_changes_nothing_refuses_the_approval() {
+    let (mut f, approver) = keeper_fixture().await;
+    sqlx::query("DELETE FROM server_settings WHERE id=1")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let host = Host::new("srv-01");
+    let (poll, code) = own_device_add(&mut f, &approver, &host).await;
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Refused
+    );
+    assert!(!f.auth.device_join_approved(&poll, NOW).await.unwrap());
+    let status = f
+        .auth
+        .link_status(&f.session, &code, NOW, None)
+        .await
+        .unwrap();
+    assert_eq!(status["reason"], "server_agent_unmarked");
+}
+
+/// A key replacement with the mark asked for passes only while the mark names the host, and
+/// the write checks that again: a mark moved to another host between the check and the write
+/// refuses the approval, and the moved mark stays (#1106).
+#[tokio::test]
+async fn a_mark_moved_before_the_write_refuses_a_key_replacement() {
+    let (mut f, mut approver) = keeper_fixture().await;
+    let marked = Host::new("srv-01");
+    join_host_with_own_device(&mut f, &mut approver, &marked, true).await;
+    enroll(&f, &marked, false).await;
+    let elsewhere = Uuid::new_v4();
+    let pause = std::sync::Arc::new(crate::auth::RecoveryPause::default());
+    *f.auth.link_approve_pause.lock().await = Some(pause.clone());
+    let database = f.auth.pool.clone();
+    let ((poll, code, reply), ()) = tokio::join!(replace_key(&mut f, &approver, &marked), async {
+        pause.verified.notified().await;
+        sqlx::query("UPDATE server_settings SET server_agent_host_id=? WHERE id=1")
+            .bind(elsewhere.as_bytes().as_slice())
+            .execute(&database)
+            .await
+            .unwrap();
+        pause.resume.notify_one();
+    });
+    assert_eq!(reply, LinkSubjectReply::Refused);
+    assert_unmarked_refusal(&f, &poll, &code, Some(elsewhere.as_bytes().to_vec())).await;
+}
+
+/// Once an answer is with the keeper, the mark it was checked for is settled: a tap from the
+/// same session asking for the other choice is refused, and one asking the same is accepted,
+/// so a commit is never shown for a choice it was not checked against (#1106).
+#[tokio::test]
+async fn a_tap_cannot_change_the_mark_once_the_answer_is_with_the_keeper() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("srv-01");
+    let (_, code) = start(&f, &host, true).await;
+    tap_with_own_device(&mut f, &code, false).await.unwrap();
+    f.auth
+        .link_propose(&f.session, add_answer(&approver, &host, &code), NOW)
+        .await
+        .unwrap();
+    f.auth.link_hold_ordering_for_test(&code, 1).await;
+    assert!(matches!(
+        tap_with_own_device(&mut f, &code, true).await,
+        Err(Error::Denied)
+    ));
+    tap_with_own_device(&mut f, &code, false).await.unwrap();
 }

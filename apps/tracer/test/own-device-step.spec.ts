@@ -40,6 +40,8 @@ const MISMATCH = "This link doesn't match the request. Start again on the device
 const NOT_CLEARED = "Couldn't clear this link from the address bar. Close this page and open the link again.";
 /** The phishing note. */
 const NOTE = "Only add a device you're setting up right now.";
+/** What the page says when the server refused the device as the infraternal agent on your server (#1106). */
+const UNMARKED = `${DEVICE} wasn't added, because it couldn't be made the infraternal agent on your server. Run infraternal up again on the device to try again.`;
 
 /** How the stand-in engine answers: `mismatch` refuses the link as the real tag check would. */
 interface EngineConfig { openFailure?: string }
@@ -104,7 +106,9 @@ async function joinRoutes(page: Page, options: { review?: Record<string, unknown
     await route.fulfill({ json: { ok: true } });
   });
   await page.route("**/auth/link-propose", (route) => route.fulfill({ json: { state: "waiting_host", resigns_left: 3 } }));
-  await page.route("**/auth/link-status", (route) => route.fulfill({ json: options.status ?? { state: "committed", resigns_left: 3 } }));
+  // The setup step always asks for the infraternal agent on your server, and the server shows a commit for it only
+  // with the mark written (#1106), so the default commit carries it.
+  await page.route("**/auth/link-status", (route) => route.fulfill({ json: options.status ?? { state: "committed", server_agent_marked: true, resigns_left: 3 } }));
 }
 
 /** Set the owner up on a fresh test double with a virtual passkey and stop on the step. */
@@ -208,7 +212,7 @@ test("a device that was already yours and comes back ends setup saying it is bac
   await installEngine(page);
   await setUpToStep(page);
   // The server's commit says "rejoined": it already had a row for the device, which only came back (slice c r3c).
-  await joinRoutes(page, { status: { state: "committed", rejoined: true, resigns_left: 3 } });
+  await joinRoutes(page, { status: { state: "committed", rejoined: true, server_agent_marked: true, resigns_left: 3 } });
   await field(page).fill(`${new URL(page.url()).origin}/${FRAGMENT}`);
   await addIt(page).click();
   await page.getByRole("button", { name: "Approve", exact: true }).click();
@@ -219,6 +223,33 @@ test("a device that was already yours and comes back ends setup saying it is bac
   await page.screenshot({ path: tracerEvidencePath("JSD1-WEB", "own-device-back-desktop.png"), animations: "disabled" });
   await page.getByRole("button", { name: "Open infraternal" }).click();
   await expect(page.locator("#welcome-title")).toHaveText("Welcome to infraternal");
+});
+
+test("a device the server refused as the infraternal agent on your server is not added, and leads back to the step (#1106)", async ({ page }) => {
+  await installEngine(page);
+  await setUpToStep(page);
+  await joinRoutes(page, { status: { state: "ended", reason: "server_agent_unmarked", resigns_left: 3 } });
+  await field(page).fill(`${new URL(page.url()).origin}/${FRAGMENT}`);
+  await addIt(page).click();
+  await page.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText(UNMARKED);
+  // Nothing says the device was added: no success card, no old "added, but not as" note.
+  await expect(page.getByRole("heading", { name: `${DEVICE} is a device now` })).toHaveCount(0);
+  await expect(page.getByText("added, but not as")).toHaveCount(0);
+  await page.screenshot({ path: tracerEvidencePath("L1106", "own-device-unmarked-desktop.png"), animations: "disabled" });
+  await page.getByRole("button", { name: "Back to infraternal" }).click();
+  await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
+});
+
+test("a commit without the written mark is a refusal, never \"a device now\" (#1106)", async ({ page }) => {
+  await installEngine(page);
+  await setUpToStep(page);
+  await joinRoutes(page, { status: { state: "committed", resigns_left: 3 } });
+  await field(page).fill(`${new URL(page.url()).origin}/${FRAGMENT}`);
+  await addIt(page).click();
+  await page.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText(UNMARKED);
+  await expect(page.getByRole("heading", { name: `${DEVICE} is a device now` })).toHaveCount(0);
 });
 
 test("a link whose offer doesn't check names nothing and leads back to the step", async ({ page }) => {
