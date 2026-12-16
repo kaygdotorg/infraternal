@@ -40,7 +40,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
@@ -326,6 +326,9 @@ struct Buffers {
     input: Box<[u8]>,
     /// The parser's room for a hello split over several records.
     scratch: Scratch,
+    /// How many times [`read_hello`] asked the parser (tests check it waits for the bytes the parser asked for).
+    #[cfg(test)]
+    peeks: usize,
 }
 
 impl Buffers {
@@ -334,6 +337,8 @@ impl Buffers {
         Self {
             input: vec![0; MAX_PEEK].into_boxed_slice(),
             scratch: Scratch::new(),
+            #[cfg(test)]
+            peeks: 0,
         }
     }
 }
@@ -542,12 +547,17 @@ impl Admission {
 
 /// Reads into `buffers.input` until the parser answers, and picks the route for a parsed hello. Returns how many
 /// bytes were read (all of them are replayed) and the route.
-async fn read_hello(
-    client: &mut TcpStream,
+///
+/// The parser is asked again only once the stream holds as many bytes as its last [`Peek::NeedMore`] named. Asking
+/// after every read would let a client that sends one byte at a time make the edge re-read its hello from the
+/// start for every byte.
+async fn read_hello<R: AsyncRead + Unpin>(
+    client: &mut R,
     buffers: &mut Buffers,
     routes: &Routes,
 ) -> Result<(usize, Route), Refused> {
     let mut filled = 0_usize;
+    let mut needed = 1_usize;
     loop {
         let Some(room) = buffers
             .input
@@ -570,9 +580,19 @@ async fn read_hello(
             }
         };
         filled = filled.saturating_add(read);
+        if filled < needed {
+            continue;
+        }
+        #[cfg(test)]
+        {
+            buffers.peeks = buffers.peeks.saturating_add(1);
+        }
         let input = buffers.input.get(..filled).unwrap_or_default();
         let refused = match client_hello::peek(input, &mut buffers.scratch) {
-            Peek::NeedMore(_) => continue,
+            Peek::NeedMore(more) => {
+                needed = more;
+                continue;
+            }
             Peek::Parsed(hello) => {
                 if let Some(route) = routes.pick(&hello) {
                     return Ok((filled, route));

@@ -601,3 +601,35 @@ fn every_refusal_has_its_own_reason() {
     reasons.dedup();
     assert_eq!(reasons.len(), count);
 }
+
+/// A reader that hands out one byte per read, the slowest way a client can send its hello.
+struct Drip<'a>(&'a [u8]);
+
+impl AsyncRead for Drip<'_> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if let Some((&first, rest)) = self.0.split_first() {
+            buf.put_slice(&[first]);
+            self.0 = rest;
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A hello sent one byte at a time is parsed three times (after its first byte, its record header and its last
+/// byte), not once per byte: the edge waits for the bytes the parser asked for.
+#[tokio::test]
+async fn a_dripped_hello_is_parsed_only_when_enough_bytes_arrived() {
+    let sites = Sites::bind().await;
+    let routes = sites.routes(Fallback::Refuse);
+    let mut buffers = Buffers::new();
+    let (filled, route) = read_hello(&mut Drip(CHROMIUM), &mut buffers, &routes)
+        .await
+        .unwrap();
+    assert_eq!(filled, CHROMIUM.len());
+    assert_eq!(route.to, sites.a.addr);
+    assert_eq!(buffers.peeks, 3);
+}
