@@ -59,7 +59,12 @@ export function createPaletteIndex(index: SearchIndex, labelOf: (entry: PaletteE
     return { entries: page.ids.flatMap((id) => mine.get(id) ?? []), more: page.more };
   };
 
-  return { replace, search, close: () => index.close() };
+  return {
+    replace, search,
+    /** Stops the worker's work on the last query; the catalogue stays. */
+    cancel: () => index.cancel(),
+    close: () => index.close(),
+  };
 }
 
 /** The shared palette owns presentation and focus. This adapter supplies only ranked pages. */
@@ -159,9 +164,13 @@ export function mountIndexedPalette(
     return index;
   };
 
-  /** Clears the open's rows and any response that belongs to them. The worker catalogue stays. */
+  /**
+   * Clears the open's rows and any response that belongs to them, and stops the worker's work on the last query. The worker
+   * and its catalogue stay; the catalogue's rows are kept too, for the idle start, and the next open replaces them.
+   */
   const close = (): void => {
     turn++;
+    index?.cancel();
     rows = [];
     indexedQuery = undefined;
     more = false;
@@ -187,6 +196,7 @@ export function mountIndexedPalette(
     const offset = rows.length;
     if (!query.trim()) {
       // Nothing typed: the page is known without the worker, and a query still on its way there is now stale.
+      live.cancel();
       pending = false;
       host.results.removeAttribute("aria-busy");
       show(query, emptyQueryPage(catalogue, offset), offset, preserveAction, advance);

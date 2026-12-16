@@ -32,7 +32,7 @@ test("the palette's no-match line names devices, not hosts", () => {
 /** A fake palette host that records each paint, and a fake catalogue that counts its opens, searches and closes. */
 function fixture(whenIdle: (run: () => void) => () => void = () => () => {}) {
   const paints: { labels: string[]; status: string | undefined }[] = [];
-  const counts = { created: 0, searched: 0, closed: 0 };
+  const counts = { created: 0, searched: 0, closed: 0, cancelled: 0 };
   const host: IndexedPaletteHost = {
     results: { scrollTop: 0, setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {} } as unknown as HTMLElement,
     paint: (rows, _hasQuery, _preserve, status) => { paints.push({ labels: rows.map((row) => row.label), status }); },
@@ -46,7 +46,7 @@ function fixture(whenIdle: (run: () => void) => () => void = () => () => {}) {
     return {
       replace: async () => {},
       search: async () => { counts.searched++; return { ids: [], more: false, count: async () => 0 }; },
-      cancel() {},
+      cancel() { counts.cancelled++; },
       close() { counts.closed++; },
     };
   };
@@ -115,6 +115,19 @@ test("the worker starts at idle before the first open, and a dispose cancels a p
   cancelled.palette.dispose();
   expect(idle).toBeUndefined();
   expect(cancelled.counts.created).toBe(0);
+});
+
+/** Closing the palette, or clearing the field, stops the worker's work on a query nobody waits for any more (#1090 review). */
+test("a close or a cleared field cancels the query in the worker", () => {
+  const { counts, palette } = fixture();
+  palette.replace(OPEN_ROWS);
+  palette.render("build");
+  const before = counts.cancelled;
+  palette.render("");
+  expect(counts.cancelled).toBe(before + 1);
+  palette.render("build");
+  palette.close();
+  expect(counts.cancelled).toBe(before + 2);
 });
 
 /**
