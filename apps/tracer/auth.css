@@ -343,6 +343,7 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .auth-card, .auth-pane, .auth-welcome p { animation: none; }
+  .auth-step-bar::after { transition: none; }
   .auth-pane { transition: opacity var(--t-pop) var(--ease-out); }
   .auth-viewport { transition: none; }
   .auth-primary:active { transform: none; transition: none; }

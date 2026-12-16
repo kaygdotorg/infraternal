@@ -49,7 +49,10 @@ export interface SetupStepsView {
  * renderSetupSteps(card.querySelector("ol.auth-steps")!, { current: DEVICE_CONNECTIONS_STEP, justDone: 3 });
  */
 export function renderSetupSteps(list: HTMLOListElement, view: SetupStepsView): void {
-  const { current, justDone, instant = false, goBack } = view;
+  const { current, justDone, goBack } = view;
+  // Under reduced motion the tick shows drawn at once: drawing it on the next frame would flash an empty dot for one.
+  // (`matchMedia` is checked for because the unit suite draws the row without a browser.)
+  const instant = view.instant === true || (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches);
   list.innerHTML = Array.from({ length: SETUP_STEP_COUNT }, (_, i) => {
     const done = i < current;
     const active = i === current;
@@ -61,10 +64,9 @@ export function renderSetupSteps(list: HTMLOListElement, view: SetupStepsView): 
   }).join("");
   list.querySelectorAll<HTMLElement>(".tick-host").forEach((element) => {
     const step = Number(element.dataset.completed);
-    const check = tick(element, step !== justDone);
-    if (step !== justDone) return;
-    if (instant) check.set(true, true);
-    else requestAnimationFrame(() => check.set(true));
+    const check = tick(element, step !== justDone || instant);
+    if (step !== justDone || instant) return;
+    requestAnimationFrame(() => check.set(true));
   });
   if (!goBack) return;
   list.querySelectorAll<HTMLButtonElement>("[data-goto]:not(:disabled)").forEach((button) => {
