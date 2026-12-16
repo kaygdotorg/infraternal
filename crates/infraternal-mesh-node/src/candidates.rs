@@ -249,16 +249,46 @@ pub fn lan_addresses(port: u16, exclude: &[IpAddr]) -> Vec<SocketAddr> {
     valid_lan(&found)
 }
 
-/// Whether `ip` is a global unicast IPv6 address a peer anywhere can send to: inside `2000::/3`,
-/// and not a 6to4 (`2002::/16`) or Teredo (`2001::/32`) address. Those two carry IPv6 over IPv4
-/// through public relay routers we do not run, so they are no better than the IPv4 candidates.
-/// Unique local, link-local, loopback and multicast addresses all sit outside `2000::/3`.
+/// Whether the documentation prefix `2001:db8::/32` counts as global: only in test builds.
+///
+/// This is the test-only seam the NAT matrix and the unit tests use (#1085): their "public"
+/// IPv6 internet is `2001:db8::/32`, like their IPv4 one is `198.51.100.0/24`. The matrix runs
+/// the product binary built with `mesh-transport-proof`, which turns on `test-support` here; a
+/// release build has neither, so it refuses documentation addresses like any other unroutable
+/// range.
+const DOCUMENTATION_IS_GLOBAL: bool = cfg!(any(test, feature = "test-support"));
+
+/// Whether `ip` is a global unicast IPv6 address a peer anywhere can send to: inside `2000::/3`
+/// and outside every special-purpose block there that the internet does not route to a host.
+///
+/// Refused: 6to4 (`2002::/16`) and Teredo (`2001::/32`), which carry IPv6 over IPv4 through
+/// public relay routers we do not run, so they are no better than the IPv4 candidates;
+/// benchmarking (`2001:2::/48`); the overlay identifier blocks (`2001:10::/28`,
+/// `2001:20::/28`); and documentation (`2001:db8::/32`, `3fff::/20`), except for
+/// `2001:db8::/32` in test builds ([`DOCUMENTATION_IS_GLOBAL`]). Unique local, link-local,
+/// loopback and multicast addresses all sit outside `2000::/3`.
 #[must_use]
 pub const fn is_global_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    global_ipv6(ip, DOCUMENTATION_IS_GLOBAL)
+}
+
+/// [`is_global_ipv6`] with the documentation seam as an argument, so tests can check the
+/// release answer (`documentation` false) as well as their own.
+const fn global_ipv6(ip: std::net::Ipv6Addr, documentation: bool) -> bool {
     let segments = ip.segments();
-    (segments[0] & 0xe000) == 0x2000
-        && segments[0] != 0x2002
-        && !(segments[0] == 0x2001 && segments[1] == 0)
+    match segments[0] {
+        0x2002 => false,
+        0x2001 => {
+            let block = segments[1] & 0xfff0;
+            !(segments[1] == 0
+                || (segments[1] == 0x0002 && segments[2] == 0)
+                || block == 0x0010
+                || block == 0x0020
+                || (segments[1] == 0x0db8 && !documentation))
+        }
+        0x3fff => segments[1] >= 0x1000,
+        first => (first & 0xe000) == 0x2000,
+    }
 }
 
 /// Keep the one global IPv6 candidate a node may publish: the first reported address that is
@@ -711,9 +741,54 @@ mod tests {
         assert_eq!(valid_global(&reported), Some(at("[2001:db8:21::7]:10254")));
         assert_eq!(valid_global(&reported[..8]), None);
         assert!(is_global_ipv6("2400:cb00::1".parse().unwrap()));
-        assert!(is_global_ipv6("3fff::1".parse().unwrap()));
         assert!(!is_global_ipv6("4000::1".parse().unwrap()));
         assert!(!is_global_ipv6("1fff::1".parse().unwrap()));
+    }
+
+    /// #1085: the special-purpose blocks inside `2000::/3` that route to no host are refused,
+    /// with their neighbours on both sides still global. `documentation` false is the release
+    /// answer; test builds accept `2001:db8::/32` only, for the NAT matrix and these tests.
+    #[test]
+    fn special_purpose_ipv6_blocks_are_not_global() {
+        let release = |text: &str| global_ipv6(text.parse().unwrap(), false);
+        for refused in [
+            "2001::1",
+            "2001:0:ffff::1",
+            "2001:2::1",
+            "2001:2:0:ffff::1",
+            "2001:10::1",
+            "2001:1f:ffff::1",
+            "2001:20::1",
+            "2001:2f:ffff::1",
+            "2001:db8::1",
+            "2001:db8:ffff::1",
+            "3fff::1",
+            "3fff:fff:ffff::1",
+            "2002:cb00:7104::1",
+        ] {
+            assert!(!release(refused), "{refused}");
+        }
+        for global in [
+            "2001:1::1",
+            "2001:2:1::1",
+            "2001:3::1",
+            "2001:f:ffff::1",
+            "2001:30::1",
+            "2001:db7:ffff::1",
+            "2001:db9::1",
+            "3ffe:ffff::1",
+            "3fff:1000::1",
+            "2003::1",
+            "2400:cb00::1",
+        ] {
+            assert!(release(global), "{global}");
+        }
+        assert!(global_ipv6("2001:db8::1".parse().unwrap(), true));
+        assert!(!global_ipv6("3fff::1".parse().unwrap(), true));
+        assert!(
+            is_global_ipv6("2001:db8::1".parse().unwrap()),
+            "the test seam"
+        );
     }
 
     /// #1085: a relay-reflexive address is kept only when its IP is one the server saw for the
