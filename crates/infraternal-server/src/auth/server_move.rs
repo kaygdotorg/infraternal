@@ -24,8 +24,8 @@
 //! - Addresses in memory change only after the commit that decided them.
 //! - Handoff codes are single use, live 120 s, are stored only as hashes and are bounded.
 use super::{
-    Auth, Error, Result, TapAction, addresses::Addresses, hash, insert_session, random,
-    require_tap_tx,
+    Auth, Error, Result, SessionEnds, TapAction, addresses::Addresses, hash, insert_session,
+    random, require_tap_tx,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -209,8 +209,16 @@ pub(crate) async fn startup_addresses(
 
 /// Undo an open move at startup (`INFRATERNAL_SERVER_MOVE_BACK=1`), for when the new address is broken and
 /// the owner cannot reach it to move back with a tap. Only whoever runs the service can ask
-/// for it, and it is recorded in the audit log. Returns whether a move was cancelled.
-pub(crate) async fn cancel_open_move(pool: &SqlitePool, now: i64) -> Result<bool> {
+/// for it, and it is recorded in the audit log.
+///
+/// This builds the uncommitted transaction and the session ends it records, or returns `None`
+/// when no move is open. The caller commits both with [`Auth::commit_move`], so the new address's
+/// sessions are published like every other session end (#1042), even though no socket is
+/// normally live this early, and the addresses switch in the same unit.
+async fn cancel_open_move(
+    pool: &SqlitePool,
+    now: i64,
+) -> Result<Option<(sqlx::Transaction<'static, sqlx::Sqlite>, SessionEnds)>> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let Some(row) = sqlx::query(
         "SELECT id,previous_origin,previous_rp_id FROM server_moves WHERE state='open'",
@@ -218,21 +226,33 @@ pub(crate) async fn cancel_open_move(pool: &SqlitePool, now: i64) -> Result<bool
     .fetch_optional(&mut *tx)
     .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let id: String = row.get("id");
     let previous: String = row.get("previous_origin");
     let old_rp = previous_rp_id(row.get("previous_rp_id"), &previous)?;
-    finish_tx(&mut tx, &id, Keep::Old, &previous, &old_rp, "service", now).await?;
-    tx.commit().await?;
-    Ok(true)
+    let mut ends = SessionEnds::new();
+    finish_tx(
+        &mut tx,
+        &mut ends,
+        &id,
+        Keep::Old,
+        &previous,
+        &old_rp,
+        "service",
+        now,
+    )
+    .await?;
+    Ok(Some((tx, ends)))
 }
 
 /// The shared end of a move: mark it, then drop the passkeys and sessions of the address that
 /// is given up and make the kept one current again. Old-address rows are recognized by their
-/// stamp; rows of the new address are the unstamped ones.
+/// stamp; rows of the new address are the unstamped ones. The deleted sessions are recorded
+/// in `ends`, which the caller commits with [`Auth::commit_session_ends`] (#1042).
 async fn finish_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ends: &mut SessionEnds,
     id: &str,
     keep: Keep,
     previous_origin: &str,
@@ -275,6 +295,11 @@ async fn finish_tx(
                 .bind(previous_origin)
                 .execute(&mut **tx)
                 .await?;
+            // These sessions are stamped, so none backs a live socket since the start woke
+            // them. They are published anyway: every session delete publishes, so no reader
+            // has to prove which ones may skip it. A move end is a rare owner action, and
+            // each woken socket re-reads its own authority once.
+            ends.everyone();
         }
         Keep::Old => {
             sqlx::query(
@@ -292,6 +317,10 @@ async fn finish_tx(
             sqlx::query("DELETE FROM sessions WHERE address IS NULL")
                 .execute(&mut **tx)
                 .await?;
+            // Every live session of the new address ends, whoever owns it. Waking every
+            // account costs one re-read per socket, instead of a list that grows with the
+            // number of sessions.
+            ends.everyone();
             sqlx::query("UPDATE sessions SET address=NULL WHERE address=?")
                 .bind(previous_origin)
                 .execute(&mut **tx)
@@ -439,7 +468,7 @@ impl Auth {
         };
         action.validate()?;
         let session = self.session(token, now).await?;
-        let changing = self.address_change.write().await;
+        let changing = self.address_change.clone().write_owned().await;
         let addresses = self.addresses();
         if addresses.previous.is_some() || *addresses.primary == *address {
             return Err(Error::Conflict);
@@ -481,6 +510,10 @@ impl Auth {
             .bind(&*addresses.primary)
             .execute(&mut *tx)
             .await?;
+        // The stamp takes every current session out of authority (`primary_address!`): a live
+        // socket on any account must re-read now, not at its next store read (#1042).
+        let mut ends = SessionEnds::new();
+        ends.everyone();
         audit(
             &mut tx,
             &session.user_id,
@@ -489,10 +522,7 @@ impl Auth {
             now,
         )
         .await?;
-        tx.commit().await?;
-        self.settle_addresses(next).await;
-        drop(changing);
-        self.moved();
+        self.commit_move(changing, tx, ends, next).await?;
         Ok(json!({"move": id, "from": &*addresses.primary, "to": address}))
     }
 
@@ -562,6 +592,10 @@ impl Auth {
         .await?
         .ok_or(Error::Denied)?;
         let user: String = row.get("user_id");
+        // The old session is stamped, so it backs no live socket; it is published anyway,
+        // like every session delete (#1042).
+        let mut ends = SessionEnds::new();
+        ends.session(user.clone(), handoff.session_hash);
         let device: String = row.get("device");
         let fresh: i64 = row.get("fresh");
         let passkey: Option<String> = row.get("passkey_id");
@@ -580,25 +614,57 @@ impl Auth {
         .bind(hash(&token))
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
-        self.sessions_ended();
+        self.commit_session_ends(tx, ends).await?;
         Ok(token)
     }
 
     /// The service's "move back" at start (`INFRATERNAL_SERVER_MOVE_BACK=1`): cancel the open
     /// move, if any, and answer on the old address again. Returns whether a move was cancelled.
     pub(crate) async fn cancel_open_move_at_start(&self, now: i64) -> Result<bool> {
-        let _changing = self.address_change.write().await;
+        let changing = self.address_change.clone().write_owned().await;
         let addresses = self.addresses();
         let Some(previous) = addresses.previous.as_ref() else {
             return Ok(false);
         };
         let next = Addresses::single(&previous.rp_id, &previous.origin)?;
-        if !cancel_open_move(&self.pool, now).await? {
+        let Some((tx, ends)) = cancel_open_move(&self.pool, now).await? else {
             return Ok(false);
-        }
-        self.settle_addresses(next).await;
+        };
+        self.commit_move(changing, tx, ends, next).await?;
         Ok(true)
+    }
+
+    /// Commit a move's transaction and switch the server to the addresses it decided, as one
+    /// unit that finishes even if the request stops waiting (#1042).
+    ///
+    /// The commit, the session-end publish, [`Self::settle_addresses`] and the move hook all run
+    /// in one [`super::committed::run`] task, and that task owns the `address_change` write
+    /// guard. So if the caller is dropped part way, either nothing committed (the transaction
+    /// rolls back) or everything after the commit still happens, and the guard is released only
+    /// once the in-memory addresses match the store. Releasing it earlier would let a waiting
+    /// passkey finish (`webauthn.rs`, which reads `address_change`) run against the RP ID the
+    /// commit just replaced. Separate steps in the caller were rejected for exactly that: a
+    /// cancelled request committed the move but kept the old addresses, ceremonies and handoff
+    /// codes in memory.
+    ///
+    /// The hook is told every time. At startup (`cancel_open_move_at_start`) none is installed
+    /// yet, so telling it does nothing.
+    async fn commit_move(
+        &self,
+        changing: tokio::sync::OwnedRwLockWriteGuard<()>,
+        tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+        ends: SessionEnds,
+        next: Addresses,
+    ) -> Result<()> {
+        let auth = self.clone();
+        super::committed::run(Box::pin(async move {
+            auth.commit_session_ends(tx, ends).await?;
+            auth.settle_addresses(next).await;
+            drop(changing);
+            auth.moved();
+            Ok(())
+        }))
+        .await
     }
 
     /// Owner only: who and what still uses the old address. Also the "who loses access" list
@@ -665,7 +731,7 @@ impl Auth {
     /// `server.move.end` tap (M5 second tap). Returns the move's final record.
     pub(crate) async fn move_end(&self, token: &str, keep: Keep, now: i64) -> Result<Value> {
         let session = self.session(token, now).await?;
-        let changing = self.address_change.write().await;
+        let changing = self.address_change.clone().write_owned().await;
         let addresses = self.addresses();
         let previous = addresses.previous.as_ref().ok_or(Error::Denied)?;
         let next = match keep {
@@ -700,8 +766,10 @@ impl Auth {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(Error::Denied)?;
+        let mut ends = SessionEnds::new();
         finish_tx(
             &mut tx,
+            &mut ends,
             &id,
             keep,
             &previous.origin,
@@ -710,11 +778,7 @@ impl Auth {
             now,
         )
         .await?;
-        tx.commit().await?;
-        self.settle_addresses(next).await;
-        drop(changing);
-        self.sessions_ended();
-        self.moved();
+        self.commit_move(changing, tx, ends, next).await?;
         Ok(json!({"move": id, "keep": keep.name(), "primary": &*self.origin()}))
     }
 
@@ -725,8 +789,8 @@ impl Auth {
     /// - handoff codes: each belongs to the move it was issued in, and must never move a
     ///   session in a later one.
     ///
-    /// The caller holds `address_change` for writing, so no finish can run between the commit
-    /// and this.
+    /// Only [`Self::commit_move`] calls this, still holding `address_change` for writing, so no
+    /// finish can run between the commit and this.
     async fn settle_addresses(&self, next: Addresses) {
         self.set_addresses(next);
         self.pending.lock().await.registrations.clear();

@@ -485,17 +485,21 @@ async fn expiry_purges_the_pending_account_and_a_new_token_works() {
     assert!(!auth.setup_required().await.unwrap());
 }
 
-/// A new token within the old one's life also removes the pending account of the old one.
+/// A new token within the old one's life also removes the pending account of the old one, and
+/// publishes the end of its session after the commit (#1042).
 #[tokio::test]
 async fn a_new_token_removes_the_pending_account() {
     let (auth, token) = empty().await;
     let (user, _, _) = register_pending(&auth, &token, "owner", NOW).await;
+    let events = auth.revocation_events(&user);
     auth.issue_setup_token(NOW + 1).await.unwrap();
     assert_purged(&auth, &user).await;
+    assert!(events.has_changed().unwrap());
 }
 
 /// A second registration with the live token replaces the pending account: the first account's
-/// rows are gone, including a roster signer wrap it saved, and the second may reuse its name.
+/// rows are gone, including a roster signer wrap it saved, the end of its session is published,
+/// and the second may reuse its name.
 #[tokio::test]
 async fn a_second_registration_replaces_the_pending_account() {
     let (auth, token) = empty().await;
@@ -505,21 +509,27 @@ async fn a_second_registration_replaces_the_pending_account() {
         .execute(&auth.pool)
         .await
         .unwrap();
+    let events = auth.revocation_events(&first);
     let (second, session, _) = register_pending(&auth, &token, "owner", NOW + 1).await;
     assert_purged(&auth, &first).await;
+    // The replaced account's session end is published after the commit (#1042).
+    assert!(events.has_changed().unwrap());
     assert_eq!(rows(&auth, "setup_pending", &second).await, 1);
     assert!(auth.setup_caller(&session, NOW + 1).await.unwrap().pending);
     assert!(token_stored(&auth).await);
 }
 
-/// A server start forgets the token and removes the pending account with it.
+/// A server start forgets the token and removes the pending account with it, publishing the end.
 #[tokio::test]
 async fn a_restart_removes_the_pending_account() {
     let (auth, token) = empty().await;
     let (user, _, _) = register_pending(&auth, &token, "owner", NOW).await;
+    let events = auth.revocation_events(&user);
     auth.reset_setup_on_start().await.unwrap();
     assert!(!token_stored(&auth).await);
     assert_purged(&auth, &user).await;
+    // Published after the commit like every session end (#1042).
+    assert!(events.has_changed().unwrap());
     assert!(auth.setup_required().await.unwrap());
 }
 

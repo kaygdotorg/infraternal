@@ -105,6 +105,8 @@ mod secrets_unlock;
 mod security_settings;
 /// "Move to a new address": the move record, handoff, roster and end (D478, #784).
 pub(crate) mod server_move;
+/// Commit a transaction that ended sessions, then wake their live sockets (#1042).
+mod session_ends;
 mod sessions;
 mod setup;
 mod webauthn;
@@ -118,6 +120,7 @@ use crypto::{constant_prf_input, prf_salt, random};
 pub(crate) use crypto::{hash, session_incarnation};
 #[cfg(feature = "remote")]
 pub(crate) use http::cookie as session_cookie_from_headers;
+use session_ends::SessionEnds;
 pub use sessions::Session;
 pub(crate) use sessions::primary_address;
 #[cfg(feature = "secrets")]

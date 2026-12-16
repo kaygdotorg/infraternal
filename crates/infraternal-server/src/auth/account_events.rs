@@ -146,9 +146,10 @@ impl AccountEvents {
         }
     }
 
-    /// Only tests model a database edit whose affected accounts are unknown. Current production
-    /// mutations (logout and recovery) always know the account; none require a global event.
-    #[cfg(test)]
+    /// Wake every subscribed account, after a commit that changed sessions of every account.
+    /// A server move does this (#1042): it stamps or deletes every session of one address,
+    /// whoever owns it. The cost is one wake per subscribed account, and each woken socket
+    /// re-reads its own authority once. Mutations that know their accounts use `publish`.
     pub(super) fn publish_all(&self) {
         let senders: Vec<_> = self
             .accounts()

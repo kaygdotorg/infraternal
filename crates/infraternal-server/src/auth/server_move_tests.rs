@@ -419,16 +419,9 @@ async fn the_service_can_cancel_an_open_move_at_startup() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     start_move(&f, NOW).await;
-    assert!(
-        server_move::cancel_open_move(&f.auth.pool, NOW + 1)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !server_move::cancel_open_move(&f.auth.pool, NOW + 1)
-            .await
-            .unwrap()
-    );
+    assert!(f.auth.cancel_open_move_at_start(NOW + 1).await.unwrap());
+    assert_eq!(&*f.auth.origin(), ORIGIN);
+    assert!(!f.auth.cancel_open_move_at_start(NOW + 1).await.unwrap());
     let again = Auth::new(f.auth.pool.clone(), "auth.example.test", ORIGIN)
         .await
         .unwrap();
@@ -1429,4 +1422,394 @@ async fn a_move_recorded_before_the_old_rp_id_column_uses_the_old_host() {
         &*again.addresses().previous.as_ref().unwrap().rp_id,
         "auth.example.test"
     );
+}
+
+/// A live socket's authority over `token`, as the socket's proof lease holds it between store
+/// reads, with the embedded host's far end kept open. Used by the #1042 tests below.
+async fn live_lease(
+    auth: &Auth,
+    user: &str,
+    token: &str,
+) -> (
+    crate::websocket::WebSocketState,
+    crate::websocket::probe_authority::Lease,
+    UnixStream,
+) {
+    let (socket, peer) = UnixStream::pair().unwrap();
+    let state = crate::websocket::WebSocketState::new(
+        auth.clone(),
+        auth.pool.clone(),
+        EmbeddedAgent::from_test_socket(socket),
+    )
+    .await
+    .unwrap();
+    let lease = crate::websocket::probe_authority::Lease::new(&state, user, token)
+        .await
+        .unwrap();
+    (state, lease, peer)
+}
+
+/// Whether the socket still trusts `token`: its lease runs a step, or polls it at all. The lease
+/// re-reads the store only when the revocation channel says so (or at expiry, far away here),
+/// so a session end that is never published is trusted until the next store read.
+async fn still_trusted(
+    state: &crate::websocket::WebSocketState,
+    lease: &mut crate::websocket::probe_authority::Lease,
+    user: &str,
+    token: &str,
+) -> bool {
+    let mut polled = false;
+    let result = lease
+        .run(state, user, token, async {
+            polled = true;
+            Ok(())
+        })
+        .await;
+    result.is_ok() || polled
+}
+
+/// A second person with a live session at `now`, as (account, session).
+async fn member_with_session(f: &Fixture, now: i64) -> (String, String) {
+    let member = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'member',0,'unused','member','Member')")
+        .bind(&member)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let session = random();
+    let mut tx = f.auth.pool.begin().await.unwrap();
+    insert_session(&mut tx, &session, &member, "member", now, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (member, session)
+}
+
+/// The start stamps every current session with the old address, which takes it out of
+/// authority. A live socket of any account must hear that from the revocation channel, not at
+/// its next store read (#1042). Before the fix both sockets kept running steps.
+#[tokio::test]
+async fn the_start_wakes_every_live_socket_of_every_account() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let (member, member_session) = member_with_session(&f, NOW).await;
+    let (state, mut owner, _owner_host) = live_lease(&f.auth, &f.user, &f.session).await;
+    let (_, mut other, _other_host) = live_lease(&f.auth, &member, &member_session).await;
+    // Control: nothing has ended yet, so both sockets run their steps.
+    assert!(still_trusted(&state, &mut owner, &f.user, &f.session).await);
+    assert!(still_trusted(&state, &mut other, &member, &member_session).await);
+    start_move(&f, NOW).await;
+    assert!(!still_trusted(&state, &mut owner, &f.user, &f.session).await);
+    assert!(!still_trusted(&state, &mut other, &member, &member_session).await);
+}
+
+/// Moving back deletes every session of the new address. A live socket on one must hear it
+/// from the revocation channel (#1042). Before the fix it kept running steps.
+#[tokio::test]
+async fn moving_back_wakes_the_new_address_sockets() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    start_move(&f, NOW).await;
+    let (session, _) = make_new_passkey(&mut f, NOW + 1).await;
+    let (state, mut lease, _host) = live_lease(&f.auth, &f.user, &session).await;
+    // Control: nothing has ended yet, so the socket runs its step.
+    assert!(still_trusted(&state, &mut lease, &f.user, &session).await);
+    end_move(&f, server_move::Keep::Old, NOW + 2).await.unwrap();
+    assert!(!still_trusted(&state, &mut lease, &f.user, &session).await);
+}
+
+/// Keeping the new address, a handoff and the service's move back delete sessions too. The
+/// first two delete only stamped sessions, which back no socket; they publish anyway, so the
+/// rule "every session delete publishes after its commit" has no exceptions (#1042).
+#[tokio::test]
+async fn every_other_move_end_publishes_after_its_commit() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    start_move(&f, NOW).await;
+
+    let handoff = f
+        .auth
+        .move_handoff_start(&f.session, NOW + 1)
+        .await
+        .unwrap();
+    let mut events = f.auth.revocation_events(&f.user);
+    f.auth
+        .move_handoff_redeem(str_field(&handoff, "code"), NOW + 1)
+        .await
+        .unwrap();
+    assert!(events.has_changed().unwrap());
+    assert_eq!(*events.borrow_and_update(), Some(hash(&f.session)));
+
+    make_new_passkey(&mut f, NOW + 2).await;
+    assert!(!events.has_changed().unwrap());
+    end_move(&f, server_move::Keep::New, NOW + 3).await.unwrap();
+    assert!(events.has_changed().unwrap());
+}
+
+/// The service's move back at startup deletes the new address's sessions and publishes after
+/// its commit, like the owner's (#1042).
+#[tokio::test]
+async fn the_service_move_back_publishes_after_its_commit() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    start_move(&f, NOW).await;
+    let events = f.auth.revocation_events(&f.user);
+    assert!(f.auth.cancel_open_move_at_start(NOW + 1).await.unwrap());
+    assert!(events.has_changed().unwrap());
+}
+
+/// How long [`drop_after_publish`] waits for one step before it fails by name. A fixed bound,
+/// far above a normal step and not derived from any product constant: a change that stops the
+/// publish or never finishes the unit must show as this test FAILED, not as a hung run that
+/// also holds `SERIAL` and stalls every other move test (#1042, r4 mutants).
+const STEP_LIMIT: Duration = Duration::from_secs(30);
+
+/// Drive `request` (a move start or end) until its commit has published, then drop it while
+/// the rest of its unit waits on the handoff codes, which this holds. Then check that the
+/// address lock is still held by that unit, let it finish (with the remote feature, until the
+/// move hook has run), and return how often the move hook was told (#1042).
+async fn drop_after_publish<T>(f: &Fixture, request: impl Future<Output = T>) -> usize {
+    let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // The unit releases the address lock just before it tells the hook, so taking the lock does
+    // not prove the hook ran: the hook also signals this, and the test waits for it.
+    #[cfg(feature = "remote")]
+    let hook_ran = Arc::new(tokio::sync::Notify::new());
+    #[cfg(feature = "remote")]
+    {
+        let (told, hook_ran) = (told.clone(), hook_ran.clone());
+        f.auth.on_move(Arc::new(move || {
+            told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            hook_ran.notify_one();
+        }));
+    }
+    let mut events = f.auth.revocation_events(&f.user);
+    let handoffs = f.auth.move_handoffs.lock().await;
+    let mut request = Box::pin(request);
+    let published = tokio::time::timeout(STEP_LIMIT, async {
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("the move finished while the test held the handoff codes"),
+            changed = events.changed() => changed.unwrap(),
+        }
+    })
+    .await;
+    assert!(
+        published.is_ok(),
+        "the move published no session end within {STEP_LIMIT:?}"
+    );
+    drop(request);
+    assert!(
+        f.auth.address_change.try_write().is_err(),
+        "a dropped move released the address lock before its addresses were settled"
+    );
+    drop(handoffs);
+    let settled = tokio::time::timeout(STEP_LIMIT, f.auth.address_change.write()).await;
+    assert!(
+        settled.is_ok(),
+        "the dropped move did not finish its unit within {STEP_LIMIT:?}"
+    );
+    drop(settled);
+    #[cfg(feature = "remote")]
+    {
+        let heard = tokio::time::timeout(STEP_LIMIT, hook_ran.notified()).await;
+        assert!(
+            heard.is_ok(),
+            "the dropped move did not tell the move hook within {STEP_LIMIT:?}"
+        );
+    }
+    told.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The addresses in memory are the ones a fresh start reads from the store.
+async fn memory_matches_store(f: &Fixture) {
+    let stored = Auth::new(f.auth.pool.clone(), "auth.example.test", ORIGIN)
+        .await
+        .unwrap();
+    assert_eq!(f.auth.origin(), stored.origin());
+    assert_eq!(
+        f.auth
+            .addresses()
+            .previous
+            .as_ref()
+            .map(|p| p.origin.clone()),
+        stored
+            .addresses()
+            .previous
+            .as_ref()
+            .map(|p| p.origin.clone())
+    );
+}
+
+/// A move start whose request is dropped after its commit still switches the addresses in
+/// memory and tells the move hook before it lets a passkey finish run (#1042 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_move_start_still_settles_its_addresses() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let told = drop_after_publish(&f, start_move(&f, NOW)).await;
+    assert_eq!(&*f.auth.origin(), NEW);
+    memory_matches_store(&f).await;
+    assert_eq!(told, usize::from(cfg!(feature = "remote")));
+}
+
+/// The same for an end: moving back with the request dropped after the commit leaves memory
+/// on the old address, like the store (#1042 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_move_end_still_settles_its_addresses() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    start_move(&f, NOW).await;
+    let told = drop_after_publish(&f, end_move(&f, server_move::Keep::Old, NOW + 1)).await;
+    assert_eq!(&*f.auth.origin(), ORIGIN);
+    assert!(f.auth.addresses().previous.is_none());
+    memory_matches_store(&f).await;
+    assert_eq!(told, usize::from(cfg!(feature = "remote")));
+}
+
+/// The p50 and the largest of `samples`, which it sorts.
+fn p50_and_max(samples: &mut [Duration]) -> (Duration, Duration) {
+    samples.sort_unstable();
+    (samples[samples.len() / 2], samples[samples.len() - 1])
+}
+
+/// What a move start's wake-up costs at the server's socket ceiling (#1042, orch r2 ruling).
+///
+/// The start publishes to every subscribed account (`publish_all`). This measures, on a disk
+/// database like production's (WAL, the D379 read pool):
+/// 1. `publish_all` alone over 256 subscribed accounts (`MAX_CONNECTIONS` is 256 sockets);
+/// 2. the drain: 256 live leases, one per account, each re-reading its authority after the
+///    start, through the `AUTHORITY_READS` places they share (time from the start's return
+///    to each lease's refusal);
+/// 3. how long an ordinary authority read waits behind that drain: a browser signed in on the
+///    new address asks for authority while the 256 re-reads are queued ahead of it, the worst
+///    place in the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement only; run with --ignored --nocapture on build-std or a perf VM"]
+async fn move_start_wake_measurement() {
+    const ACCOUNTS: usize = 256;
+    const PUBLISHES: usize = 1000;
+    let _guard = SERIAL.lock_for_measurement().await;
+    std::fs::create_dir_all("target/l1042-probes").unwrap();
+    let path = std::path::absolute("target/l1042-probes")
+        .unwrap()
+        .join(format!("wake-{}.sqlite", uuid::Uuid::new_v4()));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .busy_timeout(Duration::from_secs(10)),
+        )
+        .await
+        .unwrap();
+    let (auth, token) = empty_with_pool(pool).await;
+    let f = fixture_with_auth(auth, token).await;
+    assert!(
+        f.auth.sessions_on_pool(),
+        "the measurement needs the D379 read pool"
+    );
+
+    // 1. publish_all alone.
+    let subscribed: Vec<_> = (0..ACCOUNTS)
+        .map(|index| f.auth.revocation_events(&format!("measure-{index}")))
+        .collect();
+    let mut publishes = Vec::with_capacity(PUBLISHES);
+    for _ in 0..PUBLISHES {
+        let began = Instant::now();
+        f.auth.revocations.publish_all();
+        publishes.push(began.elapsed());
+    }
+    assert!(
+        subscribed
+            .iter()
+            .all(|events| events.has_changed().unwrap())
+    );
+    drop(subscribed);
+    let (publish_p50, publish_max) = p50_and_max(&mut publishes);
+
+    // 2. 256 accounts, each with one live lease.
+    let mut accounts = vec![(f.user.clone(), f.session.clone())];
+    for index in 1..ACCOUNTS {
+        let user = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'m',0,'unused',?,'M')")
+            .bind(&user)
+            .bind(format!("measure{index}"))
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+        let session = random();
+        let mut tx = f.auth.pool.begin().await.unwrap();
+        insert_session(&mut tx, &session, &user, "measure", NOW, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        accounts.push((user, session));
+    }
+    let (socket, _host) = UnixStream::pair().unwrap();
+    let state = crate::websocket::WebSocketState::new(
+        f.auth.clone(),
+        f.auth.pool.clone(),
+        EmbeddedAgent::from_test_socket(socket),
+    )
+    .await
+    .unwrap();
+    let mut leases = Vec::with_capacity(ACCOUNTS);
+    for (user, session) in &accounts {
+        leases.push(
+            crate::websocket::probe_authority::Lease::new(&state, user, session)
+                .await
+                .unwrap(),
+        );
+    }
+    start_move(&f, NOW).await;
+    // A browser that signs in on the new address right after the start.
+    let fresh = random();
+    let mut tx = f.auth.pool.begin().await.unwrap();
+    insert_session(&mut tx, &fresh, &f.user, "fresh", NOW, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // 3. The drain and the ordinary read queued behind it. `join!` polls the drain first, so
+    // all 256 re-reads take their places in the semaphore's queue before the ordinary read.
+    let state = &state;
+    let began = Instant::now();
+    let drain = futures_util::future::join_all(leases.iter_mut().zip(&accounts).map(
+        |(lease, (user, session))| async move {
+            let result = lease.run(state, user, session, async { Ok(()) }).await;
+            assert!(result.is_err(), "a stamped session must be refused");
+            began.elapsed()
+        },
+    ));
+    let ordinary = async {
+        let asked = Instant::now();
+        crate::websocket::probe_authority::Lease::new(state, &f.user, &fresh)
+            .await
+            .unwrap();
+        asked.elapsed()
+    };
+    let (mut drained, waited) = tokio::join!(drain, ordinary);
+    let (drain_p50, drain_max) = p50_and_max(&mut drained);
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    println!(
+        "move_start_wake publish_all accounts={ACCOUNTS} n={PUBLISHES} p50_us={} max_us={}",
+        publish_p50.as_micros(),
+        publish_max.as_micros()
+    );
+    println!(
+        "move_start_wake drain leases={ACCOUNTS} authority_reads_places=4 p50_us={} max_us={}",
+        drain_p50.as_micros(),
+        drain_max.as_micros()
+    );
+    println!(
+        "move_start_wake ordinary_read_behind_drain wait_us={} arch={} load={}",
+        waited.as_micros(),
+        std::env::consts::ARCH,
+        load.trim()
+    );
+    f.auth.pool.close().await;
+    f.auth.close_database().await;
+    let _ = std::fs::remove_file(&path);
 }
