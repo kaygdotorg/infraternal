@@ -2444,6 +2444,45 @@ async fn committed_status_waits_for_the_server_agent_mark() {
     );
 }
 
+/// Once a marked approval is committed, a tap from the approver's session changes nothing
+/// (#1106): asking for the mark again or no longer is refused, and the approver still reads
+/// `committed` with `server_agent_marked`, the mark that was written with the row.
+#[tokio::test]
+async fn a_tap_after_a_marked_commit_keeps_it_marked() {
+    let (mut f, approver) = keeper_fixture().await;
+    let host = Host::new("srv-01");
+    let (poll, code) = own_device_add(&mut f, &approver, &host).await;
+    assert_eq!(
+        f.auth
+            .link_subject(&poll, 1, &subject_sig(&host, &approver), NOW)
+            .await
+            .unwrap(),
+        LinkSubjectReply::Committed
+    );
+    for own_device in [true, false] {
+        assert!(
+            tap_with_own_device(&mut f, &code, own_device)
+                .await
+                .is_err(),
+            "own_device={own_device}"
+        );
+        let status = f
+            .auth
+            .link_status(&f.session, &code, NOW, None)
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "committed", "own_device={own_device}");
+        assert_eq!(
+            status["server_agent_marked"], true,
+            "own_device={own_device}"
+        );
+    }
+    assert_eq!(
+        server_agent_host_id(&f.auth).await,
+        Some(host.id.as_bytes().to_vec())
+    );
+}
+
 /// An approval with the server agent mark approves its row before its relay records the
 /// commit, and nothing may tell the host about it in between (#1106): the write wakes no one,
 /// and a host that redeems in that moment anyway (its own poll found the row approved) leaves
