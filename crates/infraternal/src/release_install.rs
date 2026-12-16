@@ -662,9 +662,18 @@ impl<'a> Releases<'a> {
 /// `current = running` with no `previous` and no trial, which is what the rollback
 /// would have written. Returns whether it changed anything. The root CLI's rollback and
 /// `server update adopt` (slice H) call this with the lock held.
+///
+/// When it changes the record it also republishes the CLI copy from `running`, the release
+/// the link already starts ([`publish_cli_link`], `hooks`): the units run `current`, and the
+/// command on `PATH` must hold the same bytes (#1065). The rollback that stopped half way may
+/// have died before its own publish. A failed publish only warns, as after a commit.
 /// # Errors
 /// The record or the link cannot be read, or the new record cannot be written.
-pub(crate) fn reconcile_half_flip(releases: &Releases<'_>, running: &str) -> io::Result<bool> {
+pub(crate) fn reconcile_half_flip(
+    releases: &Releases<'_>,
+    hooks: &Hooks,
+    running: &str,
+) -> io::Result<bool> {
     let installed = match releases.installed() {
         Ok(installed) => installed,
         Err(Failure::Refused(reason) | Failure::Failed(reason)) => {
@@ -681,6 +690,7 @@ pub(crate) fn reconcile_half_flip(releases: &Releases<'_>, running: &str) -> io:
         trial: None,
         channel: installed.channel,
     })?;
+    publish_cli_or_warn(releases, hooks, running);
     Ok(true)
 }
 
@@ -1415,15 +1425,26 @@ fn commit(releases: &Releases<'_>, hooks: &Hooks, version: &str) -> Result<Strin
 /// (plan r7 J1).
 fn after_commit(releases: &Releases<'_>, hooks: &Hooks, installed: &Installed) {
     let reloaded = reload_web(hooks);
-    if let Err(error) = publish_cli_link(releases, hooks, &installed.current) {
-        say(format_args!("warning: could not publish the CLI: {error}"));
-    }
+    publish_cli_or_warn(releases, hooks, &installed.current);
     if reloaded {
         releases.prune(installed);
     } else {
         say(format_args!(
             "the app file server did not reload; not pruning"
         ));
+    }
+}
+
+/// [`publish_cli_link`] for `version`, the release `current` now names, after a switch that
+/// can't be undone: a failure only warns, and the next commit, roll back or reconcile publishes
+/// again.
+///
+/// Every switch of `current` calls this (commit, an already-committed retry, a root roll back
+/// whether or not its record followed, and [`reconcile_half_flip`]), so the command on `PATH`
+/// holds the bytes the units start (#1065). Staging and aborting a trial never move `current`.
+fn publish_cli_or_warn(releases: &Releases<'_>, hooks: &Hooks, version: &str) {
+    if let Err(error) = publish_cli_link(releases, hooks, version) {
+        say(format_args!("warning: could not publish the CLI: {error}"));
     }
 }
 
@@ -1665,7 +1686,7 @@ pub(crate) fn rollback_running(
         .filter(|version| release_version::channel(version).is_some())
         .ok_or_else(|| "the server did not say which release it runs".to_owned())?
         .to_owned();
-    match reconcile_half_flip(releases, &running) {
+    match reconcile_half_flip(releases, hooks, &running) {
         Ok(true) => say(format_args!(
             "finished an earlier roll back to {running} that had stopped half way"
         )),
@@ -1696,6 +1717,8 @@ pub(crate) fn rollback_running(
             say(format_args!(
                 "warning: {reason}; the next roll back finishes root's record"
             ));
+            // The link already starts the target, so the command follows it now (#1065).
+            publish_cli_or_warn(releases, hooks, &target);
             None
         }
         Flip::NotFlipped(reason) => {
