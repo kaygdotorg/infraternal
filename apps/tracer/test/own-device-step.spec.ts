@@ -268,6 +268,8 @@ test("a link whose offer doesn't check names nothing and leads back to the step"
   await expect(page.getByRole("alert")).toHaveText(MISMATCH);
   await expect(page.getByText("not-yours-01")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
+  // The error card is still setup's last step: the row stays on 6 of 6 (#1105 review).
+  await expectSetupStep(page, 6);
   await page.getByRole("button", { name: "Back to infraternal" }).click();
   await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
 });

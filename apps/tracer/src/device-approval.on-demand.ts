@@ -94,6 +94,19 @@ function errorBack(hooks: ApprovalHooks, listed = false): (() => void) | undefin
   return listed || hooks.errorsGoBack ? hooks.onCancel : undefined;
 }
 
+/**
+ * True when setup's last step opened this screen (#1105): its checking, review and error cards then keep setup's step
+ * row on "step 6 of 6", so the row never vanishes while the person is still in setup.
+ */
+function inSetup(hooks: ApprovalHooks): boolean {
+  return hooks.ownDevice === true;
+}
+
+/** The step row's markup for a card drawn during setup's last step, or nothing outside setup (#1105). */
+function setupRow(setup: boolean): string {
+  return setup ? setupStepsMarkup(OWN_DEVICE_STEP) : "";
+}
+
 /** What a host's join link brought besides its user code. */
 export interface JoinLinkSecret {
   /** The link's 32-byte secret `s`. This screen zeroes it once it is used or dropped. */
@@ -124,14 +137,14 @@ export async function mountDeviceApproval(
   const join = kind === "join_machine";
   if (linkError) {
     link?.secret.fill(0);
-    renderError(host, join, linkError);
+    renderError(host, join, linkError, undefined, inSetup(hooks));
     return;
   }
   if (!code || !isApprovalName(code, listed)) {
     link?.secret.fill(0);
     renderError(host, join, join
       ? "This link is incomplete. Run infraternal up again on the device, or tap Join device again on the phone."
-      : "This sign-in link is incomplete. Ask the person who started it to run infraternal sign-in again.");
+      : "This sign-in link is incomplete. Ask the person who started it to run infraternal sign-in again.", undefined, inSetup(hooks));
     return;
   }
   // A showing approval ends first, quietly: its secret is wiped and its timers stop before this one draws.
@@ -141,7 +154,7 @@ export async function mountDeviceApproval(
       // A wiped copy (all zero) is no secret at all: anyone can tag under it. A page that lost its secret (pagehide, a
       // restore from the back-forward cache) must not reach the server with the code: the link has to be opened again.
       link.secret.fill(0);
-      renderError(host, true, JOIN_LINK_INCOMPLETE, errorBack(hooks, listed));
+      renderError(host, true, JOIN_LINK_INCOMPLETE, errorBack(hooks, listed), inSetup(hooks));
       return;
     }
     const deadline = link.deadline ?? Date.now() + JOIN_LINK_LIFETIME_MS;
@@ -174,7 +187,7 @@ async function mountApproval(
   life: LinkLife | undefined,
 ): Promise<void> {
   const join = kind === "join_machine";
-  const checking = renderChecking(host, join, link ? "Checking…" : undefined);
+  const checking = renderChecking(host, join, link ? "Checking…" : undefined, inSetup(hooks));
   /** The link's life goes on only if the link review took it; every other way out ends it quietly. */
   let handedOver = false;
   try {
@@ -188,16 +201,16 @@ async function mountApproval(
         // the server's word alone (nothing to check), so answering a link with one would show the server's name and
         // account with Approve and skip the tag and the roster entirely. Refused before anything is drawn.
         link.secret.fill(0);
-        renderError(host, true, JOIN_LINK_MISMATCH, errorBack(hooks, listed));
+        renderError(host, true, JOIN_LINK_MISMATCH, errorBack(hooks, listed), inSetup(hooks));
       } else if (review.mode === "device") {
         renderDeviceReview(host, code, review, hooks, listed);
       } else if (!review.link) {
         // No join link on the request: only the code on the host's screen can approve it (§7 "Downgrade is closed").
         link?.secret.fill(0);
-        renderError(host, true, JOIN_LINK_REQUIRED, errorBack(hooks, listed));
+        renderError(host, true, JOIN_LINK_REQUIRED, errorBack(hooks, listed), inSetup(hooks));
       } else if (!link || !life) {
         // The request has a link, but this page was opened without its secret (a link cut short).
-        renderError(host, true, JOIN_LINK_INCOMPLETE, errorBack(hooks, listed));
+        renderError(host, true, JOIN_LINK_INCOMPLETE, errorBack(hooks, listed), inSetup(hooks));
       } else {
         handedOver = await openLinkReview(host, code, review, review.link, link, hooks, life);
       }
@@ -228,7 +241,7 @@ async function mountApproval(
       hooks.onLinkEnded();
       return;
     }
-    renderError(host, join, safeAuthMessage(error), errorBack(hooks, listed));
+    renderError(host, join, safeAuthMessage(error), errorBack(hooks, listed), inSetup(hooks));
   } finally {
     if (!handedOver) {
       link?.secret.fill(0);
@@ -315,7 +328,7 @@ function endLink(host: HTMLElement, hooks: ApprovalHooks, listed = false): void 
     hooks.onLinkEnded();
     return;
   }
-  renderError(host, true, approveFailureText("ended", ""), errorBack(hooks, listed));
+  renderError(host, true, approveFailureText("ended", ""), errorBack(hooks, listed), inSetup(hooks));
 }
 
 /** The way back to the app, offered on screens the Inbox opened. */
@@ -340,18 +353,21 @@ export function mountDeviceApprovalSuccess(host: HTMLElement, approved: Approved
 
 /**
  * Show the pending request lookup and return the status text for a cooldown. `only` replaces the lede and the status
- * with one line: a join link shows nothing but "Checking…" until its tag passes (§7 step 2.3).
+ * with one line: a join link shows nothing but "Checking…" until its tag passes (§7 step 2.3). `setup` keeps setup's
+ * step row on the card (#1105).
  */
-function renderChecking(host: HTMLElement, join: boolean, only?: string): HTMLElement {
+function renderChecking(host: HTMLElement, join: boolean, only?: string, setup = false): HTMLElement {
   const lede = join ? "Checking the device that asked to join…" : "Checking the requested device and access…";
   host.innerHTML = `<section class="auth-screen" aria-label="${join ? "Add device approval" : "Device sign-in approval"}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
+      ${setupRow(setup)}
       <h1 id="device-approval-title">${join ? "Add a device" : "Approve device sign-in"}</h1>
       ${only ? "" : `<p class="auth-lede">${lede}</p>`}
       <p class="auth-loading" role="status" aria-live="polite">${only ?? "Checking request…"}</p>
     </section>
   </section>`;
+  if (setup) renderLaterSetupSteps(host, OWN_DEVICE_STEP);
   return host.querySelector<HTMLElement>(".auth-loading")!;
 }
 
@@ -500,18 +516,23 @@ function wireApproval(host: HTMLElement, code: string, approved: Approved, hooks
   });
 }
 
-/** A request that cannot be approved: what happened and what to do, with the way back when the Inbox opened it. */
-function renderError(host: HTMLElement, join: boolean, message: string, back?: () => void): void {
+/**
+ * A request that cannot be approved: what happened and what to do, with the way back when the Inbox opened it. `setup`
+ * keeps setup's step row on the card (#1105): the Back button returns to setup's last step.
+ */
+function renderError(host: HTMLElement, join: boolean, message: string, back?: () => void, setup = false): void {
   const title = join ? "Can't add this device" : "Device sign-in unavailable";
   host.innerHTML = `<section class="auth-screen" aria-label="${title}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
+      ${setupRow(setup)}
       <h1 id="device-approval-title">${title}</h1>
       <p class="auth-lede" id="device-approval-error" role="alert"></p>
       ${back ? BACK : ""}
     </section>
   </section>`;
   host.querySelector<HTMLElement>("#device-approval-error")!.textContent = message;
+  if (setup) renderLaterSetupSteps(host, OWN_DEVICE_STEP);
   host.querySelector<HTMLButtonElement>("#device-approval-back")?.addEventListener("click", () => back?.());
 }
 
@@ -614,7 +635,7 @@ async function openLinkReview(
   } catch (error: unknown) {
     kept.fill(0);
     // Past the deadline the life ends here, loudly, and says the request ended; nothing else is drawn.
-    if (!life.due()) renderError(host, true, engineText(error), errorBack(hooks));
+    if (!life.due()) renderError(host, true, engineText(error), errorBack(hooks), inSetup(hooks));
     return false;
   } finally {
     link.secret.fill(0);
@@ -622,7 +643,7 @@ async function openLinkReview(
   if (life.over || request.name !== review.hostname || request.mode !== review.mode) {
     kept.fill(0);
     request.free();
-    if (!life.over) renderError(host, true, JOIN_LINK_MISMATCH, errorBack(hooks));
+    if (!life.over) renderError(host, true, JOIN_LINK_MISMATCH, errorBack(hooks), inSetup(hooks));
     return false;
   }
   let roster: JoinRoster;
@@ -635,7 +656,7 @@ async function openLinkReview(
     // read that ran past the deadline ends it too, through the life's own loud end (#801).
     if (!life.due()) {
       if (isGone(error)) endLink(host, hooks);
-      else renderError(host, true, engineText(error), errorBack(hooks));
+      else renderError(host, true, engineText(error), errorBack(hooks), inSetup(hooks));
     }
     return false;
   }
@@ -657,7 +678,7 @@ async function openLinkReview(
     } catch (error: unknown) {
       roster.release();
       kept.fill(0);
-      if (!life.due()) renderError(host, true, engineText(error), errorBack(hooks));
+      if (!life.due()) renderError(host, true, engineText(error), errorBack(hooks), inSetup(hooks));
       return false;
     }
   }
@@ -676,10 +697,10 @@ async function openLinkReview(
   // (join-link-wire §5): nothing the device signs would tie the answer to it. So there is no Reconnect to offer, only
   // the way out, said before any passkey tap and before anything is sent.
   if (operation === "anchor") {
-    renderError(host, true, joinAnchorRefused(), errorBack(hooks));
+    renderError(host, true, joinAnchorRefused(), errorBack(hooks), inSetup(hooks));
     return false;
   }
-  renderError(host, true, refusalText(operation, facts.name), errorBack(hooks));
+  renderError(host, true, refusalText(operation, facts.name), errorBack(hooks), inSetup(hooks));
   return false;
 }
 
@@ -715,7 +736,7 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
   host.innerHTML = `<section class="auth-screen" aria-label="Add device approval">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
-      ${hooks.ownDevice === true ? setupStepsMarkup(OWN_DEVICE_STEP) : ""}
+      ${setupRow(inSetup(hooks))}
       <h1 id="device-approval-title" class="device-approval-title"></h1>
       <p class="auth-lede" id="device-approval-lede"></p>
       <div class="device-approval-kv" id="device-approval-facts"></div>
@@ -726,7 +747,7 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
     </section>
   </section>`;
   // Setup's last step brings its link here: the card keeps setup's step row, still on step 6 of 6 (#1105).
-  if (hooks.ownDevice === true) renderLaterSetupSteps(host, OWN_DEVICE_STEP);
+  if (inSetup(hooks)) renderLaterSetupSteps(host, OWN_DEVICE_STEP);
   const { name } = approval.request;
   const [title, lede] = approval.operation === "replace"
     ? [`New keys for ${name}`, `${name} asked to use new keys. It keeps its access.`]
@@ -814,7 +835,7 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
           end();
         } else if (result.reason !== "cancelled") {
           dispose();
-          renderError(host, true, approveFailureText(result.reason, name), errorBack(hooks));
+          renderError(host, true, approveFailureText(result.reason, name), errorBack(hooks), inSetup(hooks));
         }
       } catch (failure: unknown) {
         if (gone) return;
@@ -827,7 +848,7 @@ function renderLinkApproval(host: HTMLElement, approval: LinkApproval, hooks: Ap
         }
         if (failure instanceof JoinEngineError) {
           dispose();
-          renderError(host, true, engineText(failure), errorBack(hooks));
+          renderError(host, true, engineText(failure), errorBack(hooks), inSetup(hooks));
           return;
         }
         // The tap was cancelled or the passkey can't approve: nothing was sent, so the person may try again.

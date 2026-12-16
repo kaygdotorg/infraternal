@@ -70,7 +70,9 @@ test("every setup card draws the row with its own step", () => {
   expect(source("device-connections-step.on-demand.ts")).toContain("setupStepsMarkup(DEVICE_CONNECTIONS_STEP)");
   expect(source("own-device-step.on-demand.ts")).toContain("setupStepsMarkup(OWN_DEVICE_STEP)");
   expect(source("own-device-step.on-demand.ts")).toContain("setupStepsMarkup(SETUP_STEP_COUNT)");
-  expect(source("device-approval.on-demand.ts")).toContain("hooks.ownDevice === true ? setupStepsMarkup(OWN_DEVICE_STEP)");
+  expect(source("device-approval.on-demand.ts")).toContain("setup ? setupStepsMarkup(OWN_DEVICE_STEP)");
+  // The checking, review and error cards all keep the row during setup.
+  expect(source("device-approval.on-demand.ts").match(/\$\{setupRow\(/g)).toHaveLength(3);
 });
 
 test("the row's words use no middle dot or long dash", () => {
