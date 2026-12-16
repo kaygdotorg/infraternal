@@ -15,7 +15,7 @@ export const PALETTE_NO_MATCH = "No matching devices, sessions or actions.";
 /** Hidden search words: a person who types "machine" or "host" still finds devices. They are never shown. */
 const OTHER_WORD_FOR_HOSTS = " machine machines host hosts";
 
-/** One palette open owns one catalogue and releases it on close. */
+/** One catalogue in the search worker, with stable row IDs across refreshes. The palette keeps it from open to open. */
 export function createPaletteIndex(index: SearchIndex, labelOf: (entry: PaletteEntry) => string) {
   let previousKeys = new Map<string, number>();
   let nextId = 0;
@@ -59,7 +59,12 @@ export function createPaletteIndex(index: SearchIndex, labelOf: (entry: PaletteE
     return { entries: page.ids.flatMap((id) => mine.get(id) ?? []), more: page.more };
   };
 
-  return { replace, search, close: () => index.close() };
+  return {
+    replace, search,
+    /** Stops the worker's work on the last query; the catalogue stays. */
+    cancel: () => index.cancel(),
+    close: () => index.close(),
+  };
 }
 
 /** The shared palette owns presentation and focus. This adapter supplies only ranked pages. */
@@ -72,19 +77,75 @@ export interface IndexedPaletteHost {
   selected(): { index: number; action: string | undefined };
 }
 
-/** A shell-only enhancement to the existing palette. Each open has its own worker catalogue. */
+/** A shell-only enhancement to the existing palette, backed by one worker catalogue for the life of the mount. */
 export interface IndexedPalette {
+  /** A query is with the worker and its rows are not painted yet. */
   readonly pending: boolean;
+  /** Publishes the palette's rows to the worker, starting it if it is not running yet. */
   replace(rows: readonly PaletteEntry[]): void;
+  /** Paints the rows for `query`: at once for an empty one, from the worker for any other. */
   render(query: string, preserveAction?: string): void;
+  /** Loads the next page when the last row is selected; false when there is none to load. */
   advance(): boolean;
+  /** Forgets the open's rows and query. The worker and its catalogue stay for the next open. */
   close(): void;
+  /** Releases the worker and its catalogue, and stops listening to the list. */
   dispose(): void;
 }
 
-/** Mounts paged Search only on the shell's palette. Closing Search releases the catalogue. */
+/**
+ * The rows the worker lists for an empty query, worked out here instead: every row that is not `queryOnly`, in catalogue
+ * order. That is the Rust catalogue's own rule (an empty query scans in source order and keeps the visible rows), so a
+ * page of it is the same page the worker would send, and the palette shows its rows on the frame it opens (#1090).
+ */
+function emptyQueryPage(catalogue: readonly PaletteEntry[], offset: number): { entries: PaletteEntry[]; more: boolean } {
+  const visible = catalogue.filter((entry) => !entry.queryOnly);
+  return { entries: visible.slice(offset, offset + PAGE_SIZE), more: visible.length > offset + PAGE_SIZE };
+}
+
+/**
+ * Runs `run` after the page has loaded and painted a frame, at the browser's next idle time (or two seconds after that at the
+ * latest), and returns what cancels it. Where the browser has no idle callback (iOS Safari before 18.4, older web views), it
+ * runs on the task after that painted frame. Either way the search worker's start never competes with the shell's first paint
+ * (#1090 review: the previous fallback, `setTimeout(run, 0)`, ran during the mount, before the first paint).
+ */
+export function idleTask(run: () => void): () => void {
+  let cancelled = false;
+  let frame = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let idle: number | undefined;
+  const whenIdle = (): void => {
+    if (cancelled) return;
+    if (typeof requestIdleCallback === "function") idle = requestIdleCallback(run, { timeout: 2000 });
+    else run();
+  };
+  // A frame callback runs just before that frame paints, so a task queued from it runs after the paint.
+  const afterPaint = (): void => { frame = requestAnimationFrame(() => { timer = setTimeout(whenIdle, 0); }); };
+  if (document.readyState === "complete") afterPaint();
+  else addEventListener("load", afterPaint, { once: true });
+  return () => {
+    cancelled = true;
+    removeEventListener("load", afterPaint);
+    cancelAnimationFrame(frame);
+    clearTimeout(timer);
+    if (idle !== undefined) cancelIdleCallback(idle);
+  };
+}
+
+/**
+ * Mounts paged Search only on the shell's palette (#1090). One worker serves every open until the mount is disposed, so a
+ * later open and the first word typed in it never wait for a worker, its loader and its WebAssembly to load again: that start
+ * took about 1.2 s at the test link's 300 ms round trip and showed "Searching…" on every open. Holding one idle worker
+ * between opens is the cost. The empty query never waits for the worker at all (see `emptyQueryPage`).
+ *
+ * The worker starts once the page has loaded, painted and gone idle after the mount (`whenIdle`, see `idleTask`), or at the
+ * first open if that comes sooner. Started only at the open, the first word typed on a fresh page waited about 1.15 s for it.
+ * A page that never opens Search still loads the worker and its WebAssembly once, about 200 KB before compression, which is
+ * the cost of that.
+ */
 export function mountIndexedPalette(
   host: IndexedPaletteHost, create: () => SearchIndex, labelOf: (entry: PaletteEntry) => string,
+  whenIdle: (run: () => void) => () => void = idleTask,
 ): IndexedPalette {
   let index: ReturnType<typeof createPaletteIndex> | undefined;
   let catalogue: readonly PaletteEntry[] = [];
@@ -94,12 +155,22 @@ export function mountIndexedPalette(
   let pending = false;
   let turn = 0;
 
-  /** Clears the catalogue and any response that belongs to it. */
+  /** Opens the worker catalogue with the current rows if there is none yet. */
+  const ensureIndex = (): ReturnType<typeof createPaletteIndex> => {
+    if (!index) {
+      index = createPaletteIndex(create(), labelOf);
+      index.replace(catalogue);
+    }
+    return index;
+  };
+
+  /**
+   * Clears the open's rows and any response that belongs to them, and stops the worker's work on the last query. The worker
+   * and its catalogue stay; the catalogue's rows are kept too, for the idle start, and the next open replaces them.
+   */
   const close = (): void => {
     turn++;
-    index?.close();
-    index = undefined;
-    catalogue = [];
+    index?.cancel();
     rows = [];
     indexedQuery = undefined;
     more = false;
@@ -107,29 +178,38 @@ export function mountIndexedPalette(
     host.results.removeAttribute("aria-busy");
   };
 
+  /** Adds one page to the list and paints it, keeping the scroll position and, when asked, selecting the page's first row. */
+  const show = (query: string, page: { entries: PaletteEntry[]; more: boolean }, offset: number, preserveAction?: string, advance = false): void => {
+    rows = [...rows, ...page.entries];
+    indexedQuery = query;
+    more = page.more;
+    const top = host.results.scrollTop;
+    host.paint(rows, Boolean(query.trim()), preserveAction);
+    host.results.scrollTop = top;
+    if (advance && rows.length > offset) host.select(offset);
+  };
+
   /** Fetches one page. An older query may finish, but only the latest may paint. */
   const load = (query: string, preserveAction?: string, advance = false): void => {
-    if (!index) {
-      index = createPaletteIndex(create(), labelOf);
-      index.replace(catalogue);
-    }
+    const live = ensureIndex();
     const current = ++turn;
     const offset = rows.length;
+    if (!query.trim()) {
+      // Nothing typed: the page is known without the worker, and a query still on its way there is now stale.
+      live.cancel();
+      pending = false;
+      host.results.removeAttribute("aria-busy");
+      show(query, emptyQueryPage(catalogue, offset), offset, preserveAction, advance);
+      return;
+    }
     pending = true;
     host.results.setAttribute("aria-busy", "true");
     if (!offset) host.paint([], false, undefined, "Searching…");
-    void index.search(query, offset).then((page) => {
+    void live.search(query, offset).then((page) => {
       if (current !== turn) return;
       pending = false;
       host.results.removeAttribute("aria-busy");
-      if (!page) return;
-      rows = [...rows, ...page.entries];
-      indexedQuery = query;
-      more = page.more;
-      const top = host.results.scrollTop;
-      host.paint(rows, Boolean(query.trim()), preserveAction);
-      host.results.scrollTop = top;
-      if (advance && rows.length > offset) host.select(offset);
+      if (page) show(query, page, offset, preserveAction, advance);
     }, () => {
       if (current !== turn) return;
       pending = more = false;
@@ -148,11 +228,14 @@ export function mountIndexedPalette(
     }
   };
   host.results.addEventListener("scroll", onScroll, { passive: true });
+  const stopWarming = whenIdle(() => { ensureIndex(); });
   return {
     get pending() { return pending; },
     replace(next) {
       catalogue = next;
-      index?.replace(next);
+      // The first open starts the worker here, so it is loading while the empty query is painted from these rows.
+      if (index) index.replace(next);
+      else ensureIndex();
       indexedQuery = undefined;
       rows = [];
       more = false;
@@ -175,6 +258,13 @@ export function mountIndexedPalette(
       return true;
     },
     close,
-    dispose() { host.results.removeEventListener("scroll", onScroll); close(); },
+    dispose() {
+      stopWarming();
+      host.results.removeEventListener("scroll", onScroll);
+      close();
+      index?.close();
+      index = undefined;
+      catalogue = [];
+    },
   };
 }

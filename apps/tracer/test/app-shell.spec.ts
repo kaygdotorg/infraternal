@@ -151,7 +151,11 @@ for (const entry of ["second tab", "reload"] as const) {
   });
 }
 
-test("opted-in Search opens and releases its catalogue with the palette", async ({ page }) => {
+/**
+ * Search lists its rows on open, and keeps one search worker from open to open (#1090): the worker that answered the first
+ * open is never closed, and it is the only one when the palette opens again.
+ */
+test("opted-in Search opens with its rows and keeps one search worker between opens", async ({ page }) => {
   await page.request.post("/__mock/reset");
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
   await page.goto(`${fixture}#/console`);
@@ -164,15 +168,22 @@ test("opted-in Search opens and releases its catalogue with the palette", async 
   expect(await goTo.evaluate((item) => Boolean(item.compareDocumentPosition(document.getElementById("palette-group-settings")!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
   await search.fill("Window materials");
   await expect(page.getByRole("option", { name: /Window materials/ }).first()).toBeVisible();
+  const searchWorkers = () => page.workers().filter((worker) => worker.url().includes("search.worker"));
+  const [first, ...others] = searchWorkers();
+  expect(others).toHaveLength(0);
+  let firstClosed = false;
+  first!.on("close", () => { firstClosed = true; });
   await search.press("Escape");
   await expect(search).toBeHidden();
-  await expect.poll(() => page.workers().some((worker) => worker.url().includes("search.worker"))).toBe(false);
 
   await page.keyboard.press("Control+Shift+K");
   await search.fill("Docs");
   const section = page.locator('[role="option"][data-action="shell:go:docs"]');
   await expect(section).toBeVisible();
   await expect(page.locator("#palette").getByText("Go to", { exact: true })).toBeVisible();
+  // The same worker answered the second open; none was closed and none was started.
+  expect(searchWorkers()).toEqual([first]);
+  expect(firstClosed).toBe(false);
   await section.click();
   await expect(page).toHaveURL(/#\/docs(?:\/|$)/);
 });
