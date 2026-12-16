@@ -98,7 +98,7 @@ pub(crate) struct Revocation {
     changed: watch::Sender<bool>,
     writes: Arc<tokio::sync::RwLock<()>>,
     /// The certificate slots of every transport admitted on this epoch
-    /// (#1097). A certificate revocation walks them while holding
+    /// (#1097). [`Revocations::cut_certificates`] walks them while holding
     /// this lock, and a renewal swaps its slot's fingerprint while holding it
     /// too, so a walk sees each slot either before or after a swap, never in
     /// between. Dead entries are dropped on every push and every walk, so the
@@ -170,6 +170,14 @@ impl CertificateCut {
     /// on it beside its epoch's cut.
     pub(crate) fn cut_receiver(&self) -> watch::Receiver<bool> {
         self.cut.subscribe()
+    }
+
+    /// The certificate this slot holds now.
+    fn fingerprint(&self) -> [u8; 32] {
+        *self
+            .fingerprint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -384,6 +392,47 @@ impl Revocations {
         cuts.epochs.insert((host, uid), signal.clone());
         signal.changed.send_replace(true);
         Ok(signal)
+    }
+
+    /// Some of `host`'s certificates were just revoked, and the revocation
+    /// has committed: end every open transport that holds one of them, now
+    /// (#1097). Transports of the same host on other certificates, the
+    /// successor that replaced a revoked one included, are untouched, and so
+    /// are the epochs' write drains: nothing waits here.
+    ///
+    /// Host epochs, device epochs and the host's cleanup lane are all walked:
+    /// a cleanup-only transport is admitted for a host whose removal or login
+    /// cleanup is pending, but still only on an unrevoked certificate
+    /// (`admit_cleanup`), so revoking that certificate ends it too. Returns
+    /// how many transports were cut. Callers ignore the count; tests read it.
+    pub(crate) fn cut_certificates(&self, host: Uuid, fingerprints: &[[u8; 32]]) -> usize {
+        if fingerprints.is_empty() {
+            return 0;
+        }
+        let cleanup = self
+            .cleanup_signals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(host, 0))
+            .and_then(Weak::upgrade);
+        let mut cut = 0;
+        for signal in self.live_of(host).into_iter().chain(cleanup) {
+            let mut slots = signal
+                .certificates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots.retain(|held| {
+                let Some(slot) = held.upgrade() else {
+                    return false;
+                };
+                if fingerprints.contains(&slot.fingerprint()) {
+                    slot.cut.send_replace(true);
+                    cut += 1;
+                }
+                true
+            });
+        }
+        cut
     }
 
     /// Test hook: hold at `pause`, if a test armed it, until it is released.
@@ -903,6 +952,15 @@ fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
 
+/// The 32-byte fingerprints among `rows`, as a revoking statement's
+/// `RETURNING fingerprint` gives them, for [`Revocations::cut_certificates`].
+/// A row of another length is no certificate fingerprint and is skipped.
+pub(crate) fn fingerprints(rows: Vec<Vec<u8>>) -> Vec<[u8; 32]> {
+    rows.into_iter()
+        .filter_map(|row| <[u8; 32]>::try_from(row).ok())
+        .collect()
+}
+
 #[cfg(test)]
 #[path = "login_revocation_tests.rs"]
 mod login_revocation_tests;
@@ -978,6 +1036,68 @@ mod cut_tests {
         let _removal = revocations.cut(host).unwrap();
         assert!(*root.changed.borrow());
     }
+    /// #1097: a certificate cut ends only the transports holding a revoked
+    /// fingerprint. A sibling on the same epoch (the successor of a rotation)
+    /// and the epoch itself stay live, device epochs and the cleanup lane are
+    /// walked, and dead slots are dropped as the walk passes.
+    #[test]
+    fn a_certificate_cut_ends_only_the_revoked_fingerprints() {
+        let revocations = Revocations::default();
+        let host = Uuid::new_v4();
+        let epoch = revocations.register(host, 1000).unwrap();
+        let predecessor = epoch.hold_certificate([1; 32]);
+        let successor = epoch.hold_certificate([2; 32]);
+        // Each signal lives only while a transport holds it, so the test holds them.
+        let device_epoch = revocations
+            .register(host, crate::remote_device_link::DEVICE_EPOCH_UID)
+            .unwrap();
+        let device = device_epoch.hold_certificate([1; 32]);
+        let cleanup_lane = revocations.register_cleanup(host).unwrap();
+        let cleanup = cleanup_lane.hold_certificate([1; 32]);
+        drop(epoch.hold_certificate([1; 32]));
+        assert_eq!(revocations.cut_certificates(host, &[[1; 32]]), 3);
+        assert!(predecessor.is_cut() && device.is_cut() && cleanup.is_cut());
+        assert!(!successor.is_cut());
+        assert!(!*cleanup_lane.changed.borrow());
+        assert!(!*epoch.changed.borrow());
+        assert_eq!(epoch.certificates.lock().unwrap().len(), 2);
+        // Another host's cut never reaches this one, and nothing named cuts nothing.
+        assert_eq!(revocations.cut_certificates(Uuid::new_v4(), &[[2; 32]]), 0);
+        assert_eq!(revocations.cut_certificates(host, &[]), 0);
+        assert!(!successor.is_cut());
+    }
+
+    /// #1097 cost: one certificate cut on a host while the epoch list is at
+    /// its 10,000 cap (9,999 other hosts and this one), timed over 1,000 cuts. Run by the
+    /// lane runner's bench row with `--ignored --nocapture`; it prints the
+    /// median and p99 and asserts nothing about speed.
+    #[test]
+    #[ignore = "bench row: prints the certificate cut's cost"]
+    fn certificate_cut_cost() {
+        let revocations = Revocations::default();
+        let others: Vec<_> = (0..9_999u128)
+            .map(|n| revocations.register(Uuid::from_u128(n + 1), 1000).unwrap())
+            .collect();
+        let host = Uuid::from_u128(0xc0de);
+        let epoch = revocations.register(host, 1000).unwrap();
+        let slots: Vec<_> = (0..3u8).map(|n| epoch.hold_certificate([n; 32])).collect();
+        let mut times: Vec<_> = (0..1_000)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                revocations.cut_certificates(host, &[[0; 32]]);
+                started.elapsed()
+            })
+            .collect();
+        times.sort_unstable();
+        eprintln!(
+            "certificate cut with {} other epochs: median {:?}, p99 {:?}",
+            others.len(),
+            times[499],
+            times[989]
+        );
+        assert!(slots[0].is_cut() && !slots[1].is_cut());
+    }
+
     #[cfg(feature = "ssh")]
     #[tokio::test]
     async fn provisional_ssh_authority_requires_exact_pending_owner_and_uid() {
