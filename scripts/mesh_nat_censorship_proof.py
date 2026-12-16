@@ -2611,7 +2611,7 @@ def outer(args: argparse.Namespace) -> int:
         print(json.dumps({key: row.get(key) for key in (
             "scenario", "engine", "direct", "relayed", "first_packet_ms", "rtt_p50_ms_rest", "loaded_p99_ms",
             "rebind_recovery_ms", "after_idle_first_packet_ms", "quic_cut", "direct_cut", "harness_error",
-            "wall_seconds")}), flush=True)
+            "path_family", "relay_reflexive", "wall_seconds")}), flush=True)
         if args.report:
             write_report(args, rows)
     failed = verdict(args, rows)
