@@ -14,7 +14,7 @@
 //! The install journal records the removal before the agent replies. Its lock gives the
 //! writer time to send the reply before the unit stops the service. The unit can still
 //! continue from the record after a disconnect or crash. It runs the same
-//! journaled removal as `infraternal uninstall --system`: shells, mesh interface, firewall
+//! journaled removal as `infraternal uninstall --agent --system`: shells, mesh interface, firewall
 //! rules and unit, files, and the journal last. A reboot, a failure or a stop at any point
 //! leaves the unit and the record, and the next run continues. The unit removes itself only
 //! when nothing is left, and removes its program link before its own file, so a run that
@@ -896,7 +896,7 @@ mod tests {
         }
     }
 
-    /// `uninstall --system` also removes the unit that an earlier server request left idle.
+    /// `uninstall --agent --system` also removes the unit that an earlier server request left idle.
     #[test]
     fn uninstall_system_removes_the_unit_a_request_left() {
         let fixture = Installed::new();

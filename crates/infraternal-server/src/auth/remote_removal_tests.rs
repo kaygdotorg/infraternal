@@ -896,7 +896,7 @@ async fn removing_an_offline_up_install_names_the_mac_and_offers_forget() {
     assert_eq!(result["manual"], Value::Null);
     assert_eq!(
         result["message"],
-        "Access revoked for mbp. Already uninstalled infraternal? Choose Forget. If it's still installed, run infraternal uninstall on mbp."
+        "Access revoked for mbp. Already uninstalled infraternal? Choose Forget. If it's still installed, run infraternal uninstall --agent on mbp."
     );
     assert_eq!(forget_request(&f, host).await, axum::http::StatusCode::OK);
     assert!(!live(&f, host).await);

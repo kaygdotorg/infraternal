@@ -602,7 +602,7 @@ fn an_installed_macs_start_over_prints_save_check_uninstall_then_join() {
             r#"  fresh=$(mktemp -d "$HOME/infraternal.XXXXXX") &&"#,
             format!("  {} &&", crate::printed_curl::INSTALLER_DOWNLOAD).as_str(),
             r#"  test -s "$fresh/install.sh" &&"#,
-            "  sudo infraternal uninstall --system &&",
+            "  sudo infraternal uninstall --agent --system &&",
             r#"  sh "$fresh/install.sh" --join https://infra.example.org --root"#,
         ]
         .join("\n")
@@ -666,7 +666,10 @@ fn an_installed_macs_start_over_stops_before_the_uninstall_on_an_empty_download(
     fake("sudo", &format!("{uninstall}; exit 1"));
     assert_eq!(
         run(""),
-        (false, "sudo infraternal uninstall --system\n".to_owned())
+        (
+            false,
+            "sudo infraternal uninstall --agent --system\n".to_owned()
+        )
     );
 
     fake("sudo", &uninstall);
@@ -674,7 +677,7 @@ fn an_installed_macs_start_over_stops_before_the_uninstall_on_an_empty_download(
     let (ran, said) = run("");
     assert!(ran);
     let lines: Vec<_> = said.lines().collect();
-    assert_eq!(lines[0], "sudo infraternal uninstall --system");
+    assert_eq!(lines[0], "sudo infraternal uninstall --agent --system");
     assert!(lines[1].starts_with(&saved_run), "{said}");
     assert!(
         lines[1].ends_with("/install.sh --join https://infra.example.org --root"),

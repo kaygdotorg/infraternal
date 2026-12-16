@@ -2524,7 +2524,7 @@ pub(in crate::up) const ADD_DEVICE_INSTEAD: &str = "Add this device from Devices
 /// ([`fresh_copy_commands`]): the uninstall with the device's own program, which is still on
 /// `PATH` when it runs, then Add device in the app.
 #[cfg(target_os = "linux")]
-const UNINSTALL_THEN_ADD_DEVICE: &str = "up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --system";
+const UNINSTALL_THEN_ADD_DEVICE: &str = "up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --agent --system";
 
 /// The way out [`trusted_image`] prints: [`FRESH_COPY_COMMANDS`], then [`fresh_copy_run`], or
 /// [`ADD_DEVICE_INSTEAD`] where the installer gives no copy ([`fresh_copy_commands`]).
@@ -2566,7 +2566,7 @@ fn installed_start_over_steps(address: &str) -> String {
         return UNINSTALL_THEN_ADD_DEVICE.to_owned();
     }
     let mut commands = Vec::from(TRUSTED_COPY_COMMANDS.map(str::to_owned));
-    commands.push(r#"sudo "$copy" uninstall --system"#.to_owned());
+    commands.push(r#"sudo "$copy" uninstall --agent --system"#.to_owned());
     commands.push(format!(r#"sudo "$copy" up {address}"#));
     format!(
         "These commands make a new folder only you can open, check that no other account can change it, get a fresh copy there, which the installer checks, check the copy the same way, uninstall this install with that copy, then join with it as a new device. They stop at the first one that fails:\n{}",
@@ -2590,7 +2590,7 @@ pub(in crate::up) fn installed_preflight_steps() -> String {
         );
     }
     let mut commands = Vec::from(TRUSTED_COPY_COMMANDS.map(str::to_owned));
-    commands.push(r#"sudo "$copy" uninstall --system"#.to_owned());
+    commands.push(r#"sudo "$copy" uninstall --agent --system"#.to_owned());
     commands.push(TRUSTED_COPY_RUN.to_owned());
     format!(
         "This device already has a finished infraternal up install, so up changed nothing. To join it again as a new device, run these commands. They make a new folder only you can open, check that no other account can change it, get a fresh copy there, which the installer checks, check the copy the same way, then uninstall this install with that copy. They stop at the first one that fails, and the last one says what to run:\n{}",
@@ -2630,7 +2630,7 @@ fn installed_start_over_steps(address: &str) -> String {
         macos::manual::REINSTALL_COMMANDS[0].to_owned(),
         macos::manual::REINSTALL_COMMANDS[1].to_owned(),
         r#"test -s "$fresh/install.sh""#.to_owned(),
-        "sudo infraternal uninstall --system".to_owned(),
+        "sudo infraternal uninstall --agent --system".to_owned(),
         format!(r#"sh "$fresh/install.sh" --join {address} --root"#),
     ];
     format!(
@@ -3414,7 +3414,7 @@ mod tests {
         assert_eq!(
             super::printed_steps(installed, "https://infra.example.org/").unwrap(),
             format!(
-                "These commands make a new folder only you can open, check that no other account can change it, get a fresh copy there, which the installer checks, check the copy the same way, uninstall this install with that copy, then join with it as a new device. They stop at the first one that fails:\n{trusted} &&\n  sudo \"$copy\" uninstall --system &&\n  sudo \"$copy\" up https://infra.example.org"
+                "These commands make a new folder only you can open, check that no other account can change it, get a fresh copy there, which the installer checks, check the copy the same way, uninstall this install with that copy, then join with it as a new device. They stop at the first one that fails:\n{trusted} &&\n  sudo \"$copy\" uninstall --agent --system &&\n  sudo \"$copy\" up https://infra.example.org"
             )
         );
         assert!(
@@ -3457,7 +3457,7 @@ mod tests {
             super::fresh_copy_step(),
             "Add this device from Devices in the app instead, which installs the build for this device: up can get a fresh copy of infraternal only on x86-64 Linux."
         );
-        let uninstall = "up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --system";
+        let uninstall = "up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --agent --system";
         let installed = Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
         assert_eq!(
             super::printed_steps(installed, "https://infra.example.org").as_deref(),

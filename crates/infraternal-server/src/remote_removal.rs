@@ -1230,9 +1230,9 @@ fn outcome(
     pending: bool,
 ) -> (String, Option<String>) {
     let native_command = if mode == "rootful" {
-        "infraternal uninstall --system"
+        "infraternal uninstall --agent --system"
     } else {
-        "infraternal uninstall"
+        "infraternal uninstall --agent"
     };
     if cleanup == "refused" {
         let command = match installation {

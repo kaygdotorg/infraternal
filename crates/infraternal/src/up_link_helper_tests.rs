@@ -750,7 +750,7 @@ async fn a_committed_install_only_loses_its_leftover_marker() {
 
 /// A file `up` didn't make in the pending join survives every way the folder is cleared
 /// (#801 L1), one after the other on the same folder: a finished settle, recovery beside a
-/// committed install, `uninstall --system`'s clear, and the next join's `--start-over`. Each
+/// committed install, `uninstall --agent --system`'s clear, and the next join's `--start-over`. Each
 /// removes only what it shows is its own (the marker it proved, the join's own identity) and
 /// keeps the folder, named, for the rest. Along the way:
 /// - a marker replaced after its proof, by a folder of files or by another file, stays, and
@@ -802,7 +802,7 @@ async fn files_up_did_not_make_survive_every_clear_of_the_pending_join() {
     assert!(!marked(&join), "recovery kept a marker it proves");
     kept(&join);
 
-    // `uninstall --system`, with a marker left again.
+    // `uninstall --agent --system`, with a marker left again.
     settle.mark().unwrap();
     let marker = proven_settle_marker(&join, &agent).unwrap();
     assert!(proven(marker), "{marker:?}");
@@ -2972,7 +2972,7 @@ async fn a_macs_unrecorded_agent_folder_is_orphaned_only_when_it_is_ours() {
     assert!(key_in_state(&root.0), "a foreign folder's key moved");
 }
 
-/// A Mac's `uninstall --system` proves the pending join's marker as Linux's does (#876, as
+/// A Mac's `uninstall --agent --system` proves the pending join's marker as Linux's does (#876, as
 /// `proven_settle_marker`, #801 L1): this settle's own marker by its installation ID, also
 /// once its keys rotated and the digest is stale, while another installation's ID is
 /// unproven; an older digest-only marker by the digest, with the key read from the node's

@@ -899,7 +899,7 @@ fn join_lock_root(machine: &Machine) -> std::path::PathBuf {
 }
 
 /// [`join_lock_root`] on a Mac (#876): its system volume is read-only, so the lock lives in
-/// the folder that holds the pending join, where `uninstall --system` takes it too.
+/// the folder that holds the pending join, where `uninstall --agent --system` takes it too.
 #[cfg(target_os = "macos")]
 fn join_lock_root(_machine: &Machine) -> std::path::PathBuf {
     crate::up_link_helper::mac_join_lock_root()

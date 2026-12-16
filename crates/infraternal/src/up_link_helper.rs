@@ -86,7 +86,7 @@ pub(super) const JOIN_DATA: &str = "/Library/Application Support/infraternal-joi
 
 /// The folder a Mac's pending-join lock ([`JOIN_LOCK`]) lives in (#876): its system volume is
 /// read-only, so the lock sits in the folder that holds the pending join. `up` and
-/// `uninstall --system` both lock here, so they never work on the pending join at once.
+/// `uninstall --agent --system` both lock here, so they never work on the pending join at once.
 #[cfg(target_os = "macos")]
 pub(crate) fn mac_join_lock_root() -> std::path::PathBuf {
     Path::new(JOIN_DATA)
@@ -99,7 +99,7 @@ pub(crate) fn mac_join_lock_root() -> std::path::PathBuf {
 /// removed only once the install committed or the undo put everything back. It holds the
 /// settled offer's [`settle_digest`] (32 bytes), so recovery takes back only the identity this
 /// settle bound, then that identity's installation ID (16 bytes), which key rotation never
-/// changes: once the installed device rotated its keys, `uninstall --system` still shows the
+/// changes: once the installed device rotated its keys, `uninstall --agent --system` still shows the
 /// marker is this install's by the ID (`proven_settle_marker`). A marker an older build wrote
 /// holds the digest alone.
 pub(super) const SETTLING: &str = "settling";
@@ -1233,7 +1233,7 @@ pub(super) fn start_over(join: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// `uninstall --system` of a committed install: clear what is proven to be this install's
+/// `uninstall --agent --system` of a committed install: clear what is proven to be this install's
 /// from the pending join `join`, so the fresh `up` that follows starts a new join with no
 /// settle to recover (#801 L1). A marker can be left there when an install committed and its
 /// [`Settle::finish`] did not run; without this, the next `up` would read it as a join whose
@@ -1270,7 +1270,7 @@ pub(crate) fn clear_pending_join(
 
 /// The calm lines that name what a clear of the pending join `join` left behind: its settle
 /// marker when `marker` is [`MarkerProof::Unproven`], and the folder when `cleared` kept it.
-/// `uninstall --system` lists them with what else it left; `up` prints them on standard
+/// `uninstall --agent --system` lists them with what else it left; `up` prints them on standard
 /// error. One set of words for every clear, so they read the same wherever a person meets
 /// them.
 pub(crate) fn left_lines(join: &Path, marker: MarkerProof, cleared: Cleared) -> Vec<String> {
@@ -1295,7 +1295,7 @@ pub(crate) fn left_lines(join: &Path, marker: MarkerProof, cleared: Cleared) -> 
     lines
 }
 
-/// [`clear_pending_join`] for a Mac's `uninstall --system` (#876, as on Linux, #801 L1): a
+/// [`clear_pending_join`] for a Mac's `uninstall --agent --system` (#876, as on Linux, #801 L1): a
 /// Mac's install also keeps its journal ([`mac_install`]) in the pending join, and a
 /// committed one records a finished install, which is what the uninstall removes, so it goes
 /// first, whoever's install it was: the next `up` would remove it too

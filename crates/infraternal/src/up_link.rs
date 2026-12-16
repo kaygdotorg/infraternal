@@ -76,7 +76,7 @@ pub(crate) enum LinkRefusal {
     UnknownAgentUnit,
     /// `--start-over` on a device with a finished install: starting over is for a pending
     /// join, and joining again as a new device takes the install away first. The way out is
-    /// `uninstall --system`, then a fresh `up` (#801 L1). Re-identifying an installed device in
+    /// `uninstall --agent --system`, then a fresh `up` (#801 L1). Re-identifying an installed device in
     /// place is #1009. A plain `up` on such a device is [`LinkRefusal::AlreadyInRoster`].
     InstalledStartOver,
 }

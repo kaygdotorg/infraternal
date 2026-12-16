@@ -834,7 +834,7 @@ fn start_over_on_an_installed_device_names_the_uninstall() {
     assert_eq!(
         commands[commands.len() - 2..],
         [
-            r#"  sudo "$copy" uninstall --system &&"#.to_owned(),
+            r#"  sudo "$copy" uninstall --agent --system &&"#.to_owned(),
             format!(r#"  sudo "$copy" up {address}"#),
         ],
         "{printed}"
@@ -850,7 +850,7 @@ fn start_over_on_an_installed_device_names_the_uninstall() {
     assert!(!machine.0.join("var/lib/infraternal/join").exists());
 }
 
-/// The way out that refusal names, end to end (#801 L1): `uninstall --system` on a committed
+/// The way out that refusal names, end to end (#801 L1): `uninstall --agent --system` on a committed
 /// install with a leftover pending join (a settle marker beside the install, and a folder an
 /// earlier `up` set aside), then a fresh `up`. The uninstall takes the pending join with the
 /// install and keeps only the set-aside folder, so `up` finds nothing to recover and goes past
@@ -917,7 +917,7 @@ fn uninstall_then_up_joins_again_as_a_new_device() {
     assert!(join.join("retired-1/agent").is_dir());
 }
 
-/// `uninstall --system` removes from the pending join only what it proves is this install's
+/// `uninstall --agent --system` removes from the pending join only what it proves is this install's
 /// (#801 L1): the settle marker, when its installation ID (or, in an older build's marker, its
 /// digest) is the agent's identity's, also after the device rotated its keys. A private folder
 /// of someone else's, the identity of another pending join and a marker it can't prove are
@@ -1030,7 +1030,7 @@ fn uninstall_leaves_pending_join_contents_it_cannot_prove() {
     assert!(join.join("settling").exists());
 }
 
-/// Files a person keeps in the pending join survive a real `uninstall --system` and the joins
+/// Files a person keeps in the pending join survive a real `uninstall --agent --system` and the joins
 /// after it (#801 L1), one after the other on the same device: a file beside the leftover
 /// marker, and a folder at the identity folder's name that holds only notes. The uninstall
 /// removes the proven marker and the install, keeps both, and names the folder. The next

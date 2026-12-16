@@ -353,7 +353,7 @@ fn preflight(paths: &Paths, uid: u32) -> io::Result<bool> {
         Ok(_) => {
             return Err(io::Error::new(
                 ErrorKind::AlreadyExists,
-                "An earlier uninstall is unfinished. Run infraternal uninstall before running infraternal up again.",
+                "An earlier uninstall is unfinished. Run infraternal uninstall --agent before running infraternal up again.",
             ));
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -609,7 +609,7 @@ fn joined_elsewhere_result(joined: &str, origin: &str) -> CommandResult<serde_js
     .with_details(format!(
         "To join {origin} instead, remove this installation first; that also retires this Mac on {joined}."
     ))
-    .with_next_step("infraternal uninstall")
+    .with_next_step("infraternal uninstall --agent")
     .with_next_step(format!("infraternal up {origin}"))
 }
 
@@ -868,7 +868,7 @@ async fn refresh_existing(
     // An older build never replaces a newer one: going back is an uninstall and a join.
     if app::pending_for(paths, uid, executable) == "newer_installed" {
         eprintln!(
-            "infraternal: this Mac already runs a newer infraternal build, which was kept. To go back to an older build, run infraternal uninstall, then infraternal up."
+            "infraternal: this Mac already runs a newer infraternal build, which was kept. To go back to an older build, run infraternal uninstall --agent, then infraternal up."
         );
         return Some(Err(Failure::InstallConflict));
     }
@@ -2487,7 +2487,7 @@ mod rollback_tests {
         assert_eq!(
             result.next,
             vec![
-                "infraternal uninstall".to_owned(),
+                "infraternal uninstall --agent".to_owned(),
                 "infraternal up https://b.example".to_owned()
             ]
         );

@@ -689,7 +689,7 @@ pub fn joined_server(roots: &Roots) -> Option<String> {
 /// The HTTPS origin recorded in the enrollment under `data`, an infraternal agent's data
 /// folder owned by `scope` (root for system, this account for user).
 ///
-/// Use it when the caller already knows which install it means, as `uninstall --system`
+/// Use it when the caller already knows which install it means, as `uninstall --agent --system`
 /// does; [`joined_server`] picks the first installed infraternal agent instead. Returns
 /// `None` when the enrollment is missing, unreadable by this account, or not owned by
 /// `scope`.

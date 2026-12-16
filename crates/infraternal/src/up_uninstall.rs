@@ -163,14 +163,14 @@ pub(super) fn host(root: &Path, owner: u32, state: &Snapshot) -> io::Result<Uuid
     let unit_ours = super::set_aside::owns_unit(&unit, owner, super::set_aside::ManagedUnit::Agent);
     if existing(&unit)?.is_some() && !unit_ours {
         return Err(refused(format!(
-            "{} is not the infraternal-agent.service unit infraternal up recorded, so up did not touch the installation's files.\n→ Move {} aside to a folder you keep, then run infraternal uninstall --system again.",
+            "{} is not the infraternal-agent.service unit infraternal up recorded, so up did not touch the installation's files.\n→ Move {} aside to a folder you keep, then run infraternal uninstall --agent --system again.",
             unit.display(),
             unit.display(),
         )));
     }
     if existing(&data)?.is_some() && !state.recorded_inode(&data) {
         return Err(refused(format!(
-            "{} changed after infraternal up recorded it, so up did not touch the installation's data.\n→ Move the replacement aside and put the folder infraternal up recorded back at {}, then run infraternal uninstall --system again.",
+            "{} changed after infraternal up recorded it, so up did not touch the installation's data.\n→ Move the replacement aside and put the folder infraternal up recorded back at {}, then run infraternal uninstall --agent --system again.",
             data.display(),
             data.display(),
         )));
@@ -179,7 +179,7 @@ pub(super) fn host(root: &Path, owner: u32, state: &Snapshot) -> io::Result<Uuid
         Some(host) => Ok(host),
         None if state.recorded_inode(&data) => crate::remote::local_enrolled_host(&data, owner),
         None => Err(refused(format!(
-            "The Linux installation receipt is incomplete, so up did not remove anything.\n→ Restore the recorded data folder at {}, then run infraternal uninstall --system again.",
+            "The Linux installation receipt is incomplete, so up did not remove anything.\n→ Restore the recorded data folder at {}, then run infraternal uninstall --agent --system again.",
             data.display(),
         ))),
     }
@@ -295,7 +295,7 @@ pub(super) fn remove_at_with_stop_check(
         || host(root, owner, &state)? != expected
     {
         return Err(refused(
-            "The Linux installation changed after the uninstall review, so up removed nothing.\n→ Run infraternal uninstall --system again to review the installation.",
+            "The Linux installation changed after the uninstall review, so up removed nothing.\n→ Run infraternal uninstall --agent --system again to review the installation.",
         ));
     }
     let base = root.join(BASE);
@@ -335,7 +335,7 @@ pub(super) fn remove_at_with_stop_check(
         manager(&["stop", SERVICE_NAME])?;
     } else if !service_stopped()? {
         return Err(refused(format!(
-            "{} is missing or not up's own unit, and {SERVICE_NAME} is still running, so up kept the binary and data.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, then run infraternal uninstall --system again.",
+            "{} is missing or not up's own unit, and {SERVICE_NAME} is still running, so up kept the binary and data.\n→ Stop it with sudo systemctl stop {SERVICE_NAME}, then run infraternal uninstall --agent --system again.",
             agent_unit.display(),
         )));
     }
@@ -561,7 +561,7 @@ pub(in crate::up) mod tests {
         journal.commit().unwrap();
     }
 
-    /// `uninstall --system` of the install [`installed`] seeded under `root`, as the
+    /// `uninstall --agent --system` of the install [`installed`] seeded under `root`, as the
     /// administrator runs it after the review, with stand-ins for the service manager and the
     /// kernel cleanup. It returns the lines the uninstall prints about what it left.
     pub(in crate::up) fn uninstall_system(
