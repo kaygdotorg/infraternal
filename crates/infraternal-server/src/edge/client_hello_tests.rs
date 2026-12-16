@@ -366,6 +366,16 @@ fn a_hello_split_across_records_reads_the_same() {
         let whole = read(fixture.bytes).content();
         for size in [1, 2, 3, 4, 5, 7, 64, 255, 256, 511, 1000, message.len() - 1] {
             let framed = frame(message, size);
+            // The record cap comes first: past it, even a hello that would fit in `MAX_PEEK` is refused.
+            if message.len().div_ceil(size) > MAX_RECORDS {
+                assert_eq!(
+                    refused(&framed),
+                    Malformed::TooManyRecords,
+                    "{} by {size}",
+                    fixture.file
+                );
+                continue;
+            }
             if framed.len() > MAX_PEEK {
                 assert_eq!(
                     refused(&framed),
@@ -463,10 +473,31 @@ fn record_rules() {
     );
     assert_eq!(refused(&frame(&extra, 100)), Malformed::TrailingHandshake);
 
-    // Records adding up past `MAX_PEEK` stop at the limit.
+    // Records adding up past `MAX_PEEK` stop at the limit (28 records, within the record cap).
     let mut long = vec![CLIENT_HELLO, 0, 0x3f, 0xf0];
     long.resize(0x3ff4, 0);
-    assert_eq!(refused(&frame(&long, 1)), Malformed::TooLarge);
+    assert_eq!(refused(&frame(&long, 600)), Malformed::TooLarge);
+
+    // A hello may span `MAX_RECORDS` records but not one more: the browser hello's 1,919-byte message in 60-byte
+    // records takes 32 of them, in 59-byte records 33.
+    let browser = message_of(FIXTURES[0].bytes);
+    assert_eq!(browser.len().div_ceil(60), MAX_RECORDS);
+    assert!(matches!(read(&frame(browser, 60)), Summary::Parsed(..)));
+    assert_eq!(browser.len().div_ceil(59), MAX_RECORDS + 1);
+    let too_many = frame(browser, 59);
+    assert_eq!(refused(&too_many), Malformed::TooManyRecords);
+    // Refused as soon as the 32nd record is complete, before the 33rd record's header arrives.
+    assert_eq!(
+        refused(&too_many[..MAX_RECORDS * (RECORD_HEADER + 59)]),
+        Malformed::TooManyRecords
+    );
+
+    // A first record longer than the message it starts is refused from its two headers, without waiting for the
+    // rest of the record.
+    assert_eq!(
+        refused(&[22, 3, 1, 0x40, 0, CLIENT_HELLO, 0, 0, 10]),
+        Malformed::TrailingHandshake
+    );
 }
 
 /// `ClientHello` body framing: truncation, session id, cipher suites, compression, trailing bytes.
@@ -726,6 +757,7 @@ fn every_refusal_has_its_own_name() {
         Malformed::UnexpectedRecord,
         Malformed::NotClientHello,
         Malformed::TooLarge,
+        Malformed::TooManyRecords,
         Malformed::Truncated,
         Malformed::TrailingBytes,
         Malformed::TrailingHandshake,

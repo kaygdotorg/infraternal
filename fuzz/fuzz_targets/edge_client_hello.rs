@@ -3,7 +3,8 @@
 //! Beyond "never panics", each input checks the promises the edge relies on:
 //! - asking for more always means strictly more bytes, never past `MAX_PEEK`;
 //! - a parsed hello lies inside the input and reads the same from exactly its own bytes;
-//! - the same hello cut into records of any size reads the same (or is refused as too large);
+//! - the same hello cut into records of any size reads the same (or is refused for too many records, or as too
+//!   large);
 //! - a name, when there is one, passes the host name rules again.
 #![no_main]
 #![forbid(unsafe_code)]
@@ -13,7 +14,7 @@
 #[path = "../../crates/infraternal-server/src/edge/client_hello.rs"]
 mod client_hello;
 
-use client_hello::{MAX_PEEK, Malformed, Peek, Scratch, peek};
+use client_hello::{MAX_PEEK, MAX_RECORDS, Malformed, Peek, Scratch, peek};
 use libfuzzer_sys::fuzz_target;
 
 /// What a parsed hello says, owned and without its record framing (length and record version), so a hello and the
@@ -81,7 +82,9 @@ fuzz_target!(|data: &[u8]| {
                     }
                     let mut third = Scratch::new();
                     let answer = peek(&framed, &mut third);
-                    if framed.len() > MAX_PEEK {
+                    if message.len().div_ceil(size) > MAX_RECORDS {
+                        assert_eq!(answer, Peek::Malformed(Malformed::TooManyRecords));
+                    } else if framed.len() > MAX_PEEK {
                         assert_eq!(answer, Peek::Malformed(Malformed::TooLarge));
                     } else {
                         assert_eq!(content(answer), summary);

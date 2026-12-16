@@ -57,6 +57,14 @@ pub const MAX_NAME: usize = 253;
 /// The longest label of a host name (RFC 1035).
 pub const MAX_LABEL: usize = 63;
 
+/// The most TLS records one `ClientHello` may be split across. A hello that needs more is refused with
+/// [`Malformed::TooManyRecords`].
+///
+/// Real clients send the hello in one record; a large post-quantum hello may need two. Without a cap, a client could
+/// split its hello into thousands of tiny records (6 bytes each fit in [`MAX_PEEK`]), and every new byte would make
+/// [`peek`] walk all of them again from the start. Thirty-two leaves wide room for odd but honest clients.
+pub const MAX_RECORDS: usize = 32;
+
 /// Size of a TLS record header: type, version, length.
 const RECORD_HEADER: usize = 5;
 /// Size of a handshake message header: type and 24-bit length.
@@ -105,6 +113,8 @@ pub enum Malformed {
     NotClientHello,
     /// The `ClientHello` and its records need more than [`MAX_PEEK`] bytes.
     TooLarge,
+    /// The `ClientHello` is split across more than [`MAX_RECORDS`] records.
+    TooManyRecords,
     /// A length runs past the end of what contains it.
     Truncated,
     /// Bytes left over after a structure that should fill its container exactly.
@@ -151,6 +161,7 @@ impl Malformed {
             Self::UnexpectedRecord => "unexpected record",
             Self::NotClientHello => "not a client hello",
             Self::TooLarge => "client hello too large",
+            Self::TooManyRecords => "client hello split into too many records",
             Self::Truncated => "truncated",
             Self::TrailingBytes => "trailing bytes",
             Self::TrailingHandshake => "trailing handshake message",
@@ -339,12 +350,19 @@ struct Found {
 /// Walks the records at the start of `input` until they hold one whole handshake message.
 ///
 /// The common case, a `ClientHello` in one record, is answered without copying. Otherwise each record's payload is
-/// copied into `scratch`. The walk ends within [`MAX_PEEK`] bytes: every record moves `pos` forward by at least six.
+/// copied into `scratch`. The walk ends within [`MAX_PEEK`] bytes and [`MAX_RECORDS`] records: every record moves `pos`
+/// forward by at least six, and the record count is checked before each new record is read.
 fn locate(input: &[u8], scratch: &mut Scratch) -> Result<Found, Stop> {
     let mut pos = 0_usize;
     let mut gathered = 0_usize;
     let mut first_version: Option<u16> = None;
+    let mut records = 0_usize;
     loop {
+        // The message is still incomplete here, so it needs one more record; refuse before even reading its header.
+        records = records.saturating_add(1);
+        if records > MAX_RECORDS {
+            return Err(Stop::Malformed(Malformed::TooManyRecords));
+        }
         let rest = input.get(pos..).unwrap_or_default();
         let (version, len) = record_header(rest, first_version, pos)?;
         let first = first_version.is_none();
@@ -460,12 +478,14 @@ fn whole_in_first(available: &[u8], len: usize, version: u16) -> Result<Option<F
     if total > len {
         return Ok(None);
     }
+    // Decided by the two headers alone: a record longer than its message holds something after the hello, whatever
+    // its remaining bytes turn out to be, so the edge need not wait for them.
+    if total != len {
+        return Err(Stop::Malformed(Malformed::TrailingHandshake));
+    }
     let record_end = RECORD_HEADER.saturating_add(len);
     if available.len() < len {
         return Err(Stop::NeedMore(record_end));
-    }
-    if total != len {
-        return Err(Stop::Malformed(Malformed::TrailingHandshake));
     }
     Ok(Some(Found {
         in_scratch: false,
