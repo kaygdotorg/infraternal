@@ -79,7 +79,8 @@ test("install.sh embeds the exact production release/allowed_signers trust ancho
   const script = await readFile(INSTALL_SCRIPT, "utf8");
   expect(canonical.length).toBe(2);
   for (const line of canonical) expect(script).toContain(line);
-  expect(script).toContain('--proto "$curl_proto" --proto-redir "$curl_proto"');
+  // Every download the installer makes is HTTPS only, redirects included, with TLS 1.2 or newer (#1080).
+  expect(script).toContain('--proto "$curl_proto" --proto-redir "$curl_proto" --tlsv1.2');
   expect(script).toContain('curl_proto="=https"');
 });
 

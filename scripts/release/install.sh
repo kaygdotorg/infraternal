@@ -920,7 +920,7 @@ then run the installer again"
     max_bytes="$3"
     allow_missing="${4:-0}"
     if [ "$#" -ge 4 ]; then shift 4; else shift 3; fi
-    status="$(curl -q --silent --show-error --location --proto "$curl_proto" --proto-redir "$curl_proto" \
+    status="$(curl -q --silent --show-error --location --proto "$curl_proto" --proto-redir "$curl_proto" --tlsv1.2 \
       --connect-timeout 10 --max-time 180 --max-filesize "$max_bytes" "$@" -o "$dest" -w '%{http_code}' "$url")" ||
       fail "Could not download $url" "Check the network connection and run the installer again"
     if [ "$allow_missing" = "1" ] && [ "$status" = "404" ]; then
