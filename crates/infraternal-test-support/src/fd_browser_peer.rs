@@ -231,8 +231,16 @@ async fn serve(listener: UnixListener) {
                     | (Some(Half::Plain(plain, client)), Half::Agent(agent)) => {
                         tokio::spawn(async move {
                             // An agent that exits ends its bridge; the oracle sees the plain
-                            // connection close, as it saw the agent's socket close before.
-                            let _ = Bridge::new(agent, plain, client).run().await;
+                            // connection close, as it saw the agent's socket close before. The
+                            // reason goes to the test's captured output: a bridge that ends on
+                            // its own error otherwise looks to the oracle like an agent that
+                            // closed its connection (#1094).
+                            if let Err(error) = Bridge::new(agent, plain, client).run().await {
+                                eprintln!(
+                                    "fd-browser-peer: a bridge ended: {error} ({:?})",
+                                    error.kind()
+                                );
+                            }
                         });
                     }
                     (_, half) => {
@@ -842,6 +850,9 @@ impl Bridge {
                 .find_map(|(session, opened)| (opened.link.number == number).then_some(*session));
             if let Some(session) = session {
                 if bytes.is_empty() {
+                    eprintln!(
+                        "fd-browser-peer: the device ended link {number} of opened session {session}"
+                    );
                     self.opened.remove(&session);
                     return Ok(());
                 }
@@ -854,7 +865,10 @@ impl Bridge {
             return Ok(());
         };
         if bytes.is_empty() {
-            // The device ended the link; the stream's own frames already said why.
+            // The device ended the link. A Close on the stream usually said why first; a link
+            // the device dropped (a full datagram queue) says nothing on the stream, and the
+            // oracle would only wait. Name it in the test's captured output (#1094).
+            eprintln!("fd-browser-peer: the device ended link {number} of oracle stream {stream}");
             self.links.remove(&stream);
             return Ok(());
         }
