@@ -352,7 +352,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let reported = infraternal_plugin_mesh::node_coordination::parse_candidates(
                     &serde_json::to_vec(&reply)?,
                 );
-                store.record_candidates(*node, reported.as_deref()).await?;
+                store.record_candidates(*node, reported.as_ref()).await?;
             }
         }
         if let Some(replies) = side_socket_probes {

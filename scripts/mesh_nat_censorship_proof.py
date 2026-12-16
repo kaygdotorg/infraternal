@@ -209,6 +209,16 @@ class Scenario:
     `side_a` and `side_b` list routers from the node outwards; an empty list
     puts the node straight on the public network. With `same_nat` both nodes
     share the single router in `side_a`.
+
+    `ipv6` lists the sides ("A", "B") that also get global IPv6 (#1085): no NAT,
+    a stable global address on the node, and a stateful firewall on its router
+    that drops new inbound IPv6 (`render_ipv6_firewall`), the way home and
+    mobile IPv6 is usually set up. Only sides with at most one router.
+
+    `control_ipv6` lists the IPv6 sides whose control connection reaches the
+    server over IPv6, so the server sees their /64 and vouches for their global
+    address (`candidates::vouched_global`); the others connect over IPv4 and
+    publish no global address.
     """
 
     name: str
@@ -226,6 +236,8 @@ class Scenario:
     delay_ms: int = 15
     jitter_ms: int = 2
     loss_percent: float = 0.0
+    ipv6: tuple[str, ...] = ()
+    control_ipv6: tuple[str, ...] = ()
 
 
 HOME = Nat()
@@ -267,6 +279,23 @@ SCENARIOS = (
     Scenario("tcp-80-443-only", "only TCP 80 and 443 leave either network", udp_blocked=True, tcp_ports=(80, 443)),
     Scenario("dpi-wireguard-handshake", "edges drop UDP payloads shaped like handshake types 1 and 2 (148 and 92 bytes)", dpi_handshakes=True),
     Scenario("mtu-576-icmp-blocked", "WAN MTU 576 and all ICMP dropped (PMTU black hole)", wan_mtu=576, block_icmp=True),
+    Scenario(
+        "ipv6-both-control-over-ipv6",
+        "both nodes behind port-translating CGNAT for IPv4, both with global IPv6 behind stateful firewalls, "
+        "both reaching the server over IPv6: the pair goes direct over IPv6",
+        (CGNAT,), (CGNAT,), cgnat_tiers=(0,), delay_ms=30, jitter_ms=5, ipv6=("A", "B"), control_ipv6=("A", "B"),
+    ),
+    Scenario(
+        "ipv6-both-behind-cgnat",
+        "as ipv6-both-control-over-ipv6, but both reach the server over IPv4: nothing vouches for "
+        "their IPv6 addresses, so the pair must stay on IPv4",
+        (CGNAT,), (CGNAT,), cgnat_tiers=(0,), delay_ms=30, jitter_ms=5, ipv6=("A", "B"),
+    ),
+    Scenario(
+        "ipv6-one-side-behind-cgnat",
+        "as ipv6-both-control-over-ipv6, but only A has IPv6: the pair must stay on IPv4",
+        (CGNAT,), (CGNAT,), cgnat_tiers=(0,), delay_ms=30, jitter_ms=5, ipv6=("A",), control_ipv6=("A",),
+    ),
     Scenario(
         "mapping-expiry-10s",
         "port-restricted, 10 s UDP timeout (below the 25 s keepalive), idle 40 s",
@@ -420,6 +449,35 @@ def censorship_rules(scenario: Scenario, router: Router) -> list[str]:
     return rules
 
 
+def render_ipv6_firewall(router: Router) -> str:
+    """Render the stateful IPv6 firewall of one side's router (#1085).
+
+    IPv6 needs no NAT, so the router only forwards. Like a typical home or carrier router it
+    lets out everything from its LAN and lets in only replies (conntrack established or
+    related) and ICMPv6; any new inbound packet is dropped. Two nodes behind such firewalls
+    connect only when both send at once, which is what the candidate walk does.
+    """
+    return "\n".join([
+        "table ip6 j536v6 {",
+        " chain forward { type filter hook forward priority filter; policy accept;",
+        "  ct state established,related accept",
+        f'  iifname "{router.lan}" accept',
+        "  meta l4proto ipv6-icmp accept",
+        f'  iifname "{router.wan}" drop',
+        " }",
+        "}",
+    ]) + "\n"
+
+
+def ipv6_prefix(index: int) -> str:
+    """The /64 behind side `index` (1 for A, 2 for B), from the documentation range."""
+    return f"2001:db8:{index}::"
+
+
+# The public IPv6 core: the core namespace routes between the sides' prefixes.
+CORE6_PREFIX = "2001:db8:ff::"
+
+
 def dpi_drop_rules() -> list[str]:
     """Match WireGuard handshake initiation and response by type and size, on any port.
 
@@ -452,6 +510,8 @@ class Topology:
         self.node_pid: dict[str, int] = {}
         self.links = 0
         self.ports: dict[str, int] = {}
+        # Each IPv6 side's node address (#1085); empty for sides without IPv6.
+        self.ipv6_address: dict[str, str] = {}
 
     def namespace(self, name: str) -> None:
         """Create one named namespace with loopback up."""
@@ -520,6 +580,7 @@ class Topology:
             for index, side in enumerate(("A", "B")):
                 tiers = self.scenario.side_a if side == "A" else self.scenario.side_b
                 self.build_side(side, index + 1, tiers)
+            self.build_ipv6()
         for side, node in self.nodes.items():
             self.node_pid[side] = self.hold(node)
         return self
@@ -556,6 +617,34 @@ class Topology:
             if edge:
                 self.core_link(name, public)
             inner_namespace, inner_interface = name, "wan"
+
+    def build_ipv6(self) -> None:
+        """Give the scenario's IPv6 sides global addresses, routes and a stateful firewall (#1085).
+
+        The core namespace routes between the sides' /64s; each side's router forwards without
+        NAT. Addresses skip duplicate detection (`nodad`), so none sits tentative, which the
+        node would rightly refuse to publish.
+        """
+        if not self.scenario.ipv6:
+            return
+        ns("core", "sysctl", "-qw", "net.ipv6.conf.all.forwarding=1")
+        ns("core", "ip", "-6", "addr", "add", f"{CORE6_PREFIX}1/64", "dev", "br0", "nodad")
+        for index, side in enumerate(("A", "B"), start=1):
+            if side not in self.scenario.ipv6:
+                continue
+            routers = self.routers[side]
+            if len(routers) != 1:
+                raise ValueError(f"IPv6 needs exactly one router on side {side}")
+            router = routers[0]
+            node, prefix, wan = self.nodes[side], ipv6_prefix(index), f"{CORE6_PREFIX}{20 + index}"
+            ns(router.namespace, "sysctl", "-qw", "net.ipv6.conf.all.forwarding=1")
+            ns(router.namespace, "ip", "-6", "addr", "add", f"{wan}/64", "dev", router.wan, "nodad")
+            ns(router.namespace, "ip", "-6", "route", "replace", "default", "via", f"{CORE6_PREFIX}1")
+            ns(router.namespace, "ip", "-6", "addr", "add", f"{prefix}1/64", "dev", router.lan, "nodad")
+            ns(node, "ip", "-6", "addr", "add", f"{prefix}2/64", "dev", "eth0", "nodad")
+            ns(node, "ip", "-6", "route", "replace", "default", "via", f"{prefix}1")
+            ns("core", "ip", "-6", "route", "replace", f"{prefix}/64", "via", wan)
+            self.ipv6_address[side] = f"{prefix}2"
 
     def build_shared(self) -> None:
         """Put both nodes on one LAN bridge behind a single router."""
@@ -622,6 +711,10 @@ class Topology:
         for router in self.unique_routers():
             ns(router.namespace, "nft", "delete", "table", "ip", "j536", check=False)
             apply_nft(router.namespace, render_router(router, self.scenario))
+        for side in self.ipv6_address:
+            router = self.routers[side][0]
+            ns(router.namespace, "nft", "delete", "table", "ip6", "j536v6", check=False)
+            apply_nft(router.namespace, render_ipv6_firewall(router))
 
     def reflexive_endpoints(self, ports: dict[str, int]) -> list[str]:
         """What a server-side observer would publish: the mapping its traffic actually got.
@@ -915,6 +1008,28 @@ def peer_view(node: object) -> dict[str, object]:
     return {"message": message, "rows": rows}
 
 
+def path_family(view: dict[str, object], peer_ipv6: str | None) -> str:
+    """Whether node A's engine sends to B over "ipv6" (B's global address) or "ipv4" (#1085)."""
+    endpoints = [str(row.get("engine_endpoint") or "") for row in view.get("rows", [])]
+    return "ipv6" if peer_ipv6 and any(e.startswith(f"[{peer_ipv6}]") for e in endpoints) else "ipv4"
+
+
+def relay_reflexive_after(members: list, budget: float) -> list:
+    """Each measured node's relay-reflexive candidate, waiting up to `budget` seconds (#1085).
+
+    The node asks its relay once when the relay connection comes up and reports the answer in
+    its candidate reply, so the reply is read until both nodes have one or time runs out.
+    """
+    deadline = time.monotonic() + event_wait(budget)
+    while True:
+        seen = [member.call("mesh.identity", {"candidates": True}).get("relay_reflexive")
+                for member in members]
+        if all(seen) or time.monotonic() > deadline:
+            return seen
+        # sleep: poll the candidate reply; the observation lands within two seconds of RelayUp.
+        time.sleep(0.2)
+
+
 def tcp_load_with_paths(
     sender: str, receiver: str, address: str, seconds: float, nodes: list[object],
     relay: object,
@@ -1069,8 +1184,13 @@ def run_product_profile(scenario: Scenario, binary: str, coordinator_path: str, 
         topology.configure({"A": ports["A"], "B": ports["B"]})
         probes = [node.call("mesh.identity", {"candidates": True}) for node in nodes]
         row["candidate_probes"] = probes
-        # What the coordinator sees on each control connection: the outermost public address.
-        guesses = [f"{topology.public_address[side]}:{ports[side]}" for side in members]
+        # What the coordinator sees on each control connection: the outermost public address,
+        # or the node's own global IPv6 address when it reaches the server over IPv6 (#1085).
+        guesses = [
+            f"[{topology.ipv6_address[side]}]:{ports[side]}" if side in scenario.control_ipv6
+            else f"{topology.public_address[side]}:{ports[side]}"
+            for side in members
+        ]
         coordinator = CoordinatorFixture(coordinator_path)
         observer = Observer(coordinator, nodes, members)
         warm = observer.request({"mode": "deny", "identities": identities, "endpoints": guesses, "probes": probes})
@@ -1086,6 +1206,7 @@ def run_product_profile(scenario: Scenario, binary: str, coordinator_path: str, 
         row["direct"] = first is not None
         row["first_packet_ms"] = round(first * 1000) if first is not None else None
         row["what_the_user_sees"] = peer_view(nodes[1])
+        row["path_family"] = path_family(row["what_the_user_sees"], topology.ipv6_address.get("B"))
         if first is None:
             row["conntrack"] = topology.conntrack()
             # Which way A's packets for B would go, for the failure's evidence.
@@ -2190,6 +2311,9 @@ def run_relay_profile(
         row["relay_b"] = relay_status(members[1])
         row["relay_node"] = relay_status(relay)
         row["what_the_user_sees"] = peer_view(members[0])
+        if row["relayed"] and cut_phase_ms is None and direct_case == "one-sided":
+            row["relay_reflexive"] = relay_reflexive_after(members[:2], 5.0)
+            row["public_addresses"] = [topology.public_address[side] for side in ("A", "B")]
         if first is None:
             row["conntrack"] = topology.conntrack()
             return row
@@ -2505,7 +2629,7 @@ def outer(args: argparse.Namespace) -> int:
         print(json.dumps({key: row.get(key) for key in (
             "scenario", "engine", "direct", "relayed", "first_packet_ms", "rtt_p50_ms_rest", "loaded_p99_ms",
             "rebind_recovery_ms", "after_idle_first_packet_ms", "quic_cut", "direct_cut", "harness_error",
-            "wall_seconds")}), flush=True)
+            "path_family", "relay_reflexive", "wall_seconds")}), flush=True)
         if args.report:
             write_report(args, rows)
     failed = verdict(args, rows)
@@ -2531,6 +2655,40 @@ def print_node_logs(rows: list[dict[str, object]]) -> None:
                 print(line, file=sys.stderr)
         if row.get("harness_trace"):
             print(f"--- harness traceback\n{row['harness_trace']}", file=sys.stderr, end="")
+
+
+# The path family each IPv6 product profile must go direct over (#1085). Only a pair whose nodes
+# both reach the server over IPv6 has its global addresses vouched for, so only that one uses IPv6.
+IPV6_PATH_FAMILY = {
+    "ipv6-both-control-over-ipv6": "ipv6",
+    "ipv6-both-behind-cgnat": "ipv4",
+    "ipv6-one-side-behind-cgnat": "ipv4",
+}
+
+
+def candidate_failures(rows: list[dict[str, object]]) -> list[str]:
+    """The #1085 rows that did not do what they prove, each named with why; printed too.
+
+    - Each IPv6 profile must go direct over the family in `IPV6_PATH_FAMILY`.
+    - A relayed pair's nodes must each report a relay-reflexive address on their own public IP.
+    """
+    failures = []
+    for row in rows:
+        scenario = row.get("scenario")
+        family = IPV6_PATH_FAMILY.get(str(scenario))
+        if row.get("coordinator_model") == "product" and family is not None:
+            if not row.get("direct") or row.get("path_family") != family:
+                failures.append(f"{scenario}: direct={row.get('direct')} family={row.get('path_family')}")
+        if "relay_reflexive" in row:
+            seen = row["relay_reflexive"]
+            public = row.get("public_addresses", [])
+            if len(seen) != len(public) or any(
+                not address or address.rsplit(":", 1)[0] != ip for address, ip in zip(seen, public)
+            ):
+                failures.append(f"{scenario}: relay_reflexive={seen} public={public}")
+    for failure in failures:
+        print(f"FAIL {failure}")
+    return failures
 
 
 def verdict(args: argparse.Namespace, rows: list[dict[str, object]]) -> int:
@@ -2682,6 +2840,8 @@ def verdict(args: argparse.Namespace, rows: list[dict[str, object]]) -> int:
             "coordinator-resumes", "established-tcp-cut", "port-only-tcp-cut",
         } else 2_000
         return int(len(cuts) != len(recovered) or not FUNCTIONAL and spread["max_ms"] >= limit)
+    if candidate_failures(rows):
+        return 1
     if args.relay_https_fixture:
         for row in rows:
             if "harness_error" in row:

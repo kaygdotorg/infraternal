@@ -332,9 +332,10 @@ async fn read_identity(channel: &dyn NodeChannel) -> Option<IdentityProbe> {
 }
 
 /// Asks a node about direct-path candidates (#515, D391) on its own, the way DNS support is asked: a strict
-/// older node refuses this probe alone and keeps its identity. `Some(lan)` when the node walks ordered candidate
-/// lists, with the LAN addresses it reported; `None` for an older node or no answer.
-async fn read_candidates(channel: &dyn NodeChannel) -> Option<Vec<std::net::SocketAddr>> {
+/// older node refuses this probe alone and keeps its identity. `Some` when the node walks ordered candidate
+/// lists, with the addresses it reported (LAN, global IPv6 and relay-reflexive, #1085); `None` for an older
+/// node or no answer.
+async fn read_candidates(channel: &dyn NodeChannel) -> Option<crate::candidates::Reported> {
     let reply = channel
         .call("mesh.identity", br#"{"candidates":true}"#.to_vec())
         .await
@@ -429,20 +430,32 @@ pub fn parse_ipv6_state(reply: &[u8]) -> Option<bool> {
 }
 
 /// Reads the candidate fields of a `mesh.identity` reply to a `{"candidates":true}` probe; the identity fields
-/// it also carries are read elsewhere. The store keeps at most two private, sendable LAN addresses of what this
-/// returns ([`crate::candidates::valid_lan`]).
+/// it also carries are read elsewhere. The store keeps at most two private, sendable LAN addresses
+/// ([`crate::candidates::valid_lan`]), one global IPv6 address ([`crate::candidates::valid_global`]) and one
+/// public IPv4 relay-reflexive address ([`crate::candidates::valid_relay_reflexive`]) of what this returns, and
+/// publishes the last two only while the server can vouch for them (`crate::candidates::vouched_*`).
 #[must_use]
-pub fn parse_candidates(reply: &[u8]) -> Option<Vec<std::net::SocketAddr>> {
-    /// The two fields this probe adds to the identity reply.
+pub fn parse_candidates(reply: &[u8]) -> Option<crate::candidates::Reported> {
+    /// The fields this probe adds to the identity reply.
     #[derive(serde::Deserialize)]
     struct Reply {
         #[serde(default)]
         candidates: bool,
         #[serde(default, deserialize_with = "deserialize_lan")]
         lan: Vec<std::net::SocketAddr>,
+        /// The node's stable global IPv6 address (#1085).
+        #[serde(default)]
+        global: Option<std::net::SocketAddr>,
+        /// What the node's relay saw as its mesh packets' source (#1085).
+        #[serde(default)]
+        relay_reflexive: Option<std::net::SocketAddr>,
     }
     let reply: Reply = parse_coordination_reply(reply)?;
-    reply.candidates.then_some(reply.lan)
+    reply.candidates.then_some(crate::candidates::Reported {
+        lan: reply.lan,
+        global: reply.global,
+        relay_reflexive: reply.relay_reflexive,
+    })
 }
 
 /// Requests DNS support on its own so a strict pre-DNS node can reject it without losing identity.
@@ -888,7 +901,7 @@ pub async fn run(
                         return;
                     };
                     let recorded = matches!(
-                        store.record_candidates(node, reported.as_deref()).await,
+                        store.record_candidates(node, reported.as_ref()).await,
                         Ok(true)
                     );
                     // A node that is IPv4-only must be marked before its peers' first snapshots too.
@@ -1417,6 +1430,33 @@ mod tests {
             "lan": ["10.0.0.1:51820", "[fd00::1]:51820", "10.0.0.2:51820"]
         });
         assert_eq!(parse_candidates(reply.to_string().as_bytes()), None);
+    }
+
+    /// #1085: a candidate reply carries the global IPv6 and relay-reflexive addresses next to the LAN ones;
+    /// without `candidates` it is an older node's reply and nothing is read.
+    #[test]
+    fn candidate_replies_carry_global_and_relay_reflexive_addresses() {
+        let reply = serde_json::json!({
+            "candidates": true,
+            "lan": ["10.0.0.1:51820"],
+            "global": "[2001:db8::7]:51820",
+            "relay_reflexive": "198.51.100.4:40000"
+        });
+        assert_eq!(
+            parse_candidates(reply.to_string().as_bytes()),
+            Some(crate::candidates::Reported {
+                lan: vec!["10.0.0.1:51820".parse().unwrap()],
+                global: Some("[2001:db8::7]:51820".parse().unwrap()),
+                relay_reflexive: Some("198.51.100.4:40000".parse().unwrap()),
+            })
+        );
+        let bare = serde_json::json!({"candidates": true});
+        assert_eq!(
+            parse_candidates(bare.to_string().as_bytes()),
+            Some(crate::candidates::Reported::default())
+        );
+        let older = serde_json::json!({"global": "[2001:db8::7]:51820"});
+        assert_eq!(parse_candidates(older.to_string().as_bytes()), None);
     }
 
     /// Refuse peer route arrays that exceed the accepted route count.

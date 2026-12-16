@@ -529,6 +529,139 @@ struct State {
     /// The current engine gives out its probe receiver once. Reuse it when the relay
     /// list changes without an engine restart.
     direct_answers: Option<Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Answer>>>>,
+    /// What the relay last saw as this node's mesh port's public address (#1085).
+    #[cfg(target_os = "linux")]
+    reflexive: RelayReflexive,
+}
+
+/// The public address and port a relay saw this node's mesh packets come from, and whether the
+/// coordinator has yet to hear about a change (#1085).
+///
+/// D196 has each node "learn its public address from the server and relays"; the server half
+/// is `presence.rs`, and this is the relay half. Each relay connection that comes up asks once
+/// ([`observe_reflexive`]), with the authenticated probe from the mesh port itself (seam C,
+/// D313 Q1), so the answer is the mapping peers must aim at. The node reports it in its
+/// candidate reply, and the coordinator publishes it only while the server can vouch for its IP
+/// (`candidates::vouched_relay_reflexive`).
+///
+/// A failed observation clears the address rather than keeping an old one: after a network
+/// change the old mapping is gone, and an address nobody saw lately must not be published. A
+/// relay that goes down keeps it, because the relay coming back up asks again, and clearing on
+/// every short drop would republish the mesh twice for nothing.
+///
+/// Observations run concurrently (one per relay connection that comes up) and take up to two
+/// seconds, so they can finish out of order. Each gets a number when it starts ([`Self::begin`]);
+/// a result older than the one the state holds is dropped, and a failure clears the address only
+/// when it comes from the relay that produced it. So a slow failure from a relay that flapped, or
+/// from a backup relay that cannot probe, never wipes a fresher good answer.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RelayReflexive {
+    /// The last address a relay answered, `None` before any answer or after a failed one.
+    address: Option<SocketAddr>,
+    /// The address changed since the coordinator was last told (`mesh.changed`).
+    changed: bool,
+    /// How many observations were started; the last one started has this number.
+    started: u64,
+    /// The number of the observation whose result the state holds, 0 before any.
+    applied: u64,
+    /// The relay whose answer `address` is, `None` while there is no address.
+    producer: Option<usize>,
+}
+
+#[cfg(target_os = "linux")]
+impl RelayReflexive {
+    /// Number a new observation; pass the number to [`Self::observed`] with its result.
+    fn begin(&mut self) -> u64 {
+        self.started += 1;
+        self.started
+    }
+
+    /// Take the result of observation `attempt` through relay `relay`; a change is remembered for
+    /// [`Self::take_change`].
+    ///
+    /// A result older than the one held is dropped. A carrier that cannot probe (the HTTPS
+    /// standby, a relay without IPv4: `Unsupported`) or a slot that closed meanwhile
+    /// (`NotConnected`) says nothing about the mapping, so it leaves the answer alone. A probe
+    /// that went out and failed clears the answer only when `relay` produced it: another relay
+    /// failing says nothing about this one's path.
+    fn observed(&mut self, attempt: u64, relay: usize, result: &io::Result<SocketAddr>) {
+        if attempt <= self.applied {
+            return;
+        }
+        let address = match result {
+            Ok(address) => Some(*address),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::NotConnected
+                ) =>
+            {
+                return;
+            }
+            Err(_) if self.producer != Some(relay) => return,
+            Err(_) => None,
+        };
+        self.applied = attempt;
+        self.producer = address.map(|_| relay);
+        self.set(address);
+    }
+
+    /// Forget the address, as when the mesh stops; a change is remembered as with a failure.
+    /// Observations already running are dropped by the paths generation, not here.
+    fn clear(&mut self) {
+        self.producer = None;
+        self.set(None);
+    }
+
+    /// Hold `address`, marking a change when it differs from the one held.
+    fn set(&mut self, address: Option<SocketAddr>) {
+        if address != self.address {
+            self.address = address;
+            self.changed = true;
+        }
+    }
+
+    /// Whether the address changed since the last call, resetting the mark.
+    fn take_change(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// The address for a candidate reply, resetting the change mark: the reply already tells
+    /// the coordinator, so a `mesh.changed` for the same address would only make it ask again.
+    fn take_for_reply(&mut self) -> Option<SocketAddr> {
+        self.changed = false;
+        self.address
+    }
+}
+
+/// Ask relay `relay` of `paths` once which public address it sees for this node's mesh port, and
+/// record the answer in `state` unless the paths it came from were replaced meanwhile (#1085).
+///
+/// It sends at most three probes (`PROBE_WAITS`, under two seconds) and sets no timer of its own
+/// (D81): a relay connection coming up is the only trigger, and a network change brings the
+/// connection down and up again.
+#[cfg(target_os = "linux")]
+async fn observe_reflexive(
+    paths: Arc<RelayPaths>,
+    observer: Arc<relay_path::Observer>,
+    state: Arc<Mutex<State>>,
+    relay: usize,
+    generation: u64,
+    attempt: u64,
+) {
+    let result = paths.observe(observer.as_ref(), relay).await;
+    if let Err(error) = &result {
+        tracing::debug!(%error, relay, "relay: no public address observation");
+    }
+    let mut state = lock(&state);
+    if state
+        .paths
+        .as_ref()
+        .is_some_and(|current| current.generation == generation)
+    {
+        state.reflexive.observed(attempt, relay, &result);
+    }
 }
 
 impl State {
@@ -1431,6 +1564,8 @@ impl RelayManager {
             state.recovery.clear();
             state.startup_replacement = None;
             state.direct_answers = None;
+            #[cfg(target_os = "linux")]
+            state.reflexive.clear();
             #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
             {
                 state.dns_generation = state.dns_generation.wrapping_add(1);
@@ -1454,6 +1589,23 @@ impl RelayManager {
                 let _serial = pool_turn(&state).await;
             });
         }
+    }
+
+    /// What this node's relay last saw as its mesh port's public address, for the candidate
+    /// reply (#1085). `None` before any relay answered, after a failed answer and after the mesh
+    /// stopped. Reading it takes the change mark too, under the same lock, so the reply is the
+    /// news and no `mesh.changed` follows for it; an answer that lands after the read marks a
+    /// change again.
+    #[cfg(target_os = "linux")]
+    pub(super) fn take_relay_reflexive(&self) -> Option<SocketAddr> {
+        lock(&self.state).reflexive.take_for_reply()
+    }
+
+    /// Whether the relay-reflexive address changed since the last call, so the node tells the
+    /// coordinator (`mesh.changed`) and it asks for candidates again (#1085).
+    #[cfg(target_os = "linux")]
+    pub(super) fn take_reflexive_change(&self) -> bool {
+        lock(&self.state).reflexive.take_change()
     }
 
     /// Rebuild pair tokens from the node's newly committed mesh identity.
@@ -2250,13 +2402,29 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
                     generation,
                     own,
                 });
-                (queue, take_rejudges(&mut locked))
+                (queue, take_rejudges(&mut locked), port)
             })
     };
-    let Ok((mut queue, rejudge)) = started else {
+    let Ok((mut queue, rejudge, port)) = started else {
         tracing::warn!("relay: the relay paths could not start");
         return;
     };
+    // Each relay that comes up is asked where it sees this node's mesh port (#1085). The own
+    // relay is a pipe in this process and has no address to observe from.
+    #[cfg(target_os = "linux")]
+    let observer = if own {
+        None
+    } else {
+        match crate::seam::Seam::open(port) {
+            Ok(seam) => Some(Arc::new(relay_path::Observer::new(seam))),
+            Err(error) => {
+                tracing::warn!(%error, "relay: this node's public address cannot be observed");
+                None
+            }
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = port;
     for (node, pair_generation, _) in rejudge {
         let owner = owner.clone();
         let state = state.clone();
@@ -2267,6 +2435,28 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
     let events_state = state.clone();
     spawn(async move {
         while let Some(event) = queue.recv().await {
+            #[cfg(target_os = "linux")]
+            if let (Event::RelayUp { relay }, Some(observer)) = (event, observer.as_ref()) {
+                let started = {
+                    let mut state = lock(&events_state);
+                    let running = state
+                        .paths
+                        .as_ref()
+                        .filter(|paths| paths.generation == generation)
+                        .map(|paths| paths.running.clone());
+                    running.map(|running| (running, state.reflexive.begin()))
+                };
+                if let Some((running, attempt)) = started {
+                    spawn(observe_reflexive(
+                        running,
+                        observer.clone(),
+                        events_state.clone(),
+                        relay,
+                        generation,
+                        attempt,
+                    ));
+                }
+            }
             match event {
                 Event::Active { peer, .. } => {
                     let node = NodeId(u64::from_be_bytes(std::array::from_fn(|index| {
@@ -2942,6 +3132,57 @@ mod tests {
             applying: None,
         }));
         RelayManager::new(owner, &RelayList::default())
+    }
+
+    /// #1085: stopping the mesh forgets the address and tells the coordinator, once.
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn mesh_down_forgets_the_relay_observation() {
+        let manager = bare_manager();
+        {
+            let mut state = lock(&manager.state);
+            let attempt = state.reflexive.begin();
+            state
+                .reflexive
+                .observed(attempt, 0, &Ok("198.51.100.21:41000".parse().unwrap()));
+        }
+        assert!(manager.take_reflexive_change());
+        assert_eq!(
+            lock(&manager.state).reflexive.address,
+            Some("198.51.100.21:41000".parse().unwrap())
+        );
+        manager.mesh_down();
+        assert_eq!(lock(&manager.state).reflexive.address, None);
+        assert!(manager.take_reflexive_change());
+        assert!(!manager.take_reflexive_change());
+    }
+
+    /// #1085: a candidate reply that carries the relay's answer takes its change mark, so the
+    /// coordinator is not told the same address again; an answer after the reply is news again.
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn a_candidate_reply_takes_the_relay_change_mark() {
+        let manager = bare_manager();
+        let answer = |address: &str| {
+            let mut state = lock(&manager.state);
+            let attempt = state.reflexive.begin();
+            state
+                .reflexive
+                .observed(attempt, 0, &Ok(address.parse().unwrap()));
+        };
+        answer("198.51.100.21:41000");
+        assert_eq!(
+            manager.take_relay_reflexive(),
+            Some("198.51.100.21:41000".parse().unwrap())
+        );
+        assert!(!manager.take_reflexive_change(), "the reply was the news");
+        answer("198.51.100.21:41007");
+        assert!(manager.take_reflexive_change());
+        assert_eq!(
+            manager.take_relay_reflexive(),
+            Some("198.51.100.21:41007".parse().unwrap()),
+            "reading again still answers"
+        );
     }
 
     /// Give `state` a pair that waits for a carrier, so the paths have a reason to start.
@@ -3929,11 +4170,132 @@ mod tests {
     }
 }
 
-/// Mesh-down path cleanup is tested without starting a `WireGuard` device or relay socket.
+/// #1085: the relay's view of this node's public address, as the candidate reply reports it.
+#[cfg(all(test, target_os = "linux"))]
+mod relay_reflexive_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::RelayReflexive;
+    use std::io;
+    use std::net::SocketAddr;
+
+    /// Start an observation through `relay` and give it `result` at once.
+    fn answer(reflexive: &mut RelayReflexive, relay: usize, result: &io::Result<SocketAddr>) {
+        let attempt = reflexive.begin();
+        reflexive.observed(attempt, relay, result);
+    }
+
+    /// A timed-out probe, the failure that clears an answer.
+    fn timed_out() -> io::Result<SocketAddr> {
+        Err(io::ErrorKind::TimedOut.into())
+    }
+
+    /// A new answer is reported once, the same answer again is not news, and a failed answer
+    /// clears the address (a stale mapping must not be published) and is news too. A carrier that
+    /// cannot probe, or a slot gone meanwhile, leaves the answer alone.
+    #[test]
+    fn each_change_is_reported_once_and_a_failure_clears_the_address() {
+        let mut reflexive = RelayReflexive::default();
+        assert!(!reflexive.take_change(), "nothing seen yet");
+        let first = "198.51.100.21:41000".parse().unwrap();
+        answer(&mut reflexive, 0, &Ok(first));
+        assert_eq!(reflexive.address, Some(first));
+        assert!(reflexive.take_change());
+        assert!(!reflexive.take_change(), "a change is reported once");
+        answer(&mut reflexive, 0, &Ok(first));
+        assert!(!reflexive.take_change(), "the same answer is not news");
+        let moved = "198.51.100.21:41007".parse().unwrap();
+        answer(&mut reflexive, 0, &Ok(moved));
+        assert_eq!(reflexive.address, Some(moved));
+        assert!(reflexive.take_change());
+        answer(&mut reflexive, 0, &timed_out());
+        assert_eq!(reflexive.address, None);
+        assert!(reflexive.take_change());
+        answer(&mut reflexive, 0, &timed_out());
+        assert!(!reflexive.take_change(), "a second failure is not news");
+        answer(&mut reflexive, 0, &Ok(first));
+        assert!(reflexive.take_change());
+        for silent in [io::ErrorKind::Unsupported, io::ErrorKind::NotConnected] {
+            answer(&mut reflexive, 0, &Err(silent.into()));
+            assert_eq!(
+                reflexive.address,
+                Some(first),
+                "{silent:?} says nothing about the mapping"
+            );
+            assert!(!reflexive.take_change());
+        }
+    }
+
+    /// Observations that finish out of order: a slow failure started before a fresh answer, or
+    /// a failure through another relay, leaves the answer; a newer failure through the relay
+    /// that produced it clears it, and a slow answer started before that is dropped.
+    #[test]
+    fn an_older_or_unrelated_failure_never_clears_a_fresh_answer() {
+        let mut reflexive = RelayReflexive::default();
+        let fresh = "198.51.100.21:41007".parse().unwrap();
+        let slow = reflexive.begin();
+        answer(&mut reflexive, 0, &Ok(fresh));
+        reflexive.observed(slow, 0, &timed_out());
+        assert_eq!(reflexive.address, Some(fresh), "the relay flapped");
+        answer(&mut reflexive, 1, &timed_out());
+        assert_eq!(reflexive.address, Some(fresh), "a backup relay failed");
+        assert!(reflexive.take_change());
+        assert!(!reflexive.take_change());
+        let late = reflexive.begin();
+        answer(&mut reflexive, 0, &timed_out());
+        assert_eq!(reflexive.address, None, "its own relay failed later");
+        reflexive.observed(late, 1, &Ok("198.51.100.21:41000".parse().unwrap()));
+        assert_eq!(reflexive.address, None, "an answer older than the failure");
+        answer(&mut reflexive, 1, &Ok(fresh));
+        assert_eq!(reflexive.address, Some(fresh));
+        answer(&mut reflexive, 0, &timed_out());
+        assert_eq!(reflexive.address, Some(fresh), "relay 1 produced it now");
+    }
+}
+
+/// Tests that drive the whole node plugin with a relay manager attached: `mesh.down` clearing
+/// relay pairs, and relay observations raising `mesh.changed` through `take_events`. They start
+/// no `WireGuard` device or relay socket.
 #[cfg(test)]
 mod mesh_down_review_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
+
+    /// #1085: a relay observation alone raises `mesh.changed`, once; when another change is
+    /// pending too, one event takes both marks, so the observation does not raise a second one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_relay_observation_raises_mesh_changed_once() {
+        use infraternal_plugin_api::AgentPlugin;
+
+        let changed = || vec![("mesh.changed", b"{}".to_vec())];
+        let mut plugin =
+            crate::node_actions::MeshNodePlugin::from_node(crate::node::Node::default());
+        plugin.relays = Some(RelayManager::new(
+            plugin.owner.clone(),
+            &RelayList::default(),
+        ));
+        let observe = |plugin: &crate::node_actions::MeshNodePlugin, address: &str| {
+            let manager = plugin.relays.as_ref().expect("relay manager");
+            let mut state = lock(&manager.state);
+            let attempt = state.reflexive.begin();
+            state
+                .reflexive
+                .observed(attempt, 0, &Ok(address.parse().expect("address fixture")));
+        };
+        assert!(plugin.take_events().is_empty(), "nothing happened yet");
+        observe(&plugin, "198.51.100.21:41000");
+        assert_eq!(plugin.take_events(), changed());
+        assert!(plugin.take_events().is_empty(), "reported once");
+        observe(&plugin, "198.51.100.21:41007");
+        plugin
+            .changed
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(plugin.take_events(), changed());
+        assert!(
+            plugin.take_events().is_empty(),
+            "the relay mark was taken with the other one"
+        );
+    }
 
     /// The `mesh.down` action clears relay pairs along with the node's mesh interface.
     #[test]
