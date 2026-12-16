@@ -110,6 +110,23 @@ The synthetic corpus includes each control kind, a zero link ID, truncated and
 overlong frames, a DATAGRAM header, and a valid enrollment URI. It contains no
 credentials or captured network data.
 
+## Edge ClientHello peek
+
+`edge_client_hello` compiles the edge's peek parser
+(`crates/infraternal-server/src/edge/client_hello.rs`, #1124) by path. Besides
+never panicking, it checks that a request for more bytes is always strictly
+more and never past the 16 KiB + 5 budget, that a parsed hello reads the same
+from exactly its own bytes and from a fresh scratch, and that re-cutting the
+hello into records of an input-chosen size reads the same. The seeds are real
+hellos from Chromium, curl, OpenSSL and Python captured on loopback; the
+server's ordinary tests replay them.
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false cargo +nightly fuzz run edge_client_hello \
+  fuzz/corpus/edge_client_hello -- \
+  -max_total_time=60 -max_len=32778 -rss_limit_mb=2048
+```
+
 ## Auth capability cookies
 
 `auth_cookie` includes the production capability reader source. It feeds up to
