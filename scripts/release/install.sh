@@ -29,8 +29,8 @@
 # root step, so it never writes under the TMPDIR it inherited.
 #
 # Usage:
-#   curl -fsSL https://infraternal.com/install.sh | sh
-#   curl -fsSL https://infraternal.com/install.sh | sh -s -- --channel edge
+#   curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://infraternal.com/install.sh | sh
+#   curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://infraternal.com/install.sh | sh -s -- --channel edge
 #   sh install.sh [--channel stable|edge] [--dir ABSOLUTE_PATH]
 #   sh install.sh --join https://server.example [--channel stable|edge] [--root]
 # --root adds the Mac as a system service that runs before anyone signs in. It keeps the Mac on
@@ -920,7 +920,7 @@ then run the installer again"
     max_bytes="$3"
     allow_missing="${4:-0}"
     if [ "$#" -ge 4 ]; then shift 4; else shift 3; fi
-    status="$(curl -q --silent --show-error --location --proto "$curl_proto" --proto-redir "$curl_proto" \
+    status="$(curl -q --silent --show-error --location --proto "$curl_proto" --proto-redir "$curl_proto" --tlsv1.2 \
       --connect-timeout 10 --max-time 180 --max-filesize "$max_bytes" "$@" -o "$dest" -w '%{http_code}' "$url")" ||
       fail "Could not download $url" "Check the network connection and run the installer again"
     if [ "$allow_missing" = "1" ] && [ "$status" = "404" ]; then

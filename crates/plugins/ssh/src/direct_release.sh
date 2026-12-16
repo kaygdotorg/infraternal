@@ -41,7 +41,7 @@ stop_release_download() {
 }
 fetch_release_file() {
     mkfifo -m 600 "$stage/download-pipe"
-    curl -qfsSL --no-buffer --proto '=https' --proto-redir '=https' --connect-timeout 30 "$release_base/$1" > "$stage/download-pipe" &
+    curl -qfsSL --no-buffer --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 "$release_base/$1" > "$stage/download-pipe" &
     curl_pid=$!
     exec 5< "$stage/download-pipe"
     rm "$stage/download-pipe"

@@ -3281,10 +3281,10 @@ fn every_printed_recovery_curl_forces_https() {
     let mut curls = 0;
     for text in printed {
         for line in text.lines().map(str::trim_start) {
-            if let Some(rest) = line.strip_prefix("curl ") {
+            if line.starts_with("curl ") {
                 curls += 1;
                 assert!(
-                    rest.starts_with("-qfsSL --proto '=https' --proto-redir '=https' "),
+                    line.starts_with(concat!(crate::printed_curl::curl_https!(), " ")),
                     "{line}"
                 );
             }

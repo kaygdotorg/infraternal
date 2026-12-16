@@ -957,7 +957,7 @@ mod tests {
     }
 
     /// When the download fails, nothing after it runs. The commands are joined
-    /// by `&&` and the installer is a file `curl -qfsSL --proto '=https' --proto-redir '=https'`
+    /// by `&&` and the installer is a file [`crate::printed_curl::INSTALLER_DOWNLOAD`]
     /// must save, so a failed download (where
     /// `curl | sh` would hand `sh` nothing and exit 0) stops the list: nothing moves and no
     /// path to run is printed. When every command works, the last one prints the fresh copy's

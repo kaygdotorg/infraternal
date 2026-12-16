@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SERVER_INIT_COMMAND } from "./install-release";
+import { CURL_HTTPS, SERVER_INIT_COMMAND } from "./install-release";
 import { buildSite, MANUAL_CHECK, writeFlatRedirects } from "./site-build";
 import { escapeHtml } from "./site-chrome";
 
@@ -173,9 +173,11 @@ test("the install page resolves releases dynamically without hardcoded versions,
     const landing = await readFile(join(site, "index.html"), "utf8");
     const html = await readFile(join(site, "install", "index.html"), "utf8");
     expect(html).toContain('data-install-page data-site-origin="https://infraternal.com"');
-    // Both landing and /install/ advertise the installer URL on Pages, and that exact file is built into the site output.
+    // Both landing and /install/ advertise the installer URL on Pages, fetched with the HTTPS-only download words
+    // (#1080), and that exact file is built into the site output.
+    const advertisedCommand = new RegExp(`${escapeHtml(CURL_HTTPS).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} (https://[^\\s<]+) \\| sh`);
     for (const pageHtml of [landing, html]) {
-      const match = /curl -fsSL (https:\/\/[^\s<]+) \| sh/.exec(pageHtml);
+      const match = advertisedCommand.exec(pageHtml);
       expect(match).not.toBeNull();
       const advertised = new URL(match![1]!);
       expect(advertised.origin).toBe("https://infraternal.com");

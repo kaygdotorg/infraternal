@@ -318,3 +318,14 @@ fn an_invalid_release_version_is_rejected_before_metadata_is_requested() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert!(requests.lock().expect("request fixture lock").is_empty());
 }
+
+/// The component transport asks `curl` for HTTPS only, on the first address and on every
+/// redirect, and for TLS 1.2 or newer (#1080). Pinned in full, so dropping or loosening any
+/// of these options turns this test red.
+#[test]
+fn curl_refuses_anything_but_https_and_tls_1_2() {
+    assert_eq!(
+        super::download::CURL_OPTIONS.join(" "),
+        "-q --fail --location --silent --show-error --proto =https --proto-redir =https --tlsv1.2 --max-redirs 3 --connect-timeout 15 --max-time 300"
+    );
+}

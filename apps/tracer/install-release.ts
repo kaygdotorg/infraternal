@@ -47,6 +47,62 @@ export const RELEASE_SIGNER_NAMESPACE = "infraternal-release";
 /** The principal name listed in `release/allowed_signers`. */
 export const RELEASE_SIGNER_PRINCIPAL = "release@infraternal.com";
 
+/**
+ * The download command every printed install line starts with (#1080). The site, the install wizard, the installer's
+ * usage lines, the docs and the commands `up` prints all use exactly these words; a test reads each of those sources
+ * so no copy drifts.
+ *
+ * - `-q` comes first so no `.curlrc` can add options; `-fsSL` fails on an HTTP error, stays quiet but shows errors,
+ *   and follows redirects.
+ * - `--proto '=https'` allows only HTTPS for the address given, and `--proto-redir '=https'` allows only HTTPS for
+ *   any redirect. Without them curl follows a redirect to plain HTTP (or FTP), and `sh` would run whatever a network
+ *   attacker answered there. `--proto` alone also binds redirects (curl does not let `--proto-redir` widen it); both
+ *   are spelled out so neither depends on the other.
+ * - `--tlsv1.2` refuses TLS older than 1.2. curl makes 1.2 the floor by itself only from 8.16, and the curl on many
+ *   current systems is older.
+ *
+ * `'=https'` is quoted because zsh (the default macOS shell) reads a bare word starting with `=` as a command
+ * lookup (`EQUALS`) and fails with `zsh: https not found`.
+ */
+export const CURL_HTTPS = "curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2";
+
+/** Characters a URL may hold and still print bare: none of them means anything to `sh`, `bash` or `zsh`. */
+const BARE_URL = /^[A-Za-z0-9._:/-]+$/;
+
+/** Whitespace and control characters, which never belong in a printed URL. */
+const URL_SPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f]/;
+
+/**
+ * `url` fetched by {@link CURL_HTTPS}: the start of every printed install line (#1080).
+ *
+ * The renderer checks `url` itself, so no caller can turn the line into something else:
+ * - it must parse as an HTTPS URL without a user name or password, so it starts with `https:`. A word starting
+ *   with `-` would be read by curl as an option, and a later `--proto =http` overrides the `--proto '=https'`
+ *   before it; such a word never parses as a URL;
+ * - it may hold no whitespace or control characters, which would split the word or hide text in a terminal;
+ * - anything outside {@link BARE_URL} is single-quoted with {@link shellQuoteArg}, so `;`, `$(`, quotes and the like
+ *   reach curl as text. The usual addresses print bare.
+ *
+ * @throws Error when `url` fails those checks: a printed command must never be one that is unsafe to paste.
+ */
+export function curlHttps(url: string): string {
+  let parsed: URL | undefined;
+  try {
+    parsed = new URL(url);
+  } catch {
+    parsed = undefined;
+  }
+  if (
+    URL_SPACE_OR_CONTROL.test(url) ||
+    parsed?.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== ""
+  ) {
+    throw new Error("an install command needs a plain https:// address");
+  }
+  return `${CURL_HTTPS} ${BARE_URL.test(url) ? url : shellQuoteArg(url)}`;
+}
+
 /** The server image filename offered on `/install/` (x86-64 Linux only, J1134/J1135). */
 export const SERVER_IMAGE_NAME = "infraternal";
 
@@ -185,14 +241,12 @@ export function parseInstallWizardQuery(search: string): InstallWizardState {
 }
 
 /**
- * Returns the `curl` one-liner for `channel`.
+ * Returns the `curl` one-liner for `channel`, downloading with {@link curlHttps} (#1080).
  * Stable omits `--channel` so the public command stays short; edge passes `--channel edge` explicitly.
  */
 export function installCommandFor(origin: string, channel: ReleaseChannel): string {
-  const cleanOrigin = origin.replace(/\/+$/, "");
-  return channel === "edge"
-    ? `curl -fsSL ${cleanOrigin}/install.sh | sh -s -- --channel edge`
-    : `curl -fsSL ${cleanOrigin}/install.sh | sh`;
+  const base = curlHttps(`${origin.replace(/\/+$/, "")}/install.sh`);
+  return channel === "edge" ? `${base} | sh -s -- --channel edge` : `${base} | sh`;
 }
 
 /**
@@ -214,10 +268,8 @@ export const SERVER_INIT_COMMAND = [
  *
  * Both Linux and Mac joins pipe the signed installer to `sh -s -- --join <server>`: the installer
  * verifies the release, puts the verified program in a private folder and runs it as the person;
- * `up` asks for sudo itself (D532). Server installs use the same installer command. Both fetches
- * pin HTTPS with `--proto '=https'` and refuse redirect downgrades with `--proto-redir '=https'`;
- * `'=https'` is quoted because zsh (the default macOS shell) expands an unquoted leading `=` word
- * as command-path substitution (`EQUALS`), which fails with `zsh: https not found`. The
+ * `up` asks for sudo itself (D532). Server installs use the same installer command. The download is
+ * {@link curlHttps}, so it refuses anything but HTTPS, redirects included (#1080). The
  * user-supplied link is single-quoted via {@link shellQuoteArg}.
  */
 export function buildInstallCommand(siteOrigin: string, state: InstallWizardState): string {
@@ -230,7 +282,7 @@ export function buildInstallCommand(siteOrigin: string, state: InstallWizardStat
     // No --name: every device joins under the device name it reports (D339, #716), and the
     // installer refuses options it does not know (#799).
   }
-  const base = `curl -qfsSL --proto '=https' --proto-redir '=https' ${cleanOrigin}/install`;
+  const base = curlHttps(`${cleanOrigin}/install`);
   return args.length ? `${base} | sh -s -- ${args.join(" ")}` : `${base} | sh`;
 }
 
