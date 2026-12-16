@@ -854,7 +854,8 @@ impl Peers {
                 (session, opened, observed, None)
             }
             Ok((_, OpenStep::Ended)) => return None,
-            // A task that failed may have started a shell before it did: end it to be sure.
+            // A task that failed may have started a shell before it did: it is ended below,
+            // whatever else the open's state says.
             Err(error) => (
                 self.open_tasks.remove(&error.id())?,
                 Err(BrowserPeerRefusal::ResourceUnavailable),
@@ -916,7 +917,14 @@ impl Peers {
                     None
                 }
             },
-            Err(refusal) if !pending.cancelled => pending.call.map(|call| refused(call, refusal)),
+            Err(refusal) if !pending.cancelled => {
+                // A panicked or stopped task never reported whether its shell started, so a
+                // shell it may have made is ended rather than left running untracked.
+                if failed.is_some() {
+                    self.end_shell(session);
+                }
+                pending.call.map(|call| refused(call, refusal))
+            }
             _ => {
                 self.end_shell(session);
                 pending

@@ -1096,6 +1096,53 @@ async fn a_panicked_open_task_logs_the_cause_and_stage() {
     );
 }
 
+/// An open whose task panics after its shell started ends that shell: the device sends the
+/// shell its end request instead of leaving it running untracked. Here the shell is a stand-in
+/// listening at the session's rendezvous, and the end request is the connection it receives.
+#[tokio::test]
+async fn a_panicked_open_task_ends_the_shell_it_started() {
+    let (_fixture, state) = shim_state();
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+    let reached = Arc::new(std::sync::Mutex::new(Some(reached_tx)));
+    let opener_state = state.clone();
+    let mut host = Host::new(state.clone(), PathBuf::from("/nonexistent"), None)
+        .with_identity_home(test_home(&state));
+    host.opener = Some(Arc::new(move |id: Uuid| -> Opening {
+        let (reached, state) = (Arc::clone(&reached), opener_state.clone());
+        Box::pin(async move {
+            // The shell has started: its rendezvous exists and takes connections.
+            let listener = tokio::net::UnixListener::bind(crate::sessions::rendezvous(
+                &state,
+                id.into_bytes(),
+            ))?;
+            tokio::spawn(async move {
+                let held = listener.accept().await;
+                if let Some(reached) = reached.lock().unwrap().take() {
+                    let _ = reached.send(());
+                }
+                std::future::pending::<()>().await;
+                drop(held);
+            });
+            // Then the open task fails before it reports anything.
+            let outcome: io::Result<()> = Ok(());
+            assert!(outcome.is_err(), "the stand-in opener fails its task");
+            outcome
+        })
+    }));
+    let mut peers = Peers::new(host);
+    let browser = Browser::opening(Uuid::from_bytes([9; 16]), SESSION);
+    assert!(peers.open_call(11, &browser.grant()).is_none());
+    let (call, ok, answer) = next_answer(&mut peers).await;
+    assert_eq!((call, ok), (11, false));
+    assert_eq!(refusal(&answer), "resource_unavailable");
+    assert_eq!(ended(&peers), [SESSION]);
+    tokio::time::timeout(Duration::from_secs(30), reached_rx)
+        .await
+        .expect("the started shell is asked to end")
+        .unwrap();
+    assert!(peers.pending_opens.is_empty());
+}
+
 /// A second open of a session that is still opening is refused, so two shells never race for
 /// one session id.
 #[tokio::test]
