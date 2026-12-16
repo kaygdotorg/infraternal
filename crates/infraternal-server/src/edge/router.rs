@@ -3,10 +3,12 @@
 //!
 //! # What happens to one connection
 //!
-//! 1. **Admit.** [`Router::admit`] takes a peeking slot before any byte is read: one from a process-wide pool of
-//!    [`Limits::peeking`] slots, and one of [`Limits::peeking_per_source`] for the client's address (its IPv4
-//!    address, or its IPv6 /64). A full pool refuses at once. The per-source cap comes first in spirit (ENGINEERING
-//!    P1): one network cannot take every slot, and the global pool is the backstop.
+//! 1. **Admit.** [`Router::admit`] takes two slots before any byte is read, each from a process-wide count and from
+//!    the client network's share (its IPv4 address, or its IPv6 /64): a peeking slot ([`Limits::peeking`],
+//!    [`Limits::peeking_per_source`]), held until the hello is replayed, and a connection slot ([`Limits::active`],
+//!    [`Limits::active_per_source`]), held until the splice ends. A full count refuses at once. The per-network
+//!    share comes first in spirit (ENGINEERING P1): one network cannot take every slot, and the global count is the
+//!    backstop that keeps the process below its file descriptor limit.
 //! 2. **Peek.** [`Admission::open`] reads the client's first bytes into a pooled buffer and asks
 //!    [`client_hello::peek`] for the hello, reading more while it says [`Peek::NeedMore`]. The whole read runs under
 //!    one deadline ([`Limits::peek_deadline`]), so a client that drips bytes cannot keep its slot.
@@ -82,6 +84,20 @@ pub const MAX_PEEKING: usize = 256;
 /// home router, while one network can never hold more than a sixteenth of the pool.
 pub const MAX_PEEKING_PER_SOURCE: usize = 16;
 
+/// How many connections the edge holds at once, from admission until both directions of the splice have ended.
+///
+/// Each one costs two file descriptors, two 8 KiB copy buffers and one task, so 4,096 connections hold at most
+/// 8,192 descriptors and 64 MiB of buffers. That sits well below a service's usual descriptor limit, so the edge
+/// refuses new connections before the process runs out of descriptors (and stops accepting altogether). Without
+/// this cap, connections that finished their peek were held by nothing but the client's patience.
+pub const MAX_ACTIVE: usize = 4096;
+
+/// How many of the [`MAX_ACTIVE`] connections one client network (an IPv4 address or an IPv6 /64) may hold at once.
+///
+/// A browser keeps about six connections per site and a page may use several sites; 64 leaves room for a few busy
+/// devices behind one home router, while one network can never hold more than a sixty-fourth of the edge.
+pub const MAX_ACTIVE_PER_SOURCE: usize = 64;
+
 /// The shortest time between two info-level summaries of refused connections.
 ///
 /// Each refusal is a debug line; the summary is what an operator normally sees. A minute is often enough to notice
@@ -98,6 +114,10 @@ pub struct Limits {
     pub peeking: usize,
     /// Connections in the peek stage at once from one client network ([`MAX_PEEKING_PER_SOURCE`]). At least 1.
     pub peeking_per_source: usize,
+    /// Connections held at once, peeking or spliced, from all clients ([`MAX_ACTIVE`]). At least 1.
+    pub active: usize,
+    /// Connections held at once from one client network ([`MAX_ACTIVE_PER_SOURCE`]). At least 1.
+    pub active_per_source: usize,
     /// The deadline for the whole `ClientHello` ([`PEEK_DEADLINE`]).
     pub peek_deadline: Duration,
     /// The deadline for connecting to the service and replaying the hello ([`CONNECT_DEADLINE`]).
@@ -111,6 +131,8 @@ impl Default for Limits {
         Self {
             peeking: MAX_PEEKING,
             peeking_per_source: MAX_PEEKING_PER_SOURCE,
+            active: MAX_ACTIVE,
+            active_per_source: MAX_ACTIVE_PER_SOURCE,
             peek_deadline: PEEK_DEADLINE,
             connect_deadline: CONNECT_DEADLINE,
             refusal_summary_every: REFUSAL_SUMMARY_EVERY,
@@ -280,6 +302,10 @@ pub enum Refused {
     Busy,
     /// The client's network already held its share of peeking slots ([`Limits::peeking_per_source`]).
     SourceBusy,
+    /// The edge already held as many connections as it may ([`Limits::active`]).
+    ActiveBusy,
+    /// The client's network already held its share of connections ([`Limits::active_per_source`]).
+    ActiveSourceBusy,
     /// The whole `ClientHello` did not arrive within [`Limits::peek_deadline`].
     Deadline,
     /// The client ended its stream before its `ClientHello` was complete.
@@ -305,6 +331,8 @@ impl Refused {
         match self {
             Self::Busy => "every peeking slot is taken",
             Self::SourceBusy => "this network holds its share of peeking slots",
+            Self::ActiveBusy => "every connection slot is taken",
+            Self::ActiveSourceBusy => "this network holds its share of connections",
             Self::Deadline => "client hello deadline passed",
             Self::Closed => "client closed before its hello was complete",
             Self::ReadFailed => "reading the client hello failed",
@@ -318,7 +346,7 @@ impl Refused {
 
     /// How many kinds of refusal the summary counts apart. Every rule of the `ClientHello` reader counts as one
     /// kind, `malformed`.
-    const KINDS: usize = 10;
+    const KINDS: usize = 12;
 
     /// The summary's name for each kind, in [`Refused::kind`] order.
     const KIND_NAMES: [&'static str; Self::KINDS] = [
@@ -332,6 +360,8 @@ impl Refused {
         "no_route",
         "service_unreachable",
         "service_timed_out",
+        "active_busy",
+        "active_source_busy",
     ];
 
     /// This refusal's place in [`Refused::KIND_NAMES`] and in the counters.
@@ -347,6 +377,8 @@ impl Refused {
             Self::NoRoute => 7,
             Self::ServiceUnreachable => 8,
             Self::ServiceTimedOut => 9,
+            Self::ActiveBusy => 10,
+            Self::ActiveSourceBusy => 11,
         }
     }
 }
@@ -473,6 +505,118 @@ impl Buffers {
     }
 }
 
+/// Which of a [`Router`]'s two kinds of slot a [`Slot`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pool {
+    /// A connection still reading its `ClientHello` and connecting to its service.
+    Peeking,
+    /// A connection the edge holds at all, from admission until its splice has ended.
+    Active,
+}
+
+/// Which cap of a [`Bucket`] was full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Full {
+    /// The process-wide count.
+    Total,
+    /// The client network's count.
+    Source,
+}
+
+/// One kind of slot: a process-wide count and a count per client network, both bounded (ENGINEERING P1).
+struct Bucket {
+    /// The process-wide slots.
+    total: Arc<Semaphore>,
+    /// How many slots one client network may hold.
+    per_source: usize,
+    /// Slots held per client network. An entry exists only while its count is at least 1, so the map holds at most
+    /// as many entries as the bucket has slots.
+    sources: Mutex<HashMap<Source, usize>>,
+}
+
+impl Bucket {
+    /// A bucket of `total` slots, `per_source` of them per network, with map room for `expected` networks.
+    fn new(total: usize, per_source: usize, expected: usize) -> Self {
+        Self {
+            total: Arc::new(Semaphore::new(total)),
+            per_source,
+            sources: Mutex::new(HashMap::with_capacity(expected)),
+        }
+    }
+
+    /// Takes one slot for `source`: the process-wide permit and one of the network's share. A refusal holds
+    /// nothing (the permit is dropped with it).
+    fn take(&self, source: Source) -> Result<OwnedSemaphorePermit, Full> {
+        let Ok(permit) = Arc::clone(&self.total).try_acquire_owned() else {
+            return Err(Full::Total);
+        };
+        let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = sources.entry(source).or_insert(0);
+        if *held >= self.per_source {
+            return Err(Full::Source);
+        }
+        *held = held.saturating_add(1);
+        Ok(permit)
+    }
+
+    /// Gives back one of `source`'s slots; the caller drops the permit.
+    fn give_back(&self, source: Source) {
+        let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = sources.get_mut(&source) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                sources.remove(&source);
+            }
+        }
+    }
+}
+
+/// One slot a connection holds, given back when it is dropped: the network's count first, then the permit.
+struct Slot {
+    /// The router the slot belongs to.
+    router: Arc<Router>,
+    /// Which bucket it came from.
+    pool: Pool,
+    /// The client network it is counted against.
+    source: Source,
+    /// The process-wide permit, released after the network's count.
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.router.bucket(self.pool).give_back(self.source);
+    }
+}
+
+/// A buffer pair lent from the router's pool for one peek, returned to the pool when the lease is dropped, also
+/// when the peek is cancelled.
+struct Lease {
+    /// The router whose pool the pair goes back to.
+    router: Arc<Router>,
+    /// The pair; `None` only once it has been returned.
+    buffers: Option<Buffers>,
+}
+
+impl Lease {
+    /// The lent pair.
+    fn buffers(&mut self) -> &mut Buffers {
+        self.buffers.get_or_insert_with(Buffers::new)
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(buffers) = self.buffers.take() {
+            self.router
+                .pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(buffers);
+        }
+    }
+}
+
 /// The edge's TCP side: admits connections, reads their `ClientHello`, picks a route and passes them on.
 ///
 /// Share it as an `Arc<Router>`; [`Router::serve`] runs the accept loop, and [`Router::admit`] with
@@ -482,13 +626,12 @@ pub struct Router {
     routes: Routes,
     /// The bounds.
     limits: Limits,
-    /// The process-wide peeking slots.
-    peeking: Arc<Semaphore>,
-    /// Peeking slots held per client network. An entry exists only while its count is at least 1, so the map never
-    /// holds more than [`Limits::peeking`] entries, and it is allocated with that capacity up front.
-    sources: Mutex<HashMap<Source, usize>>,
-    /// Buffer pairs not in use. A pair is taken with a slot and returned when the slot is, so the pool never holds
-    /// more than [`Limits::peeking`] pairs; it grows only up to the most connections ever peeking at once.
+    /// Slots for connections still peeking.
+    peeking: Bucket,
+    /// Slots for every connection the edge holds, peeking or spliced.
+    active: Bucket,
+    /// Buffer pairs not in use. A pair is lent for one peek, so the pool never holds more than
+    /// [`Limits::peeking`] pairs; it grows only up to the most connections ever peeking at once.
     pool: Mutex<Vec<Buffers>>,
     /// Counts and logs refusals.
     refusals: RefusalLog,
@@ -501,13 +644,17 @@ impl Router {
         let limits = Limits {
             peeking: limits.peeking.max(1),
             peeking_per_source: limits.peeking_per_source.max(1),
+            active: limits.active.max(1),
+            active_per_source: limits.active_per_source.max(1),
             ..limits
         };
         Arc::new(Self {
             routes,
             limits,
-            peeking: Arc::new(Semaphore::new(limits.peeking)),
-            sources: Mutex::new(HashMap::with_capacity(limits.peeking)),
+            peeking: Bucket::new(limits.peeking, limits.peeking_per_source, limits.peeking),
+            // Room for as many networks as can peek at once; the map grows past that only while more networks hold
+            // spliced connections, never past `active` entries.
+            active: Bucket::new(limits.active, limits.active_per_source, limits.peeking),
             pool: Mutex::new(Vec::with_capacity(limits.peeking)),
             refusals: RefusalLog::new(limits.refusal_summary_every),
         })
@@ -519,34 +666,50 @@ impl Router {
         &self.routes
     }
 
-    /// Takes a peeking slot for a connection from `peer`, before reading anything from it.
+    /// Takes a connection slot and a peeking slot for a connection from `peer`, before reading anything from it.
+    /// The peeking slot is given back when [`Admission::open`] returns; the connection slot stays with the
+    /// [`Handoff`] until its splice has ended.
     ///
     /// # Errors
     ///
-    /// [`Refused::Busy`] when every slot is taken, [`Refused::SourceBusy`] when `peer`'s network holds its share.
-    /// Either way the refusal is logged and the caller just drops the socket.
+    /// [`Refused::Busy`] or [`Refused::SourceBusy`] when the peeking slots, and [`Refused::ActiveBusy`] or
+    /// [`Refused::ActiveSourceBusy`] when the connection slots, are all taken or `peer`'s network holds its share.
+    /// The refusal is logged and the caller just drops the socket.
     pub fn admit(self: &Arc<Self>, peer: IpAddr) -> Result<Admission, Refused> {
-        let Ok(permit) = Arc::clone(&self.peeking).try_acquire_owned() else {
-            self.refusals.note(Refused::Busy, None);
-            return Err(Refused::Busy);
-        };
         let source = Source::of(peer);
-        {
-            let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
-            let held = sources.entry(source).or_insert(0);
-            if *held >= self.limits.peeking_per_source {
-                drop(sources);
-                self.refusals.note(Refused::SourceBusy, None);
-                return Err(Refused::SourceBusy);
+        let peeking = self.slot(Pool::Peeking, source)?;
+        let active = self.slot(Pool::Active, source)?;
+        Ok(Admission { peeking, active })
+    }
+
+    /// Takes one slot of `pool` for `source`, or logs and returns the refusal.
+    fn slot(self: &Arc<Self>, pool: Pool, source: Source) -> Result<Slot, Refused> {
+        match self.bucket(pool).take(source) {
+            Ok(permit) => Ok(Slot {
+                router: Arc::clone(self),
+                pool,
+                source,
+                _permit: permit,
+            }),
+            Err(full) => {
+                let refused = match (pool, full) {
+                    (Pool::Peeking, Full::Total) => Refused::Busy,
+                    (Pool::Peeking, Full::Source) => Refused::SourceBusy,
+                    (Pool::Active, Full::Total) => Refused::ActiveBusy,
+                    (Pool::Active, Full::Source) => Refused::ActiveSourceBusy,
+                };
+                self.refusals.note(refused, None);
+                Err(refused)
             }
-            *held = held.saturating_add(1);
         }
-        Ok(Admission {
-            router: Arc::clone(self),
-            source,
-            _permit: permit,
-            buffers: None,
-        })
+    }
+
+    /// The bucket a [`Pool`] names.
+    fn bucket(&self, pool: Pool) -> &Bucket {
+        match pool {
+            Pool::Peeking => &self.peeking,
+            Pool::Active => &self.active,
+        }
     }
 
     /// Accepts connections on `listener` until accepting fails for a reason other than one connection's own, and
@@ -582,13 +745,18 @@ impl Router {
         }
     }
 
-    /// Takes a buffer pair from the pool, or allocates one when the pool is empty.
-    fn take_buffers(&self) -> Buffers {
-        self.pool
+    /// Lends a buffer pair from the pool, or a new one when the pool is empty.
+    fn lease(self: &Arc<Self>) -> Lease {
+        let buffers = self
+            .pool
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pop()
-            .unwrap_or_else(Buffers::new)
+            .unwrap_or_else(Buffers::new);
+        Lease {
+            router: Arc::clone(self),
+            buffers: Some(buffers),
+        }
     }
 
     /// How many buffer pairs wait in the pool (tests check that pairs are reused, not reallocated).
@@ -601,62 +769,39 @@ impl Router {
     }
 }
 
-/// A connection's peeking slot. Dropping it (or finishing [`Admission::open`]) gives the slot, the client network's
-/// count and the buffers back.
+/// A connection's slots while it peeks: a peeking slot, given back when [`Admission::open`] returns, and a
+/// connection slot, which the [`Handoff`] keeps. Dropping it gives both back.
 pub struct Admission {
-    /// The router the slot belongs to.
-    router: Arc<Router>,
-    /// The client network the slot is counted against.
-    source: Source,
-    /// The process-wide slot, released on drop.
-    _permit: OwnedSemaphorePermit,
-    /// The buffer pair, while the connection is peeking.
-    buffers: Option<Buffers>,
-}
-
-impl Drop for Admission {
-    fn drop(&mut self) {
-        if let Some(buffers) = self.buffers.take() {
-            self.router
-                .pool
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(buffers);
-        }
-        let mut sources = self
-            .router
-            .sources
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(held) = sources.get_mut(&self.source) {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
-                sources.remove(&self.source);
-            }
-        }
-    }
+    /// The peeking slot.
+    peeking: Slot,
+    /// The connection slot.
+    active: Slot,
 }
 
 impl Admission {
     /// Reads `client`'s `ClientHello`, picks its route, connects to the service and replays the bytes read so far.
     ///
-    /// The slot and the buffers are given back when this returns, whatever the answer.
+    /// The peeking slot and the buffers are given back when this returns, whatever the answer; on success the
+    /// connection slot moves into the [`Handoff`].
     ///
     /// # Errors
     ///
     /// The [`Refused`] reason, already logged. The caller drops `client`, which closes it.
-    pub async fn open(mut self, mut client: TcpStream) -> Result<Handoff, Refused> {
-        let limits = self.router.limits;
+    pub async fn open(self, mut client: TcpStream) -> Result<Handoff, Refused> {
+        let Self { peeking, active } = self;
+        let router = &peeking.router;
+        let limits = router.limits;
         // Without this, the client's later small writes could wait for an acknowledgement before being sent on.
         let _ = client.set_nodelay(true);
-        let buffers = self.buffers.insert(self.router.take_buffers());
+        let mut lease = router.lease();
+        let buffers = lease.buffers();
         let Ok(answer) = timeout(
             limits.peek_deadline,
-            read_hello(&mut client, buffers, &self.router),
+            read_hello(&mut client, buffers, router),
         )
         .await
         else {
-            self.router.refusals.note(Refused::Deadline, None);
+            router.refusals.note(Refused::Deadline, None);
             return Err(Refused::Deadline);
         };
         let (filled, route) = answer?;
@@ -669,11 +814,11 @@ impl Admission {
         {
             Ok(Ok(target)) => target,
             Ok(Err(_)) => {
-                self.router.refusals.note(Refused::ServiceUnreachable, None);
+                router.refusals.note(Refused::ServiceUnreachable, None);
                 return Err(Refused::ServiceUnreachable);
             }
             Err(_) => {
-                self.router.refusals.note(Refused::ServiceTimedOut, None);
+                router.refusals.note(Refused::ServiceTimedOut, None);
                 return Err(Refused::ServiceTimedOut);
             }
         };
@@ -681,6 +826,7 @@ impl Admission {
             client,
             target,
             route,
+            _active: active,
         })
     }
 }
@@ -766,6 +912,8 @@ pub struct Handoff {
     target: TcpStream,
     /// Where it went, and why.
     route: Route,
+    /// The connection slot, given back when the splice ends (or the handoff is dropped).
+    _active: Slot,
 }
 
 impl Handoff {

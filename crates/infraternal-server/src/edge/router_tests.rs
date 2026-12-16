@@ -393,7 +393,7 @@ async fn a_client_that_holds_back_its_hello_is_refused_at_the_deadline() {
     assert_eq!(answer.err(), Some(Refused::Deadline));
     // Closing is checked by the other refusal tests (a read here would race the paused clock).
     // The slot came back with the refusal.
-    assert_eq!(router.peeking.available_permits(), limits.peeking);
+    assert_eq!(router.peeking.total.available_permits(), limits.peeking);
 }
 
 /// The process-wide slot count refuses the next connection until a slot is given back.
@@ -520,7 +520,7 @@ async fn buffers_are_reused_not_reallocated() {
     let router = Router::new(sites.routes(Fallback::Refuse), Limits::default());
     assert_eq!(router.pooled(), 0);
     let (_client, answer) = send(&router, CHROMIUM).await;
-    let _handoff = answer.unwrap();
+    let handoff = answer.unwrap();
     assert_eq!(
         router.pooled(),
         1,
@@ -533,9 +533,23 @@ async fn buffers_are_reused_not_reallocated() {
         1,
         "the same pair served the second connection"
     );
-    assert_eq!(router.peeking.available_permits(), router.limits.peeking);
     assert_eq!(
-        router.sources.lock().unwrap().len(),
+        router.peeking.total.available_permits(),
+        router.limits.peeking
+    );
+    // Only the first connection's handoff still holds a connection slot, until it is dropped.
+    assert_eq!(
+        router.active.total.available_permits(),
+        router.limits.active - 1
+    );
+    drop(handoff);
+    assert_eq!(
+        router.active.total.available_permits(),
+        router.limits.active
+    );
+    assert_eq!(router.active.sources.lock().unwrap().len(), 0);
+    assert_eq!(
+        router.peeking.sources.lock().unwrap().len(),
         0,
         "no network keeps a count"
     );
@@ -640,6 +654,8 @@ fn every_refusal_has_its_own_reason() {
         Refused::NoRoute,
         Refused::ServiceUnreachable,
         Refused::ServiceTimedOut,
+        Refused::ActiveBusy,
+        Refused::ActiveSourceBusy,
     ];
     let mut reasons: Vec<&str> = all.into_iter().map(Refused::as_str).collect();
     reasons.push(Refused::Malformed(Malformed::TooLarge).as_str());
@@ -795,7 +811,41 @@ fn every_refusal_kind_is_counted_apart() {
         Refused::NoRoute,
         Refused::ServiceUnreachable,
         Refused::ServiceTimedOut,
+        Refused::ActiveBusy,
+        Refused::ActiveSourceBusy,
     ];
     let kinds: Vec<usize> = all.into_iter().map(Refused::kind).collect();
     assert_eq!(kinds, (0..Refused::KINDS).collect::<Vec<_>>());
+}
+
+/// A spliced connection keeps its connection slot after its peek is over: the process-wide count and the network's
+/// share both refuse new connections until the handoff ends.
+#[tokio::test]
+async fn connection_slots_are_held_until_the_handoff_ends() {
+    let sites = Sites::bind().await;
+    let limits = Limits {
+        active: 2,
+        active_per_source: 1,
+        ..Limits::default()
+    };
+    let router = Router::new(sites.routes(Fallback::Refuse), limits);
+    let (_client, answer) = send(&router, CHROMIUM).await;
+    let handoff = answer.unwrap();
+    assert_eq!(router.peeking.total.available_permits(), limits.peeking);
+    // The handoff came from 127.0.0.1, which now holds its one connection.
+    assert_eq!(
+        router.admit(Ipv4Addr::LOCALHOST.into()).err(),
+        Some(Refused::ActiveSourceBusy)
+    );
+    let other = router.admit(Ipv4Addr::new(192, 0, 2, 2).into()).unwrap();
+    assert_eq!(
+        router.admit(Ipv4Addr::new(192, 0, 2, 3).into()).err(),
+        Some(Refused::ActiveBusy)
+    );
+    // A connection refusal gives back the peeking slot it took first.
+    assert_eq!(router.peeking.total.available_permits(), limits.peeking - 1);
+    drop(other);
+    drop(handoff);
+    let _again = router.admit(Ipv4Addr::LOCALHOST.into()).unwrap();
+    assert_eq!(router.active.total.available_permits(), 1);
 }
