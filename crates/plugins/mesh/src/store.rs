@@ -2029,13 +2029,15 @@ impl Store {
     }
     /// Record what a node said about direct-path candidates when it attached (#515, #1085): whether it walks an
     /// ordered list; its LAN addresses, filtered to at most two private, sendable ones; its global IPv6 address,
-    /// filtered to one global unicast one; and the address its relay saw. `None` means the node refused the probe
-    /// (an older build), which stores "unsupported" and no addresses.
+    /// filtered to one global unicast one ([`crate::candidates::valid_global`]); and the address its relay saw,
+    /// kept only when it is a sendable public IPv4 address ([`crate::candidates::valid_relay_reflexive`]). `None`
+    /// means the node refused the probe (an older build), which stores "unsupported" and no addresses.
     ///
-    /// The relay-reflexive address is stored as reported and checked only when the row is loaded
-    /// ([`stored_candidates`]): the check compares it with the node's control and server-reflexive IPs, either of
-    /// which may change after this write, so it must run on the current values. The global address is checked
-    /// once, here.
+    /// Those are static checks on the shape of what was reported, so a report that could never be published
+    /// writes nothing. Whether the global and relay-reflexive addresses are published is decided only when the row
+    /// is loaded ([`stored_candidates`], `vouched_global` and `vouched_relay_reflexive`): that compares them with
+    /// the node's control and server-reflexive addresses, either of which may change after this write, so it must
+    /// run on the current values.
     ///
     /// Writes, and advances the revision, only when something changed. Returns whether it did.
     /// # Errors
