@@ -1051,4 +1051,32 @@ mod push_tests {
         assert!(sent[0].get("relays").is_none());
         worker.abort();
     }
+
+    /// The relay host's channel records the server's configured address as it is connected,
+    /// before its worker first runs (#1116). Recorded later, a device channel connected right
+    /// after it could find no address, and the server's own device would be attached at an
+    /// address only the server's computer can reach.
+    #[tokio::test]
+    async fn the_server_address_is_recorded_when_the_relay_host_connects() {
+        use infraternal_plugin_api::Plugin as _;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("../../infraternal-server/migrations")
+            .run(&pool)
+            .await
+            .unwrap();
+        let plugin = crate::socket::MeshPlugin::new(pool);
+        let relay = Arc::new(Recorder::new(true, Ok("{}")));
+        assert_eq!(plugin.service().server_address(), None);
+        let work = plugin.node_connected(relay.clone());
+        assert!(work.is_some());
+        assert_eq!(
+            plugin.service().server_address(),
+            Some(relay.observed_ip()),
+            "recorded before the relay host's worker ran"
+        );
+    }
 }

@@ -988,6 +988,20 @@ impl Store {
         &self.server_device
     }
 
+    /// Whether `host` (a node channel's id) is the server computer's own device: the host the server
+    /// agent mark names, under every condition of [`marked_server_device_sql!`] (#1116).
+    pub async fn is_server_device(&self, host: &str) -> bool {
+        sqlx::query_scalar::<_, bool>(concat!(
+            "SELECT COALESCE(unhex(?,'-')=",
+            marked_server_device_sql!(),
+            ",0)"
+        ))
+        .bind(host)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(false)
+    }
+
     /// The node of the server computer's own device, the mesh's server node, while it has one (#1116).
     pub async fn server_node(&self) -> Option<NodeId> {
         let id: Option<i64> = sqlx::query_scalar(concat!(

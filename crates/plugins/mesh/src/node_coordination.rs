@@ -32,6 +32,46 @@ async fn update_listener(
     false
 }
 
+/// Whether devices elsewhere could not reach `address`: unspecified, loopback, or private
+/// (IPv4 RFC 1918, IPv6 unique local). An IPv4 address a dual-stack listener reports in its
+/// IPv6 form (`::ffff:a.b.c.d`) is judged as that IPv4 address.
+fn unreachable_elsewhere(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_loopback() || v4.is_private(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => unreachable_elsewhere(v4.into()),
+            None => {
+                v6.is_unspecified() || v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+            }
+        },
+    }
+}
+
+/// The endpoint a node is attached with: the address its channel was seen at, and its mesh port.
+///
+/// The server's own device usually runs on the server's computer and connects over loopback or a
+/// private address, which no other device can reach. For that device only, and only for such an
+/// address, the server's configured address ([`MeshService::server_address`], its enrollment
+/// endpoint) is used instead, as the embedded node used before #1116. Every other node keeps what
+/// it was seen at. An unspecified address with nothing configured gives no endpoint.
+async fn attach_endpoint(
+    store: &Store,
+    service: &MeshService,
+    host: &str,
+    observed: std::net::IpAddr,
+    port: u16,
+) -> Option<std::net::SocketAddr> {
+    let address = match service.server_address() {
+        Some(configured)
+            if unreachable_elsewhere(observed) && store.is_server_device(host).await =>
+        {
+            configured
+        }
+        _ => observed,
+    };
+    (!address.is_unspecified()).then(|| std::net::SocketAddr::new(address, port))
+}
+
 /// The first wait before a worker reads a mesh snapshot again after a failed read.
 const SNAPSHOT_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 /// The longest wait between snapshot reads while they fail.
@@ -789,9 +829,14 @@ pub async fn run(
                     None
                 };
                 let reported = read_hostname(channel.as_ref()).await;
-                let ip = channel.observed_ip();
-                let endpoint =
-                    (!ip.is_unspecified()).then(|| std::net::SocketAddr::new(ip, identity.port));
+                let endpoint = attach_endpoint(
+                    &store,
+                    &service,
+                    channel.id(),
+                    channel.observed_ip(),
+                    identity.port,
+                )
+                .await;
                 let attached = {
                     let Ok(_permit) = work.acquire().await else {
                         return;
@@ -2466,6 +2511,62 @@ mod tests {
         };
         assert!(opened.duration_since(before) >= QUIET, "{attempts:?}");
         task.abort();
+    }
+
+    /// #1116: the server's own device, seen at a loopback, private or unspecified address, is
+    /// attached at the server's configured address; at a public address it keeps that. Any other
+    /// device keeps what it was seen at, private or not, and nothing changes while no address is
+    /// configured.
+    #[tokio::test]
+    async fn only_the_servers_own_device_falls_back_to_the_configured_address() {
+        let service = service().await;
+        let store = service.dataplane();
+        let server = crate::server_device_fixture::SERVER_DEVICE;
+        let other = "00000000-0000-4000-8000-0000000000b1";
+        let at = |address: &str| -> std::net::IpAddr { address.parse().unwrap() };
+        let endpoint = |address: &str| -> Option<std::net::SocketAddr> {
+            Some(std::net::SocketAddr::new(address.parse().unwrap(), 51820))
+        };
+        assert_eq!(
+            attach_endpoint(&store, &service, server, at("127.0.0.1"), 51820).await,
+            endpoint("127.0.0.1"),
+            "nothing configured"
+        );
+        assert_eq!(
+            attach_endpoint(&store, &service, server, at("0.0.0.0"), 51820).await,
+            None
+        );
+        service.set_server_address(at("198.51.100.7"));
+        for seen in [
+            "127.0.0.1",
+            "10.20.30.40",
+            "0.0.0.0",
+            "::1",
+            "fd00::5",
+            "::ffff:127.0.0.1",
+            "::ffff:10.20.30.40",
+        ] {
+            assert_eq!(
+                attach_endpoint(&store, &service, server, at(seen), 51820).await,
+                endpoint("198.51.100.7"),
+                "{seen}"
+            );
+        }
+        assert_eq!(
+            attach_endpoint(&store, &service, server, at("203.0.113.9"), 51820).await,
+            endpoint("203.0.113.9")
+        );
+        assert_eq!(
+            attach_endpoint(&store, &service, server, at("::ffff:203.0.113.9"), 51820).await,
+            endpoint("::ffff:203.0.113.9")
+        );
+        for seen in ["127.0.0.1", "10.20.30.40"] {
+            assert_eq!(
+                attach_endpoint(&store, &service, other, at(seen), 51820).await,
+                endpoint(seen),
+                "another device keeps {seen}"
+            );
+        }
     }
 
     /// #1116: a failed snapshot read is retried, waiting 1 s, then doubling up to 60 s.

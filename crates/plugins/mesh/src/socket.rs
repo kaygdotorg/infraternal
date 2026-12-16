@@ -124,6 +124,14 @@ impl Plugin for MeshPlugin {
         channel: Arc<dyn infraternal_plugin_api::node_channel::NodeChannel>,
     ) -> Option<Operation<'static, ()>> {
         let service = self.mesh.clone();
+        // The relay host's channel carries the server's configured enrollment address. It is
+        // recorded here, before this returns, rather than in the relay host's worker: the runtime
+        // connects the relay host before any device channel, so a device's worker never finds
+        // the address missing because the relay host's worker had not run yet, and the server's
+        // own device never keeps an address only the server's computer can reach (#1116).
+        if channel.is_relay_host() {
+            service.set_server_address(channel.observed_ip());
+        }
         let store = service.dataplane();
         let work = self.mesh_work.clone();
         let wakes = self.wakes.clone().run(store.clone(), channel.clone());

@@ -777,6 +777,9 @@ pub struct MeshService {
     // The channel of the server node while it holds a delivered mesh configuration; presence polls
     // that channel only then (#562). The server node is the server's own device (#1116).
     server_configured: std::sync::Arc<tokio::sync::watch::Sender<Option<String>>>,
+    /// The address devices reach the server's computer at, as the server is configured to be
+    /// reached (its enrollment endpoint), when the server knows one (#1116).
+    server_address: std::sync::Arc<tokio::sync::watch::Sender<Option<std::net::IpAddr>>>,
     // Rotation drivers sleep until a deadline and wake only when a peer applies a view.
     rotation_updates: tokio::sync::watch::Sender<u64>,
     // The relay the server's own node serves, once it reported a bound port (D402 Q2, Q4).
@@ -836,6 +839,7 @@ impl MeshService {
             ingress: crate::ingress_check::IngressChecks::default(),
             presence: std::sync::Arc::default(),
             server_configured: std::sync::Arc::new(tokio::sync::watch::Sender::new(None)),
+            server_address: std::sync::Arc::new(tokio::sync::watch::Sender::new(None)),
             rotation_updates: tokio::sync::watch::Sender::new(0),
             server_relay: std::sync::Arc::new(tokio::sync::watch::Sender::new(None)),
             receipt_finalizer: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
@@ -977,6 +981,25 @@ impl MeshService {
                 false
             }
         });
+    }
+
+    /// Record the address devices reach the server's computer at (#1116): the server's configured
+    /// enrollment endpoint, which the relay host's channel carries. An unspecified address clears
+    /// it. The server node's worker falls back to it when the server's own device connects from
+    /// an address no other device can reach (see `node_coordination`).
+    pub fn set_server_address(&self, address: std::net::IpAddr) {
+        let address = (!address.is_unspecified()).then_some(address);
+        self.server_address.send_if_modified(|current| {
+            let changed = *current != address;
+            *current = address;
+            changed
+        });
+    }
+
+    /// The address devices reach the server's computer at, if the server has one configured.
+    #[must_use]
+    pub fn server_address(&self) -> Option<std::net::IpAddr> {
+        *self.server_address.borrow()
     }
 
     /// Record the relay the server's own node serves (`None` once it stopped), so every other
