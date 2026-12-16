@@ -2569,6 +2569,63 @@ mod tests {
         }
     }
 
+    /// #1116: a worker whose snapshot read fails, with nothing else changing, reads again on its
+    /// own and configures its node once the read works. The failure here is a stored allocation of
+    /// the wrong shape (valid JSON, which the schema requires, but not an allocation); it is repaired
+    /// without a revision, so only the retry timer can wake the worker.
+    #[tokio::test]
+    async fn a_failed_snapshot_read_is_retried_without_a_revision() {
+        let service = service().await;
+        let pool = service.dataplane().fixture_pool().clone();
+        let broken =
+            sqlx::query("UPDATE mesh_dataplane SET allocation_json='[]' WHERE singleton=1")
+                .execute(&pool)
+                .await
+                .unwrap();
+        assert_eq!(broken.rows_affected(), 1);
+        let channel = Channel::new();
+        let task = tokio::spawn(run(
+            service.dataplane(),
+            service.clone(),
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        // The worker reads its snapshot right after it attaches. Wait for the attach, then give
+        // the worker's read time to happen with a few failing reads of our own: each one is a
+        // database round trip. A worker that read only after the repair would pass without the
+        // retry, so the retry mutant (`mutant snapshot-retry`) is what proves this test bites.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let attached: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM mesh_nodes WHERE dataplane_host=?)",
+                )
+                .bind(channel.id())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if attached {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the worker attached its node");
+        for _ in 0..10 {
+            assert!(
+                service.dataplane().snapshot().await.is_err(),
+                "the read fails"
+            );
+        }
+        assert!(!service.dataplane().server_device().waiting());
+        sqlx::query("UPDATE mesh_dataplane SET allocation_json=NULL WHERE singleton=1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        channel.wait().await;
+        task.abort();
+    }
+
     /// #1116: a failed snapshot read is retried, waiting 1 s, then doubling up to 60 s.
     #[test]
     fn the_snapshot_retry_backs_off_within_bounds() {
