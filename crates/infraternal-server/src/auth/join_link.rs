@@ -465,8 +465,7 @@ impl LinkRelays {
             return Err(Error::Denied);
         }
         let value = status(relay);
-        // A redeemed relay whose mark outcome is not recorded yet has not told its outcome.
-        if matches!(relay.stage, Stage::Redeemed(_)) && commit_settled(relay) {
+        if matches!(relay.stage, Stage::Redeemed(_)) {
             self.0.remove(code_hash);
         }
         Ok(value)
@@ -572,13 +571,6 @@ fn record_outcome(relay: &mut Relay, seq: u32, reply: LinkSubjectReply) {
     relay.outcomes.push((seq, reply));
 }
 
-/// Whether the approver may see this relay's commit. An approval that asked for the server
-/// agent mark shows its commit only once the mark was written with it, so a status never says
-/// `committed` for such an approval without `"server_agent_marked": true` (#901, #1106).
-fn commit_settled(relay: &Relay) -> bool {
-    !relay.own_device || relay.server_agent_marked
-}
-
 /// Whether a relay at `stage` has had an answer taken to the keeper, so whether the host is to
 /// be the infraternal agent on this server is settled for it ([`Auth::link_bind`], #1106).
 /// Before that (approved, waiting for the host, or stale) a tap from the approver's session
@@ -590,16 +582,12 @@ fn mark_is_fixed(stage: &Stage) -> bool {
     )
 }
 
-/// The status the approver reads.
+/// The status the approver reads. An approval that asked for the server agent mark reaches
+/// [`Stage::Committed`] only once the mark was written with its row ([`Auth::link_order_proof`],
+/// #1106), so a commit for it always carries `"server_agent_marked": true`.
 fn status(relay: &Relay) -> Value {
     let committed = matches!(relay.stage, Stage::Committed(_) | Stage::Redeemed(_));
-    // Between the keeper's commit and the approval write the mark's outcome is unknown: the
-    // approver keeps reading `waiting_host` until both are recorded.
-    let word = if committed && !commit_settled(relay) {
-        Stage::WaitingHost.word()
-    } else {
-        relay.stage.word()
-    };
+    let word = relay.stage.word();
     let mut value = json!({
         "state": word,
         "resigns_left": (1 + MAX_RESIGNS).saturating_sub(relay.sent).min(MAX_RESIGNS),
