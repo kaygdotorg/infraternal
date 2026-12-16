@@ -2663,6 +2663,8 @@ mod tests {
         let unseeded = hardened_plan(&args, "https://localhost:47361", record.release()).unwrap();
         assert_eq!(unseeded.program, copy);
         let rendered = units::render(&unseeded).unwrap();
+        // The renderer writes the program as one quoted word, so compare against that word.
+        let word = quote_systemd(copy.as_os_str()).unwrap();
         let mut programs = 0;
         for unit in &rendered {
             for line in unit
@@ -2672,7 +2674,7 @@ mod tests {
             {
                 let command = line.split_once('=').unwrap().1;
                 assert!(
-                    command.starts_with(copy.to_str().unwrap()),
+                    command.starts_with(&format!("{word} ")),
                     "{}: {line}",
                     unit.name
                 );
