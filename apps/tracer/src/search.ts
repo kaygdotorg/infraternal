@@ -221,8 +221,13 @@ class WorkerCatalogue implements SearchIndex {
         if (!await this.mailbox.send({ kind: "append", json }) || !current()) return;
       }
       const committed = await this.mailbox.send({ kind: "commit" });
-      if (!committed || !current()) return;
-      if (typeof committed.value !== "number") throw new Error("invalid search replacement reply");
+      if (!committed) return;
+      if (typeof committed.value !== "number") {
+        if (current()) throw new Error("invalid search replacement reply");
+        return;
+      }
+      // The worker published these rows even when a newer replacement has started since: that one may still fail and leave
+      // them published, so the size always follows the last commit the worker made. Counting reads it as its bound.
       this.size = committed.value;
     } catch (error) {
       // Only the newest replacement reports: an older one's failure says nothing about the catalogue being published.

@@ -261,3 +261,33 @@ test("counts from the cursor returned by the worker", async () => {
     expect(await count).toBe(1);
   });
 });
+
+/**
+ * A replacement whose commit was already sent is published by the worker even when a newer replacement starts meanwhile. If
+ * the newer one then fails, the count must still cover every published row: it reads the size of the worker's last commit.
+ */
+test("the count follows a commit that a failed newer replacement left published", async () => {
+  await withTestWorker(async (index) => {
+    const live = await publish(index);
+    const older = index.replace([{ id: 1, text: "mesh" }, { id: 2, text: "mesh" }]);
+    await expectNext(live, "begin");
+    live.reply({ ok: true });
+    await expectNext(live, "append");
+    live.reply({ ok: true });
+    await expectNext(live, "commit");
+    // A newer replacement with an oversize field fails before it sends anything.
+    const newer = index.replace([{ id: 3, text: "x".repeat(5000) }]);
+    await expect(newer).rejects.toThrow("search catalogue field is too large");
+    live.reply({ ok: true, value: 2 });
+    await older;
+    const result = index.search("mesh");
+    await expectNext(live, "window");
+    live.reply({ ok: true, value: { ids: [1, 2], more: false } });
+    const count = (await result)!.count();
+    expect(await expectNext(live, "count")).toMatchObject({ offset: 0 });
+    live.reply({ ok: true, value: { matches: 1, next: 1 } });
+    expect(await expectNext(live, "count")).toMatchObject({ offset: 1 });
+    live.reply({ ok: true, value: { matches: 1, next: 2 } });
+    expect(await count).toBe(2);
+  });
+});
