@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The ⌘K group that lists devices is named Devices (D469 as amended 2026-12-11, #955), and a person who types the old word
- * "host" or "machine" still finds its rows through hidden search words that are never shown.
+ * The shell palette's worker adapter. The ⌘K group that lists devices is named Devices (D469 as amended 2026-12-11, #955), and a
+ * person who types the old word "host" or "machine" still finds its rows through hidden search words that are never shown. An
+ * open paints its rows at once and keeps one worker from open to open (#1090).
  */
 import { expect, test } from "bun:test";
 import type { PaletteEntry } from "./core-screen";
-import { createPaletteIndex, PALETTE_NO_MATCH } from "./palette-index";
+import { createPaletteIndex, type IndexedPaletteHost, mountIndexedPalette, PALETTE_NO_MATCH } from "./palette-index";
 import type { SearchIndex, SearchRow } from "./search-contract";
 
 test("the Devices group carries the old words for search only", async () => {
@@ -26,4 +27,92 @@ test("the Devices group carries the old words for search only", async () => {
 
 test("the palette's no-match line names devices, not hosts", () => {
   expect(PALETTE_NO_MATCH).toBe("No matching devices, sessions or actions.");
+});
+
+/** A fake palette host that records each paint, and a fake catalogue that counts its opens, searches and closes. */
+function fixture(whenIdle: (run: () => void) => () => void = () => () => {}) {
+  const paints: { labels: string[]; status: string | undefined }[] = [];
+  const counts = { created: 0, searched: 0, closed: 0 };
+  const host: IndexedPaletteHost = {
+    results: { scrollTop: 0, setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {} } as unknown as HTMLElement,
+    paint: (rows, _hasQuery, _preserve, status) => { paints.push({ labels: rows.map((row) => row.label), status }); },
+    select() {},
+    hidden: () => false,
+    query: () => "",
+    selected: () => ({ index: 0, action: undefined }),
+  };
+  const create = (): SearchIndex => {
+    counts.created++;
+    return {
+      replace: async () => {},
+      search: async () => { counts.searched++; return { ids: [], more: false, count: async () => 0 }; },
+      cancel() {},
+      close() { counts.closed++; },
+    };
+  };
+  return { paints, counts, palette: mountIndexedPalette(host, create, (entry) => entry.label, whenIdle) };
+}
+
+/** The rows of an open with nothing typed, one of them shown only for a query. */
+const OPEN_ROWS: PaletteEntry[] = [
+  { group: "Go to", glyph: "", label: "Console", hint: "" },
+  { group: "Go to", glyph: "", label: "Hidden", hint: "", queryOnly: true },
+  { group: "Devices", glyph: "", label: "build-01", hint: "" },
+];
+
+/**
+ * An open paints its rows on the same turn, never "Searching…" first (#1090): with nothing typed, the list is every row that is
+ * not query-only, in order, which is what the worker would answer.
+ */
+test("an open with nothing typed paints its rows at once without asking the worker", () => {
+  const { paints, counts, palette } = fixture();
+  palette.replace(OPEN_ROWS);
+  palette.render("");
+  expect(paints).toEqual([{ labels: ["Console", "build-01"], status: undefined }]);
+  expect(counts.searched).toBe(0);
+  // The worker starts with the open, so it is loading while the person reads the list.
+  expect(counts.created).toBe(1);
+});
+
+/** Closing the palette keeps the worker for the next open; only disposing the mount releases it (#1090). */
+test("the worker outlives a close and is released on dispose", async () => {
+  const { counts, palette } = fixture();
+  for (let open = 0; open < 3; open++) {
+    palette.replace(OPEN_ROWS);
+    palette.render("");
+    palette.render("cons");
+    await Promise.resolve();
+    palette.close();
+  }
+  expect(counts.created).toBe(1);
+  expect(counts.closed).toBe(0);
+  expect(counts.searched).toBe(3);
+  palette.dispose();
+  expect(counts.closed).toBe(1);
+});
+
+/** A typed query still goes to the worker and shows "Searching…" until it answers. */
+test("a typed query asks the worker", () => {
+  const { paints, counts, palette } = fixture();
+  palette.replace(OPEN_ROWS);
+  palette.render("build");
+  expect(paints.at(-1)).toEqual({ labels: [], status: "Searching…" });
+  expect(palette.pending).toBe(true);
+  return Promise.resolve().then(() => expect(counts.searched).toBe(1));
+});
+
+/** The worker starts when the page is first idle, so the first word typed on a fresh page does not wait for it (#1090). */
+test("the worker starts at idle before the first open, and a dispose cancels a pending start", () => {
+  let idle: (() => void) | undefined;
+  const warm = fixture((run) => { idle = run; return () => { idle = undefined; }; });
+  expect(warm.counts.created).toBe(0);
+  idle!();
+  expect(warm.counts.created).toBe(1);
+  warm.palette.replace(OPEN_ROWS);
+  warm.palette.render("");
+  expect(warm.counts.created).toBe(1);
+  const cancelled = fixture((run) => { idle = run; return () => { idle = undefined; }; });
+  cancelled.palette.dispose();
+  expect(idle).toBeUndefined();
+  expect(cancelled.counts.created).toBe(0);
 });
