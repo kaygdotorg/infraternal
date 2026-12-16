@@ -2270,7 +2270,7 @@ fn run_server_uninstall(matches: &ArgMatches, json_output: bool) -> ExitCode {
                 CommandResult::new(
                     "server uninstall",
                     CommandState::Stopped,
-                    "Kept the server on this host.",
+                    "Kept the server on this device.",
                     serde_json::json!({"dry_run": true, "removed": [], "kept": []}),
                 ),
                 json_output,

@@ -481,7 +481,7 @@ fn server_uninstall_action() -> ActionDefinition {
     ActionDefinition::new(
         ["server", "uninstall"],
         "Remove the system server's service, firewall role and command.",
-        "Use this as root on a server host set up with server init --system, to take the server's service away again.",
+        "Use this as root on the server's device, set up with server init --system, to take the server's service away again.",
         [
             "It removes only what server init recorded in /var/lib/infraternal/server-install.json, and only while it is still init's: unit files with init's marker, the server's host firewall role, the infraternal command's copy in /usr/local/lib/infraternal and the /usr/local/bin/infraternal link to it.",
             "A link someone pointed elsewhere, a file at the link's place and a hand-written unit stay; the result names each one and why.",
