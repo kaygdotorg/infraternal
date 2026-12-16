@@ -3894,13 +3894,19 @@ mod tests {
                 let size = u16::try_from(reply.len())
                     .expect("reply size")
                     .to_be_bytes();
-                stream
-                    .write_all(&[size.as_slice(), &reply].concat())
-                    .expect("fake TCP write");
+                // A probe that gave up on its 80 ms bound has closed its end already, so a failed
+                // write only means nobody is waiting; the next probe gets a fresh connection (#986).
+                let _ = stream.write_all(&[size.as_slice(), &reply].concat());
             }
         });
         (port, [udp_thread, tcp_thread])
     }
+
+    /// Hang guard for [`withdrawal_check_waits_for_fresh_udp_and_tcp_answers`]: how long it keeps
+    /// asking a fake stub whose probes time out before it fails. It only stops a stub that never
+    /// answers. It is not a speed bound: on an idle host the first probe answers.
+    #[cfg(target_os = "linux")]
+    const PROBE_HANG: std::time::Duration = std::time::Duration::from_secs(120);
 
     /// Reuse waits while UDP still returns an old address, even when TCP is already fresh (#761).
     ///
@@ -3928,7 +3934,24 @@ mod tests {
             name: "reenrolled.internal.".to_owned(),
             addresses: vec![old.0.into(), old.1.into()],
         };
-        let withdrawn = || super::stub_withdrawn(stub, &withdrawal, true).expect("stub probe");
+        // Each probe waits at most 80 ms for the stub (query_dns_stub). On a loaded host the fake
+        // stub's thread can miss that, and the probe then ends with WouldBlock or TimedOut. The
+        // product's caller treats that as "not confirmed yet" and checks again later
+        // (confirm_withdrawal), so the test asks again too, until it gets a real answer (#986).
+        // Every assertion below still needs that answer; any other error fails at once. The
+        // deadline only stops a stub that never answers.
+        let deadline = std::time::Instant::now() + PROBE_HANG;
+        let withdrawn = || loop {
+            match super::stub_withdrawn(stub, &withdrawal, true) {
+                Ok(answer) => return answer,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) && std::time::Instant::now() < deadline => {}
+                Err(error) => panic!("stub probe: {error:?}"),
+            }
+        };
 
         assert!(
             !withdrawn(),
