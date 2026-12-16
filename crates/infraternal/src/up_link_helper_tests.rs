@@ -3,7 +3,9 @@
 //! folder, and the fixture approver and server from `up_link_wait`'s tests answer. Then the
 //! pending join settles into a scratch agent folder, or is taken back.
 
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+#[cfg(feature = "plugin-mesh")]
+use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
 use super::*;

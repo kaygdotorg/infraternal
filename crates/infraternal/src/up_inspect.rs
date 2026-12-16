@@ -1621,6 +1621,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// Inspect future instances of a dormant template without starting one.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn manager_probes_inactive_templates_and_checks_instance_dependent_data() {
         for (user, use_instance, should_refuse) in [
@@ -1720,6 +1721,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
 
     /// A compute host can have multiple private test servers and rootless children.
     /// Neither an overridden argv[0] nor a different data path hides a second root service.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn private_test_servers_coexist_until_a_root_agent_runs() {
         let fixture = crate::restart_binary::fixture::Directory::new();
@@ -1775,6 +1777,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     /// Something `up` didn't make and doesn't own is named (process ID and program, unit
     /// file, interface) with why `up` can't install beside it and whose call it is, and no
     /// command (orch on r13c).
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn other_software_is_named_and_given_no_command() {
         let fixture = crate::restart_binary::fixture::Directory::new();
@@ -1825,6 +1828,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     /// (orch on r13f): any account can run a program from a path holding a line break, a
     /// carriage return or an escape sequence, and a refusal naming that process must stay one
     /// line that hides nothing. Plain text is printed as it is.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn a_name_from_disk_is_printed_escaped() {
         assert!(matches!(
@@ -1847,6 +1851,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// A mesh interface `up` didn't make is named, with no command (orch on r13c).
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[cfg(feature = "plugin-mesh")]
     #[test]
     fn a_mesh_interface_up_didnt_make_is_named() {
@@ -1875,6 +1880,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     /// The server's own node after #892 (`agent --fd` with its own `--state`, running as the
     /// server account) is no reason to refuse `up` beside it; a root one is, with the fresh
     /// install as the next step (docs/design/server-own-device.md §4.2, §6.3).
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn an_unprivileged_server_node_allows_up_and_a_root_one_names_the_fresh_install() {
         let fixture = crate::restart_binary::fixture::Directory::new();
@@ -1916,6 +1922,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// A live relative path can alias the system state through a symlink.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn private_server_path_cannot_alias_the_system_data() {
         let fixture = crate::restart_binary::fixture::Directory::new();
@@ -2000,6 +2007,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// A rootless agent must still avoid the system runtime if it supplies a path.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn explicit_runtime_checks_both_spellings_and_stops_at_the_option_boundary() {
         let fixture = crate::restart_binary::fixture::Directory::new();
@@ -2066,10 +2074,12 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// Remove only units created by this real-manager probe and refresh their manager state.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     struct UserUnits {
         /// Unique unit files under the current user's manager runtime directory.
         paths: Vec<std::path::PathBuf>,
     }
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     impl Drop for UserUnits {
         /// Cleanup also runs when a manager assertion fails.
         fn drop(&mut self) {
@@ -2083,6 +2093,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// Real systemd output must accept stock states and search bare commands without false refusal.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     #[ignore = "requires a live systemd user manager; run explicitly as its ordinary user"]
     fn real_user_manager_accepts_stock_and_bare_commands() {
@@ -2149,6 +2160,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// Resolve bare commands with the manager's configured or default search path.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn manager_search_path_resolves_bare_commands() {
         let fixture = crate::restart_binary::fixture::Directory::new();
@@ -2188,6 +2200,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
 
     /// Common literal exec wrappers must expose named binaries and running-inode
     /// aliases, as well as copied images when passwd home is on another disk.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn scheduling_and_privilege_wrappers_expose_installs() {
         let fixture = crate::restart_binary::fixture::Directory::new();
@@ -2309,6 +2322,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// Stopped wrappers and secondary startup commands cannot conceal our executable.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn indirect_service_commands_are_refused() {
         for value in [
@@ -2340,6 +2354,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// Real manager serialization must expose direct, wrapped and secondary infraternal commands.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     #[ignore = "requires a live systemd user manager; run explicitly as its ordinary user"]
     fn real_user_manager_refuses_stopped_installs() {
@@ -2453,6 +2468,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     /// Scan three planted services through a stand-in manager whose `show` answers
     /// come from `script`, and return the result with the number of units each
     /// query named.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     fn scan_with_manager(script: &str) -> (io::Result<()>, Vec<usize>) {
         let fixture = crate::restart_binary::fixture::Directory::new();
         let units = fixture.0.join("etc/systemd/system");
@@ -2485,10 +2501,12 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// One answer per unit, with the planted install in `custom.service` only.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     const ANSWERS: &str = "first=1\nfor unit; do [ $first = 1 ] || echo; first=0; echo LoadState=loaded\nif [ \"$unit\" = custom.service ]; then echo 'ExecStart={ path=/opt/infraternal ; argv[]=infraternal server ; }'; else echo 'ExecStart={ path=/usr/bin/true ; argv[]=true ; }'; fi\ndone";
 
     /// Every unit is asked about in one query, and an answer is still attributed
     /// to its own unit.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn one_query_covers_every_unit_and_names_the_installed_one() {
         let (result, asked) = scan_with_manager(ANSWERS);
@@ -2502,6 +2520,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
 
     /// A refused combined query, or answers that cannot be matched to units, fall
     /// back to one query per unit with the same verdict.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn unusable_combined_answers_are_asked_again_unit_by_unit() {
         for broken in [
@@ -2523,6 +2542,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
     }
 
     /// A byte-identical copy retains CLI identity even when its inode and name change.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn renamed_copy_of_known_build_is_detected() {
         let fixture = crate::restart_binary::fixture::Directory::new();

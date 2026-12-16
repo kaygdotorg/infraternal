@@ -139,6 +139,7 @@ async fn the_tools_are_the_governed_registry_entries() {
     let server = Fake::answering(Ok(json!({})));
     let replies = exchange(&server, &request(1, "tools/list", &json!({}))).await;
     let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    #[cfg(feature = "plugin-mesh")]
     let names: Vec<_> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())

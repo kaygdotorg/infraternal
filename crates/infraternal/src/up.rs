@@ -3557,6 +3557,7 @@ mod tests {
     };
 
     /// The Linux system install is independent of an existing per-user enrollment.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn linux_system_preflight_keeps_the_invoking_users_identity() {
         let fixture = crate::restart_binary::fixture::Directory::new();
@@ -4301,6 +4302,7 @@ mod tests {
     }
 
     /// Ctrl-C at the password prompt leaves the system installation baseline intact.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn ctrl_c_at_sudo_password_prompt_leaves_a_clean_baseline() {
         use nix::{
