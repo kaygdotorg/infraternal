@@ -151,7 +151,11 @@ for (const entry of ["second tab", "reload"] as const) {
   });
 }
 
-test("opted-in Search opens and releases its catalogue with the palette", async ({ page }) => {
+/**
+ * Search lists its rows on open, and keeps one search worker from open to open (#1090): a close does not release it, and a
+ * second open starts no other.
+ */
+test("opted-in Search opens with its rows and keeps one search worker between opens", async ({ page }) => {
   await page.request.post("/__mock/reset");
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
   await page.goto(`${fixture}#/console`);
@@ -166,13 +170,15 @@ test("opted-in Search opens and releases its catalogue with the palette", async 
   await expect(page.getByRole("option", { name: /Window materials/ }).first()).toBeVisible();
   await search.press("Escape");
   await expect(search).toBeHidden();
-  await expect.poll(() => page.workers().some((worker) => worker.url().includes("search.worker"))).toBe(false);
+  const searchWorkers = (): number => page.workers().filter((worker) => worker.url().includes("search.worker")).length;
+  expect(searchWorkers()).toBe(1);
 
   await page.keyboard.press("Control+Shift+K");
   await search.fill("Docs");
   const section = page.locator('[role="option"][data-action="shell:go:docs"]');
   await expect(section).toBeVisible();
   await expect(page.locator("#palette").getByText("Go to", { exact: true })).toBeVisible();
+  expect(searchWorkers()).toBe(1);
   await section.click();
   await expect(page).toHaveURL(/#\/docs(?:\/|$)/);
 });
