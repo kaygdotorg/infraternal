@@ -485,8 +485,8 @@ fn a_folder_up_cannot_prove_is_named_with_no_command() {
 
 /// The installer commands are printed steps, so they must be ones the installer in this
 /// repository takes as printed (D545): the address it documents, saved to a file with
-/// `curl -qfsSL --proto '=https' --proto-redir '=https'` (never piped into `sh`, which would
-/// exit 0 on a failed download, #901),
+/// [`crate::printed_curl::INSTALLER_DOWNLOAD`] (never piped into `sh`, which would exit 0 on a
+/// failed download, #901),
 /// and run as `sh install.sh --join <origin> --root`, which it documents and turns into
 /// `up --system` for the server.
 #[test]
@@ -498,10 +498,7 @@ fn the_installer_line_is_one_the_installer_takes() {
         script.contains("https://infraternal.com/install.sh | sh"),
         "the installer no longer documents its address"
     );
-    assert_eq!(
-        download,
-        r#"curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install.sh -o "$fresh/install.sh""#
-    );
+    assert_eq!(download, crate::printed_curl::INSTALLER_DOWNLOAD);
     assert!(
         script.contains(
             "#   sh install.sh --join https://server.example [--channel stable|edge] [--root]"
@@ -603,7 +600,7 @@ fn an_installed_macs_start_over_prints_save_check_uninstall_then_join() {
         list,
         [
             r#"  fresh=$(mktemp -d "$HOME/infraternal.XXXXXX") &&"#,
-            r#"  curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install.sh -o "$fresh/install.sh" &&"#,
+            format!("  {} &&", crate::printed_curl::INSTALLER_DOWNLOAD).as_str(),
             r#"  test -s "$fresh/install.sh" &&"#,
             "  sudo infraternal uninstall --system &&",
             r#"  sh "$fresh/install.sh" --join https://infra.example.org --root"#,

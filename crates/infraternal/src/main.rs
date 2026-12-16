@@ -57,6 +57,9 @@ mod move_to_system;
     all(feature = "plugin-agent", target_os = "linux")
 ))]
 mod output;
+/// The HTTPS-only download words every command `up` prints starts with (#1080).
+#[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
+mod printed_curl;
 /// Whether `up` runs in a terminal the infraternal agent relays, also under sudo's scrubbed
 /// environment (#801 L1, #901 review r5 P1-1). Link mode asks it on Linux and on a Mac
 /// (#876).
