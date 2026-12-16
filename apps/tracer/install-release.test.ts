@@ -14,6 +14,7 @@ import { join, resolve } from "node:path";
 import {
   buildInstallCommand,
   CURL_HTTPS,
+  curlHttps,
   DEFAULT_SITE_ORIGIN,
   installCommandFor,
   JOIN_HINTS,
@@ -574,6 +575,34 @@ test("the Linux join line in the guide is the installer's join mode, and the wiz
     `${CURL_HTTPS} https://infraternal.com/install | sh -s -- --join 'https://infra.example.org'`,
   );
   expect(stable).not.toContain("/releases/channels/stable.json");
+});
+
+test("the download renderer refuses an address that is not plain HTTPS, and quotes shell characters (#1080)", () => {
+  expect(curlHttps("https://infraternal.com/install.sh")).toBe(`${CURL_HTTPS} https://infraternal.com/install.sh`);
+  // A leading option would come after --proto '=https', and curl keeps the last --proto it reads.
+  for (const refused of [
+    "--proto =http https://infraternal.com/install.sh",
+    "-o/tmp/x https://infraternal.com/install.sh",
+    "http://infraternal.com/install.sh",
+    "ftp://infraternal.com/install.sh",
+    "https://user@infraternal.com/install.sh",
+    "https://:secret@infraternal.com/install.sh",
+    "https://infraternal.com/install.sh --proto =http",
+    "https://infraternal.com/install.sh\nid",
+    "https://infraternal.com/\u001b[2Kinstall.sh",
+    "not a url",
+  ]) {
+    expect(() => curlHttps(refused), refused).toThrow("an install command needs a plain https:// address");
+  }
+  // Shell characters reach curl as one argument, and nothing else runs.
+  const injected = "https://infraternal.com/install.sh;touch${IFS}pwned$(touch${IFS}pwned)`touch${IFS}pwned`'\"";
+  const command = curlHttps(injected);
+  expect(command).toBe(`${CURL_HTTPS} ${shellQuoteArg(injected)}`);
+  for (const shell of ["zsh", "bash", "sh"] as const) {
+    const result = runUnderShellWithCurlStub(shell, `d=$(mktemp -d) && cd "$d" && ${command}; s=$?; test ! -e pwned || s=9; cd / && rm -rf "$d"; exit $s`);
+    expect({ shell, exitCode: result.exitCode, stderr: result.stderr }).toEqual({ shell, exitCode: 0, stderr: "" });
+    expect(result.curlArgv).toEqual([...CURL_ARGS, injected]);
+  }
 });
 
 test("unquoted --proto-redir =https fails under zsh EQUALS expansion (J1499 regression guard)", () => {

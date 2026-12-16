@@ -66,9 +66,41 @@ export const RELEASE_SIGNER_PRINCIPAL = "release@infraternal.com";
  */
 export const CURL_HTTPS = "curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2";
 
-/** `url` fetched by {@link CURL_HTTPS}: the start of every printed install line (#1080). */
+/** Characters a URL may hold and still print bare: none of them means anything to `sh`, `bash` or `zsh`. */
+const BARE_URL = /^[A-Za-z0-9._:/-]+$/;
+
+/** Whitespace and control characters, which never belong in a printed URL. */
+const URL_SPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f]/;
+
+/**
+ * `url` fetched by {@link CURL_HTTPS}: the start of every printed install line (#1080).
+ *
+ * The renderer checks `url` itself, so no caller can turn the line into something else:
+ * - it must parse as an HTTPS URL without a user name or password, so it starts with `https:`. A word starting
+ *   with `-` would be read by curl as an option, and a later `--proto =http` overrides the `--proto '=https'`
+ *   before it; such a word never parses as a URL;
+ * - it may hold no whitespace or control characters, which would split the word or hide text in a terminal;
+ * - anything outside {@link BARE_URL} is single-quoted with {@link shellQuoteArg}, so `;`, `$(`, quotes and the like
+ *   reach curl as text. The usual addresses print bare.
+ *
+ * @throws Error when `url` fails those checks: a printed command must never be one that is unsafe to paste.
+ */
 export function curlHttps(url: string): string {
-  return `${CURL_HTTPS} ${url}`;
+  let parsed: URL | undefined;
+  try {
+    parsed = new URL(url);
+  } catch {
+    parsed = undefined;
+  }
+  if (
+    URL_SPACE_OR_CONTROL.test(url) ||
+    parsed?.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== ""
+  ) {
+    throw new Error("an install command needs a plain https:// address");
+  }
+  return `${CURL_HTTPS} ${BARE_URL.test(url) ? url : shellQuoteArg(url)}`;
 }
 
 /** The server image filename offered on `/install/` (x86-64 Linux only, J1134/J1135). */
