@@ -536,8 +536,9 @@ pub(crate) fn plan_removal(layout: &Layout<'_>) -> Result<Removal, InstallError>
 }
 
 /// Take away what [`plan_removal`] found under `layout`: the link while it still names the copy
-/// (`install_paths::remove_link`, D395), each copy while it is still the inode that was checked,
-/// then the copy's folder when it is empty. Returns one line per thing removed, and adds to
+/// exactly (D395), checked again and removed through the held folder, each copy while it is
+/// still the inode that was checked, then the copy's folder when it is empty. A link already
+/// gone is left gone, never reported as changed. Returns one line per thing removed, and adds to
 /// `removal.kept` what changed since the check and so stays.
 ///
 /// # Errors
@@ -557,15 +558,26 @@ pub(crate) fn remove(
     if removal.link
         && let Some(bin) = &removal.bin
     {
-        let link = bin.path.join(LINK_NAME);
-        if crate::install_paths::remove_link(&link, &active_path())
-            .map_err(|error| failed(SYSTEM_PATH_LINK.to_owned(), &error))?
-        {
-            removed.push(format!("the link {SYSTEM_PATH_LINK}"));
-        } else {
-            removal.kept.push(format!(
+        // Checked again through the held folder, never by path: still a link, still naming
+        // the copy exactly (D395). A link already gone is gone, not changed.
+        let now = pinned::stat_at(bin, LINK_NAME)
+            .map_err(|error| failed(SYSTEM_PATH_LINK.to_owned(), &error))?;
+        match now {
+            None => {}
+            Some(stat)
+                if pinned::is(&stat, libc::S_IFLNK)
+                    && readlinkat(&bin.fd, LINK_NAME)
+                        .is_ok_and(|target| target.as_os_str() == active_path().as_os_str()) =>
+            {
+                rustix::fs::unlinkat(&bin.fd, LINK_NAME, rustix::fs::AtFlags::empty())
+                    .map_err(|error| failed(SYSTEM_PATH_LINK.to_owned(), &error))?;
+                rustix::fs::fsync(&bin.fd)
+                    .map_err(|error| failed(SYSTEM_PATH_LINK.to_owned(), &error))?;
+                removed.push(format!("the link {SYSTEM_PATH_LINK}"));
+            }
+            Some(_) => removal.kept.push(format!(
                 "{SYSTEM_PATH_LINK} stays: it changed after it was checked"
-            ));
+            )),
         }
     }
     let Some(lib) = &removal.lib else {

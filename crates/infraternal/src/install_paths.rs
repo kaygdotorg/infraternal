@@ -563,10 +563,10 @@ pub fn publish_link(
 /// install. A dangling link to exactly `binary` still counts, because
 /// uninstall may delete the binary first.
 #[cfg_attr(
-    not(any(test, all(target_os = "linux", feature = "release", machine_up))),
+    not(test),
     expect(
         dead_code,
-        reason = "only a Linux system server's uninstall calls it (#1064)"
+        reason = "the uninstall that calls it does not exist on dev yet"
     )
 )]
 pub fn remove_link(link: &Path, binary: &Path) -> io::Result<bool> {

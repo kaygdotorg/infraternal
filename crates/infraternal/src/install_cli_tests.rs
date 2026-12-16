@@ -1214,3 +1214,44 @@ fn uninstall_keeps_a_copy_replaced_after_the_check() {
         removal.kept
     );
 }
+
+/// #1064 review P2-1: the link is checked again through the held folder just before it goes.
+/// One already gone counts as gone (not as changed); one pointed elsewhere after the check
+/// stays and is named.
+#[test]
+fn uninstall_checks_the_link_again_before_removing_it() {
+    let gone = Machine::new(b"server image");
+    gone.publish().unwrap();
+    let mut removal = plan_removal(&gone.layout()).unwrap();
+    fs::remove_file(gone.link()).unwrap();
+    let removed = remove(&gone.layout(), &mut removal).unwrap();
+    assert!(
+        !removal
+            .kept
+            .iter()
+            .any(|line| line.contains("/usr/local/bin/infraternal")),
+        "{:?}",
+        removal.kept
+    );
+    assert!(!removed.iter().any(|line| line.contains("the link")));
+    assert!(!gone.active().exists());
+
+    let repointed = Machine::new(b"server image");
+    repointed.publish().unwrap();
+    let mut removal = plan_removal(&repointed.layout()).unwrap();
+    fs::remove_file(repointed.link()).unwrap();
+    std::os::unix::fs::symlink("/opt/other/infraternal", repointed.link()).unwrap();
+    remove(&repointed.layout(), &mut removal).unwrap();
+    assert_eq!(
+        fs::read_link(repointed.link()).unwrap(),
+        Path::new("/opt/other/infraternal")
+    );
+    assert!(
+        removal
+            .kept
+            .iter()
+            .any(|line| line.contains("changed after it was checked")),
+        "{:?}",
+        removal.kept
+    );
+}
