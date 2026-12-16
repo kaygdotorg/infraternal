@@ -26,7 +26,6 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 /** Repository root resolved from `apps/tracer/`. */
@@ -204,9 +203,17 @@ async function releaseServer(dir: string) {
   };
 }
 
-/** A fresh scratch folder for one test, removed afterwards. */
+/**
+ * Where every scratch folder is made: always `/tmp`, never `TMPDIR`. Tests pass `--dir` paths inside the scratch
+ * folder, and the installer refuses any `--dir` with a hidden part (a name starting with `.`). A `TMPDIR` such as
+ * `$HOME/.t/run` (as on the CI runner) would make every one of those paths illegal, so the tests would check the path
+ * rule instead of what they are about. `/tmp` has no hidden part on every system these tests run on.
+ */
+const SCRATCH_BASE = "/tmp";
+
+/** A fresh scratch folder for one test under {@link SCRATCH_BASE}, removed afterwards by its exact path. */
 async function scratch<T>(body: (dir: string) => Promise<T>): Promise<T> {
-  const dir = await mkdtemp(join(tmpdir(), "install-server-"));
+  const dir = await mkdtemp(join(SCRATCH_BASE, "install-server-"));
   try {
     return await body(dir);
   } finally {
@@ -1071,14 +1078,18 @@ test("a folder another account could change is refused before anything is downlo
       await refused(join(dir, "link", "infraternal"), "is not a folder (it is a symbolic link)");
       await refused(join(dir, "link"), "is not a folder (it is a symbolic link)");
 
-      // Not an absolute path of plain names.
-      for (const bad of ["relative/infraternal", "/opt/../tmp/infraternal", "/opt/infraternal/", "/", "/opt/in fraternal", "/opt/.hidden"]) {
+      // Not an absolute path of plain names. The last one is a hidden part in the middle of a real, writable scratch
+      // path, as a TMPDIR under $HOME/.t would give: the scratch base itself has no hidden part, so only `.x` is
+      // refused, and nothing is made under it.
+      const hiddenMiddle = join(dir, ".x", "opt");
+      for (const bad of ["relative/infraternal", "/opt/../tmp/infraternal", "/opt/infraternal/", "/", "/opt/in fraternal", "/opt/.hidden", hiddenMiddle]) {
         release.requested.length = 0;
         const result = await run(script, ["--dir", bad], release.origin);
         expect(result.code).not.toBe(0);
         expect(result.stderr).toContain("The install folder must be an absolute path of plain names");
         expect(release.requested).toEqual([]);
       }
+      expect(await absent(join(dir, ".x"))).toBe(true);
     } finally {
       release.stop();
     }
