@@ -2538,7 +2538,7 @@ fn fresh_copy_step() -> String {
     let mut commands = fresh.to_vec();
     commands.push(fresh_copy_run(false));
     format!(
-        "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n{}",
+        "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n\n{}\n",
         chained(&commands)
     )
 }
@@ -2647,7 +2647,7 @@ fn installed_start_over_steps(address: &str) -> String {
 #[cfg(target_os = "macos")]
 fn fresh_copy_step() -> String {
     format!(
-        "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one runs up for you:\n{}",
+        "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one runs up for you:\n\n{}\n",
         macos::manual::chained(&macos::manual::REINSTALL_COMMANDS)
     )
 }
@@ -2664,6 +2664,16 @@ fn shown_path(path: &Path) -> String {
     {
         path.to_string_lossy().escape_debug().to_string()
     }
+}
+
+/// What `up` prints when [`trusted_image`] refuses `executable`: why, then the way out
+/// ([`fresh_copy_step`]), whose commands stand between blank lines so they copy cleanly (#1122).
+fn untrusted_program(executable: &Path) -> String {
+    format!(
+        "infraternal up: {} can be changed by an account other than root or yours, so up won't ask for administrator access to run it. {}",
+        shown_path(executable),
+        fresh_copy_step()
+    )
 }
 
 /// Refuse to ask sudo to run `executable` as root unless only root or `person` (the account
@@ -2690,11 +2700,7 @@ fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<()
     #[cfg(target_os = "macos")]
     let machine_root = Path::new("/");
     let refuse = || {
-        eprintln!(
-            "infraternal up: {} can be changed by an account other than root or yours, so up won't ask for administrator access to run it. {}",
-            shown_path(executable),
-            fresh_copy_step()
-        );
+        eprintln!("{}", untrusted_program(executable));
         Failure::Refused(JoinRefusalReason::LocalExecutable)
     };
     let relative = executable

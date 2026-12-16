@@ -2014,7 +2014,7 @@ fn a_program_another_account_can_change_is_not_run_as_root() {
     assert_eq!(
         step,
         format!(
-            "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n  {}",
+            "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n\n  {}\n",
             commands.join(" &&\n  ")
         )
     );
@@ -3262,6 +3262,24 @@ fn server_init_and_up_keep_the_servers_published_command() {
     );
     assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
     assert!(base.join("server").is_dir());
+}
+
+/// The refusal of a program another account can change prints, exactly: why, the sentence
+/// that leads in, a blank line, the fresh-copy commands, and a blank line before whatever
+/// `up` prints next (the `✗` result), so the commands stand alone and copy cleanly (#1122).
+#[test]
+fn the_untrusted_program_refusal_sets_its_commands_apart() {
+    let printed = super::untrusted_program(std::path::Path::new("/home/person/infraternal"));
+    let mut expected = String::from(
+        "infraternal up: /home/person/infraternal can be changed by an account other than root or yours, so up won't ask for administrator access to run it. Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n\n",
+    );
+    for command in super::FRESH_COPY_COMMANDS {
+        expected.push_str(&["  ", command, " &&\n"].concat());
+    }
+    expected.push_str(&["  ", super::fresh_copy_run(false), "\n"].concat());
+    // Printed with `eprintln!`, the text's own last line break plus that one's leave exactly
+    // one blank line under the commands.
+    assert_eq!(printed, expected);
 }
 
 /// Every printed recovery command downloads over HTTPS only: each `curl` line in the
