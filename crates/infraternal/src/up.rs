@@ -28,10 +28,12 @@ mod macos;
 #[path = "up_macos_user.rs"]
 pub(crate) mod macos_user;
 
-/// Whether `up` may ask sudo to run its own program (#901).
+/// Whether `up` may ask sudo to run its own program (#901, #1123).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "up_image.rs"]
 mod image;
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+pub(crate) use image::program_for;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use image::trusted_image;
 

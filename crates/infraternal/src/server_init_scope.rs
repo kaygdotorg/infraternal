@@ -38,10 +38,11 @@ const INSTALLER_RUN: &str = concat!(
 );
 
 /// `program` as one shell word a person can paste, or `None` when its path holds anything
-/// but letters, digits and `/._+-`. Such a path is printed only after it passed the root-only
-/// check, but a quote, a space or a control character in it would still need quoting rules
-/// the person must trust, so those paths take the installer's `/opt/infraternal` instead.
-fn plain_word(program: &Path) -> Option<&str> {
+/// but letters, digits and `/._+-`. A path is printed only after it passed a trust check
+/// (root-only here, `up`'s own for init's closing `up` command), but a quote, a space or a
+/// control character in it would still need quoting rules the person must trust, so those
+/// paths are never printed: callers name a path that needs none instead.
+pub(crate) fn plain_word(program: &Path) -> Option<&str> {
     program.to_str().filter(|text| {
         !text.is_empty()
             && text

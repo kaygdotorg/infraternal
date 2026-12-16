@@ -1,15 +1,20 @@
-//! Whether `up` may ask sudo to run the program it was started from (#901).
+//! Whether `up` may ask sudo to run the program it was started from (#901, #1123).
 //!
 //! [`trusted_image`] is `up`'s check before it asks sudo for anything, with its printed
-//! refusal.
+//! refusal; [`program_for`] is the same check, asked ahead of time by `server init`, so the
+//! `up` command it prints names a program `up` will accept.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+use std::path::PathBuf;
 
 use infraternal_plugin_remote::enrollment::JoinRefusalReason;
 
 #[cfg(all(test, target_os = "linux"))]
 use super::TEST_EXECUTABLE;
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+use super::own_executable;
 use super::{Failure, Machine, pinned, running_image, untrusted_program};
 
 /// Refuse to ask sudo to run `executable` as root unless only root or `person` (the account
@@ -34,43 +39,72 @@ pub(super) fn trusted_image(
     executable: &Path,
     person: u32,
 ) -> Result<(), Failure> {
+    match image_check(machine, executable, person) {
+        Ok(()) => Ok(()),
+        Err(ImageProblem::Untrusted) => {
+            eprintln!("{}", untrusted_program(executable));
+            Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
+        }
+        Err(ImageProblem::Changed) => {
+            eprintln!(
+                "infraternal up: {} changed since infraternal up started. Nothing was changed. Run infraternal up again.",
+                executable.display()
+            );
+            Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
+        }
+    }
+}
+
+/// Why [`image_check`] would not let `up` ask sudo to run a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageProblem {
+    /// An account other than root or the person can change the program or a folder above it,
+    /// or it can't be inspected.
+    Untrusted,
+    /// The file at the path is no longer the one this process runs.
+    Changed,
+}
+
+/// [`trusted_image`]'s check without its printed refusal, so `server init` can tell ahead of
+/// time whether `up` would take this program ([`program_for`]).
+///
+/// # Errors
+/// [`ImageProblem`] says which check failed.
+fn image_check(machine: &Machine, executable: &Path, person: u32) -> Result<(), ImageProblem> {
     // A Mac's install has no scratch root: its paths are the system's.
     #[cfg(target_os = "linux")]
     let machine_root = machine.root.as_path();
     #[cfg(target_os = "macos")]
     let machine_root = Path::new("/");
-    let refuse = || {
-        eprintln!("{}", untrusted_program(executable));
-        Failure::Refused(JoinRefusalReason::LocalExecutable)
-    };
     let relative = executable
         .strip_prefix(machine_root)
-        .map_err(|_| refuse())?;
+        .map_err(|_| ImageProblem::Untrusted)?;
     let (Some(name), Some(folders)) = (
         relative.file_name().and_then(std::ffi::OsStr::to_str),
         relative.parent().and_then(Path::to_str),
     ) else {
-        return Err(refuse());
+        return Err(ImageProblem::Untrusted);
     };
     let owners = [machine.owner, person];
-    let root = pinned::open_root_owned(machine_root, &owners).map_err(|_| refuse())?;
+    let root =
+        pinned::open_root_owned(machine_root, &owners).map_err(|_| ImageProblem::Untrusted)?;
     let folder = if folders.is_empty() {
         root
     } else {
         pinned::walk_owned(&root, folders, &owners)
             .ok()
             .flatten()
-            .ok_or_else(refuse)?
+            .ok_or(ImageProblem::Untrusted)?
     };
     let program = pinned::stat_at(&folder, name)
         .ok()
         .flatten()
-        .ok_or_else(refuse)?;
+        .ok_or(ImageProblem::Untrusted)?;
     if !pinned::is(&program, nix::libc::S_IFREG)
         || !owners.contains(&program.st_uid)
         || program.st_mode & 0o022 != 0
     {
-        return Err(refuse());
+        return Err(ImageProblem::Untrusted);
     }
     // The file checked must be the one this process runs, whose device and inode go to the
     // helper in `image_frame`; otherwise the path was changed since `up` started.
@@ -79,14 +113,22 @@ pub(super) fn trusted_image(
     #[cfg(not(all(test, target_os = "linux")))]
     let substituted = false;
     if !substituted {
-        let running = running_image().map_err(|_| refuse())?;
+        let running = running_image().map_err(|_| ImageProblem::Untrusted)?;
         if (running.dev(), running.ino()) != pinned::identity(&program) {
-            eprintln!(
-                "infraternal up: {} changed since infraternal up started. Nothing was changed. Run infraternal up again.",
-                executable.display()
-            );
-            return Err(Failure::Refused(JoinRefusalReason::LocalExecutable));
+            return Err(ImageProblem::Changed);
         }
     }
     Ok(())
+}
+
+/// The program this process runs, when `up` started from it by the account `person` would
+/// ask sudo to run it: the check [`trusted_image`] makes, on this machine (#1123). `server
+/// init` asks this before it names a program in its closing `up` command, so it never points
+/// at one `up` then refuses. `None` when the program can't be found or `up` would refuse it.
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+pub(crate) fn program_for(person: u32) -> Option<PathBuf> {
+    let executable = own_executable().ok()?;
+    image_check(&Machine::this(), &executable, person)
+        .is_ok()
+        .then_some(executable)
 }

@@ -111,7 +111,10 @@ start it. Both print the `sudo ... server init --system` command from
 [Install the server](user/10-start/10-install.md#run-server-init). When the
 running program is in a folder an account other than root can change, root
 won't run it as a service, so they first print the installer command that puts
-the release in `/opt/infraternal`.
+the release in `/opt/infraternal`. A per-user server ends with the `up` command
+that adds the computer as a device: run without `sudo`, since `up` run as root
+refuses a program in your home folder. It names the running program only when
+`up` would accept it, by the same check `up` makes.
 
 The legacy
 `infraternal server install` path remains hidden from help and only prints

@@ -2111,6 +2111,35 @@ fn a_program_in_the_persons_own_folder_is_run() {
     );
 }
 
+/// `server init` names a program in its closing `up` command only when `up` run by that
+/// account would take it: the same walk as [`super::trusted_image`], asked ahead of time
+/// (#1123). A program a third account's folders hold, or one under a group-writable home,
+/// gets no name.
+#[cfg(feature = "plugin-server")]
+#[test]
+fn server_init_names_only_a_program_up_takes() {
+    let running = fs::read_link("/proc/self/exe").unwrap();
+    let machine = Substitute::new_in(running.parent().unwrap(), false);
+    let home = machine.0.join("home/person");
+    folders(&home);
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let program = home.join("infraternal");
+    fs::hard_link(&running, &program).unwrap();
+    let mode = fs::metadata(&program).unwrap().permissions().mode() & 0o7777;
+    fs::set_permissions(&program, fs::Permissions::from_mode(mode & !0o022)).unwrap();
+    super::TEST_EXECUTABLE.set(Some(program.clone()));
+    // Root stands in as an account that owns nothing here, as in the test above.
+    let person = nix::unistd::geteuid().as_raw();
+    let mut at = machine_at(&machine.0, false);
+    at.owner = person.wrapping_add(1);
+    TEST_MACHINE.set(Some(at));
+    assert_eq!(super::program_for(person), Some(program.clone()));
+    assert_eq!(super::program_for(person.wrapping_add(2)), None);
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(super::program_for(person), None);
+    super::TEST_EXECUTABLE.set(None);
+}
+
 /// The root helper first checks that it is the very program `up` was
 /// started from (device and inode). Any other identity stops it before it does anything.
 #[test]

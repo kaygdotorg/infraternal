@@ -2813,7 +2813,7 @@ fn install_server(
             #[cfg(all(machine_up, target_os = "linux"))]
             if let Some(device) = device {
                 let state = device.set_up();
-                println!("\n{}", state.text(device.origin.as_deref()));
+                println!("\n{}", device.text(state));
             }
             ExitCode::SUCCESS
         }
@@ -2836,6 +2836,10 @@ struct ServerDevice {
     /// The server's canonical origin, when the operator gave a usable one; the device
     /// module prints it in a command only as `up` would (`command_address`).
     origin: Option<String>,
+    /// A per-user server's closing `up` command names this program, one shell word, when
+    /// `up` run by this account would take it (#1123); `None` for `--system`, which runs
+    /// `up` itself.
+    program: Option<String>,
 }
 
 #[cfg(all(feature = "plugin-server", machine_up, target_os = "linux"))]
@@ -2847,10 +2851,26 @@ impl ServerDevice {
         let origin = public_origin
             .as_deref()
             .and_then(|origin| up::server_device::device_origin(Some(origin)).ok());
+        let program = (!install_args.system)
+            .then(|| up::program_for(nix::unistd::getuid().as_raw()))
+            .flatten()
+            .and_then(|program| server_init_scope::plain_word(&program).map(str::to_owned));
         Self {
             system: install_args.system,
             public_origin,
             origin,
+            program,
+        }
+    }
+
+    /// The line `server init` ends with for `state`; a per-user server's names
+    /// [`Self::program`] when there is one.
+    fn text(&self, state: up::server_device::State) -> String {
+        use up::server_device::{Skip, State, per_user_text};
+        if state == State::Skipped(Skip::PerUser) {
+            per_user_text(self.origin.as_deref(), self.program.as_deref())
+        } else {
+            state.text(self.origin.as_deref())
         }
     }
 
