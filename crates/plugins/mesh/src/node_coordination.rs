@@ -922,6 +922,8 @@ pub async fn run(
         let local_identity = current_identity
             .as_ref()
             .map(|identity| identity.public_key);
+        // Set when this pass's read found the mesh waiting for the server's own device (#1116).
+        let mut server_waiting = false;
         let config = if authority_epoch_supported.is_some()
             && let Some(node) = binding
         {
@@ -948,6 +950,7 @@ pub async fn run(
                         // device's attach commits a revision, which wakes this worker. Any other
                         // failure is retried on a bounded backoff, since nothing else may wake it.
                         if store.server_device().waiting() {
+                            server_waiting = true;
                             snapshot_retry.stop();
                         } else {
                             snapshot_retry.failed();
@@ -1213,8 +1216,12 @@ pub async fn run(
             }
         }
         // The server node's duties follow the delivered configuration: a node holds them only while
-        // the snapshot it applied names it as the server (#1116).
+        // the snapshot it applied names it as the server (#1116). While the mesh waits for the
+        // server's own device (the mark moved off this node or was cleared) no node holds them,
+        // even one whose applied snapshot still names it, so the listener closes and presence
+        // stops polling it. A plain storage error keeps them: nothing says the role moved.
         let serving = binding
+            .filter(|_| !server_waiting)
             .zip(installed.as_ref())
             .and_then(|(node, snapshot)| snapshot.config(node).ok())
             .filter(serves_as_server);
@@ -1227,10 +1234,11 @@ pub async fn run(
             let address = std::net::IpAddr::V4(config.addresses.ipv4);
             let open = update_listener(channel.as_ref(), address, &mut listener).await;
             listener_retry.attempted(address, open);
-        } else if installed.is_some() {
+        } else if installed.is_some() || server_waiting {
             listener_retry.stop();
-            // A delivered snapshot names another server node: the role moved, so the listener
-            // goes. While nothing is installed (a retried delivery) it stays, so links that moved
+            // A delivered snapshot names another server node, or the mesh waits for the server's
+            // own device: the role moved, so the listener goes. While nothing is installed (a
+            // retried delivery) and nothing says the role moved, it stays, so links that moved
             // onto the mesh are not cut by a transient failure.
             listener = None;
         }
@@ -2510,6 +2518,59 @@ mod tests {
             panic!("the listener opened without a refused attempt first: {attempts:?}");
         };
         assert!(opened.duration_since(before) >= QUIET, "{attempts:?}");
+        task.abort();
+    }
+
+    /// #1116: when the mark leaves the server node and the mesh waits for the server's own
+    /// device, the old server node gives up its duties at once: its listener closes and presence
+    /// stops polling it, though the snapshot it applied still names it as the server.
+    #[tokio::test]
+    async fn the_old_server_node_drops_its_listener_and_presence_while_the_mesh_waits() {
+        let service = service().await;
+        let channel = Channel::with_server(true);
+        let mut configured = service.subscribe_server_configured();
+        let task = tokio::spawn(run(
+            service.dataplane(),
+            service.clone(),
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        channel.wait().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            channel.listened.notified(),
+        )
+        .await
+        .expect("the server node never opened its listener");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            configured.wait_for(|node| node.as_deref() == Some(channel.id())),
+        )
+        .await
+        .expect("presence never polled the server node")
+        .map(drop)
+        .unwrap();
+        sqlx::query("UPDATE server_settings SET server_agent_host_id=NULL WHERE id=1")
+            .execute(&service.pool_for_tests())
+            .await
+            .unwrap();
+        service.invalidate_dataplane().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            configured.wait_for(Option::is_none),
+        )
+        .await
+        .expect("presence still polls the old server node")
+        .map(drop)
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while channel.leases.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the old server node kept its listener");
+        assert!(service.dataplane().server_device().waiting());
         task.abort();
     }
 
