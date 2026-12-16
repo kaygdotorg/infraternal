@@ -875,6 +875,75 @@ async fn a_client_that_never_ends_its_side_is_cut_at_the_drain_deadline() {
     drop(client);
 }
 
+/// The drain deadline counts silence: once the first direction has ended, a second direction that moves a chunk
+/// every 6 s outlives a 10 s deadline, and is cut 10 s after its last chunk. Silence counts from when the first
+/// direction ended, not from the start of the splice 20 s earlier.
+#[tokio::test(start_paused = true)]
+async fn a_steady_second_direction_outlives_the_drain_deadline_and_a_silent_one_does_not() {
+    let progress: &'static Progress = Box::leak(Box::new(Progress::new()));
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let (mut feed, input) = tokio::io::duplex(64);
+    let (output, mut out) = tokio::io::duplex(64);
+    let drained = tokio::spawn(async move {
+        let mut input = Watched::new(input, progress);
+        let mut output = output;
+        let rest = std::pin::pin!(pass_on(&mut input, &mut output));
+        drain_rest(rest, Duration::from_secs(10), progress).await
+    });
+    for (at, chunk) in [b"one", b"two", b"six"].into_iter().enumerate() {
+        if at > 0 {
+            tokio::time::advance(Duration::from_secs(6)).await;
+        }
+        feed.write_all(chunk).await.unwrap();
+        let mut got = [0_u8; 3];
+        out.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, chunk, "chunk {at} passes on");
+    }
+    // The paused clock has not moved since the last chunk passed on.
+    let last = Instant::now();
+    assert!(!drained.is_finished(), "12 s in, the direction still runs");
+    let ended = timeout(GUARD, drained).await.unwrap().unwrap();
+    assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    let silent = Instant::now().saturating_duration_since(last);
+    assert!(
+        silent >= Duration::from_secs(10) && silent < Duration::from_secs(11),
+        "cut after {silent:?} of silence"
+    );
+    drop(feed);
+}
+
+/// A splice that sat idle in both directions for longer than the drain deadline before its first direction ended
+/// still gives the second direction a full deadline from that end: a byte sent 5 s after it passes on.
+#[tokio::test(start_paused = true)]
+async fn after_an_idle_splice_the_second_direction_still_gets_a_full_drain_deadline() {
+    let progress = Progress::new();
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let (mut feed, input) = tokio::io::duplex(64);
+    let (mut output, mut out) = tokio::io::duplex(64);
+    let mut input = Watched::new(input, &progress);
+    let rest = std::pin::pin!(pass_on(&mut input, &mut output));
+    let mut drained = std::pin::pin!(drain_rest(rest, Duration::from_secs(10), &progress));
+    // The first direction ends now; the second has sent nothing yet. One poll starts its deadline.
+    let first =
+        std::future::poll_fn(|cx| Poll::Ready(drained.as_mut().poll(cx).is_pending())).await;
+    assert!(
+        first,
+        "the second direction is not cut the moment the first ends"
+    );
+    tokio::time::advance(Duration::from_secs(5)).await;
+    feed.write_all(b"!").await.unwrap();
+    let mut got = [0_u8; 1];
+    tokio::select! {
+        ended = &mut drained => panic!("the second direction was cut: {ended:?}"),
+        read = out.read_exact(&mut got) => {
+            read.unwrap();
+        }
+    }
+    assert_eq!(&got, b"!");
+    drop(feed);
+    assert_eq!(timeout(GUARD, drained).await.unwrap().unwrap(), 1);
+}
+
 /// Accept errors sort into retry at once (one connection's trouble), pause and retry (the process is short of
 /// descriptors or memory) and stop (anything else, a broken listener).
 #[test]

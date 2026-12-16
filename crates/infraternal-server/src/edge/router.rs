@@ -42,18 +42,20 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
     time::Instant,
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 
 /// How long a new connection has to deliver its whole `ClientHello`, counted from when the edge starts reading.
@@ -71,12 +73,14 @@ pub const PEEK_DEADLINE: Duration = Duration::from_secs(5);
 /// by a slot the edge holds for it.
 pub const CONNECT_DEADLINE: Duration = Duration::from_secs(2);
 
-/// How long the second direction of a spliced connection may run once the first has ended.
+/// How long the second direction of a spliced connection may go without moving a byte once the first has ended.
 ///
 /// When one side ends its stream, the edge passes the end on and waits for the other side to end too. A peer that
 /// never does (a client that stops reading and never closes, after its service gave up on it) would otherwise hold
-/// its connection slot and two descriptors forever. TLS peers close both ways within moments of each other, so ten
-/// seconds is plenty for an honest ending; a transfer that keeps running long after one side said it was done is cut.
+/// its connection slot and two descriptors forever. The deadline counts silence, not total time: it starts again
+/// whenever bytes move in the remaining direction, so a long download after the client half-closed its upload keeps
+/// going while it progresses. Ten seconds without a single byte is far longer than any honest pause in a stream
+/// that is still in use.
 pub const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How long a client connection may sit idle before the kernel starts probing whether its device is still there.
@@ -156,7 +160,8 @@ pub struct Limits {
     pub connect_deadline: Duration,
     /// The shortest time between two refusal summaries ([`REFUSAL_SUMMARY_EVERY`]).
     pub refusal_summary_every: Duration,
-    /// How long the second direction of a splice may run once the first has ended ([`DRAIN_DEADLINE`]).
+    /// How long the second direction of a splice may go without moving a byte once the first has ended
+    /// ([`DRAIN_DEADLINE`]).
     pub drain_deadline: Duration,
 }
 
@@ -1033,7 +1038,7 @@ pub struct Handoff {
     target: TcpStream,
     /// Where it went, and why.
     route: Route,
-    /// How long the second direction may run once the first has ended.
+    /// How long the second direction may go without moving a byte once the first has ended.
     drain: Duration,
     /// The connection slot, given back when the splice ends (or the handoff is dropped).
     _active: Slot,
@@ -1050,27 +1055,30 @@ impl Handoff {
     /// service) and down.
     ///
     /// When one side ends its stream, the other side's write half is shut down and the opposite direction keeps
-    /// flowing, so a client that half-closes after its request still gets its answer. That second direction has
-    /// [`Limits::drain_deadline`] to end; then both connections are closed.
+    /// flowing, so a client that half-closes after its request still gets its answer. That second direction is cut
+    /// once it has moved no byte for [`Limits::drain_deadline`]; then both connections are closed.
     ///
     /// # Errors
     ///
     /// The first read or write error on either side, or [`io::ErrorKind::TimedOut`] when the second direction
-    /// outlived the drain deadline. Both connections are closed when the handoff is dropped.
+    /// stayed silent for the drain deadline. Both connections are closed when the handoff is dropped.
     pub async fn splice(mut self) -> io::Result<(u64, u64)> {
         let drain = self.drain;
-        let (mut client_read, mut client_write) = self.client.split();
-        let (mut target_read, mut target_write) = self.target.split();
+        let progress = Progress::new();
+        let (client_read, mut client_write) = self.client.split();
+        let (target_read, mut target_write) = self.target.split();
+        let mut client_read = Watched::new(client_read, &progress);
+        let mut target_read = Watched::new(target_read, &progress);
         let mut up = std::pin::pin!(pass_on(&mut client_read, &mut target_write));
         let mut down = std::pin::pin!(pass_on(&mut target_read, &mut client_write));
         tokio::select! {
             sent = &mut up => {
                 let sent = sent?;
-                Ok((sent, drain_rest(down, drain).await?))
+                Ok((sent, drain_rest(down, drain, &progress).await?))
             }
             received = &mut down => {
                 let received = received?;
-                Ok((drain_rest(up, drain).await?, received))
+                Ok((drain_rest(up, drain, &progress).await?, received))
             }
         }
     }
@@ -1086,18 +1094,96 @@ async fn pass_on<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(copied)
 }
 
-/// Lets the second direction of a splice finish within `drain`.
-async fn drain_rest(
-    rest: impl Future<Output = io::Result<u64>>,
+/// When a splice last read a byte, in either direction. Once one direction has ended, only the other one can move
+/// it, so it tells [`drain_rest`] when the remaining direction last made progress.
+///
+/// It lives on the splice's stack and is shared by reference, so it costs no allocation per connection. The time is
+/// kept as nanoseconds since the splice began, in an atomic, so the splice's future stays sendable.
+struct Progress {
+    /// When the splice began; the stored offsets count from here.
+    began: Instant,
+    /// Nanoseconds from `began` to the last read that returned bytes; 0 until one does.
+    moved: AtomicU64,
+}
+
+impl Progress {
+    /// Starts counting now.
+    fn new() -> Self {
+        Self {
+            began: Instant::now(),
+            moved: AtomicU64::new(0),
+        }
+    }
+
+    /// Records that bytes moved just now.
+    fn mark(&self) {
+        let since = Instant::now().saturating_duration_since(self.began);
+        let nanos = u64::try_from(since.as_nanos()).unwrap_or(u64::MAX);
+        self.moved.store(nanos, AtomicOrdering::Relaxed);
+    }
+
+    /// When bytes last moved, or when the splice began if none have.
+    fn last(&self) -> Instant {
+        let moved = Duration::from_nanos(self.moved.load(AtomicOrdering::Relaxed));
+        self.began.checked_add(moved).unwrap_or(self.began)
+    }
+}
+
+/// A read half that marks its splice's [`Progress`] whenever a read returns bytes. One clock read per read call,
+/// which is small next to the read itself.
+struct Watched<'a, R> {
+    /// The read half being copied from.
+    inner: R,
+    /// The splice's progress mark.
+    progress: &'a Progress,
+}
+
+impl<'a, R> Watched<'a, R> {
+    /// Watches `inner` for `progress`.
+    fn new(inner: R, progress: &'a Progress) -> Self {
+        Self { inner, progress }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let answer = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(answer, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            this.progress.mark();
+        }
+        answer
+    }
+}
+
+/// Lets the second direction of a splice run while it keeps moving bytes, and cuts it once it has been silent for
+/// `drain`. Silence counts from the later of the splice's last byte in either direction (the [`Progress`] mark is
+/// shared, and an end of stream marks nothing) and the moment the first direction ended. So the second direction
+/// always gets a full `drain` after that end, even when the whole splice had been idle for longer before it.
+async fn drain_rest<F: Future<Output = io::Result<u64>> + Unpin>(
+    mut rest: F,
     drain: Duration,
+    progress: &Progress,
 ) -> io::Result<u64> {
-    let Ok(result) = timeout(drain, rest).await else {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the second direction did not end within the drain deadline",
-        ));
-    };
-    result
+    let ended = Instant::now();
+    loop {
+        let deadline = progress.last().max(ended) + drain;
+        if let Ok(result) = timeout_at(deadline, &mut rest).await {
+            return result;
+        }
+        // The timer fired; bytes that moved since it was set push the deadline on.
+        if progress.last().max(ended) + drain <= Instant::now() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the second direction moved no byte within the drain deadline",
+            ));
+        }
+    }
 }
 
 /// Routing, bounds and byte-exact pass-through over real loopback sockets, with the captured hellos.
