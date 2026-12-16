@@ -2658,7 +2658,14 @@ mod tests {
             web: releases.join("current/web"),
             owner: me(),
         };
-        let args = system_server_args();
+        // A web folder and a certificate pair, so the app file server's and the certificate
+        // copy's units are rendered too and each `ExecStart` is checked (review P3-4).
+        let args = ServerArgs {
+            web_root: Some(PathBuf::from("/srv/infraternal-web")),
+            tls_cert: Some(PathBuf::from("/etc/ssl/infraternal/fullchain.pem")),
+            tls_key: Some(PathBuf::from("/etc/ssl/infraternal/privkey.pem")),
+            ..system_server_args()
+        };
         let copy = CliPaths::system().active();
         let unseeded = hardened_plan(&args, "https://localhost:47361", record.release()).unwrap();
         assert_eq!(unseeded.program, copy);
@@ -2681,7 +2688,10 @@ mod tests {
                 programs += 1;
             }
         }
-        assert!(programs > 0, "the server unit has an ExecStart");
+        assert_eq!(
+            programs, 3,
+            "the server, app file server and certificate copy units"
+        );
         fs::write(&record.record, b"{}").unwrap();
         fs::write(&record.image, b"image").unwrap();
         let seeded = hardened_plan(&args, "https://localhost:47361", record.release()).unwrap();
@@ -2781,20 +2791,34 @@ mod tests {
         assert_eq!(hardened_command_source(&unseeded).unwrap(), running);
     }
 
-    /// #1079: a seeded plan serves the releases' web build only when the release has one; a
-    /// plain `--web-root` folder is never served from a seeded release that has none.
+    /// #1079: a seeded plan serves the release's web build only when the release has one.
+    /// Without one it serves the `--web-root` folder when one is passed, and no web build
+    /// at all when none is; a passed folder never replaces the release's own build.
     #[cfg(all(target_os = "linux", feature = "release"))]
     #[test]
     fn a_seeded_plan_serves_the_release_web_build_only_when_there_is_one() {
-        let args = system_server_args();
         let origin = "https://localhost:47361";
-        let plan = |web| {
-            hardened_plan(&args, origin, units::Release { seeded: true, web })
+        let plan = |args: &ServerArgs, web| {
+            hardened_plan(args, origin, units::Release { seeded: true, web })
                 .unwrap()
                 .web
         };
-        assert!(matches!(plan(true), Some(units::Web::Releases)));
-        assert!(plan(false).is_none());
+        let bare = system_server_args();
+        assert!(matches!(plan(&bare, true), Some(units::Web::Releases)));
+        assert!(plan(&bare, false).is_none());
+        let folder = Path::new("/srv/infraternal-web");
+        let with_folder = ServerArgs {
+            web_root: Some(folder.to_owned()),
+            ..system_server_args()
+        };
+        assert!(matches!(
+            plan(&with_folder, true),
+            Some(units::Web::Releases)
+        ));
+        assert!(matches!(
+            plan(&with_folder, false),
+            Some(units::Web::Fixed(fixed)) if fixed == folder
+        ));
     }
 
     /// #1065: a rerun says to restart the server when its unit changed, or when, before
