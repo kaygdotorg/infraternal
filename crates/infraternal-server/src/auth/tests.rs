@@ -66,6 +66,9 @@ pub(crate) fn publish_revocation(auth: &Auth, user: &str) {
 /// "Move to a new address" with the real software authenticator (D478, #784).
 #[path = "server_move_tests.rs"]
 mod server_move_tests;
+/// Session ends publish their revocation only after the commit (#1042).
+#[path = "session_ends_tests.rs"]
+mod session_ends_tests;
 #[path = "socket_clock.rs"]
 pub(crate) mod socket_clock;
 use socket_clock::FrozenSocketTime;

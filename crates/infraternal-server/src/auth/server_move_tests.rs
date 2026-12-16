@@ -420,12 +420,12 @@ async fn the_service_can_cancel_an_open_move_at_startup() {
     let f = fixture().await;
     start_move(&f, NOW).await;
     assert!(
-        server_move::cancel_open_move(&f.auth.pool, NOW + 1)
+        server_move::cancel_open_move(&f.auth, NOW + 1)
             .await
             .unwrap()
     );
     assert!(
-        !server_move::cancel_open_move(&f.auth.pool, NOW + 1)
+        !server_move::cancel_open_move(&f.auth, NOW + 1)
             .await
             .unwrap()
     );
@@ -1429,4 +1429,142 @@ async fn a_move_recorded_before_the_old_rp_id_column_uses_the_old_host() {
         &*again.addresses().previous.as_ref().unwrap().rp_id,
         "auth.example.test"
     );
+}
+
+/// A live socket's authority over `token`, as the socket's proof lease holds it between store
+/// reads, with the embedded host's far end kept open. Used by the #1042 tests below.
+async fn live_lease(
+    auth: &Auth,
+    user: &str,
+    token: &str,
+) -> (
+    crate::websocket::WebSocketState,
+    crate::websocket::probe_authority::Lease,
+    UnixStream,
+) {
+    let (socket, peer) = UnixStream::pair().unwrap();
+    let state = crate::websocket::WebSocketState::new(
+        auth.clone(),
+        auth.pool.clone(),
+        EmbeddedAgent::from_test_socket(socket),
+    )
+    .await
+    .unwrap();
+    let lease = crate::websocket::probe_authority::Lease::new(&state, user, token)
+        .await
+        .unwrap();
+    (state, lease, peer)
+}
+
+/// Whether the socket still trusts `token`: its lease runs a step, or polls it at all. The lease
+/// re-reads the store only when the revocation channel says so (or at expiry, far away here),
+/// so a session end that is never published is trusted until the next store read.
+async fn still_trusted(
+    state: &crate::websocket::WebSocketState,
+    lease: &mut crate::websocket::probe_authority::Lease,
+    user: &str,
+    token: &str,
+) -> bool {
+    let mut polled = false;
+    let result = lease
+        .run(state, user, token, async {
+            polled = true;
+            Ok(())
+        })
+        .await;
+    result.is_ok() || polled
+}
+
+/// A second person with a live session at `now`, as (account, session).
+async fn member_with_session(f: &Fixture, now: i64) -> (String, String) {
+    let member = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'member',0,'unused','member','Member')")
+        .bind(&member)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let session = random();
+    let mut tx = f.auth.pool.begin().await.unwrap();
+    insert_session(&mut tx, &session, &member, "member", now, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (member, session)
+}
+
+/// The start stamps every current session with the old address, which takes it out of
+/// authority. A live socket of any account must hear that from the revocation channel, not at
+/// its next store read (#1042). Before the fix both sockets kept running steps.
+#[tokio::test]
+async fn the_start_wakes_every_live_socket_of_every_account() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let (member, member_session) = member_with_session(&f, NOW).await;
+    let (state, mut owner, _owner_host) = live_lease(&f.auth, &f.user, &f.session).await;
+    let (_, mut other, _other_host) = live_lease(&f.auth, &member, &member_session).await;
+    // Control: nothing has ended yet, so both sockets run their steps.
+    assert!(still_trusted(&state, &mut owner, &f.user, &f.session).await);
+    assert!(still_trusted(&state, &mut other, &member, &member_session).await);
+    start_move(&f, NOW).await;
+    assert!(!still_trusted(&state, &mut owner, &f.user, &f.session).await);
+    assert!(!still_trusted(&state, &mut other, &member, &member_session).await);
+}
+
+/// Moving back deletes every session of the new address. A live socket on one must hear it
+/// from the revocation channel (#1042). Before the fix it kept running steps.
+#[tokio::test]
+async fn moving_back_wakes_the_new_address_sockets() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    start_move(&f, NOW).await;
+    let (session, _) = make_new_passkey(&mut f, NOW + 1).await;
+    let (state, mut lease, _host) = live_lease(&f.auth, &f.user, &session).await;
+    // Control: nothing has ended yet, so the socket runs its step.
+    assert!(still_trusted(&state, &mut lease, &f.user, &session).await);
+    end_move(&f, server_move::Keep::Old, NOW + 2).await.unwrap();
+    assert!(!still_trusted(&state, &mut lease, &f.user, &session).await);
+}
+
+/// Keeping the new address, a handoff and the service's move back delete sessions too. The
+/// first two delete only stamped sessions, which back no socket; they publish anyway, so the
+/// rule "every session delete publishes after its commit" has no exceptions (#1042).
+#[tokio::test]
+async fn every_other_move_end_publishes_after_its_commit() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    start_move(&f, NOW).await;
+
+    let handoff = f
+        .auth
+        .move_handoff_start(&f.session, NOW + 1)
+        .await
+        .unwrap();
+    let mut events = f.auth.revocation_events(&f.user);
+    f.auth
+        .move_handoff_redeem(str_field(&handoff, "code"), NOW + 1)
+        .await
+        .unwrap();
+    assert!(events.has_changed().unwrap());
+    assert_eq!(*events.borrow_and_update(), Some(hash(&f.session)));
+
+    make_new_passkey(&mut f, NOW + 2).await;
+    assert!(!events.has_changed().unwrap());
+    end_move(&f, server_move::Keep::New, NOW + 3).await.unwrap();
+    assert!(events.has_changed().unwrap());
+}
+
+/// The service's move back at startup deletes the new address's sessions and publishes after
+/// its commit, like the owner's (#1042).
+#[tokio::test]
+async fn the_service_move_back_publishes_after_its_commit() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    start_move(&f, NOW).await;
+    let events = f.auth.revocation_events(&f.user);
+    assert!(
+        server_move::cancel_open_move(&f.auth, NOW + 1)
+            .await
+            .unwrap()
+    );
+    assert!(events.has_changed().unwrap());
 }
