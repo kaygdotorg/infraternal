@@ -805,7 +805,7 @@ Production today: root, data `/var/lib/infraternal`, unit
    v=<version>; b=https://infraternal.com/releases/$v
    sudo install -d -m 700 /root/releases/$v && cd /root/releases/$v
    for f in SHA256SUMS SHA256SUMS.csig VERSION infraternal infraternal-web.tar; do
-     sudo curl -fsSLo "$f" "$b/$f"
+     sudo curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$f" "$b/$f"
    done
    sudo chmod 700 infraternal
    sudo ./infraternal server --help >/dev/null && echo "server image ok"

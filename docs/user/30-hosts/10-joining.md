@@ -14,7 +14,7 @@ Run `infraternal up` on a Linux device to add it to your server with a single pa
 On a Linux device, run this as your account with your server's HTTPS origin (with no path, query or fragment). It verifies the signed release, runs `infraternal up` as you and asks for `sudo` once. On Debian or Ubuntu, install the tools it needs first: `sudo apt-get update && sudo apt-get install curl openssh-client nftables`.
 
 ```sh
-curl -fsSL https://infraternal.com/install.sh | sh -s -- --join https://infra.example.org
+curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://infraternal.com/install.sh | sh -s -- --join https://infra.example.org
 ```
 
 Macs can join from the next release; see [What gets installed on macOS](#what-gets-installed-on-macos) for how it will work.

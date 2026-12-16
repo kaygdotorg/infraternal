@@ -19,7 +19,7 @@ sudo apt-get update && sudo apt-get install curl openssh-client nftables
 On the computer that will be your server, run:
 
 ```sh
-curl -fsSL https://infraternal.com/install.sh | sh
+curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://infraternal.com/install.sh | sh
 ```
 
 The installer checks the signed release and puts the server program, web app and signatures in `/opt/infraternal`, a folder only root can change. It asks for your administrator password. It then prints the `server init` command to run next; keep it.
@@ -172,7 +172,7 @@ sudo apt-get update && sudo apt-get install curl openssh-client nftables
 Then, as your normal user and without `sudo`, run the installer in join mode with your server's address:
 
 ```sh
-curl -fsSL https://infraternal.com/install.sh | sh -s -- --join https://<domain>
+curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://infraternal.com/install.sh | sh -s -- --join https://<domain>
 ```
 
 The installer checks the signed release, then runs `infraternal up` as you. It asks for `sudo` itself when it needs it. It prints its own one-time join link and QR code. Open that link in your signed-in browser and approve it with your passkey. `infraternal up` then installs and starts the infraternal agent on that device and reports its status.

@@ -29,8 +29,8 @@
 # root step, so it never writes under the TMPDIR it inherited.
 #
 # Usage:
-#   curl -fsSL https://infraternal.com/install.sh | sh
-#   curl -fsSL https://infraternal.com/install.sh | sh -s -- --channel edge
+#   curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://infraternal.com/install.sh | sh
+#   curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://infraternal.com/install.sh | sh -s -- --channel edge
 #   sh install.sh [--channel stable|edge] [--dir ABSOLUTE_PATH]
 #   sh install.sh --join https://server.example [--channel stable|edge] [--root]
 # --root adds the Mac as a system service that runs before anyone signs in. It keeps the Mac on

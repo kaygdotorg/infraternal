@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   buildInstallCommand,
+  CURL_HTTPS,
   DEFAULT_SITE_ORIGIN,
   installCommandFor,
   JOIN_HINTS,
@@ -148,12 +149,19 @@ test("channel selection defaults to stable and only opts into edge when explicit
   expect(selectChannel("?channel=beta")).toBe("stable");
   expect(selectChannel("?foo=edge")).toBe("stable");
   expect(selectChannel("?channel=edge")).toBe("edge");
-  expect(installCommandFor(DEFAULT_SITE_ORIGIN, "stable")).toBe(
-    "curl -fsSL https://infraternal.com/install.sh | sh",
-  );
+  expect(installCommandFor(DEFAULT_SITE_ORIGIN, "stable")).toBe(`${CURL_HTTPS} https://infraternal.com/install.sh | sh`);
   expect(installCommandFor(DEFAULT_SITE_ORIGIN, "edge")).toBe(
-    "curl -fsSL https://infraternal.com/install.sh | sh -s -- --channel edge",
+    `${CURL_HTTPS} https://infraternal.com/install.sh | sh -s -- --channel edge`,
   );
+});
+
+/**
+ * The download words every printed install line starts with, pinned in full (#1080). Every other test names
+ * `CURL_HTTPS`, so this is the one place a dropped or changed flag shows; the redirect itself is exercised with the
+ * real `curl` in install-curl.test.ts.
+ */
+test("printed install downloads force HTTPS, on redirects too, and TLS 1.2 or newer", () => {
+  expect(CURL_HTTPS).toBe("curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2");
 });
 
 test("release/allowed_signers parses both production Ed25519 trust anchors", async () => {
@@ -344,11 +352,13 @@ test("refuses a signed VERSION mismatch or a manifest missing the server binary 
   expect(noWeb).toEqual({ state: "refused", channel: "edge", message: expect.stringContaining("missing required files") });
 });
 
+/** The arguments a shell hands `curl` for {@link CURL_HTTPS}: its words after `curl`, with the quotes removed. */
+const CURL_ARGS: readonly string[] = CURL_HTTPS.split(" ").slice(1).map((word) => word.replaceAll("'", ""));
+
 /** One printed install command case with its expected `curl` and `sh` argument invariants. */
 interface WizardCommandCase {
   label: string;
   command: string;
-  expectProtoRedir: boolean;
   expectedUrl: string;
   expectedShArgs: string[];
 }
@@ -460,56 +470,48 @@ const WIZARD_COMMANDS: readonly WizardCommandCase[] = [
   {
     label: "Wizard server (stable)",
     command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "stable", server: "" }),
-    expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: [],
   },
   {
     label: "Wizard server (edge)",
     command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "edge", server: "" }),
-    expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--channel", "edge"],
   },
   {
     label: "Wizard join macOS (stable)",
     command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "stable", server: "https://ssh.example.test" }),
-    expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--join", "https://ssh.example.test"],
   },
   {
     label: "Wizard join macOS (edge)",
     command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "edge", server: "https://ssh.example.test" }),
-    expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--channel", "edge", "--join", "https://ssh.example.test"],
   },
   {
     label: "Wizard join Linux (stable)",
     command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "linux", channel: "stable", server: "https://ssh.example.test" }),
-    expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--join", "https://ssh.example.test"],
   },
   {
     label: "Wizard join Linux (edge, server with an apostrophe)",
     command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "linux", channel: "edge", server: "https://kay's.example.test" }),
-    expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--channel", "edge", "--join", "https://kay's.example.test"],
   },
   {
     label: "Landing / static fallback (stable)",
     command: installCommandFor(DEFAULT_SITE_ORIGIN, "stable"),
-    expectProtoRedir: false,
     expectedUrl: "https://infraternal.com/install.sh",
     expectedShArgs: [],
   },
   {
     label: "Landing / static fallback (edge)",
     command: installCommandFor(DEFAULT_SITE_ORIGIN, "edge"),
-    expectProtoRedir: false,
     expectedUrl: "https://infraternal.com/install.sh",
     expectedShArgs: ["--channel", "edge"],
   },
@@ -528,14 +530,8 @@ test("every web install wizard command parses and runs cleanly under zsh, bash, 
       });
       expect(result.curlArgv).toContain(entry.expectedUrl);
       expect(result.shArgv).toEqual(entry.expectedShArgs);
-      if (entry.expectProtoRedir) {
-        const protoIndex = result.curlArgv.indexOf("--proto");
-        expect(protoIndex).toBeGreaterThanOrEqual(0);
-        expect(result.curlArgv[protoIndex + 1]).toBe("=https");
-        const flagIndex = result.curlArgv.indexOf("--proto-redir");
-        expect(flagIndex).toBeGreaterThanOrEqual(0);
-        expect(result.curlArgv[flagIndex + 1]).toBe("=https");
-      }
+      // Every line, the landing page's included, reaches curl with the shared words as its first arguments (#1080).
+      expect(result.curlArgv.slice(0, CURL_ARGS.length)).toEqual([...CURL_ARGS]);
     }
   }
 });
@@ -557,7 +553,7 @@ test("the Linux join line in the guide is the installer's join mode, and the wiz
     server: "https://infra.example.org",
   });
   expect(edge).toBe(
-    "curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install | sh -s -- --channel edge --join 'https://infra.example.org'",
+    `${CURL_HTTPS} https://infraternal.com/install | sh -s -- --channel edge --join 'https://infra.example.org'`,
   );
   expect(edge).not.toMatch(/\bsudo\b|--root/);
   // The same kind of one-liner as the Mac join, using the wizard's channel value.
@@ -575,7 +571,7 @@ test("the Linux join line in the guide is the installer's join mode, and the wiz
     server: "https://infra.example.org",
   });
   expect(stable).toBe(
-    "curl -qfsSL --proto '=https' --proto-redir '=https' https://infraternal.com/install | sh -s -- --join 'https://infra.example.org'",
+    `${CURL_HTTPS} https://infraternal.com/install | sh -s -- --join 'https://infra.example.org'`,
   );
   expect(stable).not.toContain("/releases/channels/stable.json");
 });
