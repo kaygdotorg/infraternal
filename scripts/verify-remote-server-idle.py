@@ -107,6 +107,8 @@ def seed(state, openssl, host, app_port, remote_port):
         "host_id": str(host), "execution_uid": os.getuid(),
         "endpoint": f"127.0.0.1:{remote_port}", "server_name": "localhost",
         "public_origin": f"https://localhost:{app_port}", "ca_der": b64(issuer),
+        # The fixture server's HTTPS leaf chains to the same issuer, pinned explicitly.
+        "https_der": b64(issuer),
         "certificate_der": b64(host_cert), "key_der": b64(key),
     }))
     return agent

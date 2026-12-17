@@ -700,7 +700,7 @@ mod tests {
     use super::*;
     use crate::identity::{Ed25519Pkcs8, SoftwareP256};
 
-    /// A device invitation for `origin`, with a placeholder CA.
+    /// A device invitation for `origin`, with a placeholder CA that is also its HTTPS pin.
     fn invitation(origin: &str, mode: Mode) -> JoinInvitation {
         serde_json::from_value(serde_json::json!({
             "host_id": uuid::Uuid::nil(),
@@ -709,6 +709,7 @@ mod tests {
             "public_origin": origin,
             "token": "t",
             "ca_der": B64.encode([0x30, 0x03, 0x02, 0x01, 0x00]),
+            "https_der": B64.encode([0x30, 0x03, 0x02, 0x01, 0x00]),
             "server_name": "infraternal.example.test",
         }))
         .unwrap()
@@ -774,6 +775,8 @@ mod tests {
     #[tokio::test]
     async fn system_roots_are_left_to_the_platform() {
         let mut public = invitation("https://example.test", Mode::Device);
+        // The helper pins its CA; a public-roots invitation carries no pin.
+        public.https_der = None;
         public.https_system_roots = true;
         assert_eq!(
             join(public.clone(), device()).await.err(),
