@@ -386,3 +386,10 @@ path = "fuzz_targets/anchor_record_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "edge_client_hello"
+path = "fuzz_targets/edge_client_hello.rs"
+test = false
+doc = false
+bench = false

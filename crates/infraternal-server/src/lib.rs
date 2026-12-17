@@ -41,6 +41,8 @@ pub mod clock_health;
 mod completion;
 #[cfg(feature = "remote")]
 pub mod csr;
+/// The port 443 edge: routes a connection by its plain-text TLS `ClientHello`, never decrypting (#1124, D537).
+pub mod edge;
 mod embedded;
 /// Finds a trusted on-disk image for the embedded process after warm replacement.
 #[cfg(all(feature = "release", target_os = "linux"))]
