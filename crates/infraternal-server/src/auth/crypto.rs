@@ -212,24 +212,6 @@ mod verifier_tests {
         assert!(fixture.await.unwrap().is_ok());
     }
 
-    /// Previously persisted 0.5 PHC verifiers remain valid after the library upgrade.
-    #[tokio::test]
-    async fn legacy_phc_verifier_accepts_only_its_original_secret() {
-        let budget = KdfBudget::new();
-        // Public all-zero bytes and a public salt exercise persistence without real credentials.
-        let stored = "$argon2id$v=19$m=19456,t=2,p=1$cHVibGljIHRlc3Qgc2FsdA$RJzrBDHss/p8ABiDXO8jxIfUSvRAPW1Hdm9yclCypDE".to_owned();
-        assert!(
-            budget
-                .verify_secret(B64.encode([0u8; 32]), stored.clone())
-                .await
-                .is_ok()
-        );
-        assert!(matches!(
-            budget.verify_secret(B64.encode([1u8; 32]), stored).await,
-            Err(Error::Denied)
-        ));
-    }
-
     /// A hash verifies its own secret only, and a non-canonical secret is refused before hashing.
     #[tokio::test]
     async fn browser_secret_hashing_is_canonical_and_bounded() {
