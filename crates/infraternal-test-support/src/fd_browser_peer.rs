@@ -26,9 +26,11 @@
 //!    - the *plain* connection, which first sends `b'P'` + token + a 16-byte client id, and then
 //!      carries the oracle's own leg-A and leg-B frames in clear, exactly as before the cut.
 //! 3. This side forwards every control frame unchanged, except:
-//!    - `terminal.open` on stream 0 becomes a `login prepare` (when the oracle names no person),
-//!      a `browser_peer.open` grant that opens the shell, the post-quantum exchange, the tunnel
-//!      handshake and leg-A `Hello`/`Welcome`; the oracle gets the session id back;
+//!    - `terminal.open` on stream 0 becomes a `browser_peer.open` grant that opens the shell
+//!      (for this client's person when the oracle names none), the post-quantum exchange, the
+//!      tunnel handshake and leg-A `Hello`/`Welcome`; the oracle gets the session id back. No
+//!      login is prepared first: a coordinator never prepares one (#1118), and the grant
+//!      carries the login access the device checks;
 //!    - frames on a terminal stream travel inside that stream's own tunnel, and the frames the
 //!      device sends back inside it are handed to the oracle on the same stream. Inside the
 //!      tunnel every such stream is `TUNNEL_STREAM`, as a browser's first terminal stream
@@ -779,27 +781,9 @@ impl Bridge {
         let person = match values["person"].as_str().map(Uuid::parse_str) {
             Some(Ok(person)) => person,
             Some(Err(_)) => return self.answer(call_id, false, &refusal("invalid")).await,
-            None => {
-                // A real browser's person always has a login grant on the device; an oracle
-                // that names no person gets one for this client's person, as the server's
-                // login sync gives it.
-                let user = own_account()?;
-                let prepare = serde_json::to_vec(&serde_json::json!({
-                    "person": self.person,
-                    "account": user,
-                    "uid": nix::unistd::Uid::effective().as_raw(),
-                    "cols": 80,
-                    "rows": 24,
-                    "grant": {"accounts": [user]},
-                }))?;
-                let started = tokio::time::Instant::now();
-                let (ok, answer) = self.call("terminal.login.prepare", &prepare).await?;
-                timed("terminal.login.prepare", ok, started);
-                if !ok {
-                    return self.answer(call_id, false, &answer).await;
-                }
-                self.person
-            }
+            // An oracle that names no person opens as this client's person; the grant below
+            // carries that person's login access, as a coordinator's does.
+            None => self.person,
         };
         let login = if values["grant"].is_object() {
             values["grant"].clone()
