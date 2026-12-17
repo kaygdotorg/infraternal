@@ -812,8 +812,8 @@ async fn issue_approved_machine_join(
         (status, reason)
     };
     // `execution_uid` is `None` for a device, which the host row stores as NULL
-    // (migration 20261125055624). The request was validated before approval, so
-    // a mode and uid that disagree here are refused again, not trusted.
+    // (see `remote_hosts` in the schema file). The request was validated before
+    // approval, so a mode and uid that disagree here are refused again, not trusted.
     let (mode, execution_uid) = match (request.mode.as_str(), request.execution_uid) {
         ("system", Some(0)) => (Mode::Rootful, Some(0)),
         ("user", Some(uid)) if uid != 0 => (Mode::Rootless, Some(uid)),

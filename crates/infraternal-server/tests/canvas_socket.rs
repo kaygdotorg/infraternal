@@ -48,6 +48,8 @@ fn wire(stream: u32, frame: &Frame<'_>) -> Bytes {
     encode_muxed_frame_into(stream, frame, &mut bytes).unwrap();
     Bytes::from(bytes)
 }
+/// A subscriber gets the snapshot first, then commit events in order, and a
+/// revocation cancels output still queued for it.
 #[tokio::test]
 async fn snapshot_then_ordered_commit_events_and_revocation_cancel_output() {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -56,11 +58,7 @@ async fn snapshot_then_ordered_commit_events_and_revocation_cancel_output() {
         .await
         .unwrap();
     sqlx::raw_sql("CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('a'),('b'); CREATE TABLE terminal_sessions(id BLOB PRIMARY KEY,user_id TEXT);").execute(&pool).await.unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0028_canvas_layout.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0030_canvas_receipt_count.sql"))
+    sqlx::raw_sql(include_str!("fixtures/canvas-layout.sql"))
         .execute(&pool)
         .await
         .unwrap();

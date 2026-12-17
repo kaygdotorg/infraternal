@@ -1,7 +1,8 @@
-//! Verifies receipt-counter upgrades and transaction boundaries against real SQLite [183,248].
+//! Verifies the receipt counter follows inserts, transactions and account removal in real SQLite [183,248].
 #![allow(clippy::unwrap_used)]
 use sqlx::SqlitePool;
 
+/// Read one account's stored receipt counter.
 async fn count(pool: &SqlitePool, account: &str) -> i64 {
     sqlx::query_scalar("SELECT receipt_count FROM canvas_heads WHERE account=?")
         .bind(account)
@@ -11,20 +12,18 @@ async fn count(pool: &SqlitePool, account: &str) -> i64 {
 }
 
 #[tokio::test]
-async fn historical_receipts_backfill_and_follow_transactions_and_account_removal() {
+/// The insert, delete and account triggers keep `receipt_count` equal to the receipt rows,
+/// including when a transaction rolls back and when an account is removed.
+async fn receipt_count_follows_inserts_transactions_and_account_removal() {
     let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
     sqlx::raw_sql("PRAGMA foreign_keys=ON; CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('a'),('b'),('empty');")
         .execute(&pool).await.unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0028_canvas_layout.sql"))
+    sqlx::raw_sql(include_str!("fixtures/canvas-layout.sql"))
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::raw_sql("INSERT INTO canvas_heads VALUES('a',2,'original',1),('b',1,'peer',1),('empty',0,'empty',0); INSERT INTO canvas_receipts VALUES('a','first','digest',1),('a','second','digest',2),('b','first','digest',1);")
+    sqlx::raw_sql("INSERT INTO canvas_heads(account,revision,document,initialized) VALUES('a',2,'original',1),('b',1,'peer',1),('empty',0,'empty',0); INSERT INTO canvas_receipts VALUES('a','first','digest',1),('a','second','digest',2),('b','first','digest',1);")
         .execute(&pool).await.unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0030_canvas_receipt_count.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
     assert_eq!(count(&pool, "a").await, 2);
     assert_eq!(count(&pool, "b").await, 1);
     assert_eq!(count(&pool, "empty").await, 0);

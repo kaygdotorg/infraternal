@@ -5,6 +5,8 @@ use infraternal_plugin_canvas::model::Document;
 use infraternal_server::canvas_store::Store;
 use serde_json::{Value, json};
 
+/// A store whose account `a` already holds a revision-2 layout with `columns`
+/// columns and a recovered view, written straight into the head row.
 async fn historical(columns: usize) -> (Store, sqlx::SqlitePool) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(4)
@@ -13,11 +15,7 @@ async fn historical(columns: usize) -> (Store, sqlx::SqlitePool) {
         .unwrap();
     sqlx::raw_sql("CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('a'); CREATE TABLE terminal_sessions(id BLOB PRIMARY KEY,user_id TEXT);")
         .execute(&pool).await.unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0028_canvas_layout.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0030_canvas_receipt_count.sql"))
+    sqlx::raw_sql(include_str!("fixtures/canvas-layout.sql"))
         .execute(&pool)
         .await
         .unwrap();
