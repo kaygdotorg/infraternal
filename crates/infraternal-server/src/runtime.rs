@@ -1885,7 +1885,6 @@ fn browser_admission_token<'a>(
         | "/auth/account-summary"
         | "/auth/add-start"
         | "/auth/wraps"
-        | "/auth/recovery-rotate"
         | "/auth/recovery-cancel"
         | "/auth/secrets-unlock-start"
         | "/auth/secrets-unlock-read"
@@ -4000,7 +3999,6 @@ mod reviewer_admission {
         for action in [
             "recovery-start",
             "recovery-resume",
-            "recovery-rotate",
             "recovery-ready",
             "recovery-cancel",
         ] {

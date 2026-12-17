@@ -168,7 +168,6 @@ async fn sqlx_session(pool: &SqlitePool, draw: &Draw) {
         row.get::<String, _>("display_name"),
         row.get::<Option<String>, _>("aaguid"),
         row.get::<Option<i64>, _>("recovery_ready"),
-        row.get::<bool, _>("recovery_words_need_replacing"),
         row.get::<i64, _>("owner"),
     ));
 }
@@ -316,7 +315,6 @@ fn pool_session(tx: &Transaction<'_>, draw: &Draw) -> Result<(), infraternal_db:
                 row.get::<_, String>("display_name")?,
                 row.get::<_, Option<String>>("aaguid")?,
                 row.get::<_, Option<i64>>("recovery_ready")?,
-                row.get::<_, bool>("recovery_words_need_replacing")?,
                 row.get::<_, i64>("owner")?,
             ))
         })

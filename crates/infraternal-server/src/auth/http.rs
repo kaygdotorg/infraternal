@@ -214,19 +214,13 @@ struct Login {
     proof: Value,
     device: String,
 }
+/// A recovery start or resume: one account, by id or username, and the browser's verifier.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Recovery {
     user_id: Option<String>,
     username: Option<String>,
     verifier: String,
-}
-/// A new recovery wrap and its verifier, replacing the old recovery key.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecoveryRotation {
-    recovery_wrap: Wrap,
-    recovery_verifier: String,
 }
 /// Names one open QR unlock request.
 #[cfg(feature = "secrets")]
@@ -1619,22 +1613,6 @@ async fn execute(
                 )
                 .await?;
             json!({"token":token,"delay_seconds":delay,"ready_at":ready})
-        }
-        "recovery-rotate" => {
-            let b: RecoveryRotation = body(value)?;
-            let user = headers
-                .get("x-infraternal-user")
-                .and_then(|value| value.to_str().ok())
-                .ok_or(Error::Denied)?;
-            auth.recovery_rotate_clock(
-                cookie(headers)?,
-                user,
-                b.recovery_wrap,
-                b.recovery_verifier,
-                || current_time(auth),
-            )
-            .await?;
-            json!({"ok":true})
         }
         "recovery-status" => {
             let b: Token = body(value)?;

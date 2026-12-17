@@ -15,14 +15,12 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Change {
     AddPasskey,
-    RotateRecovery,
     SecuritySettings,
     AdminWindow,
 }
 /// Every change that uses the session-bound tap contract.
-const CHANGES: [Change; 4] = [
+const CHANGES: [Change; 3] = [
     Change::AddPasskey,
-    Change::RotateRecovery,
     Change::SecuritySettings,
     Change::AdminWindow,
 ];
@@ -43,7 +41,6 @@ impl Shown {
     fn action(&self) -> TapAction {
         serde_json::from_value(match self.change {
             Change::AddPasskey => json!({"kind":"passkey.add"}),
-            Change::RotateRecovery => json!({"kind":"recovery.rotate"}),
             Change::SecuritySettings => {
                 json!({"kind":"security.settings","api_key_lifetime_days":self.days})
             }
@@ -58,20 +55,6 @@ impl Shown {
     async fn run(&self, f: &Fixture, token: &str, now: i64) -> Result<()> {
         match self.change {
             Change::AddPasskey => f.auth.add_start(token, now).await.map(drop),
-            Change::RotateRecovery => {
-                let words = bip39::Mnemonic::generate(bip39::WordCount::Words24)
-                    .unwrap()
-                    .to_string();
-                let wrap = browser_wrap(
-                    &recovery_material(&words, "wrap"),
-                    &f.dek,
-                    &f.user,
-                    "recovery",
-                );
-                f.auth
-                    .recovery_rotate(token, &f.user, wrap, recovery_verifier(&words), now)
-                    .await
-            }
             Change::SecuritySettings => f
                 .auth
                 .update_security_settings(

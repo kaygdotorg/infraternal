@@ -3762,9 +3762,6 @@ async fn recovery_unknown_identity_pays_the_same_database_and_verifier_work() {
 #[path = "reviewer_tests.rs"]
 mod reviewer_tests;
 
-#[path = "rotation_tests.rs"]
-mod rotation_tests;
-
 #[path = "recovery_restart_tests.rs"]
 mod recovery_restart_tests;
 

@@ -68,7 +68,7 @@ pub(crate) use infraternal_plugin_api::primary_address;
 /// each statement at compile time.
 macro_rules! session_columns {
     () => {
-        "user_id,device,fresh,expires,unlocked,(SELECT username FROM users WHERE id=sessions.user_id) AS username,(SELECT display_name FROM users WHERE id=sessions.user_id) AS display_name,(SELECT aaguid FROM passkeys WHERE id=sessions.passkey_id AND user_id=sessions.user_id) AS aaguid,(SELECT ready FROM recovery WHERE user_id=sessions.user_id) AS recovery_ready,(SELECT recovery_version=1 OR recovery_wrap_version=1 FROM users WHERE id=sessions.user_id) AS recovery_words_need_replacing,(SELECT CASE WHEN owner=1 THEN 2 WHEN admin=1 THEN 1 ELSE 0 END FROM users WHERE id=sessions.user_id) AS account_role"
+        "user_id,device,fresh,expires,unlocked,(SELECT username FROM users WHERE id=sessions.user_id) AS username,(SELECT display_name FROM users WHERE id=sessions.user_id) AS display_name,(SELECT aaguid FROM passkeys WHERE id=sessions.passkey_id AND user_id=sessions.user_id) AS aaguid,(SELECT ready FROM recovery WHERE user_id=sessions.user_id) AS recovery_ready,(SELECT CASE WHEN owner=1 THEN 2 WHEN admin=1 THEN 1 ELSE 0 END FROM users WHERE id=sessions.user_id) AS account_role"
     };
 }
 /// The read that comes first: the token's row, live or not, with its
@@ -133,7 +133,6 @@ struct Slid {
     display_name: String,
     aaguid: Option<String>,
     recovery_ready: Option<i64>,
-    recovery_words_need_replacing: bool,
     /// 0 for Member, 1 for Admin and 2 for Owner, from one indexed lookup.
     account_role: i64,
 }
@@ -174,7 +173,6 @@ fn slid_row(row: &infraternal_db::rusqlite::Row<'_>) -> infraternal_db::rusqlite
         display_name: row.get("display_name")?,
         aaguid: row.get("aaguid")?,
         recovery_ready: row.get("recovery_ready")?,
-        recovery_words_need_replacing: row.get("recovery_words_need_replacing")?,
         account_role: row.get("account_role")?,
     })
 }
@@ -191,7 +189,6 @@ fn slid_sqlx(row: &sqlx::sqlite::SqliteRow) -> Slid {
         display_name: row.get("display_name"),
         aaguid: row.get("aaguid"),
         recovery_ready: row.get("recovery_ready"),
-        recovery_words_need_replacing: row.get("recovery_words_need_replacing"),
         account_role: row.get("account_role"),
     }
 }
@@ -251,7 +248,6 @@ fn slide_due(expires: i64, now: i64) -> bool {
 pub struct Session {
     /// Public lifetime label; never grants authority and never enters browser storage.
     pub session_incarnation: String,
-    pub recovery_words_need_replacing: bool,
     pub recovery_pending: Option<RecoveryPending>,
     pub user_id: String,
     pub username: String,
@@ -361,7 +357,6 @@ impl Auth {
         };
         Ok(Session {
             session_incarnation: super::session_incarnation(token),
-            recovery_words_need_replacing: row.recovery_words_need_replacing,
             recovery_pending,
             user_id: row.user_id,
             username: row.username,

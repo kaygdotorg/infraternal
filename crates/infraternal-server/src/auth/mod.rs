@@ -88,7 +88,6 @@ pub use passkey_domain::PasskeyDomainRefusal;
 /// The signed-in browser's push notification routes (#770).
 mod push_settings;
 mod recovery;
-mod recovery_rotation;
 /// Short-lived confirmation receipts for destructive actions.
 pub(crate) mod reviews;
 /// The signed roster and the sealed roster anchor a browser reads (#580, D449).
