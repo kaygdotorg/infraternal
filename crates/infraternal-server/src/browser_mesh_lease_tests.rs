@@ -175,31 +175,20 @@ impl Fixture {
     }
 
     /// Put the device where a new-shell lease used to send `terminal.login.restore` before
-    /// its open: a new, passkey-approved system enrollment, its join receipt consumed, and
-    /// the old restore flag still set. Nothing reads the flag any more (#1118); the state is
-    /// kept so a restore that came back would fire here.
+    /// its open: a new, passkey-approved system enrollment with its join receipt consumed.
+    /// The restore flag itself is gone from the schema (#1118); a restore that came back
+    /// would fire in this state.
     async fn owe_login_restore(&self) {
-        sqlx::query(
-            "UPDATE remote_hosts SET device_approved=1, login_restore_pending=1 WHERE id=?",
-        )
-        .bind(self.host.as_bytes().as_slice())
-        .execute(&self.pool)
-        .await
-        .unwrap();
+        sqlx::query("UPDATE remote_hosts SET device_approved=1 WHERE id=?")
+            .bind(self.host.as_bytes().as_slice())
+            .execute(&self.pool)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO remote_join_tokens(host_id,mode,digest,issued_at,expires_at,consumed_at) VALUES (?,'rootful',zeroblob(32),100,1000,101)")
             .bind(self.host.as_bytes().as_slice())
             .execute(&self.pool)
             .await
             .unwrap();
-    }
-
-    /// Whether the old restore flag is still set: a lease must leave it alone.
-    async fn restore_owed(&self) -> bool {
-        sqlx::query_scalar("SELECT login_restore_pending FROM remote_hosts WHERE id=?")
-            .bind(self.host.as_bytes().as_slice())
-            .fetch_one(&self.pool)
-            .await
-            .unwrap()
     }
 
     /// The terminal rows and the recorded shells of every account.
@@ -485,8 +474,7 @@ async fn answer_through_the_open(
 /// login first completes, and the only call it made is `browser_peer.open`: no
 /// `terminal.login.restore` and no `terminal.login.prepare` (#1118, signed opens C2s). The
 /// device answers the open, so the lease reaches and passes the old restore point; a C1
-/// refusal of the open cannot stand in for the missing restore. The old flag is left as it
-/// was, and the shell is recorded.
+/// refusal of the open cannot stand in for the missing restore. The shell is recorded.
 #[tokio::test]
 async fn a_lease_at_the_old_restore_point_completes_without_restoring_a_login() {
     let (fixture, mut device) = Fixture::new(BROWSER_PEER_CAPABILITY).await;
@@ -510,10 +498,6 @@ async fn a_lease_at_the_old_restore_point_completes_without_restoring_a_login() 
     assert_eq!(answer["session_id"], json!(session));
     drop(terminal);
     assert_eq!(fixture.records().await, (1, 1), "the shell is on record");
-    assert!(
-        fixture.restore_owed().await,
-        "the lease left the old flag alone"
-    );
 }
 
 /// An attach lease on the same device also asks only for its link: neither kind of lease
@@ -552,5 +536,4 @@ async fn an_attach_lease_at_the_old_restore_point_sends_no_login_call() {
         "the attach sent the device a login call"
     );
     result.expect("the attach lease completes");
-    assert!(fixture.restore_owed().await);
 }
