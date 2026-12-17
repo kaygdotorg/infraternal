@@ -123,10 +123,23 @@ async fn active_helper_silent_status_retires_after_control_deadline() {
     )
     .unwrap();
     let lane = Arc::new(Lane(tokio::sync::Notify::new()));
-    let serving = tokio::spawn(bridge.serve(&WIRE, opening.into(), lane.clone()));
-    tokio::time::timeout(FIXTURE_HANG, lane.0.notified())
-        .await
-        .unwrap();
+    let started = tokio::time::Instant::now();
+    let mut serving = tokio::spawn(bridge.serve(&WIRE, opening.into(), lane.clone()));
+    // Wait for the helper's opening on the lane, but give up at once if serving ends first:
+    // a helper start that misses its own deadline ends the worker and so `serve`, and nothing
+    // else would notice until the hang guard ran out (#1034). The elapsed time only names
+    // which deadline it was; nothing here asserts a speed.
+    tokio::time::timeout(FIXTURE_HANG, async {
+        tokio::select! { biased;
+            () = lane.0.notified() => {}
+            ended = &mut serving => panic!(
+                "serve ended before the helper's opening, {} ms after it started: {ended:?}",
+                started.elapsed().as_millis()
+            ),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no opening and serve still running after {FIXTURE_HANG:?}"));
     let input = serde_json::to_vec(&serde_json::json!({"session_id":id})).unwrap();
     let mut status = tokio::spawn(bridge.call_async("desktop.source.clock", &input).unwrap());
     let marker_path = runtime.join("received");
