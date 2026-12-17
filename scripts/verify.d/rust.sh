@@ -374,10 +374,48 @@ rust_check_release_feature_sets() {
 # test genesis helpers that only `test-only-roster-genesis` builds (#801 U5). Both
 # refuse to compile when built without debug assertions; this row proves no shipped
 # feature graph turns either on and that the
-# stand-in (infraternal-test-support) stays out of every shipped dependency graph. Every
-# set is checked even after a failure, so one log shows them all.
+# stand-in (infraternal-test-support) stays out of every shipped dependency graph. The
+# roster's `test-support` fixtures (#1134 S0-a) sign rosters with throwaway keys too. They
+# cannot refuse optimized builds, because the roster bench runs them in release, so this
+# graph check is their guard. Every set is checked even after a failure, so one log shows
+# them all. A negative control then builds a graph that does enable `test-support` and
+# requires the same check to refuse it, so a format change in `cargo tree` can never turn the
+# guard into a silent pass.
+
+# rust_test_only_in_tree NAME FEATURE_TREE PACKAGE_FEATURES prints every test-only switch a
+# selection enables, as "<set name>: <reason>" lines on stderr, and returns 1 when it found any.
+# FEATURE_TREE is `cargo tree --edges normal,build,features --prefix none`; PACKAGE_FEATURES is
+# the same selection printed as one `{p}|{f}` line per package (its enabled features, comma
+# separated).
+rust_test_only_in_tree() {
+    local name=$1 tree=$2 packages=$3 found=0
+    if grep -Fq 'test-only-fd-browser-peers' <<<"$tree"; then
+        printf '%s: a shipped feature graph enables test-only-fd-browser-peers\n' "$name" >&2
+        found=1
+    fi
+    # The test genesis helpers (#801 U5): throwaway roster signers for proofs only.
+    if grep -Fq 'test-only-roster-genesis' <<<"$tree"; then
+        printf '%s: a shipped feature graph enables test-only-roster-genesis\n' "$name" >&2
+        found=1
+    fi
+    # The roster fixtures (#1134 S0-a). Read from the roster's own package line, which lists every
+    # feature it has enabled whether a dependent or the selection itself turned it on: the feature
+    # graph prints a feature node only for a dependency edge, so a selected package's own
+    # features never appear there (S0-a r2's negative control passed for that reason). Other
+    # crates have unrelated features with the same name, so only the roster's line counts.
+    if grep -Eq '^infraternal-roster v[^|]*\|(.*,)?test-support(,|$)' <<<"$packages"; then
+        printf '%s: a shipped feature graph enables the roster test-support fixtures\n' "$name" >&2
+        found=1
+    fi
+    if grep -Fq 'infraternal-test-support v' <<<"$tree"; then
+        printf '%s: infraternal-test-support is in a shipped dependency graph\n' "$name" >&2
+        found=1
+    fi
+    return "$found"
+}
+
 rust_check_test_only_features_absent() {
-    local failed=0 name tree i
+    local failed=0 name tree packages i
     local -a args
     local release_server_cargo_args release_host_cargo_args release_session_cargo_args
     local release_macos_host_cargo_args release_macos_helper_cargo_args
@@ -396,24 +434,22 @@ rust_check_test_only_features_absent() {
         done
         unset -n set
         tree="$(cargo tree --locked --target all --edges normal,build,features --prefix none "${args[@]}")" || return 1
-        if grep -Fq 'test-only-fd-browser-peers' <<<"$tree"; then
-            printf '%s: a shipped feature graph enables test-only-fd-browser-peers\n' "$name" >&2
-            failed=1
-        fi
-        # The test genesis helpers (#801 U5): throwaway roster signers for proofs only.
-        if grep -Fq 'test-only-roster-genesis' <<<"$tree"; then
-            printf '%s: a shipped feature graph enables test-only-roster-genesis\n' "$name" >&2
-            failed=1
-        fi
-        if grep -Fq 'infraternal-test-support v' <<<"$tree"; then
-            printf '%s: infraternal-test-support is in a shipped dependency graph\n' "$name" >&2
-            failed=1
-        fi
+        packages="$(cargo tree --locked --target all --edges normal,build --prefix none --format '{p}|{f}' "${args[@]}")" || return 1
+        rust_test_only_in_tree "$name" "$tree" "$packages" || failed=1
     done
+    # Negative control: the same check on a graph that enables the roster fixtures must refuse.
+    tree="$(cargo tree --locked --target all --edges normal,build,features --prefix none \
+        -p infraternal-roster --no-default-features --features test-support)" || return 1
+    packages="$(cargo tree --locked --target all --edges normal,build --prefix none --format '{p}|{f}' \
+        -p infraternal-roster --no-default-features --features test-support)" || return 1
+    if rust_test_only_in_tree "negative control" "$tree" "$packages" 2>/dev/null; then
+        printf 'negative control: a graph enabling the roster test-support fixtures passed the check\n' >&2
+        failed=1
+    fi
     if ((failed)); then
         return 1
     fi
-    printf 'test-only features (browser peer switch, roster genesis helpers): absent from every shipped feature and dependency graph\n'
+    printf 'test-only features (browser peer switch, roster genesis helpers, roster test-support fixtures): absent from every shipped feature and dependency graph; the negative control was refused\n'
 }
 
 # The real-binary oracles over the stand-in browser (#893). They need the debug-only
