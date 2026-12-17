@@ -81,8 +81,23 @@ impl EndpointUpdater for Recorder {
 struct Hop {
     /// Where the ends send.
     address: SocketAddr,
+    /// Whether datagrams are carried, and how many went back toward the ends.
+    gate: Arc<Mutex<HopGate>>,
+    /// The socket the ends reach, which also sends late datagrams back to them.
+    socket: Arc<UdpSocket>,
+}
+
+/// The hop's switch and its count of datagrams carried back toward the ends.
+///
+/// Both forwarding tasks check the switch and send under this lock, so once
+/// [`Hop::cut`] returns nothing more leaves the hop and its count is final (#1088).
+struct HopGate {
     /// Whether datagrams are carried.
-    carries: Arc<AtomicBool>,
+    carries: bool,
+    /// Datagrams the hop has handed to the ends' sockets so far.
+    delivered: u64,
+    /// The last datagram carried back to each end, for [`Hop::cut_late`].
+    last: HashMap<SocketAddr, Vec<u8>>,
 }
 
 impl Hop {
@@ -90,8 +105,12 @@ impl Hop {
     async fn start(relay: SocketAddr) -> Self {
         let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
         let address = socket.local_addr().unwrap();
-        let carries = Arc::new(AtomicBool::new(true));
-        let open = carries.clone();
+        let gate = Arc::new(Mutex::new(HopGate {
+            carries: true,
+            delivered: 0,
+            last: HashMap::new(),
+        }));
+        let (open, ends) = (gate.clone(), socket.clone());
         tokio::spawn(async move {
             let mut upstream = HashMap::new();
             let mut packet = [0_u8; 2048];
@@ -107,24 +126,58 @@ impl Hop {
                     tokio::spawn(async move {
                         let mut packet = [0_u8; 2048];
                         while let Ok(length) = replies.recv(&mut packet).await {
-                            if open.load(Ordering::SeqCst) {
-                                let _ = back.send_to(&packet[..length], from).await;
+                            // A loopback send never waits, and a lost one is a lost datagram.
+                            let mut gate = lock(&open);
+                            if gate.carries && back.try_send_to(&packet[..length], from).is_ok() {
+                                gate.delivered += 1;
+                                gate.last.insert(from, packet[..length].to_vec());
                             }
                         }
                     });
                     toward
                 };
-                if open.load(Ordering::SeqCst) {
-                    let _ = toward.send(&packet[..length]).await;
+                let gate = lock(&open);
+                if gate.carries {
+                    let _ = toward.try_send(&packet[..length]);
                 }
+                drop(gate);
             }
         });
-        Self { address, carries }
+        Self {
+            address,
+            gate,
+            socket: ends,
+        }
     }
 
     /// Carry datagrams from now on, or drop everything in both directions.
     fn carry(&self, carries: bool) {
-        self.carries.store(carries, Ordering::SeqCst);
+        lock(&self.gate).carries = carries;
+    }
+
+    /// Stop carrying, and return how many datagrams went toward the ends before the cut.
+    fn cut(&self) -> u64 {
+        let mut gate = lock(&self.gate);
+        gate.carries = false;
+        gate.delivered
+    }
+
+    /// Stop carrying, but hand each end its last datagram again `late` after the cut,
+    /// as one sent before the cut that its socket gives up only later (#1088). The
+    /// returned count includes these late datagrams.
+    fn cut_late(&self, late: Duration) -> u64 {
+        let mut gate = lock(&self.gate);
+        gate.carries = false;
+        for (to, datagram) in std::mem::take(&mut gate.last) {
+            gate.delivered += 1;
+            let socket = self.socket.clone();
+            tokio::spawn(async move {
+                // sleep: the injected delay of a datagram already on its way at the cut.
+                tokio::time::sleep(late).await;
+                let _ = socket.send_to(&datagram, to).await;
+            });
+        }
+        gate.delivered
     }
 }
 
@@ -135,6 +188,17 @@ struct End {
     recorder: Recorder,
     engine: UdpSocket,
     shim: SocketAddr,
+}
+
+impl End {
+    /// Datagrams this end's relay connection has read, acknowledgements included:
+    /// the count the carry watch compares to decide that the relay carries again.
+    fn received(&self) -> u64 {
+        live(&self.paths.shared, 0).map_or(0, |live| match &live.client {
+            Session::Quic(client) => client.connection().stats().udp_rx.datagrams,
+            Session::Tcp(_) => live.arrived.load(Ordering::SeqCst),
+        })
+    }
 }
 
 /// Two relayed ends connected to a real `Relay`, optionally behind a [`Hop`].
@@ -283,12 +347,27 @@ impl RelayedPair {
 }
 
 /// A relayed pair whose hop stops carrying and carries again; `notices` runs while it is
-/// still down, as the notices of a link coming back before the relay carries.
-async fn handshakes_follow_each_reopening(flaps: u32, notices: &[Duration]) {
+/// still down, as the notices of a link coming back before the relay carries. With
+/// `late`, each cut hands every end one datagram from before it only `late` after.
+async fn handshakes_follow_each_reopening(
+    flaps: u32,
+    notices: &[Duration],
+    late: Option<Duration>,
+) {
     let mut pair = RelayedPair::start_quic(true).await;
     pair.stream(Duration::from_millis(400), |_| false).await;
     for flap in 1..=flaps {
-        pair.hop.as_ref().unwrap().carry(false);
+        // The change must come after the last datagram that left the hop before the
+        // cut was read: one read after the notice is an arrival on the watched
+        // connection, and starts the handshake while the hop is still down (#1088).
+        let hop = pair.hop.as_ref().unwrap();
+        let delivered = late.map_or_else(|| hop.cut(), |late| hop.cut_late(late));
+        let drained = |ends: &[End]| ends.iter().map(End::received).sum::<u64>() >= delivered;
+        pair.stream(Duration::from_secs(5), drained).await;
+        assert!(
+            drained(&pair.ends),
+            "flap {flap}: the ends never read the {delivered} datagrams sent before the cut"
+        );
         pair.notice(false);
         pair.stream(Duration::from_millis(1_500), |_| false).await;
         for (index, after) in notices.iter().enumerate() {
@@ -323,7 +402,15 @@ async fn handshakes_follow_each_reopening(flaps: u32, notices: &[Duration]) {
 /// carrying again starts the fresh handshake (#704).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_relay_that_carries_again_starts_the_handshake_without_a_notice() {
-    handshakes_follow_each_reopening(1, &[]).await;
+    handshakes_follow_each_reopening(1, &[], None).await;
+}
+
+/// A datagram the relay sent before the link went down, read only after the change
+/// was noticed, is no sign that the relay carries again. The test must not let it
+/// use up the handshake before the relay really carries (#1088).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_datagram_from_before_the_cut_read_late_leaves_the_handshake_for_the_relay() {
+    handshakes_follow_each_reopening(1, &[], Some(Duration::from_millis(500))).await;
 }
 
 /// Notices come while the relay does not carry yet, the later one 134 ms after the
@@ -331,13 +418,13 @@ async fn a_relay_that_carries_again_starts_the_handshake_without_a_notice() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notices_before_the_relay_carries_do_not_use_up_the_handshake() {
     let between = [Duration::ZERO, Duration::from_millis(134)];
-    handshakes_follow_each_reopening(1, &between).await;
+    handshakes_follow_each_reopening(1, &between, None).await;
 }
 
 /// A relay link that flaps twice starts a fresh handshake each time it carries again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_return_of_a_flapping_relay_link_starts_a_handshake() {
-    handshakes_follow_each_reopening(2, &[Duration::ZERO]).await;
+    handshakes_follow_each_reopening(2, &[Duration::ZERO], None).await;
 }
 
 /// When a wake replaces the relay connection, the new link formed within 30 s must send
