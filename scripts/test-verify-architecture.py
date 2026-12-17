@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # renamed or dropped must change this list in the same commit, so a lost check is visible.
 GATE_ROWS = [
     "artifact size gate", "release deployment checks", "Nix Cargo vendoring", "Nix release inputs", "fmt", "migration names", "migration tooling tests",
-    "migration fixture", "VT native fmt", "CLI plugin compile-out", "session payload", "clippy", "release feature sets",
+    "VT native fmt", "CLI plugin compile-out", "session payload", "clippy", "release feature sets",
     "macOS compile", "iOS compile", "iOS dependency guard", "native and fuzz crypto providers",
     "test-only features absent", "stand-in browser oracles", "terminal relay guard",
     "terminal relay guard tests",

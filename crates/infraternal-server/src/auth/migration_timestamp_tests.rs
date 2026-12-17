@@ -1,5 +1,5 @@
 //! Prove timestamp upgrades keep numbered history and strict `SQLx` validation [D347, #344].
-use super::migration_compat::MIGRATIONS;
+use super::migrations::MIGRATIONS;
 use sqlx::{
     SqlStr, SqlitePool,
     migrate::{MigrateError, Migration, MigrationType, Migrator},

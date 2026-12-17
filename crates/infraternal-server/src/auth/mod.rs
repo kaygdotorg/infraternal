@@ -127,17 +127,16 @@ pub(crate) use sessions::require_live_session_rusqlite;
 use sessions::{insert_session, require_live_session_tx};
 pub use wraps::Wrap;
 use wraps::put_wrap;
-mod migration_compat;
-/// Runs the server's legacy history normalization on an isolated comparison copy.
-#[doc(hidden)]
-pub use migration_compat::normalize_production_index;
-#[cfg(test)]
-mod migration_compat_tests;
 #[cfg(test)]
 mod migration_data_tests;
+/// Startup migration on both runners, with strict checksums [D347, D379].
+#[cfg(test)]
+mod migration_startup_tests;
 /// Timestamp ordering and strict upgrade-history regression tests [D347].
 #[cfg(test)]
 mod migration_timestamp_tests;
+/// The schema migrations embedded for both runners.
+mod migrations;
 /// Hosts are offered every keeper commit, not only their head at link time
 /// (#801 L1 slice d).
 #[cfg(all(test, feature = "remote", target_os = "linux"))]
@@ -742,16 +741,15 @@ impl Auth {
     /// fix the RP ID and build the addresses with their verifiers.
     async fn build(pool: SqlitePool, rp_id: RpId<'_>, origin: &str) -> Result<Self> {
         addresses::parse_origin(origin)?;
-        migration_compat::normalize_production_index(&pool).await?;
         let db = open_session_database(&pool).await?;
         if let Some(db) = &db {
-            if let Err(error) = db.migrate(migration_compat::RUNNER_MIGRATIONS).await {
+            if let Err(error) = db.migrate(migrations::RUNNER_MIGRATIONS).await {
                 db.close().await;
                 return Err(Error::DatabaseMigration(error));
             }
         } else {
             // SQLx fixtures without an on-disk WAL keep their existing connection and runner.
-            migration_compat::MIGRATIONS.run(&pool).await?;
+            migrations::MIGRATIONS.run(&pool).await?;
         }
         // The pin and the moves live in migrated tables, so the addresses come after migrating.
         let pins_passkey_domain = matches!(rp_id, RpId::Settle(_));
@@ -926,8 +924,8 @@ const SQLX_IN_MEMORY: &str = "file:sqlx-in-memory-";
 /// or `None` when `pool` is not a database file on disk (#473, slice 2).
 ///
 /// The port moves call sites one slice at a time, so both drivers share the
-/// file for a while. The legacy pool has already opened the file and retagged
-/// the historical index if needed. The D379 writer applies pending migrations
+/// file for a while. The legacy pool has already opened the file. The D379
+/// writer applies pending migrations
 /// before the server begins to serve. This function opens the existing file
 /// (`create_if_missing: false`). The pool gets two readers, not the default
 /// seven, because only the session reads use them so far; the eight sqlx

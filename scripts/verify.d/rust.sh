@@ -1221,7 +1221,6 @@ rust_lane_scripts_release() {
     rust_run_gate "Nix release inputs" scripts/check-nix-release-inputs
     rust_run_gate "migration names" python3 scripts/verify.d/migration-names.py
     rust_run_gate "migration tooling tests" python3 scripts/test-migration-names.py
-    rust_run_gate "migration fixture" python3 scripts/build-migration-fixture.py --check
     rust_run_gate "real-binary fixture paths" python3 scripts/test-agent-fixture.py
     rust_run_gate "latency report (D375)" python3 scripts/test-latency-report.py
     rust_run_gate "latency fixture (D375)" python3 scripts/test-verify-latency.py

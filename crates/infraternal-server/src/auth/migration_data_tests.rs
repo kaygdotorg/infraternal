@@ -1,5 +1,5 @@
 //! Checks immutable migration metadata and compact SQL against the real SQLite engine [19,243].
-use super::migration_compat::MIGRATIONS;
+use super::migrations::MIGRATIONS;
 use serde_json::Value;
 use sqlx::{Column, Row, SqlitePool, TypeInfo, ValueRef};
 
