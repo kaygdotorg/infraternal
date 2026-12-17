@@ -1272,14 +1272,66 @@ async fn withdrawal_returns_a_collector_slot_at_capacity() {
     fixture.admit_logs(&next).await.unwrap();
 }
 
+/// How long [`late_close_relay`] keeps the client's side open after the node closed.
+/// Far below [`BOUND`], and far above the time a runtime takes to go idle.
+#[cfg(feature = "logs")]
+const LATE_CLOSE: Duration = Duration::from_millis(500);
+
+/// Start a loopback relay for one client connection to `node`, on threads outside
+/// the test's runtime. It carries bytes both ways. Once the node closes, it keeps
+/// the client's side open for [`LATE_CLOSE`] before closing it, the way a busy
+/// host delivers a loopback close late (#1087). Returns the address to dial.
+#[cfg(feature = "logs")]
+fn late_close_relay(node: SocketAddr) -> SocketAddr {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (client, _) = listener.accept().unwrap();
+        let toward_node = TcpStream::connect(node).unwrap();
+        let (mut from_client, mut to_node) = (
+            client.try_clone().unwrap(),
+            toward_node.try_clone().unwrap(),
+        );
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from_client, &mut to_node);
+            let _ = to_node.shutdown(Shutdown::Both);
+        });
+        let (mut from_node, mut to_client) = (toward_node, client);
+        let _ = std::io::copy(&mut from_node, &mut to_client);
+        // sleep: the injected late close; the node has closed, the client hears it later.
+        std::thread::sleep(LATE_CLOSE);
+        let _ = to_client.shutdown(Shutdown::Both);
+    });
+    address
+}
+
 /// The real connection expires before dispatch when its held frame becomes ready.
+///
+/// The producer reaches the node through [`late_close_relay`], so the client learns
+/// of the close only after the runtime has gone idle. With the clock still paused
+/// at that point, the runtime would jump to `closed`'s bound and fail (#1087).
 #[cfg(feature = "logs")]
 #[tokio::test]
 async fn logs_expiry_wins_against_a_ready_frame_on_an_admitted_connection() {
     let fixture = Fixture::new().await;
     let machine = Uuid::new_v4();
     let permit = fixture.logs_permit(machine);
-    let mut producer = fixture.admit_logs(&permit).await.unwrap();
+    let (mut producer, _) = tokio::time::timeout(
+        BOUND,
+        Client::admit(
+            late_close_relay(fixture.address),
+            fixture.host,
+            std::slice::from_ref(&fixture.ca.certificate),
+            &permit,
+            &fixture.client,
+            serde_json::json!({}),
+            None,
+        ),
+    )
+    .await
+    .expect("logs admission must finish")
+    .unwrap();
     let (received, release, dispatched) = fixture.logs.probe_next_frame();
     let snapshot = serde_json::to_vec(&serde_json::json!({
         "captured": now(),
@@ -1306,8 +1358,14 @@ async fn logs_expiry_wins_against_a_ready_frame_on_an_admitted_connection() {
     );
     release.send(()).unwrap();
     tokio::time::advance(remaining + Duration::from_millis(1)).await;
-    closed(&mut producer).await;
+    // The race is decided by now: the frame and the deadline were both ready
+    // before the node's task ran again. Resume the clock before waiting on the
+    // socket. A paused runtime with no ready task jumps its clock to the next
+    // timer, so `closed`'s bound would fire at once whenever the close had not
+    // reached the client yet (#1087). The resumed clock keeps the advanced
+    // time, so the deadline stays in the past.
     tokio::time::resume();
+    closed(&mut producer).await;
     assert!(dispatched.await.is_err(), "the ready frame won over expiry");
     assert_eq!(
         fixture
