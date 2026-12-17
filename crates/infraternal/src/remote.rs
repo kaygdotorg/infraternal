@@ -1381,38 +1381,6 @@ pub(crate) fn local_enrollment_origin(data: &Path) -> io::Result<Option<String>>
     }
 }
 
-/// Read and migrate the private fixture identity.
-#[cfg(test)]
-fn migrate_identity(data: &Path) -> io::Result<StoredIdentity> {
-    let (stored, snapshot) = load_snapshot(data)?;
-    migrate_identity_snapshot(data, stored, &snapshot)
-}
-
-/// Move a loaded enrollment off its legacy 7443 address before the service retries.
-fn migrate_identity_snapshot(
-    data: &Path,
-    mut stored: StoredIdentity,
-    snapshot: &Snapshot,
-) -> io::Result<StoredIdentity> {
-    let mut changed = false;
-    if stored.public_origin.is_none() {
-        let legacy_origin = format!("https://{}", stored.server_name);
-        let (_, canonical) = https_origin(&legacy_origin)?;
-        stored.public_origin = Some(canonical);
-        stored.https_der = None;
-        stored.https_system_roots = true;
-        // The legacy 7443 address is filtered in the networks that motivated
-        // #291; an identity enrolled with a public origin keeps its endpoint.
-        stored.endpoint = None;
-        changed = true;
-    }
-    if changed {
-        let bytes = serialize_identity_document(&stored)?;
-        replace(data, &bytes, Some(snapshot))?;
-    }
-    Ok(stored)
-}
-
 /// The address to dial for the direct QUIC link, or `None` to use only HTTPS.
 ///
 /// The server hands out its listener address, which is `0.0.0.0:<port>` (or
@@ -1729,7 +1697,7 @@ fn identity_https_root(stored: &StoredIdentity) -> io::Result<Option<X509>> {
 /// Run the remote client from the stored identity in `data`.
 pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    let (data, state, installation, stored, snapshot) = {
+    let (data, state, installation, stored) = {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
 
         let resolved_data = std::fs::canonicalize(data)?;
@@ -1741,7 +1709,7 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
         // Someone who can redirect the original data path cannot substitute
         // a managed identity between reading it and choosing the runtime lock.
         let fd_path = PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()));
-        let (stored, snapshot) = load_snapshot(&fd_path)?;
+        let (stored, _) = load_snapshot(&fd_path)?;
         let uid = nix::unistd::Uid::effective();
         if stored.execution_uid != uid.as_raw() {
             return Err(refused());
@@ -1765,13 +1733,14 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
             }
             (resolved_data, state)
         };
-        (data, state, installation, stored, snapshot)
+        (data, state, installation, stored)
     };
     #[cfg(target_os = "linux")]
     let data = data.as_path();
     #[cfg(not(target_os = "linux"))]
-    let (stored, snapshot) = load_snapshot(data)?;
-    let stored = migrate_identity_snapshot(data, stored, &snapshot)?;
+    let (stored, _) = load_snapshot(data)?;
+    // Every join stores its public origin. An identity without one predates origin
+    // enrollment; nothing has one (D548), so it is refused, never rewritten (#1137).
     let public_origin = stored.public_origin.clone().ok_or_else(refused)?;
     let https_root = identity_https_root(&stored)?;
     let certificate = X509::from_der(&B64.decode(&stored.certificate_der).map_err(|_| refused())?)
