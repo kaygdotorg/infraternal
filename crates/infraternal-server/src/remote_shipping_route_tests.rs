@@ -114,7 +114,10 @@ async fn independent_review_configured_server_mounts_ca_unlock_routes() {
     };
     let (identity, material) = crate::remote_runtime::tests::server_material_for_name("localhost");
     let issuer = material.issuer().clone();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(issuer.clone()));
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        issuer.clone(),
+        issuer.clone(),
+    ));
     let remote = crate::remote_runtime::RemoteService {
         ca_administration: Some(crate::ca_administration::CaAdministrationConfig::new(
             source.clone(),
@@ -203,7 +206,10 @@ async fn without_a_remote_listener_the_server_serves_devices_on_loopback() {
     };
     let (identity, material) = crate::remote_runtime::tests::server_material_for_name("localhost");
     let issuer = material.issuer().clone();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(issuer.clone()));
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        issuer.clone(),
+        issuer.clone(),
+    ));
     let remote = crate::remote_runtime::RemoteService {
         ca_administration: Some(crate::ca_administration::CaAdministrationConfig::new(
             source.clone(),
@@ -269,7 +275,10 @@ pub(crate) async fn production_remote(
 ) {
     let (identity, material) = crate::remote_runtime::tests::server_material_for_name("localhost");
     let issuer = material.issuer().clone();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(issuer.clone()));
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        issuer.clone(),
+        issuer.clone(),
+    ));
     source.unlock_from(&Unlock(material)).unwrap();
     let ca = data.join("ca");
     std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)

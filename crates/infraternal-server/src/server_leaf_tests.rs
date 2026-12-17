@@ -277,7 +277,10 @@ async fn locked_server_keeps_its_leaf_and_an_unlock_reissues_it() {
     let material = crate::ca::tests::test_material();
     let retained = issue(&material, "server.example.test", None, now() - 2 * FRESH).unwrap();
     publish(&directory.0, &retained).unwrap();
-    let source = Arc::new(MemoryCaSource::cold_start(material.issuer().clone()));
+    let source = Arc::new(MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
+        material.issuer().clone(),
+    ));
     let (task, mut served) = start(source.clone(), &directory.0, retained.certificate.clone());
     // sleep: a locked server must stay quiet; give the task time to act wrongly.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -300,7 +303,10 @@ async fn locked_server_keeps_its_leaf_and_an_unlock_reissues_it() {
 #[tokio::test]
 async fn handoff_start_renews_a_half_life_leaf_and_keeps_a_fresh_one() {
     let material = crate::ca::tests::test_material();
-    let source = Arc::new(MemoryCaSource::cold_start(material.issuer().clone()));
+    let source = Arc::new(MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
+        material.issuer().clone(),
+    ));
     source.install(material.clone()).unwrap();
 
     let fresh_directory = Directory::new();
@@ -342,7 +348,10 @@ async fn a_leaf_that_cannot_be_stored_is_never_served() {
     let retained = issue(&material, "server.example.test", None, now() - 2 * FRESH).unwrap();
     // A group-readable directory fails the private-directory check on publish.
     std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o750)).unwrap();
-    let source = Arc::new(MemoryCaSource::cold_start(material.issuer().clone()));
+    let source = Arc::new(MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
+        material.issuer().clone(),
+    ));
     source.install(material).unwrap();
     let (report, mut served) = tokio::sync::mpsc::unbounded_channel::<()>();
     let task = tokio::spawn(run(
@@ -412,7 +421,10 @@ fn relay_leaf_is_its_own_seven_day_key_with_one_relay_uri() {
 async fn a_first_relay_leaf_waits_for_the_unlock() {
     let directory = Directory::new();
     let material = crate::ca::tests::test_material();
-    let source = Arc::new(MemoryCaSource::cold_start(material.issuer().clone()));
+    let source = Arc::new(MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
+        material.issuer().clone(),
+    ));
     let id = uuid::Uuid::new_v4();
     let (report, mut served) = tokio::sync::mpsc::unbounded_channel::<X509>();
     let on_disk = directory.0.clone();

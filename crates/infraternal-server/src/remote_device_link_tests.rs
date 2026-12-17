@@ -124,7 +124,8 @@ async fn device_server() -> DeviceServer {
     )
     .await
     .unwrap();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let endpoint = EnrollmentEndpoint {

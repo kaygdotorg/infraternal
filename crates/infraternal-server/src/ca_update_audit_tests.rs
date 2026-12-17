@@ -24,6 +24,7 @@ fn locked_kib() -> u64 {
         .unwrap()
 }
 
+/// An unlocked signer keeps its private key in locked pages; the measurement runs in a non-dumpable child.
 #[test]
 fn unlocked_signer_requires_persistent_locked_pages() {
     const NAME: &str = "ca_update_audit_tests::unlocked_signer_requires_persistent_locked_pages";
@@ -43,7 +44,7 @@ fn unlocked_signer_requires_persistent_locked_pages() {
         let issuer = material.issuer().clone();
         drop(material);
         let material = wrapped.open(&issuer, "locked-pages", 1, &[5; 32]).unwrap();
-        let source = MemoryCaSource::cold_start(issuer);
+        let source = MemoryCaSource::cold_start_with_https(issuer.clone(), issuer);
         source.unlock_from(&Unlocked(material)).unwrap();
         assert!(CertificateAuthority::from_source(&source).is_ok());
         println!(
@@ -135,10 +136,12 @@ fn every_ciphertext_byte_and_tag_mutation_refuses_without_material_in_errors() {
     }
 }
 
+/// No timer relocks signing, and material from another issuer never replaces the unlocked source.
 #[test]
 fn no_timer_locks_signing_and_wrong_issuer_cannot_replace_the_unlocked_source() {
     let material = crate::ca::tests::test_material();
-    let source = MemoryCaSource::cold_start(material.issuer().clone());
+    let source =
+        MemoryCaSource::cold_start_with_https(material.issuer().clone(), material.issuer().clone());
     source.unlock_from(&Unlocked(material)).unwrap();
     for _ in 0..1000 {
         assert!(CertificateAuthority::from_source(&source).is_ok());
@@ -151,17 +154,19 @@ fn no_timer_locks_signing_and_wrong_issuer_cannot_replace_the_unlocked_source() 
     );
     assert!(CertificateAuthority::from_source(&source).is_ok());
     assert!(
-        MemoryCaSource::cold_start(source.issuer().unwrap())
+        MemoryCaSource::cold_start_with_https(source.issuer().unwrap(), source.issuer().unwrap())
             .load()
             .is_err()
     );
 }
 
+/// The handoff descriptor is close-on-exec, and a failed prepare on a locked source changes nothing.
 #[test]
 fn handoff_descriptor_is_close_on_exec_and_prepare_failure_preserves_source() {
     use nix::fcntl::{FcntlArg, FdFlag, fcntl};
     let material = crate::ca::tests::test_material();
-    let source = MemoryCaSource::cold_start(material.issuer().clone());
+    let source =
+        MemoryCaSource::cold_start_with_https(material.issuer().clone(), material.issuer().clone());
     assert!(crate::ca_handoff::prepare(&source).is_err());
     source.unlock_from(&Unlocked(material)).unwrap();
     let socket = crate::ca_handoff::prepare(&source).unwrap();
@@ -174,6 +179,7 @@ fn handoff_descriptor_is_close_on_exec_and_prepare_failure_preserves_source() {
     assert!(!nix::sys::prctl::get_dumpable().unwrap());
 }
 
+/// With no lockable memory the handoff is refused, and the existing signer keeps working.
 #[test]
 fn handoff_memory_protection_failure_keeps_the_existing_signer() {
     const NAME: &str =
@@ -181,7 +187,10 @@ fn handoff_memory_protection_failure_keeps_the_existing_signer() {
     if std::env::var_os("INFRATERNAL_AUDIT_MEMLOCK_ZERO").is_some() {
         assert!(infraternal_shim::locked_bytes::LockedBytes::new(32).is_err());
         let material = crate::ca::tests::test_material();
-        let source = MemoryCaSource::cold_start(material.issuer().clone());
+        let source = MemoryCaSource::cold_start_with_https(
+            material.issuer().clone(),
+            material.issuer().clone(),
+        );
         source.unlock_from(&Unlocked(material)).unwrap();
         assert!(crate::ca_handoff::prepare(&source).is_err());
         assert!(CertificateAuthority::from_source(&source).is_ok());

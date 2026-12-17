@@ -770,7 +770,10 @@ impl Recovering {
     /// is not eaten by a slow setup on a loaded test host.
     async fn start_locked_at(not_after: impl FnOnce() -> i64) -> Self {
         let (_, _, root, material) = identities();
-        let signer = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(root.clone()));
+        let signer = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+            root.clone(),
+            root.clone(),
+        ));
         let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
         let clock = Arc::new(crate::clock_health::ClockHealth::default());
         clock.start_monitor();

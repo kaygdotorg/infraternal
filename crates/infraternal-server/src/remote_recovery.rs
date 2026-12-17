@@ -1110,7 +1110,8 @@ mod tests {
         )
         .unwrap();
         let material = crate::ca::tests::test_material();
-        let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+        let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+            material.issuer().clone(),
             material.issuer().clone(),
         ));
         source.unlock_from(&Unlocked(material.clone())).unwrap();

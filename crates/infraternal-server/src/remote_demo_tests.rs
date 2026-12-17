@@ -527,7 +527,10 @@ async fn fixture_at_with_options(
         .bind(crate::auth::hash(&cookie)).bind(now+3600).bind(now).execute(&pool).await.unwrap();
     let (identity, material) = crate::remote_runtime::tests::server_material();
     let root = material.issuer().clone();
-    let signer = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(root.clone()));
+    let signer = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        root.clone(),
+        root.clone(),
+    ));
     if !cold_locked {
         signer
             .unlock_from(&Administrator(material.clone()))

@@ -898,7 +898,8 @@ fn anchor_answer(approver: &Approver, host: &Host, code: &str) -> LinkPropose {
 /// The redeem makes the host's server row; it refuses an approval for a host that had one.
 async fn redeem(f: &Fixture, poll: &str) -> bool {
     let material = crate::ca::tests::test_material();
-    let source = std::sync::Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let source = std::sync::Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let endpoint = crate::remote_http::EnrollmentEndpoint {

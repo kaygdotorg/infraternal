@@ -9,34 +9,40 @@ impl AdministratorCaUnlock for Unlocked {
         Ok(self.0.clone())
     }
 }
+/// An unlocked in-memory CA source, the sending side of every handoff case.
 fn source() -> MemoryCaSource {
     let material = crate::ca::tests::test_material();
-    let source = MemoryCaSource::cold_start(material.issuer().clone());
+    let source =
+        MemoryCaSource::cold_start_with_https(material.issuer().clone(), material.issuer().clone());
     source.unlock_from(&Unlocked(material)).unwrap();
     source
 }
 
+/// A handoff over the real socketpair unlocks the successor, while a plain cold start stays locked.
 #[test]
 fn socketpair_preserves_unlock_and_cold_start_still_locks() {
     let source = source();
     let socket = prepare(&source).unwrap();
     let material = receive(&socket).unwrap();
-    let successor = MemoryCaSource::cold_start(source.issuer().unwrap());
+    let successor =
+        MemoryCaSource::cold_start_with_https(source.issuer().unwrap(), source.issuer().unwrap());
     successor.install(material).unwrap();
     assert!(crate::ca::CertificateAuthority::from_source(&successor).is_ok());
     assert!(!*successor.subscribe_locked().borrow());
     assert!(
-        MemoryCaSource::cold_start(source.issuer().unwrap())
+        MemoryCaSource::cold_start_with_https(source.issuer().unwrap(), source.issuer().unwrap())
             .load()
             .is_err()
     );
 }
 
+/// Truncated frames, a wrong format version, a closed socket and foreign material all leave the successor locked.
 #[test]
 fn truncated_wrong_generation_and_wrong_version_leave_successor_locked() {
     let source = source();
     let frame = encode(&source.load().unwrap()).unwrap();
-    let cold = MemoryCaSource::cold_start(source.issuer().unwrap());
+    let cold =
+        MemoryCaSource::cold_start_with_https(source.issuer().unwrap(), source.issuer().unwrap());
     for end in 0..frame.len() {
         assert!(parse(&frame[..end]).is_err());
     }
@@ -51,6 +57,7 @@ fn truncated_wrong_generation_and_wrong_version_leave_successor_locked() {
     assert!(receive(&reader).is_err());
 }
 
+/// A deterministic corpus of malformed frames never parses, and bit flips never install into retained trust.
 #[test]
 fn parser_property_corpus_is_bounded_and_never_accepts_trailing_bytes() {
     let source = source();
@@ -69,9 +76,12 @@ fn parser_property_corpus_is_bounded_and_never_accepts_trailing_bytes() {
             // Some certificate fields may vary while retaining a valid signature;
             // the install boundary must still require exact retained trust.
             assert!(
-                MemoryCaSource::cold_start(source.issuer().unwrap())
-                    .install(material)
-                    .is_err()
+                MemoryCaSource::cold_start_with_https(
+                    source.issuer().unwrap(),
+                    source.issuer().unwrap()
+                )
+                .install(material)
+                .is_err()
             );
         }
     }
@@ -80,6 +90,7 @@ fn parser_property_corpus_is_bounded_and_never_accepts_trailing_bytes() {
     assert!(parse(&trailing).is_err());
 }
 
+/// Child stage of the exec handoff cases: does nothing unless a parent test set its stage variable.
 #[test]
 fn exec_child() {
     use std::os::unix::process::CommandExt;
@@ -127,7 +138,10 @@ fn exec_child() {
         std::env::var("INFRATERNAL_HANDOFF_TEST_PUBLIC_ISSUER").unwrap(),
     )
     .unwrap();
-    let cold = MemoryCaSource::cold_start(X509::from_der(&public).unwrap());
+    let cold = MemoryCaSource::cold_start_with_https(
+        X509::from_der(&public).unwrap(),
+        X509::from_der(&public).unwrap(),
+    );
     if stage == "killed" {
         let input = std::io::stdin();
         let peer = getsockopt(&input, sockopt::PeerCredentials).unwrap();
