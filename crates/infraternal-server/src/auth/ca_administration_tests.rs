@@ -627,7 +627,7 @@ async fn role_grant_is_pending_and_revoke_removes_old_copy_without_restoring_old
         .unwrap();
     let pool = &f.auth.auth.pool;
     sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('role-recipient',0,'public-fixture','recipient','Recipient')").execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO passkeys(id,user_id,credential) SELECT 'role-fixture-credential','role-recipient',credential FROM passkeys WHERE user_id=? LIMIT 1").bind(&f.auth.user).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO passkeys(id,user_id,credential,prf_input) SELECT 'role-fixture-credential','role-recipient',credential,prf_input FROM passkeys WHERE user_id=? LIMIT 1").bind(&f.auth.user).execute(pool).await.unwrap();
     for administrator in [true, false, true] {
         let change = crate::ca_administration::RoleChange {
             user_id: "role-recipient".into(),

@@ -4,7 +4,7 @@
 -- Its version sorts below every timestamped file so it always runs first on a fresh database.
 CREATE TABLE users (id TEXT PRIMARY KEY, owner INTEGER NOT NULL CHECK(owner IN (0,1)), recovery_hash TEXT NOT NULL, username TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', admin INTEGER NOT NULL DEFAULT 0 CHECK(admin IN (0,1)), joined_at INTEGER NOT NULL DEFAULT 0, removed_at INTEGER);
 CREATE TABLE setup (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), token_hash TEXT NOT NULL, expires BIGINT NOT NULL);
-CREATE TABLE passkeys (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), credential TEXT NOT NULL, prf_input TEXT, aaguid TEXT, rp_id TEXT);
+CREATE TABLE passkeys (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), credential TEXT NOT NULL, prf_input TEXT NOT NULL, aaguid TEXT, rp_id TEXT);
 CREATE TABLE wraps (user_id TEXT NOT NULL REFERENCES users(id), kind TEXT NOT NULL, key_id TEXT NOT NULL, blob TEXT NOT NULL, PRIMARY KEY(user_id,kind,key_id));
 CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), device TEXT NOT NULL, expires BIGINT NOT NULL, fresh BIGINT NOT NULL, unlocked INTEGER NOT NULL DEFAULT 1 CHECK (unlocked IN (0,1)), passkey_id TEXT, tap_spent INTEGER NOT NULL DEFAULT 0 CHECK (tap_spent IN (0, 1)), tap_action TEXT, login_sequence BIGINT NOT NULL DEFAULT 0 CHECK (login_sequence >= 0), native_console INTEGER NOT NULL DEFAULT 0 CHECK (native_console IN (0,1)), host_id BLOB CHECK (host_id IS NULL OR (native_console = 1 AND length(host_id) = 16)), address TEXT);
 CREATE TABLE recovery (user_id TEXT PRIMARY KEY REFERENCES users(id), token_hash TEXT NOT NULL UNIQUE, ready BIGINT NOT NULL, expires BIGINT NOT NULL);

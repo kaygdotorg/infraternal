@@ -36,7 +36,7 @@ async fn fixture() -> (Auth, SqlitePool) {
     }
     for (key, user) in [("first", "one"), ("second", "two"), ("third", "two")] {
         sqlx::query(
-            "INSERT INTO passkeys(id,user_id,credential) VALUES (?,?,'private-credential')",
+            "INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES (?,?,'private-credential','fixture-prf-input')",
         )
         .bind(key)
         .bind(user)

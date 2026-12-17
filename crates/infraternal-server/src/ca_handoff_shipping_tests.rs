@@ -242,7 +242,7 @@ async fn shipping_restart_reload_rollback_and_cold_start() {
     let token = B64.encode(rand::random::<[u8; 32]>());
     sqlx::query("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES('test-owner','fixture','Fixture',1,'unused')").execute(&pool).await.unwrap();
     sqlx::query(
-        "INSERT INTO passkeys(id,user_id,credential) VALUES('fixture-key','test-owner','{}')",
+        "INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES('fixture-key','test-owner','{}','fixture-prf-input')",
     )
     .execute(&pool)
     .await

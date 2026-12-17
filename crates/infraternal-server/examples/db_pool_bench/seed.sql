@@ -6,7 +6,7 @@ WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<49)
 INSERT INTO users(id,owner,recovery_hash,username,display_name)
 SELECT printf('u%02d',i), CASE WHEN i=0 THEN 1 ELSE 0 END, hex(randomblob(32)), 'user'||i, 'User Number '||i FROM n;
 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<99)
-INSERT INTO passkeys(id,user_id,credential,aaguid) SELECT printf('pk-u%02d-%d',i/2,i%2), printf('u%02d',i/2), hex(randomblob(300)), 'fbfc3007-154e-4ecc-8c0b-6e020557d7bd' FROM n;
+INSERT INTO passkeys(id,user_id,credential,prf_input,aaguid) SELECT printf('pk-u%02d-%d',i/2,i%2), printf('u%02d',i/2), hex(randomblob(300)), 'fixture-prf-input', 'fbfc3007-154e-4ecc-8c0b-6e020557d7bd' FROM n;
 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<7999)
 INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked,passkey_id,login_sequence)
 SELECT 'tok-'||i, printf('u%02d',i%50), 'iPhone Safari '||i, CASE WHEN i<4000 THEN 1800000000+86400*20 ELSE 1700000000 END, 1799990000, 1, printf('pk-u%02d-0',i%50), i FROM n;

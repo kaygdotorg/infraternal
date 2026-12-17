@@ -2275,8 +2275,9 @@ async fn discoverable_login_handle_credential_counter_and_replay() {
     );
 }
 
-/// Passkey wraps expose their stored constant input. A passkey row without one, which only the
-/// retired v1 PRF enrollment wrote, gets no substitute input: login and wraps both refuse (D548).
+/// Passkey wraps expose their stored constant input, and a passkey row cannot lose it: the
+/// schema refuses a NULL input, the shape only the retired v1 PRF enrollment wrote, so no
+/// substitute input is ever needed (D548, #1137).
 #[tokio::test]
 async fn authenticated_prf_metadata_has_no_v1_input() {
     let f = fixture().await;
@@ -2301,13 +2302,18 @@ async fn authenticated_prf_metadata_has_no_v1_input() {
         login["options"]["publicKey"]["extensions"]["prf"]["eval"]["first"],
         constant_prf_input()
     );
-    sqlx::query("UPDATE passkeys SET prf_input=NULL WHERE user_id=?")
+    let refused = sqlx::query("UPDATE passkeys SET prf_input=NULL WHERE user_id=?")
         .bind(&f.user)
         .execute(&f.auth.pool)
         .await
-        .unwrap();
-    assert!(f.auth.login_start(&f.user, NOW).await.is_err());
-    assert!(f.auth.wraps(&f.session, NOW).await.is_err());
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("NOT NULL constraint failed: passkeys.prf_input"),
+        "{refused}"
+    );
+    assert!(f.auth.login_start(&f.user, NOW).await.is_ok());
+    assert!(f.auth.wraps(&f.session, NOW).await.is_ok());
 }
 
 /// Public status reveals the first-run state and scope-correct local command.
