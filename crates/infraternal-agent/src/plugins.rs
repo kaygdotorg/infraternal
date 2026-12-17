@@ -116,7 +116,15 @@ pub(crate) fn registry_at(
         None,
         #[cfg(all(feature = "mesh", target_os = "linux"))]
         None,
+        relay_only(),
     )
+}
+
+/// Whether this process is the server's embedded relay-only child ([`set_relay_only`]). Read
+/// once per registry build and handed to [`registry_at_with_mesh_state`], so the parts that
+/// depend on it (the mesh component, and whether Secrets is hosted at all) see one answer.
+pub(crate) fn relay_only() -> bool {
+    RELAY_ONLY.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The mesh peer gate of an installed host: a `WireGuard` key is accepted only when this host's
@@ -179,6 +187,9 @@ const fn gates_peers(mode: ExecutionMode) -> bool {
 /// `mesh_state` is an internal server override. Remote hosts continue to use `state` for Mesh,
 /// matching their installed `--state` directory. `network_changes`, when present, wires Slice B's
 /// host network-change bus into the Mesh node's relay manager and macOS underlay listener (#580).
+///
+/// `relay_only` is true in the server's embedded child ([`relay_only`]): its mesh component hosts
+/// the relay role only, and it hosts no Secrets plugin at all (#1134, D537 Q3).
 /// # Errors
 /// Returns an error if the compiled plugin descriptors conflict with the plugin API.
 #[cfg_attr(
@@ -205,7 +216,10 @@ pub(crate) fn registry_at_with_mesh_state(
     #[cfg(all(feature = "mesh", target_os = "linux"))] relay_wakes: Option<
         tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>,
     >,
+    relay_only: bool,
 ) -> Result<PluginRegistry, PluginError> {
+    #[cfg(not(any(feature = "secrets", all(feature = "mesh", target_os = "linux"))))]
+    let _ = relay_only;
     #[cfg(any(
         feature = "plugin-host-facts",
         feature = "proxy",
@@ -248,7 +262,7 @@ pub(crate) fn registry_at_with_mesh_state(
         // node, whatever account the server runs as: the server computer's mesh node is its own
         // installed infraternal agent (D436, D512, #901, #1116). The server says so on every
         // spawn ([`set_relay_only`]).
-        let plugin = if RELAY_ONLY.load(std::sync::atomic::Ordering::Acquire) {
+        let plugin = if relay_only {
             plugin.relay_only()
         } else {
             plugin
@@ -303,7 +317,7 @@ pub(crate) fn registry_at_with_mesh_state(
     #[cfg(feature = "proxy")]
     registry.register(Box::new(proxy_plugin))?;
     #[cfg(feature = "secrets")]
-    if let Some(plugin) = state.and_then(hosted_secrets_plugin) {
+    if let Some(plugin) = state.and_then(|state| hosted_secrets_plugin(state, relay_only)) {
         registry.register(Box::new(plugin))?;
     }
     #[cfg(all(feature = "remote", target_os = "linux"))]
@@ -528,10 +542,20 @@ fn darwin_mesh_plugin(
 ///
 /// Only a registry with node state gets one, so a stateless registry built for a one-off call
 /// never takes over the Secrets role handle from the agent's own.
+///
+/// The server's embedded relay-only child (`relay_only`) never gets one, on either path: D537
+/// Q3 says vaults are never stored on the relay or the server (#1134). This check comes before
+/// both paths, so no `secrets` folder is created, no authority key is made and no Secrets role
+/// handle is attached; a Secrets tag the child's record may still carry signs `not-built-in`,
+/// and a vault create sent to the child is an unknown action.
 #[cfg(feature = "secrets")]
 fn hosted_secrets_plugin(
     state: &std::path::Path,
+    relay_only: bool,
 ) -> Option<infraternal_plugin_secrets::SecretsAgentPlugin> {
+    if relay_only {
+        return None;
+    }
     #[cfg(all(feature = "remote", target_os = "linux"))]
     if let Some(roles) = crate::host_roles::installed() {
         return crate::host_roles::persistent_secrets(&roles);
@@ -1207,6 +1231,122 @@ mod secrets_registry_tests {
                 .iter()
                 .any(|descriptor| descriptor.id == "secrets"),
             "the server authorises Secrets node actions from this list"
+        );
+    }
+
+    /// A registry on `state` built as the agent builds it, with the server's relay-only flag set
+    /// to `relay_only` instead of read from the process. The Secrets step does not read the
+    /// mode, so `Remote` keeps the build the same as the other tests here.
+    fn registry_with_relay_only(
+        state: &State,
+        relay_only: bool,
+    ) -> infraternal_plugin_api::PluginRegistry {
+        super::registry_at_with_mesh_state(
+            ExecutionMode::Remote,
+            Some(state.path()),
+            None,
+            None,
+            #[cfg(feature = "remote")]
+            None,
+            #[cfg(all(feature = "mesh", target_os = "linux"))]
+            None,
+            relay_only,
+        )
+        .expect("build plugin registry")
+    }
+
+    /// The server's relay-only child never gets a Secrets plugin (#1134, D537 Q3): the check
+    /// runs before either path builds one, so nothing is returned and no `secrets` folder or
+    /// authority key is made. The same state folder without the flag does get one, so the
+    /// refusal is the flag's doing, not a folder the plugin cannot use.
+    #[test]
+    fn hosted_secrets_plugin_refuses_the_relay_only_child() {
+        let child = State::new();
+        assert!(super::hosted_secrets_plugin(child.path(), true).is_none());
+        assert!(
+            !child.path().join("secrets").exists(),
+            "the relay-only child made a secrets folder"
+        );
+
+        let host = State::new();
+        assert!(super::hosted_secrets_plugin(host.path(), false).is_some());
+        assert!(host.path().join("secrets").join("authority.key").exists());
+    }
+
+    /// The relay-only child's registry has no Secrets plugin: the role status and a vault
+    /// create are unknown actions, so a create sent straight to the child is refused before any
+    /// role or authority check, and no `secrets` folder appears. Built without the flag on
+    /// another folder, the same registry hosts Secrets (role off, as without signed roles).
+    #[test]
+    fn a_relay_only_registry_hosts_no_secrets_and_refuses_a_direct_create() {
+        let child = State::new();
+        let mut registry = registry_with_relay_only(&child, true);
+        assert_eq!(
+            registry.call("secrets.role.status", b"{}"),
+            Err(PluginError::UnknownAction)
+        );
+        assert_eq!(
+            registry.call(
+                infraternal_plugin_secrets::create_admission::VAULT_OWNER_CREATE_ACTION,
+                b"{}"
+            ),
+            Err(PluginError::UnknownAction)
+        );
+        assert!(
+            !child.path().join("secrets").exists(),
+            "the relay-only child made a secrets folder"
+        );
+
+        let host = State::new();
+        let mut registry = registry_with_relay_only(&host, false);
+        assert!(!role_enabled(&mut registry));
+        assert!(host.path().join("secrets").join("authority.key").exists());
+    }
+
+    /// The child as the server starts it, on the fallback path: the relay-only flag is set the
+    /// way `agent --relay-only` sets it, no signed roles are installed, and the agent's own
+    /// registry build ([`registry_at`], which reads the flag) runs in the embedded mode. It hosts
+    /// no Secrets, a status call or a vault create is an unknown action, and the state folder gets
+    /// no `secrets` folder, on the first start and again after a restart on the same folder.
+    ///
+    /// Each start is its own child process ([`crate::own_process`]): the flag is set once per
+    /// process and never cleared, so setting it here would change every other test.
+    #[test]
+    fn the_relay_only_child_hosts_no_secrets_through_the_fallback_path() {
+        const TEST: &str = "plugins::secrets_registry_tests::the_relay_only_child_hosts_no_secrets_through_the_fallback_path";
+        const STATE_ENV: &str = "INFRATERNAL_TEST_STATE";
+        let Some(phase) = crate::own_process::child_phase() else {
+            let state = State::new();
+            for phase in ["first start", "restart"] {
+                crate::own_process::run_alone(TEST, phase, &[(STATE_ENV, state.path())]);
+            }
+            return;
+        };
+        let state = std::path::PathBuf::from(std::env::var_os(STATE_ENV).expect("state folder"));
+        #[cfg(all(feature = "remote", target_os = "linux"))]
+        assert!(
+            crate::host_roles::installed().is_none(),
+            "the fallback path runs without signed roles"
+        );
+        super::set_relay_only();
+        let mut registry = registry_at(ExecutionMode::Embedded, Some(&state), None)
+            .expect("build plugin registry");
+        assert_eq!(
+            registry.call("secrets.role.status", b"{}"),
+            Err(PluginError::UnknownAction),
+            "{phase}"
+        );
+        assert_eq!(
+            registry.call(
+                infraternal_plugin_secrets::create_admission::VAULT_OWNER_CREATE_ACTION,
+                b"{}"
+            ),
+            Err(PluginError::UnknownAction),
+            "{phase}"
+        );
+        assert!(
+            !state.join("secrets").exists(),
+            "{phase}: the relay-only child made a secrets folder"
         );
     }
 

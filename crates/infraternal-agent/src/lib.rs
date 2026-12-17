@@ -101,6 +101,10 @@ pub mod node_sign_ins;
 /// The terminal service behind the node listener (#580).
 #[cfg(all(feature = "remote", target_os = "linux"))]
 pub mod node_terminals;
+/// Run one unit test again in a child process of its own, for tests of set-once process state.
+/// Only the Secrets hosting tests use it so far, so it is built with them.
+#[cfg(all(test, feature = "secrets"))]
+mod own_process;
 pub mod plugin_control;
 pub mod plugins;
 /// The rootless infraternal agent's control actions for its own root upgrade (D376).
