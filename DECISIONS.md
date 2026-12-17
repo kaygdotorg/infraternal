@@ -78,6 +78,21 @@ access (#341 B19).
       after a drop without lost or duplicated bytes.
     - Server ↔ agent: QUIC (quinn, BBR) first, TCP/TLS as the fallback. KCP is
       only added if benchmarks on a lossy link show that it beats tuned QUIC.
+   - *Amended (owner, 2026-12-17, #1143, B10):* the raw TLS/TCP device-to-server
+     link is dropped only after the NAT and censorship proof passes every
+     case. Asked about it, kayg said "can you explain better? wouldn't this
+     reduce the number of avenues of available to us? didn't we goto 4 diff
+     paths because of DPI and censorship things? we can decide to goto the 2
+     that it suggests if they are indeed better and work in all cases", and
+     on the recommendation "agreed".
+     - The remaining three ways must pass alone: QUIC direct, QUIC through
+       the mesh, and WebSocket over HTTPS on 443/tcp. The cases are UDP
+       blocked, QUIC cut, unusual ports blocked and only 443/tcp open.
+     - If any case fails, the raw TCP link stays and the failing case goes
+       back to kayg. The proof run (evidence attached) comes first, then a
+       deletion plan and a strict review.
+     - **Rejected:** dropping the link before the proof; deciding a failing
+       case without the owner.
 12. **Wire format.** A custom binary protocol. Keep it only while it fits the
     product and benchmarks faster than protobuf, flatbuffers and Cap'n Proto.
     The parser is fuzzed.
@@ -854,6 +869,8 @@ access (#341 B19).
      is measured to be invisible: no session interruption, negligible
      CPU/RSS/bytes, no wakeups beyond the renewal itself. The server CA
      stays on the server, with overlap-based rotation.
+   - *Amended (owner, 2026-12-17, #1139, B6):* retires when the server
+     certificate authority is removed (see D449's amendment of this date).
 134. **Removal (T3):** removing a host revokes its certificate at once; the
      agent removes itself, its services and its state on next contact
      (minimal footprint). An uninstall action exists for hosts that can no
@@ -899,12 +916,39 @@ access (#341 B19).
        another.
      - **Credentials (H5):** asked only when needed, inline per host,
        with "use for all selected".
+   - *Amended (owner, 2026-12-17, #1140, B7):* the server has no SSH
+     installer. Asked about the server's SSH push-installer, kayg said "this
+     is probably the add-host flow, this shouldn't exist at all in the
+     server. this is the functionality of the agent to install/add other
+     devices into the mesh automatically via the add-host flow! it shouldn't
+     exist in the untrusted server design at all!"
+     - Adding another device over SSH (add-host) is done by the
+       infraternal agent on a device the person trusts. The server never
+       receives SSH logins. Adding a device directly stays the one-line
+       `infraternal up`.
+     - The server's SSH installer is removed. A plan and a strict review
+       come before code.
+     - **Rejected:** keeping an installer in the server.
 139. **Root needs explicit consent (H6), which supersedes the automatic
      parts of D18 and D120-W7:** passwordless sudo is never taken as
      permission. Installing a root infraternal agent, and promoting an
      existing user agent to root later, always asks first ("trust is one
      thing we can't get back once lost"). After consent, the W7 spinner
      and warm tooltip show progress.
+   - *Amended (owner, 2026-12-17, #1140, #1141, B7, B8):* the consent rule
+     stands. Add-host over SSH is the infraternal agent's work (see D138's
+     amendment of this date). On the upgrade from a rootless to a root agent,
+     kayg said "I disagree, this is good UX and it should be in the agent,
+     again, not the server / the server should be untrusted and small".
+     - The one-click rootless-to-root upgrade stays, and it moves into the
+       infraternal agent: the device's own agent does the upgrade with
+       steps built into it. The server only forwards the request as
+       ciphertext and sends no install steps. Asked "why is the server
+       involved here when the agent is going from device to device?", the
+       answer was that the server only carries the sealed request.
+     - Needs a plan and a strict review before code.
+     - **Rejected:** removing the upgrade; keeping the step logic in the
+       server.
 140. **The add-host flow is a window (H7–H9):**
      - It lives on the canvas, with springy, bouncy, responsive motion in
        the spirit of the sign-in wizard (a rare action, so delight is
@@ -1361,6 +1405,8 @@ access (#341 B19).
      - *Later (owner, 2026-12-01, #580):* after a coordinator takeover, the CA
        stays locked until one passkey tap (see D416).
      - *Amended by D434.*
+   - *Amended (owner, 2026-12-17, #1139, B6):* retires when the server
+     certificate authority is removed (see D449's amendment of this date).
 169. **WireGuard engines (#81, research/mesh-engines):**
      - Linux kernel WireGuard is driven by **our own small typed netlink
        client** (on MIT/Apache crates, chunked peer updates; measured 66 ms
@@ -2148,6 +2194,8 @@ access (#341 B19).
      handoff fails, the server simply stays locked, and that counts as a cold
      start. Deploying by plain stop/start, which locked the CA on every
      deploy on 2026-10-10, is retired.
+   - *Amended (owner, 2026-12-17, #1139, B6):* retires when the server
+     certificate authority is removed (see D449's amendment of this date).
 218. **Closing a window ends its session only when nothing is happening
      (owner, 2026-10-10; amends D178):** closing a window ends the session
      only when the shell is the only process in its terminal session: no
@@ -3234,6 +3282,11 @@ access (#341 B19).
          1 already lists them).
        Removing the host removes everything (D273).
      - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
+   - *Amended (owner, 2026-12-17, #1141, B8):* the sudo password stays
+     sealed to the device. The rootless-to-root upgrade runs in the
+     infraternal agent (see D139's amendment of this date); the server only
+     forwards the sealed request as ciphertext, and its install-step logic
+     is removed.
 275. **The wheel scrolls what is under it (owner, 2026-10-15; refines D177,
      #215):** today a snapped canvas sends every wheel to window navigation,
      so a window's own list (Access) cannot scroll without the input lock.
@@ -3384,6 +3437,8 @@ access (#341 B19).
        real NAT types, and each relayed pair records why it was relayed. A
        trick is built when its measured success and its cost (packets,
        time, side effects such as intrusion alarms) justify it.
+   - *Amended (owner, 2026-12-17, #1139, B6):* retires when the server
+     certificate authority is removed (see D449's amendment of this date).
 286. **Privileged access upgrade flow approved (owner, 2026-10-15, #215):**
      the privileged-access consent mockup (D274) is approved as designed:
      scenarios for sudo, doas, root password, denied, wrong password,
@@ -4476,6 +4531,15 @@ access (#341 B19).
        Median interactive latency isn't a separate goal for now.
      - **API keys with no expiry (D343):** "nah let's not make it
        complicated". "Never" means never: no inactivity end either.
+   - *Amended (owner, 2026-12-17, #1137, MIG):* before the first numbered
+     release the migration history may be squashed into one schema file;
+     from that release on, existing numbered files stay. Asked whether to
+     squash the migration files, kayg said "agreed, simplify, remove old
+     rcap". The squash and the removal of the compatibility code that
+     retags old migrations follow the no-interim rule (D548's amendment of
+     this date).
+     - **Rejected:** keeping 114 numbered files that nobody can run
+       against a deployed server, because nothing is deployed.
 348. **GotaTun benchmark CPU pinning (owner, 2026-11-04; amends D332's
      measurement setup):** "yeah can you pin it software wise? 2 cpus per
      test in parallel is fine as long as no interference messes up the
@@ -6608,6 +6672,20 @@ access (#341 B19).
          infraternal agent can't run in a rootless container, so an image
          covers only the server and the app file server and needs a second
          install path).
+   - *Amended (owner, 2026-12-17, #1144, B9):* the app file server part of
+     the 2026-12-11 least-privilege amendment goes. Asked about merging the
+     processes, kayg said "i think we already discussed merging them onto
+     the new server and simplifying via process isolation or something?",
+     and on the plan "agreed, simplify wherever possible".
+     - The server reads the root-owned, read-only web files itself. The
+       separate web-file service, its OS account and its unit are
+       removed, and the server no longer passes every file through a
+       second process.
+     - The protection that matters stays: the server's account cannot
+       write those files.
+     - Needs a plan and a strict review before code. No compatibility with
+       the two-process layout (D548).
+     - **Rejected:** keeping a second process only to read files.
 
 437. **A device proves its ID with its enrolment key (owner, 2026-12-03,
      #580; extends D427 and applies D434):** when a client binds a Console
@@ -6766,6 +6844,27 @@ access (#341 B19).
        signing seed unwrapped by the passkey's PRF, or a passkey tap per
        removal. With web-only setup, genesis waits for the first app or
        CLI.
+   - *Amended (owner, 2026-12-17, #1139, #1142, B6, B11):* two changes
+     that finish this decision.
+     - **B6, no server CA ("agreed!").** Devices are known only by their key
+       in the signed roster. The server certificate authority, the 7-day
+       device certificates, renewal, recovery, weekly rotation and the
+       passkey unlock after a server restart are removed. D133, D168, D217
+       and D285 retire when this lands. No compatibility with the CA era
+       (D548). Needs a plan and a strict review before code.
+     - **B11, the signed roster lives in the server database.** kayg said
+       "agreed / if it lives inside the server, can the server not modify
+       it?". A join then becomes one atomic save, which ends the orphan
+       roster record gap and takes one fsync per join. The answer given: the
+       server can change bytes wherever they are stored, but it cannot
+       produce a valid roster. Every generation is signed by an admin device
+       key, and every device checks the signature, keeps the highest
+       generation it has seen and refuses older ones. The worst the server
+       can do is withhold the newest list from a device that has not seen
+       it. Needs a plan and a strict review
+       before code; coordinate with #1134.
+     - **Rejected:** a certificate authority kept for devices; storing the
+       roster outside the database.
 
 450. **Terminal permits in an outage, permit audit, and wiping proxy
      plaintext (owner, 2026-12-04, #580, #609; answers D426 and extends
@@ -8357,6 +8456,10 @@ access (#341 B19).
        authenticate; whether the extension is listed for Firefox on Android.
      - **Rejected.** A user-facing private switch; a manual reset when going
        private.
+   - *Amended (owner, 2026-12-17, #1118, Q7 (b)):* D527's amendment of this
+     date partly brings this decision back: once a person has the app or the
+     CLI, three things are approved by the installed client only, not by the
+     tab.
 
 527. **The browser tab is a full client; in a tab you trust whoever runs
      your server (owner, 2026-12-13 ~14:30 IST, #931, #951; replaces D526's
@@ -8391,6 +8494,19 @@ access (#341 B19).
        Secrets off); how the product words the tab promise.
      - **Rejected.** A tab limited to everyday use; re-keying Secrets out
        of the tab by default.
+   - *Amended (owner, 2026-12-17, #1118, Q7 (b)):* once a person has the
+     app or the CLI, three things need the installed client's key: their
+     login rules, access restores and new devices. The browser tab keeps
+     everyday use. Shown the choice, kayg answered "agreed but CLI or app
+     would basically print a link where I have to tap my passkey rgiht?".
+     - **How it signs.** The installed client signs itself. There is no
+       browser link for signing, and a passkey may only unlock the installed
+       client.
+     - This answers part of the Open item above (what installing a trusted
+       client changes for the tab) and partly brings back D526 for those
+       three actions. Everything else in this decision stands.
+     - **Rejected:** a link the installed client prints for the tab to
+       sign; a passkey that signs these three things from a tab.
 
 528. **The tab stays fully working with no off switch; it gets some
      signing protection; the extension warns (owner, 2026-12-13 ~13:00
@@ -8628,6 +8744,28 @@ access (#341 B19).
      - **Rejected.** Q2 (b), keeping the server on the browser path; Q3 (b),
        no default Secrets host; Q4 (b), the server machine's agent taking
        the log summary by default; the server owning 443.
+   - *Amended (owner, 2026-12-17, #1124, Q2, Q4, Q5):* three answers about a
+     self-hosted server that sits behind the person's own HTTPS proxy. The
+     full text of this amendment is still open with kayg; only these three
+     answers are recorded here.
+     - **Q2 (a): both modes are permanent.** kayg said "So it should be
+       both, in the sense that the server could end its own HTTPS as well as
+       it could trust a reverse proxy that's basically configured by the
+       admin on the node where the server runs." Direct mode and
+       behind-proxy mode are both normal, supported setups with no end date.
+       Behind-proxy mode is never described as transitional.
+     - **Q4 (a): who counts as the proxy.** kayg first said "i feel like
+       this is a simple solution, can't we just tell the infraternal server
+       which proxies to trust?", and on option (a) "agreed but how woudl the
+       key work?". The key is a client key that setup makes for a proxy
+       on another computer. The server recognizes the proxy by its account
+       on the same computer, or by a client key made at setup for a proxy
+       elsewhere. Never by an address.
+     - **Q5 (a): what turns on behind-proxy mode.** kayg said "agreed". The
+       proof runs from the server's own two addresses, or from two outside
+       networks.
+     - **Rejected:** trust by address; a proof that always needs two outside
+       networks.
 
 538. **The server serves the app files itself, only from the signed bundle
      it holds in memory (owner, 2026-12-13, #930; amends D436's separate
@@ -8860,6 +8998,18 @@ access (#341 B19).
      - **An admin who still owns devices cannot remove themself.** kayg
        "agreed with the recommendation": the change is refused for now, and an
        explicit hand-over operation comes later (it is a format change).
+   - *Amended (owner, 2026-12-17 14:40 IST, #1137):* until the product has
+     had one numbered release there are no interim solutions as well as no
+     backwards compatibility. kayg said "Yes, please, in general, until our
+     product has had even a single Numbered release. Don't aim for interim
+     solutions or backwards compatibility. Just move forward as fast as you
+     can without keeping compatibility with any of the existing temporary
+     that we do."
+     - Code does not carry a stopgap that says "until X". It builds the
+       target design. Old formats and dead interim paths are deleted, one
+       atomic slice each (#1137).
+     - From the first numbered release on, compatibility rules apply again
+       (D347's amendment of this date).
 
 549. **No TUI (owner, 2026-12-14, #768):** "we previously discussed adding
      a TUI for infraternal, please remove it". The interactive terminal
@@ -8878,3 +9028,64 @@ access (#341 B19).
      computer signs its join request with the key it already has and the
      server checks that signature. A single start-over command for an
      enrolled computer (#1009) is "agreed but later": after the release.
+
+551. **The server's mesh presence is a server process, not an agent; one big
+     file and a code diet (owner, 2026-12-17 ~11:05 IST, #1134, #1125):** asked
+     about the server's own device in the mesh, kayg said "and the server's
+     node shouldn't be a thingit should be a process from the server itself!
+     no separate agent for the server", "of course i could sitll install a
+     device on the server if I wish to but we won't do that for our hosted
+     stuff". On binary size: "i would defintiely love one big file and cut it
+     down instead of the \"parts\" approach", and later "relax the limit -
+     cut as much as you can, that's what i wanted while keeping all features
+     and we are going to have more features as we grow so the binary will
+     only grow in size".
+     - The server's presence in the mesh is a process of the server itself.
+       There is no infraternal agent for the server. A person may still
+       install a device on the server's computer, but the product does not
+       do it for hosted instances. This supersedes the marked server agent.
+     - Each shipped binary stays one big file. The way to a smaller binary is
+       cutting code, not splitting it into parts.
+     - The 10 MiB goal of 2026-12-16 (#1125) is relaxed into "cut as much as
+       you can while keeping all features"; the size will grow with the
+       features.
+     - **Rejected:** a separate agent for the server; a parts approach.
+
+552. **Login refusals lift only through an owner-signed rule; there is no
+     local unlock command (owner, 2026-12-17, #1118, O6 (b)):** asked "So if
+     I later add an access rule that grants the login again, would that not
+     work? Do I have to be root on that device? Like, they on the device
+     that the agent is refusing on, to get access back, or what?", then
+     "I'm not running a server now. Just talk about, with respect to, after
+     the signed rules exist, you made me think that the whole design makes
+     for the case where I have to run a local command in order to Grant
+     access."
+     - There is no local unlock command, ever. A login refusal on a device
+       lifts only through a rule signed with the owner's key, after U13.
+       No one is asked to be root on the refusing device to get access back.
+     - No document describes a local unlock or clear.
+     - **Rejected:** a local command that clears a refusal.
+
+553. **Setup finishes in a browser only (owner, 2026-12-17, #1145, SETUP
+     (a)):** kayg said at 14:42 IST "Once the server init is done, I think
+     it should basically give me a URL where I can finish the rest of the
+     setup ... the web browser one should be preferred because it's way
+     easier to click around and finish the setup and it's way more
+     informative than staying in the terminal", and at 15:56 IST, told that
+     this means one path only, "effectively what you're saying is that
+     there's only one path right? the browser path? that's fine by me".
+     - `infraternal server init` ends by printing one link that already
+       carries the one-time setup code, plus a QR code of the same link. The
+       link opens in any browser on any device; the browser never has to run
+       on the server.
+     - There is no terminal-only path (no USB security-key CLI).
+     - A plan comes first: the link format, the code's lifetime and the QR
+       rendering without a new foundational library, or a measured choice
+       for the owner.
+     - **Rejected:** a second, terminal-only setup path.
+
+554. **One approval flow for every passkey tap (owner, 2026-12-17, #1137, B12):**
+     asked, kayg answered "agreed". Every passkey tap that approves
+     something goes through one approval flow, built together with U13
+     (signed login rules). The tap and the client that signs follow D527's
+     amendment of this date. Needs a plan and a strict review before code.
