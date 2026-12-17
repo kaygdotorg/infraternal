@@ -55,8 +55,8 @@ impl Auth {
         options["publicKey"]["authenticatorSelection"]["residentKey"] = json!("required");
         options["publicKey"]["authenticatorSelection"]["requireResidentKey"] = json!(true);
         options["publicKey"]["extensions"]["prf"] = json!({"eval":{"first":constant_prf_input()}});
-        // Recovery entropy is generated only by the browser. Legacy fixtures inject
-        // an old hash explicitly in tests; no production ceremony creates words.
+        // Recovery entropy is generated only by the browser; the finish installs the hash of
+        // its verifier. No ceremony creates words.
         let recovery_hash = None;
         let id = random();
         let mut pending = self.pending.lock().await;
@@ -84,9 +84,7 @@ impl Auth {
                 order,
             },
         );
-        Ok(
-            json!({"ceremony":id,"user_id":user,"options":options,"recovery_words":null,"recovery_version":2}),
-        )
+        Ok(json!({"ceremony":id,"user_id":user,"options":options}))
     }
 
     /// Finish registration and atomically install mandatory passkey/recovery envelopes.
@@ -145,7 +143,7 @@ impl Auth {
             &passkey_wrap,
             recovery_wrap.as_ref(),
         )?;
-        let version = registration.install_verifier(&self.kdf, verifier).await?;
+        registration.install_verifier(&self.kdf, verifier).await?;
         // A move may have started or ended since this ceremony began (D478). Its passkey belongs
         // to the RP ID it was made for, and is stored as one of the current address only while
         // that is still the current RP ID. The read guard keeps the move's commit and its new
@@ -201,7 +199,8 @@ impl Auth {
                     .bind(registration.recovery_hash.as_ref().ok_or(Error::Invalid)?)
                     .bind(&registration.username)
                     .bind(&registration.display_name)
-                    .bind(version).bind(version)
+                    .bind(super::recovery::RECOVERY_FORMAT)
+                    .bind(super::recovery::RECOVERY_FORMAT)
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
@@ -214,7 +213,7 @@ impl Auth {
                 .await?;
             }
             Authority::Invite(token) => {
-                super::people::redeem(&mut tx, &registration, token, version, now).await?;
+                super::people::redeem(&mut tx, &registration, token, now).await?;
             }
             Authority::Add(session) => {
                 // `add_start` spent this session's `passkey.add` tap; the new authenticator may
@@ -246,7 +245,6 @@ impl Auth {
                     &registration.user,
                     token,
                     registration.recovery_hash.as_ref().ok_or(Error::Invalid)?,
-                    version,
                     now,
                     registration.expires,
                 )
@@ -986,27 +984,21 @@ pub(super) fn registration_aaguid(proof: &RegisterPublicKeyCredential) -> Result
 
 impl Registration {
     // Hash outside the writer lock; mandatory recovery envelopes require a verifier.
-    /// Hash the browser's recovery verifier on `kdf` (the server's Argon2 budget) and return the
-    /// recovery version the new account gets.
+    /// Hash the browser's recovery verifier on `kdf` (the server's Argon2 budget). A ceremony that
+    /// installs recovery (setup, invite, recovery) needs one; adding a passkey must send none.
     async fn install_verifier(
         &mut self,
         kdf: &super::crypto::KdfBudget,
         verifier: Option<String>,
-    ) -> Result<i64> {
-        if let Some(verifier) = verifier {
-            if !self.rotate_recovery {
-                return Err(Error::Invalid);
+    ) -> Result<()> {
+        match (self.rotate_recovery, verifier) {
+            (true, Some(verifier)) => {
+                super::crypto::valid_secret(&verifier)?;
+                self.recovery_hash = Some(kdf.recovery_hash(verifier).await?);
+                Ok(())
             }
-            super::crypto::valid_secret(&verifier)?;
-            self.recovery_hash = Some(kdf.recovery_hash(verifier).await?);
-            Ok(2)
-        } else {
-            // Explicit test-only legacy fixtures can inject an old PHC hash. Every
-            // production rotating ceremony instead requires the browser secret.
-            if self.rotate_recovery && self.recovery_hash.is_none() {
-                return Err(Error::Invalid);
-            }
-            Ok(1)
+            (false, None) => Ok(()),
+            _ => Err(Error::Invalid),
         }
     }
 }

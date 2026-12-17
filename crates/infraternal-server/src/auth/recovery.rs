@@ -177,11 +177,11 @@ fn delay(ready: i64, elapsed: i64) -> i64 {
     estimate(ready, elapsed, 0).max(0)
 }
 
-/// The recovery material a recovery start brings: the browser's verifier, the one format
-/// (v2) the server accepts. A later commit of this slice replaces it with the bare string.
-pub(super) enum RecoveryCredential {
-    Verifier(String),
-}
+/// The one recovery format (v2): the browser derives a verifier and a wrap key from the phrase,
+/// and the server stores only an Argon2 hash of the verifier. `users.recovery_version` and
+/// `recovery_wrap_version` still record it until the migration squash removes them (D548,
+/// #1137). Their column default is the retired format 1, so every account write binds this.
+pub(super) const RECOVERY_FORMAT: i64 = 2;
 
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
@@ -253,13 +253,7 @@ impl Auth {
         now: i64,
     ) -> Result<(String, i64)> {
         let (token, ready, _) = self
-            .recovery_start_clock(
-                user,
-                RecoveryCredential::Verifier(verifier),
-                session,
-                || Ok(now),
-                false,
-            )
+            .recovery_start_clock(user, verifier, session, || Ok(now))
             .await?;
         Ok((token, ready))
     }
@@ -273,13 +267,7 @@ impl Auth {
         now: i64,
     ) -> Result<(String, i64)> {
         let (token, ready, _) = self
-            .recovery_start_clock(
-                user,
-                RecoveryCredential::Verifier(verifier),
-                None,
-                || Ok(now),
-                true,
-            )
+            .recovery_start_clock(user, verifier, None, || Ok(now))
             .await?;
         Ok((token, ready))
     }
@@ -289,13 +277,11 @@ impl Auth {
     pub(super) async fn recovery_start_clock(
         &self,
         user: &str,
-        credential: RecoveryCredential,
+        verifier: String,
         session: Option<&str>,
         clock: impl Fn() -> Result<i64>,
-        resume: bool,
     ) -> Result<(String, i64, i64)> {
-        let resume = resume || matches!(&credential, RecoveryCredential::Verifier(_));
-        let (stored, version) = verify_credential(self, user, credential).await?;
+        let stored = verify_credential(self, user, verifier).await?;
         #[cfg(test)]
         if let Some(pause) = self.recovery_pause.lock().await.take() {
             pause.verified.notify_one();
@@ -303,14 +289,14 @@ impl Auth {
         }
         let mut tx = self.pool.begin().await?;
         // Argon2 runs off-thread without holding a database writer lock. Recheck the
-        // exact verified hash under that lock so rotation cannot authorize old words.
-        let current: Option<(String, i64)> = sqlx::query_as(
-            "UPDATE users SET name=name WHERE id=? RETURNING recovery_hash,recovery_version",
-        )
-        .bind(user)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if current.as_ref() != Some(&(stored.clone(), version)) {
+        // exact verified hash under that lock so a completed replacement cannot authorize the
+        // verifier it replaced.
+        let current: Option<String> =
+            sqlx::query_scalar("UPDATE users SET name=name WHERE id=? RETURNING recovery_hash")
+                .bind(user)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current.as_ref() != Some(&stored) {
             return Err(Error::Denied);
         }
         // Session exemption retains wall-clock expiry; it cannot change an existing
@@ -324,10 +310,8 @@ impl Auth {
                 .bind(user)
                 .fetch_optional(&mut *tx)
                 .await?;
+        // A live request keeps its deadlines; a repeat only replaces the capability.
         let fresh = previous.is_none_or(|(_, expires)| expires <= elapsed);
-        if !fresh && !resume {
-            return Err(Error::Denied);
-        }
         let (ready, expires) = if let Some(deadlines) = previous.filter(|_| !fresh) {
             deadlines
         } else {
@@ -451,7 +435,7 @@ impl Auth {
     pub async fn recovery_ready(&self, token: &str, now: i64) -> Result<Value> {
         let mut tx = self.pool.begin().await?;
         let elapsed = self.recovery_time(&mut tx, now).await?;
-        let row = sqlx::query("SELECT users.id,users.username,users.display_name,users.recovery_wrap_version,wraps.blob FROM recovery JOIN users ON users.id=recovery.user_id JOIN wraps ON wraps.user_id=users.id AND wraps.kind='recovery' WHERE recovery.token_hash=? AND recovery.ready<=? AND recovery.expires>?")
+        let row = sqlx::query("SELECT users.id,users.username,users.display_name,wraps.blob FROM recovery JOIN users ON users.id=recovery.user_id JOIN wraps ON wraps.user_id=users.id AND wraps.kind='recovery' WHERE recovery.token_hash=? AND recovery.ready<=? AND recovery.expires>?")
             .bind(hash(token)).bind(elapsed).bind(elapsed).fetch_optional(&mut *tx).await?;
         // Denied checks also record progress; a restart never invents elapsed time.
         tx.commit().await?;
@@ -466,8 +450,6 @@ impl Auth {
                 now,
             )
             .await?;
-        registration["old_recovery_wrap_version"] =
-            serde_json::json!(row.get::<i64, _>("recovery_wrap_version"));
         registration["old_recovery_wrap"] = serde_json::from_str(row.get("blob"))?;
         Ok(registration)
     }
@@ -497,7 +479,6 @@ pub(super) async fn complete(
     user: &str,
     token: &str,
     verifier_hash: &str,
-    version: i64,
     now: i64,
     ceremony_expires: i64,
 ) -> Result<()> {
@@ -532,38 +513,27 @@ pub(super) async fn complete(
         "UPDATE users SET recovery_hash=?,recovery_version=?,recovery_wrap_version=? WHERE id=?",
     )
     .bind(verifier_hash)
-    .bind(version)
-    .bind(version)
+    .bind(RECOVERY_FORMAT)
+    .bind(RECOVERY_FORMAT)
     .bind(user)
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-// Expensive verifier work stays outside the writer lock. The returned hash/version
-// snapshot must be rechecked together under that lock before granting any authority.
-/// Verify the supplied recovery material without revealing whether the account exists.
-async fn verify_credential(
-    auth: &Auth,
-    user: &str,
-    credential: RecoveryCredential,
-) -> Result<(String, i64)> {
+// Expensive verifier work stays outside the writer lock. The returned hash must be rechecked
+// under that lock before granting any authority.
+/// Verify the browser's recovery verifier without revealing whether the account exists.
+async fn verify_credential(auth: &Auth, user: &str, verifier: String) -> Result<String> {
     // Both identities use one indexed owner/candidate lookup and the same Argon2
     // work. A conditional second query would expose a different denial path,
     // especially when global KDF admission is exhausted. No metadata is published.
-    let (known, stored, version): (bool, String, i64) = sqlx::query_as(
-        "SELECT candidate.id IS NOT NULL,COALESCE(candidate.recovery_hash,owner.recovery_hash),COALESCE(candidate.recovery_version,owner.recovery_version) FROM users AS owner LEFT JOIN users AS candidate ON candidate.id=? AND candidate.removed_at IS NULL WHERE owner.owner=1",
+    let (known, stored): (bool, String) = sqlx::query_as(
+        "SELECT candidate.id IS NOT NULL,COALESCE(candidate.recovery_hash,owner.recovery_hash) FROM users AS owner LEFT JOIN users AS candidate ON candidate.id=? AND candidate.removed_at IS NULL WHERE owner.owner=1",
     ).bind(user).fetch_optional(&auth.pool).await?.ok_or(Error::Denied)?;
-    match credential {
-        RecoveryCredential::Verifier(secret) => {
-            auth.kdf.verify_secret(secret, stored.clone()).await?;
-            if version != 2 {
-                return Err(Error::Denied);
-            }
-        }
-    }
+    auth.kdf.verify_secret(verifier, stored.clone()).await?;
     if !known {
         return Err(Error::Denied);
     }
-    Ok((stored, version))
+    Ok(stored)
 }

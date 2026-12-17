@@ -59,7 +59,6 @@ axum.workspace = true
 axum-server.workspace = true
 base64.workspace = true
 bytes.workspace = true
-bip39.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -132,6 +131,8 @@ tokio-openssl.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 aes-gcm.workspace = true
 hkdf.workspace = true
+# Test fixtures play the browser, which generates the recovery phrase (v2).
+bip39.workspace = true
 # inotify: a stand-in for root's release helper waits for the server's request (D436).
 nix = { workspace = true, features = ["time", "inotify"] }
 tower.workspace = true

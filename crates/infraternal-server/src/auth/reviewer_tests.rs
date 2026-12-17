@@ -62,15 +62,10 @@ async fn disk_fixture() -> (Fixture, PathBuf) {
         path,
     )
 }
+/// Start (or resume) the fixture account's recovery with its verifier at `now`.
 async fn v2_start(f: &Fixture, now: i64) -> (String, i64, i64) {
     f.auth
-        .recovery_start_clock(
-            &f.user,
-            super::super::recovery::RecoveryCredential::Verifier(recovery_verifier(&f.words)),
-            None,
-            || Ok(now),
-            true,
-        )
+        .recovery_start_clock(&f.user, recovery_verifier(&f.words), None, || Ok(now))
         .await
         .unwrap()
 }

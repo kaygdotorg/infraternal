@@ -756,7 +756,6 @@ pub(super) async fn redeem(
     tx: &mut Transaction<'_, Sqlite>,
     registration: &Registration,
     token: &str,
-    version: i64,
     now: i64,
 ) -> Result<()> {
     let admin: bool = sqlx::query_scalar(
@@ -784,8 +783,8 @@ pub(super) async fn redeem(
     .bind(registration.recovery_hash.as_ref().ok_or(Error::Invalid)?)
     .bind(&registration.username)
     .bind(&registration.display_name)
-    .bind(version)
-    .bind(version)
+    .bind(super::recovery::RECOVERY_FORMAT)
+    .bind(super::recovery::RECOVERY_FORMAT)
     .bind(admin)
     .bind(now)
     .execute(&mut **tx)

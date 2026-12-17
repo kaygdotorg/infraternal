@@ -3708,13 +3708,7 @@ async fn recovery_verifier_latency_at_capacity() {
                 .await
                 .unwrap();
             f.auth
-                .recovery_start_clock(
-                    &f.user,
-                    super::recovery::RecoveryCredential::Verifier(verifier.clone()),
-                    None,
-                    || Ok(NOW),
-                    true,
-                )
+                .recovery_start_clock(&f.user, verifier.clone(), None, || Ok(NOW))
                 .await
                 .unwrap();
         }
@@ -3733,10 +3727,9 @@ async fn recovery_verifier_latency_at_capacity() {
                 .auth
                 .recovery_start_clock(
                     &f.user,
-                    super::recovery::RecoveryCredential::Verifier(verifier.clone()),
+                    verifier.clone(),
                     (mode == "live-start").then_some(f.session.as_str()),
                     || Ok(if resume { NOW + DAY } else { NOW }),
-                    true,
                 )
                 .await
                 .unwrap();
@@ -3788,14 +3781,8 @@ async fn recovery_unknown_identity_pays_the_same_database_and_verifier_work() {
     for identity in [&user, "missing"] {
         reads.store(0, Ordering::Relaxed);
         assert!(matches!(
-            auth.recovery_start_clock(
-                identity,
-                super::recovery::RecoveryCredential::Verifier(wrong_secret.clone()),
-                None,
-                || Ok(NOW),
-                true
-            )
-            .await,
+            auth.recovery_start_clock(identity, wrong_secret.clone(), None, || Ok(NOW),)
+                .await,
             Err(Error::Denied)
         ));
         attempts.push(reads.load(Ordering::Relaxed));

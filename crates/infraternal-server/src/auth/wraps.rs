@@ -40,7 +40,7 @@ impl Auth {
             Err(Error::Denied) => self.setup_caller(token, now).await?.user_id,
             Err(error) => return Err(error),
         };
-        let rows = sqlx::query("SELECT wraps.kind,wraps.key_id,wraps.blob,passkeys.prf_input,users.recovery_wrap_version FROM wraps JOIN users ON users.id=wraps.user_id LEFT JOIN passkeys ON passkeys.id=wraps.key_id AND passkeys.user_id=wraps.user_id WHERE wraps.user_id=?")
+        let rows = sqlx::query("SELECT wraps.kind,wraps.key_id,wraps.blob,passkeys.prf_input FROM wraps JOIN users ON users.id=wraps.user_id LEFT JOIN passkeys ON passkeys.id=wraps.key_id AND passkeys.user_id=wraps.user_id WHERE wraps.user_id=?")
             .bind(user_id)
             .fetch_all(&self.pool)
             .await?;
@@ -59,7 +59,7 @@ impl Auth {
                     None
                 };
                 Ok(json!({"kind":kind,"key_id":row.get::<String,_>("key_id"),
-                "wrap":serde_json::from_str::<Value>(row.get("blob"))?,"prf_input":input,"recovery_wrap_version":row.get::<i64,_>("recovery_wrap_version")}))
+                "wrap":serde_json::from_str::<Value>(row.get("blob"))?,"prf_input":input}))
             })
             .collect::<Result<_>>()?;
         Ok(json!(wraps))

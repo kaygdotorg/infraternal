@@ -1588,10 +1588,10 @@ async fn execute(
             )
             .into_response());
         }
+        // Both answer alike: a live request keeps its deadlines and only gets a new capability.
         "recovery-start" | "recovery-resume" => {
             let b: Recovery = body(value)?;
             super::crypto::valid_secret(&b.verifier)?;
-            let credential = super::recovery::RecoveryCredential::Verifier(b.verifier);
             let user = match (b.user_id, b.username) {
                 (Some(user), None) => user,
                 (None, Some(username)) => {
@@ -1604,13 +1604,9 @@ async fn execute(
                 _ => return Err(Error::Invalid),
             };
             let (token, ready, delay) = auth
-                .recovery_start_clock(
-                    &user,
-                    credential,
-                    cookie(headers).ok(),
-                    || current_time(auth),
-                    action != "recovery-start",
-                )
+                .recovery_start_clock(&user, b.verifier, cookie(headers).ok(), || {
+                    current_time(auth)
+                })
                 .await?;
             json!({"token":token,"delay_seconds":delay,"ready_at":ready})
         }
