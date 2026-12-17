@@ -119,8 +119,7 @@ try {
     await page.getByRole('button', { name: 'Continue with passkey' }).click();
     await page.locator('#terminal-host').waitFor();
     const gets = await page.evaluate(() => Number(document.documentElement.dataset.gets));
-    const expected = process.env.AUTH_TEST_PRF_VERSION ? 2 : 1;
-    check(gets === expected, `native prompt count ${gets}, expected ${expected}`);
+    check(gets === 1, `native prompt count ${gets}, expected 1`);
     const status = await page.evaluate(async () => {
       const post = async (action) => (await fetch('/auth/' + action, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',

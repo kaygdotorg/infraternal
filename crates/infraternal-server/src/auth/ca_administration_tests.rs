@@ -844,10 +844,12 @@ async fn registered_recipient(auth: &Auth) -> (String, String, Software) {
         .unwrap();
     let user = user.to_string();
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,'Recipient',0,'public-fixture','recipient','Recipient')").bind(&user).execute(&auth.pool).await.unwrap();
-    sqlx::query("INSERT INTO passkeys(id,user_id,credential) VALUES(?,?,?)")
+    // Production binds the PRF input at registration; the recipient's own ceremonies read it.
+    sqlx::query("INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES(?,?,?,?)")
         .bind(B64.encode(&software.id))
         .bind(&user)
         .bind(serde_json::to_string(&passkey).unwrap())
+        .bind(constant_prf_input())
         .execute(&auth.pool)
         .await
         .unwrap();

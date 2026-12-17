@@ -115,7 +115,7 @@ pub(crate) use action_tap::{TapAction, require_tap_tx};
 /// 32 random bytes, base64url: an unguessable single-use capability id.
 #[cfg(feature = "remote")]
 pub(crate) use crypto::random as random_capability;
-use crypto::{constant_prf_input, prf_salt, random};
+use crypto::{constant_prf_input, random};
 pub(crate) use crypto::{hash, session_incarnation};
 #[cfg(feature = "remote")]
 pub(crate) use http::cookie as session_cookie_from_headers;

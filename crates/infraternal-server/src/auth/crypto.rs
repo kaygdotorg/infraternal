@@ -16,14 +16,6 @@ pub(crate) fn session_incarnation(token: &str) -> String {
     digest.update(token.as_bytes());
     B64.encode(digest.finalize())
 }
-pub(super) fn prf_salt(user: Option<&str>) -> String {
-    // Stored v1/v2 envelopes keep their original input; never relabel ciphertext.
-    let context = user.map_or_else(
-        || "infraternal/keywrap/prf/v1".to_owned(),
-        |user| format!("infraternal/keywrap/prf/v2|{user}"),
-    );
-    B64.encode(Sha256::digest(context.as_bytes()))
-}
 /// Stable public input [D108]: credential PRF secrets remain distinct; envelope AAD is unchanged.
 pub(super) fn constant_prf_input() -> String {
     B64.encode(Sha256::digest(b"infraternal/keywrap/prf/v3"))

@@ -2275,9 +2275,10 @@ async fn discoverable_login_handle_credential_counter_and_replay() {
     );
 }
 
-/// Legacy ciphertext retains v1 while new credentials expose their exact constant input.
+/// Passkey wraps expose their stored constant input. A passkey row without one, which only the
+/// retired v1 PRF enrollment wrote, gets no substitute input: login and wraps both refuse (D548).
 #[tokio::test]
-async fn authenticated_prf_metadata_preserves_legacy_envelopes() {
+async fn authenticated_prf_metadata_has_no_v1_input() {
     let f = fixture().await;
     let wraps = f.auth.wraps(&f.session, NOW).await.unwrap();
     let entries = wraps.as_array().unwrap();
@@ -2295,38 +2296,18 @@ async fn authenticated_prf_metadata_preserves_legacy_envelopes() {
             .unwrap()["prf_input"]
             .is_null()
     );
-    let legacy_start =
-        json!({"options":{"publicKey":{"extensions":{"prf":{"eval":{"first":prf_salt(None)}}}}}});
-    let old_wrap = browser_wrap(&f.software.prf(&legacy_start), &f.dek, &f.user, "passkey");
+    let login = f.auth.login_start(&f.user, NOW).await.unwrap();
+    assert_eq!(
+        login["options"]["publicKey"]["extensions"]["prf"]["eval"]["first"],
+        constant_prf_input()
+    );
     sqlx::query("UPDATE passkeys SET prf_input=NULL WHERE user_id=?")
         .bind(&f.user)
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE wraps SET blob=? WHERE user_id=? AND kind='passkey'")
-        .bind(serde_json::to_string(&old_wrap).unwrap())
-        .bind(&f.user)
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
-    let login = f.auth.login_start(&f.user, NOW).await.unwrap();
-    assert_eq!(
-        login["options"]["publicKey"]["extensions"]["prf"]["eval"]["first"],
-        prf_salt(None)
-    );
-    let wraps = f.auth.wraps(&f.session, NOW).await.unwrap();
-    let entry = wraps
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["kind"] == "passkey")
-        .unwrap();
-    assert_eq!(entry["prf_input"], prf_salt(None));
-    let wrap: Wrap = serde_json::from_value(entry["wrap"].clone()).unwrap();
-    assert!(
-        unwrap_browser(&f.software.prf(&login), &wrap, &f.user, "passkey").unwrap() == f.dek,
-        "legacy envelope must unwrap the original key"
-    );
+    assert!(f.auth.login_start(&f.user, NOW).await.is_err());
+    assert!(f.auth.wraps(&f.session, NOW).await.is_err());
 }
 
 /// Public status reveals the first-run state and scope-correct local command.

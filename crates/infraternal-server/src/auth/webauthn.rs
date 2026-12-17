@@ -3,7 +3,7 @@ use super::{
     Auth, Authority, B64, CEREMONY, Engine, Error, Login, LoginState, Passkey, Pending,
     PublicKeyCredential, RegisterPublicKeyCredential, Registration, Result, Row, TapAction, Uuid,
     Value, Wrap, action_tap, constant_prf_input, hash, insert_session, json, passkey_domain,
-    prf_salt, put_wrap, random, require_tap_tx, setup::valid_username,
+    put_wrap, random, require_tap_tx, setup::valid_username,
 };
 use std::sync::Arc;
 use webauthn_rs::prelude::Webauthn;
@@ -382,15 +382,18 @@ impl Auth {
             .start_passkey_authentication(&keys)
             .map_err(|_| Error::Denied)?;
         let mut options = serde_json::to_value(options)?;
+        // Every passkey stores the input it was made with; there is no older unstored form.
         let evaluations: serde_json::Map<String, Value> = inputs
             .iter()
             .map(|row| {
+                // sqlx decodes a NULL column into a String as "", so the input is read as an
+                // Option: a row without one is refused instead of offering an empty input.
                 let input = row
-                    .get::<Option<String>, _>("prf_input")
-                    .unwrap_or_else(|| prf_salt(None));
-                (row.get("id"), json!({"first":input}))
+                    .try_get::<Option<String>, _>("prf_input")?
+                    .ok_or(Error::Denied)?;
+                Ok((row.get("id"), json!({"first":input})))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let first = evaluations.values().next().ok_or(Error::Denied)?;
         let prf = if evaluations.values().all(|input| input == first) {
             json!({"eval":first})

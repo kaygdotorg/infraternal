@@ -1,5 +1,5 @@
 //! Ciphertext envelope shape validation and user-bound persistence [23].
-use super::{Auth, B64, Deserialize, Engine, Error, Result, Row, Serialize, Value, json, prf_salt};
+use super::{Auth, B64, Deserialize, Engine, Error, Result, Row, Serialize, Value, json};
 
 /// Opaque browser-created ciphertext envelope; decoding validates dimensions, not plaintext.
 #[derive(Clone, Serialize, Deserialize)]
@@ -48,12 +48,13 @@ impl Auth {
             .into_iter()
             .map(|row| {
                 let kind: String = row.get("kind");
-                // Only authenticated envelopes reveal credential IDs/inputs. Legacy NULL
-                // must retain the v1 input, or existing ciphertext becomes inaccessible.
+                // Only authenticated envelopes reveal credential IDs/inputs. Every passkey
+                // stores the input it was made with. sqlx decodes a NULL column into a String
+                // as "", so the input is read as an Option and a missing one is refused.
                 let input = if kind == "passkey" {
                     Some(
-                        row.get::<Option<String>, _>("prf_input")
-                            .unwrap_or_else(|| prf_salt(None)),
+                        row.try_get::<Option<String>, _>("prf_input")?
+                            .ok_or(Error::Denied)?,
                     )
                 } else {
                     None
