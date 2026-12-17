@@ -418,10 +418,17 @@ async fn join_with_key_inner(
     if invitation.https_system_roots && https.is_some() {
         return Err(join_refused(JoinRefusalReason::InvitationMismatch));
     }
+    // Exactly one HTTPS trust: a pinned certificate or system roots. An
+    // invitation with neither predates that rule and is refused, never pinned
+    // to the machine CA (#1137).
     let https_root = if invitation.https_system_roots {
         None
     } else {
-        Some(https.as_ref().unwrap_or(&root))
+        Some(
+            https
+                .as_ref()
+                .ok_or_else(|| join_refused(JoinRefusalReason::InvitationMismatch))?,
+        )
     };
     preflight(&public_origin, https_root, invitation.https_system_roots).await?;
     let response = tokio::time::timeout(Duration::from_secs(10), redeem(url, https_root, &request))
@@ -1651,11 +1658,13 @@ async fn request_local_retirement(
 }
 
 /// Load the same public HTTPS trust the enrollment uses when dialing its server.
+/// An identity that names neither a pin nor system roots is refused, never
+/// pinned to its machine CA (#1137).
 fn identity_https_root(stored: &StoredIdentity) -> io::Result<Option<X509>> {
     if stored.https_system_roots {
         return Ok(None);
     }
-    let trusted = stored.https_der.as_ref().unwrap_or(&stored.ca_der);
+    let trusted = stored.https_der.as_ref().ok_or_else(refused)?;
     X509::from_der(&B64.decode(trusted).map_err(|_| refused())?)
         .map(Some)
         .map_err(|_| refused())

@@ -417,9 +417,10 @@ administrator copies. The CA signing key has no plaintext disk representation.
 The database writer lock serializes setup and role changes. Successful setup
 keeps the signer in memory and activates the configured remote listeners.
 Cold startup uses retained public trust and recreates the signing lock. An interrupted publication is recovered as public locked trust; retry never creates another issuer.
-HTTPS enrollment trust is independent: invitations may carry an explicit
-`https_der` leaf pin or `https_system_roots:true` for a public HTTPS proxy;
-legacy invitations retain their original issuer-based HTTPS trust.
+HTTPS enrollment trust is independent: every invitation carries exactly one
+of an explicit `https_der` leaf pin or `https_system_roots:true` for a public
+HTTPS proxy. Clients refuse an invitation or stored identity that names
+neither; they never fall back to the issuer as HTTPS trust (#1137).
 
 The declared `remote.ca.administrators` action requires a current owner who is
 also an administrator. `POST /remote/ca/administrators/start` accepts exactly

@@ -86,9 +86,11 @@ pub struct MemoryCaSource {
 }
 
 impl MemoryCaSource {
-    /// Start with public trust only; never infer an unlock from encrypted state.
-    #[must_use]
-    pub fn cold_start(issuer: X509) -> Self {
+    /// Public trust only, locked, with no HTTPS trust chosen yet. Private on purpose:
+    /// every source a server runs names its HTTPS trust (a pin or system roots), so
+    /// its invitations never leave clients to guess one (#1137). The public cold-start
+    /// constructors below set it; never infer an unlock from encrypted state.
+    fn locked(issuer: X509) -> Self {
         let (locked, _) = watch::channel(true);
         Self {
             issuer: RwLock::new(Some(issuer)),
@@ -102,7 +104,7 @@ impl MemoryCaSource {
     /// Retain independent HTTPS enrollment trust on a provisioned cold start.
     #[must_use]
     pub fn cold_start_with_https(issuer: X509, https: X509) -> Self {
-        let mut source = Self::cold_start(issuer);
+        let mut source = Self::locked(issuer);
         source.https = Some(https);
         source
     }
@@ -110,7 +112,7 @@ impl MemoryCaSource {
     /// A reverse proxy's HTTPS trust comes from the host system trust store.
     #[must_use]
     pub fn cold_start_with_system_https(issuer: X509) -> Self {
-        let mut source = Self::cold_start(issuer);
+        let mut source = Self::locked(issuer);
         source.https_system = true;
         source
     }
@@ -191,7 +193,7 @@ impl MemoryCaSource {
     /// # Errors
     /// Refuses inconsistent issuer/key material; caller falls back to cold start.
     pub fn from_handoff(handoff: CaHandoff) -> Result<Self, CaError> {
-        let mut source = Self::cold_start(handoff.material.issuer().clone());
+        let mut source = Self::locked(handoff.material.issuer().clone());
         source.https = handoff.https;
         source.https_system = handoff.https_system;
         source.install(handoff.material)?;

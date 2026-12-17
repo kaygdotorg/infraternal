@@ -161,7 +161,7 @@ impl Joined {
 #[derive(Clone)]
 pub enum HttpsTrust {
     /// Exactly this certificate as the only root: the invitation's pinned
-    /// HTTPS certificate, or its CA when it pinned none.
+    /// HTTPS certificate.
     Pinned(CertificateDer<'static>),
     /// Ordinary public roots; the platform makes the request.
     SystemRoots,
@@ -415,10 +415,12 @@ impl PreparedJoin {
         };
         let ca = decode(&invitation.ca_der)?;
         let trust = match (&invitation.https_der, invitation.https_system_roots) {
-            (Some(_), true) => return Err(JoinError::Invitation),
             (Some(pinned), false) => HttpsTrust::Pinned(decode(pinned)?),
-            (None, false) => HttpsTrust::Pinned(ca.clone()),
             (None, true) => HttpsTrust::SystemRoots,
+            // Exactly one HTTPS trust. Both is contradictory; neither
+            // predates the rule that every server names its trust, and is
+            // refused, never pinned to the CA (#1137).
+            (Some(_), true) | (None, false) => return Err(JoinError::Invitation),
         };
         let csr = crate::csr::certification_request(signer.as_ref()).map_err(|_| JoinError::Key)?;
         let request = JoinRequest {
@@ -732,6 +734,20 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(prepared.body()).unwrap();
         assert_eq!(body["mode"], "device");
         assert!(matches!(prepared.trust(), HttpsTrust::Pinned(_)));
+    }
+
+    /// An invitation that names neither an HTTPS pin nor system roots is
+    /// refused, never pinned to its CA (#1137); with its pin it prepares.
+    #[test]
+    fn an_invitation_naming_no_https_trust_is_refused() {
+        let pinned = invitation("https://example.test", Mode::Device);
+        assert!(PreparedJoin::new(pinned.clone(), device()).is_ok());
+        let mut neither = pinned;
+        neither.https_der = None;
+        assert_eq!(
+            PreparedJoin::new(neither, device()).err(),
+            Some(JoinError::Invitation)
+        );
     }
 
     /// Non-origin URLs, plain HTTP and credentials are refused.

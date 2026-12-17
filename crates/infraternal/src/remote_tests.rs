@@ -231,6 +231,86 @@ async fn uid_and_privilege_mismatch_fails_before_key_generation() {
     }
 }
 
+/// A join invitation that names neither an HTTPS pin nor system roots is
+/// refused before any network use, never pinned to its CA (#1137). The same
+/// invitation with its pin gets as far as dialing the unreachable server.
+#[tokio::test]
+async fn an_invitation_naming_no_https_trust_is_refused_before_dialing() {
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let ca = self_signed(&PKey::generate_ed25519().unwrap());
+    let host = "infraternal-fixture-no-such-host.invalid";
+    let invitation = |https_der: Option<String>| {
+        serde_json::to_vec(&JoinInvitation {
+            host_id: uuid::Uuid::new_v4(),
+            mode: if uid == 0 {
+                Mode::Rootful
+            } else {
+                Mode::Rootless
+            },
+            execution_uid: uid,
+            token: "public fixture token".into(),
+            ca_der: B64.encode(ca.to_der().unwrap()),
+            public_origin: format!("https://{host}"),
+            https_der,
+            https_system_roots: false,
+            endpoint: None,
+            server_name: host.into(),
+        })
+        .unwrap()
+    };
+    let url = format!("https://{host}/remote/join");
+    let mismatch = JoinRefusalReason::InvitationMismatch.plain_message();
+    let directory = Directory::new();
+    let pinned = join(
+        &url,
+        &directory.0.join("pinned"),
+        None,
+        &invitation(Some(B64.encode(ca.to_der().unwrap()))),
+    )
+    .await
+    .unwrap_err();
+    assert_ne!(pinned.to_string(), mismatch);
+    let neither = join(&url, &directory.0.join("neither"), None, &invitation(None))
+        .await
+        .unwrap_err();
+    assert_eq!(neither.to_string(), mismatch);
+}
+
+/// A stored identity names its HTTPS trust: a pin, or system roots. One with
+/// neither is refused instead of pinning its machine CA (#1137).
+#[test]
+fn a_stored_identity_naming_no_https_trust_is_refused() {
+    let ca = self_signed(&PKey::generate_ed25519().unwrap());
+    let der = B64.encode(ca.to_der().unwrap());
+    let mut stored = StoredIdentity {
+        host_id: uuid::Uuid::new_v4(),
+        execution_uid: nix::unistd::Uid::effective().as_raw(),
+        endpoint: None,
+        server_name: "localhost".into(),
+        public_origin: Some("https://localhost".into()),
+        https_der: Some(der.clone()),
+        https_system_roots: false,
+        ca_der: der.clone(),
+        certificate_der: der,
+        key_der: Zeroizing::new(String::new()),
+        identity_rotation: None,
+        completed_identity_rotation: None,
+    };
+    assert_eq!(
+        identity_https_root(&stored)
+            .unwrap()
+            .unwrap()
+            .to_der()
+            .unwrap(),
+        ca.to_der().unwrap()
+    );
+    stored.https_der = None;
+    stored.https_system_roots = true;
+    assert!(identity_https_root(&stored).unwrap().is_none());
+    stored.https_system_roots = false;
+    assert!(identity_https_root(&stored).is_err());
+}
+
 /// Renewal publication replaces only the certificate and keeps the private metadata.
 #[test]
 fn renewal_publication_replaces_only_certificate_and_preserves_private_metadata() {
