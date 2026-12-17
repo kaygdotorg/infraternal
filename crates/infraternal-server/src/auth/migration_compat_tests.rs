@@ -78,6 +78,10 @@ async fn loopback_https_origin_with_explicit_port_initializes_auth() {
 #[tokio::test]
 async fn wal_startup_migrates_on_the_shared_writer() {
     let folder = infraternal_test_support::SocketTempDir::new("migration.sqlite").unwrap();
+    // WAL without fsync before the pool's acquire bound applies (#963, see `test_sqlite`).
+    crate::test_sqlite::fresh_wal_without_sync(&folder.join("migration.sqlite"))
+        .await
+        .unwrap();
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(folder.join("migration.sqlite"))
         .create_if_missing(true)
