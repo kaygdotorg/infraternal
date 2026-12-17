@@ -705,7 +705,8 @@ async fn a_tcp_relay_that_carries_again_starts_the_handshake() {
 
 /// Build a `Shared` with one real `Live` QUIC relay connection and `count` synthetic peers
 /// active on it (sharing one loopback `ShimSocket` so 4,096 peers stay well under `ulimit -n`).
-/// Returns `(shared, live, relay, endpoint, total_rehandshakes, per_peer_asked)`.
+/// Returns `(shared, live, relay, endpoint, total_rehandshakes, per_peer_asked)`; a peer is
+/// in `per_peer_asked` before it is in `total_rehandshakes`.
 async fn many_peers_fixture(
     count: usize,
 ) -> (
@@ -779,9 +780,11 @@ async fn many_peers_fixture(
             both_start: true,
             prepare_handshake: Arc::new(|| Ok(())),
             handshake_starter: Arc::new(|| {}),
+            // Record the peer before counting it: a test that sees the count
+            // reach N reads all N peers, never one still on its way (#1095).
             rehandshake: Arc::new(move || {
-                total.fetch_add(1, Ordering::SeqCst);
                 lock(&asked).push(host);
+                total.fetch_add(1, Ordering::SeqCst);
             }),
             route_mtu_updater: Arc::new(|_| Ok(())),
             use_direct: Mutex::new(Vec::new()),
@@ -1208,6 +1211,54 @@ fn stale_replacement_backoff_starts_immediate_then_bounds_flaps() {
     assert_eq!(stale_backoff(5), Duration::from_secs(4));
     assert_eq!(stale_backoff(6), Duration::from_secs(8));
     assert_eq!(stale_backoff(20), Duration::from_secs(8));
+}
+
+/// Whether the thread at `/proc/self/task/<id>` waits in a futex: a blocked mutex lock.
+#[cfg(target_os = "linux")]
+fn waits_in_futex(task: &str) -> bool {
+    std::fs::read_to_string(format!("{task}/syscall"))
+        .ok()
+        .and_then(|line| line.split_whitespace().next()?.parse::<i64>().ok())
+        .is_some_and(|number| number == nix::libc::SYS_futex)
+}
+
+/// The fixture records a rehandshaked peer before it counts it, so a test that sees
+/// the count reach N reads all N peers (#1095). The test holds the record, runs the
+/// callback on its own thread, and looks at the count once that thread is blocked on
+/// the record: a callback that counted first has counted already.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_fixture_records_a_rehandshaked_peer_before_it_counts_it() {
+    let (shared, _live, relay, endpoint, total, asked) = many_peers_fixture(1).await;
+    let peer = read(&shared.peers).values().next().unwrap().clone();
+    let rehandshake = peer.rehandshake.clone();
+    let record = lock(&asked);
+    let (task_tx, task_rx) = std::sync::mpsc::channel();
+    let caller = std::thread::spawn(move || {
+        let task = std::fs::read_link("/proc/thread-self").unwrap();
+        task_tx.send(format!("/proc/{}", task.display())).unwrap();
+        rehandshake();
+    });
+    let task = task_rx.recv().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !waits_in_futex(&task) {
+        assert!(
+            Instant::now() < deadline,
+            "the callback never blocked on the record"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        total.load(Ordering::SeqCst),
+        0,
+        "the fixture counted a peer before recording it"
+    );
+    drop(record);
+    caller.join().unwrap();
+    assert_eq!(total.load(Ordering::SeqCst), 1);
+    assert_eq!(*lock(&asked), [peer.host]);
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
 }
 
 /// With more than [`carry::PAIRS`] (128) active peers on a relay, each `carry::start` turn
