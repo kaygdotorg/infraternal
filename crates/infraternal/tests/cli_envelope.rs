@@ -437,3 +437,96 @@ fn a_missing_server_is_not_found_exit_4() {
     let found = envelopes("server release latest", &output);
     assert_eq!(found[0]["error"]["code"], "not_found");
 }
+
+/// Run the shipped CLI in a throw-away HOME, so a command that still existed could not touch
+/// this account's own installation.
+fn run_in_empty_home(args: &[&str]) -> Output {
+    let home = std::env::temp_dir().join(format!(
+        "cli-envelope-removed-{}-{}",
+        std::process::id(),
+        args.join("_").replace('/', "_")
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_infraternal"))
+        .args(args)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env_remove("NO_COLOR")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run the real CLI");
+    std::fs::remove_dir_all(&home).unwrap();
+    output
+}
+
+/// The exit status and the envelope's `ok`, `state` and error code: what a caller can tell
+/// apart. The echoed argument is left out, because it names the typed word.
+fn refusal_shape(label: &str, output: &Output) -> (Option<i32>, Value, Value, Value) {
+    let found = envelopes(label, output);
+    assert_eq!(found.len(), 1, "{label}");
+    (
+        output.status.code(),
+        found[0]["ok"].clone(),
+        found[0]["state"].clone(),
+        found[0]["error"]["code"].clone(),
+    )
+}
+
+/// `hosts add`, `agent move-to-system` and `agent nixos-module` are gone (#1140, #1141; NixOS
+/// system mode returns through `up --system` in #1148), and so are the root
+/// upgrade's private entry points that were matched before the parser (`__privilege-relay`,
+/// `__privilege-channel`, `--promotion-retire`, `--promotion-abandon`). Each is refused
+/// exactly as a word that never existed, in the same position.
+#[test]
+fn hosts_add_and_move_to_system_are_unknown_commands() {
+    let host = "00000000000000000000000000000001";
+    let uuid = "00000000-0000-4000-8000-000000000001";
+    let cases: [(&[&str], &[&str]); 8] = [
+        (
+            &["hosts", "add", "operator@host.example", "--json"][..],
+            &[
+                "hosts",
+                "no-such-command",
+                "operator@host.example",
+                "--json",
+            ][..],
+        ),
+        (
+            &["agent", "move-to-system", "--json"][..],
+            &["agent", "no-such-command", "--json"][..],
+        ),
+        (
+            &["agent", "move-to-system", "--dry-run", "--json"][..],
+            &["agent", "no-such-command", "--dry-run", "--json"][..],
+        ),
+        (
+            &["agent", "nixos-module", "--json"][..],
+            &["agent", "no-such-command", "--json"][..],
+        ),
+        (
+            &["__privilege-relay", "--json"][..],
+            &["__no-such-command", "--json"][..],
+        ),
+        (
+            &["__privilege-channel", "--json"][..],
+            &["__no-such-command", "--json"][..],
+        ),
+        (
+            &["--promotion-retire", host, "1000", "--json"][..],
+            &["--no-such-option", host, "1000", "--json"][..],
+        ),
+        (
+            &["--promotion-abandon", uuid, uuid, "--json"][..],
+            &["--no-such-option", uuid, uuid, "--json"][..],
+        ),
+    ];
+    for (removed, control) in cases {
+        let label = removed.join(" ");
+        let refused = refusal_shape(&label, &run_in_empty_home(removed));
+        let expected = refusal_shape(&control.join(" "), &run_in_empty_home(control));
+        assert_eq!(refused, expected, "{label}");
+        assert_eq!(refused.0, Some(2), "{label}: usage exits 2");
+        assert_eq!(refused.3, "usage", "{label}");
+    }
+}

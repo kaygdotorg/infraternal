@@ -23,7 +23,7 @@ if [ -d "$dest" ]; then
     || { echo "existing $dest differs from the bundle: aborting before any change"; exit 5; }
 else
   # The bundle must be the WHOLE release (`share/infraternal`: server, web/, SOURCE and the four static
-  # `infraternal-*-musl` host binaries), or Add host fails on the phone ("matching static binary is unavailable").
+  # `infraternal-*-musl` device binaries), or a device joining the QA server finds no program for its architecture.
   for f in infraternal web SOURCE infraternal-x86_64-musl infraternal-x86_64-session-musl infraternal-aarch64-musl infraternal-aarch64-session-musl; do
     [ -e "$src/$f" ] || { echo "bundle is incomplete: $src/$f missing, aborting before any change"; exit 6; }
   done

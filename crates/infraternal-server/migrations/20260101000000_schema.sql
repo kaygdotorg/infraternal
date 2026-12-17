@@ -62,7 +62,7 @@ CREATE TABLE mesh_nodes (
     last_seen BIGINT,
     last_rtt_us BIGINT CHECK (last_rtt_us IS NULL OR last_rtt_us >= 0)
 , dataplane_host TEXT, endpoint TEXT, name_source TEXT NOT NULL DEFAULT 'hand'
-    CHECK (name_source IN ('hand','server','record','reported','placeholder')), name_claim TEXT, key_rotation_supported INTEGER NOT NULL DEFAULT 0
+    CHECK (name_source IN ('hand','server','reported','placeholder')), name_claim TEXT, key_rotation_supported INTEGER NOT NULL DEFAULT 0
     CHECK (key_rotation_supported IN (0, 1)), authority_epoch_supported INTEGER
     CHECK (authority_epoch_supported IS NULL OR authority_epoch_supported IN (0, 1)), reflexive_endpoint TEXT, lan_endpoints TEXT, candidates_supported INTEGER NOT NULL DEFAULT 0
     CHECK (candidates_supported IN (0, 1)), reflexive_history TEXT, ipv6_supported INTEGER NOT NULL DEFAULT 0
@@ -130,17 +130,6 @@ CREATE TABLE ca_administrators (
     active INTEGER NOT NULL CHECK(active IN (0, 1))
 , copy_pending INTEGER NOT NULL DEFAULT 0
 CHECK (copy_pending IN (0, 1)));
-CREATE TABLE server_ssh_key (
-    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-    public_key BLOB NOT NULL CHECK (length(public_key) = 32),
-    envelope BLOB NOT NULL CHECK (length(envelope) BETWEEN 1 AND 65536)
-);
-CREATE TABLE remote_host_bootstrap (
-    host_id BLOB PRIMARY KEY NOT NULL REFERENCES remote_hosts(id) ON DELETE RESTRICT,
-    address TEXT NOT NULL CHECK(length(address) BETWEEN 1 AND 1024),
-    trust_lookup TEXT CHECK(length(trust_lookup) BETWEEN 1 AND 512)
-, os TEXT CHECK(os IS NULL OR length(os) BETWEEN 1 AND 256), linux_at_enrollment INTEGER NOT NULL DEFAULT 0
-    CHECK(linux_at_enrollment IN (0, 1)));
 CREATE TABLE remote_host_removals (
     host_id BLOB PRIMARY KEY NOT NULL REFERENCES remote_hosts(id) ON DELETE RESTRICT,
     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
@@ -158,9 +147,6 @@ CREATE TABLE mesh_dataplane (
 CREATE TABLE mesh_dataplane_removed (
     host TEXT PRIMARY KEY
 , removed_at INTEGER NOT NULL DEFAULT 0 CHECK (removed_at >= 0)) WITHOUT ROWID;
-CREATE TABLE remote_bootstrap_retirement_intents (
-    host_id BLOB PRIMARY KEY NOT NULL REFERENCES remote_hosts(id) ON DELETE CASCADE
-);
 CREATE TABLE canvas_heads (
     account TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     revision INTEGER NOT NULL CHECK(revision >= 0),
@@ -368,70 +354,6 @@ CREATE TABLE remote_login_cleanup (
     person_id TEXT NOT NULL,
     confirmed INTEGER NOT NULL DEFAULT 0 CHECK (confirmed IN (0, 1))
 ) STRICT;
-CREATE TABLE host_activity (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    host_id BLOB NOT NULL CHECK (length(host_id) = 16),
-    at BIGINT NOT NULL CHECK (at >= 0),
-    -- The person who asked; kept as text so the log outlives the account.
-    person TEXT NOT NULL CHECK (length(person) BETWEEN 1 AND 64),
-    kind TEXT NOT NULL CHECK (kind IN (
-        'privilege.attempt',
-        'privilege.wrong',
-        'privilege.locked',
-        'privilege.denied',
-        'privilege.upgraded',
-        'privilege.rolled_back',
-        'privilege.failed'
-    )),
-    -- The way in, for privilege rows.
-    method TEXT CHECK (method IS NULL OR method IN ('sudo', 'doas', 'su')),
-    -- The upgrade attempt this row belongs to, when there is one.
-    attempt BLOB CHECK (attempt IS NULL OR length(attempt) = 16),
-    -- A fixed reason word for failures and rollbacks (for example 'mismatch',
-    -- 'timeout', 'join', 'start', 'handover'); never host output.
-    reason TEXT CHECK (reason IS NULL OR (length(reason) BETWEEN 1 AND 32 AND reason NOT GLOB '*[^a-z_]*'))
-);
-CREATE TABLE remote_host_promotions (
-    attempt BLOB PRIMARY KEY NOT NULL CHECK (length(attempt) = 16),
-    host_id BLOB NOT NULL REFERENCES remote_hosts(id) ON DELETE CASCADE,
-    -- The host admin who began it (users.id).
-    person TEXT NOT NULL CHECK (length(person) BETWEEN 1 AND 64),
-    -- The way in, and the account whose password it checks (B9: sudo and
-    -- doas check the person's account; su checks root's).
-    method TEXT NOT NULL CHECK (method IN ('sudo-nopasswd', 'sudo', 'doas', 'su')),
-    account TEXT NOT NULL CHECK (account IN ('person', 'root')),
-    -- The rootless identity this promotion is bound to (R7).
-    from_uid INTEGER NOT NULL CHECK (from_uid BETWEEN 1 AND 4294967295),
-    from_fingerprint BLOB NOT NULL CHECK (length(from_fingerprint) = 32),
-    link_generation BLOB NOT NULL CHECK (length(link_generation) = 16),
-    state TEXT NOT NULL DEFAULT 'open' CHECK (state IN (
-        'open', 'elevating', 'installing', 'enrolled', 'handed_over',
-        'wrong', 'failed', 'rolled_back', 'abandoned'
-    )),
-    -- 1 once a password was handed to PAM for this row (B2: a timeout or
-    -- failure after typing counts as a try, because PAM may have counted it).
-    tried INTEGER NOT NULL DEFAULT 0 CHECK (tried IN (0, 1)),
-    -- 1 once root was reached (the password was right). The 2-try count
-    -- starts again after such a row.
-    rooted INTEGER NOT NULL DEFAULT 0 CHECK (rooted IN (0, 1)),
-    -- The successor's one-use join token (hashed) and the staged key it is bound to.
-    token_digest BLOB UNIQUE CHECK (token_digest IS NULL OR length(token_digest) = 32),
-    expected_key_digest BLOB CHECK (expected_key_digest IS NULL OR length(expected_key_digest) = 32),
-    -- The successor's certificate and key, set at redemption.
-    successor_fingerprint BLOB UNIQUE CHECK (successor_fingerprint IS NULL OR length(successor_fingerprint) = 32),
-    successor_key BLOB CHECK (successor_key IS NULL OR length(successor_key) = 32),
-    started_at INTEGER NOT NULL CHECK (started_at >= 0),
-    -- The whole promotion's deadline; the sweeper abandons a live row after it.
-    expires_at INTEGER NOT NULL CHECK (expires_at > started_at AND expires_at - started_at <= 1800),
-    ended_at INTEGER CHECK (ended_at IS NULL OR ended_at >= started_at),
-    cleanup TEXT NOT NULL DEFAULT 'none' CHECK (cleanup IN ('none', 'uninstall', 'retire', 'done')), install_transaction BLOB CHECK (install_transaction IS NULL OR length(install_transaction) = 16),
-    CHECK (method != 'su' OR account = 'root'),
-    CHECK (method = 'su' OR account = 'person'),
-    CHECK (state NOT IN ('enrolled', 'handed_over') OR successor_fingerprint IS NOT NULL),
-    CHECK (cleanup != 'retire' OR state = 'handed_over'),
-    CHECK (cleanup != 'uninstall' OR (state = 'abandoned' AND successor_fingerprint IS NOT NULL)),
-    CHECK (state NOT IN ('installing', 'enrolled', 'handed_over', 'rolled_back') OR rooted = 1)
-) STRICT;
 CREATE TABLE remote_access_reports (
     host_id BLOB NOT NULL REFERENCES remote_hosts(id) ON DELETE CASCADE,
     person_id TEXT NOT NULL,
@@ -470,7 +392,6 @@ CREATE TABLE "remote_certificates" (
     not_before BIGINT NOT NULL CHECK (not_before >= 0),
     not_after BIGINT NOT NULL CHECK (not_after > not_before AND not_after - not_before = 604800),
     revoked_at BIGINT CHECK (revoked_at >= 0),
-    role TEXT NOT NULL DEFAULT 'active' CHECK (role IN ('active', 'successor')),
     execution_uid BIGINT CHECK (execution_uid IS NULL OR execution_uid BETWEEN 0 AND 4294967295),
     key_algorithm TEXT NOT NULL DEFAULT 'ed25519' CHECK (key_algorithm IN ('ed25519', 'p256')),
     CHECK (
@@ -796,7 +717,6 @@ CREATE UNIQUE INDEX mesh_role_actions_global ON mesh_role_actions(role_name, act
 CREATE INDEX mesh_role_actions_lookup ON mesh_role_actions(action, scope_tag, role_name);
 CREATE INDEX mesh_user_roles_role ON mesh_user_roles(role_name, user_id);
 CREATE INDEX mesh_audit_actor ON mesh_audit(user_id, id);
-CREATE INDEX remote_host_bootstrap_lookup ON remote_host_bootstrap(trust_lookup);
 CREATE UNIQUE INDEX mesh_nodes_dataplane_host ON mesh_nodes(dataplane_host) WHERE dataplane_host IS NOT NULL;
 CREATE INDEX terminal_sessions_closed_exit_user
 ON terminal_sessions(user_id, closed_at DESC, id DESC)
@@ -818,12 +738,6 @@ CREATE UNIQUE INDEX remote_certificate_recovery_completed_predecessor
 CREATE INDEX remote_certificate_recovery_host_expiry
     ON remote_certificate_recovery(host_id, expires_at)
     WHERE certificate_der IS NULL;
-CREATE INDEX host_activity_host_at ON host_activity(host_id, at);
-CREATE UNIQUE INDEX remote_host_promotions_live
-ON remote_host_promotions(host_id)
-WHERE state IN ('open', 'elevating', 'installing', 'enrolled');
-CREATE INDEX remote_host_promotions_tries ON remote_host_promotions(host_id, account, started_at);
-CREATE INDEX remote_host_promotions_cleanup ON remote_host_promotions(host_id) WHERE cleanup IN ('uninstall', 'retire');
 CREATE INDEX terminal_sessions_closed_at
 ON terminal_sessions(closed_at)
 WHERE closed_at IS NOT NULL;
@@ -901,50 +815,11 @@ END;
 CREATE TRIGGER mesh_node_rotation_seed AFTER INSERT ON mesh_nodes BEGIN
     INSERT INTO mesh_node_key_rotation(node_id) VALUES (NEW.id);
 END;
-CREATE TRIGGER remote_host_promotions_bound
-BEFORE UPDATE OF attempt, host_id, person, method, account, from_uid, from_fingerprint,
-    link_generation, started_at, expires_at, successor_fingerprint, successor_key
-ON remote_host_promotions
-WHEN NEW.attempt IS NOT OLD.attempt OR NEW.host_id IS NOT OLD.host_id
-    OR NEW.person IS NOT OLD.person OR NEW.method IS NOT OLD.method
-    OR NEW.account IS NOT OLD.account OR NEW.from_uid IS NOT OLD.from_uid
-    OR NEW.from_fingerprint IS NOT OLD.from_fingerprint
-    OR NEW.link_generation IS NOT OLD.link_generation
-    OR NEW.started_at IS NOT OLD.started_at OR NEW.expires_at IS NOT OLD.expires_at
-    OR (OLD.successor_fingerprint IS NOT NULL AND NEW.successor_fingerprint IS NOT OLD.successor_fingerprint)
-    OR (OLD.successor_key IS NOT NULL AND NEW.successor_key IS NOT OLD.successor_key)
-BEGIN
-    SELECT RAISE(ABORT, 'promotion binding is write-once');
-END;
 CREATE TRIGGER remote_hosts_mode_write_once
 BEFORE UPDATE OF mode, execution_uid ON remote_hosts
-WHEN (NEW.mode IS NOT OLD.mode OR NEW.execution_uid IS NOT OLD.execution_uid)
-    AND NOT (
-        OLD.mode = 'rootless' AND NEW.mode = 'rootful' AND NEW.execution_uid = 0
-        AND OLD.revoked_at IS NULL
-        AND EXISTS (SELECT 1 FROM remote_host_promotions p
-                    WHERE p.host_id = OLD.id AND p.state = 'enrolled'
-                    AND p.from_uid = OLD.execution_uid)
-    )
+WHEN NEW.mode IS NOT OLD.mode OR NEW.execution_uid IS NOT OLD.execution_uid
 BEGIN
-    SELECT RAISE(ABORT, 'remote host mode changes only through an enrolled promotion');
-END;
-CREATE TRIGGER remote_host_promotions_transaction_once
-BEFORE UPDATE OF install_transaction ON remote_host_promotions
-WHEN OLD.install_transaction IS NOT NULL AND NEW.install_transaction IS NOT OLD.install_transaction
-BEGIN
-    SELECT RAISE(ABORT, 'promotion install transaction is write-once');
-END;
-CREATE TRIGGER remote_host_promotions_forward
-BEFORE UPDATE OF state ON remote_host_promotions
-WHEN NEW.state IS NOT OLD.state AND NOT (
-       (OLD.state = 'open' AND NEW.state IN ('elevating', 'failed', 'abandoned'))
-    OR (OLD.state = 'elevating' AND NEW.state IN ('installing', 'wrong', 'failed', 'abandoned'))
-    OR (OLD.state = 'installing' AND NEW.state IN ('enrolled', 'rolled_back', 'abandoned'))
-    OR (OLD.state = 'enrolled' AND NEW.state IN ('handed_over', 'rolled_back', 'abandoned'))
-)
-BEGIN
-    SELECT RAISE(ABORT, 'promotion state only moves forward');
+    SELECT RAISE(ABORT, 'remote host mode and uid are write-once');
 END;
 CREATE TRIGGER remote_login_cleanup_retire_mesh AFTER INSERT ON remote_login_cleanup
 WHEN NEW.confirmed = 0
@@ -965,18 +840,11 @@ BEGIN
         (SELECT 1 FROM mesh_nodes WHERE replace(dataplane_host,'-','')=lower(hex(NEW.host_id)));
     DELETE FROM mesh_nodes WHERE replace(dataplane_host,'-','')=lower(hex(NEW.host_id));
 END;
-CREATE TRIGGER remote_certificates_successor_is_root_insert
-BEFORE INSERT ON remote_certificates
-WHEN NEW.role = 'successor' AND NEW.execution_uid IS NOT 0
-BEGIN
-    SELECT RAISE(ABORT, 'a successor certificate is for uid 0');
-END;
 CREATE TRIGGER remote_certificates_role_write_once
-BEFORE UPDATE OF role, execution_uid ON remote_certificates
+BEFORE UPDATE OF execution_uid ON remote_certificates
 WHEN NEW.execution_uid IS NOT OLD.execution_uid
-    OR (NEW.role IS NOT OLD.role AND NOT (OLD.role = 'successor' AND NEW.role = 'active'))
 BEGIN
-    SELECT RAISE(ABORT, 'certificate role and uid are write-once');
+    SELECT RAISE(ABORT, 'certificate uid is write-once');
 END;
 CREATE TRIGGER remote_certificates_key_write_once
 BEFORE UPDATE OF public_key, key_algorithm ON remote_certificates

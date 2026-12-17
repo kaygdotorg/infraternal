@@ -1,0 +1,117 @@
+/**
+ * The floating card the People window opens to invite someone (src/canvas/people/invite-card.ts). The card floats over
+ * the window's body on a dimmed scrim, scrolls its steps, and pins its actions in a footer. people/styles.ts sizes it
+ * for the People window; this file holds the card itself. Buttons use packages/ui with instance variables; the field
+ * uses the common 12 px radius. Type follows one scale per platform (docs/design/TASTE.md). Rings appear only during
+ * Tab navigation (packages/ui focus-ring.ts). Nothing here keeps a transform or will-change at rest, so text renders
+ * like the sign-in card's.
+ */
+
+/* ── Scale: the sign-in card's computed values, role for role (TASTE.md) ──
+   title 21/26.25 600 -0.03em · lede 14/21.7 450 -0.01em fg-2 · field 16 450, 48 px, radius 12, padding 0 14 ·
+   primary 13.5 600 -0.01em, 42 px, padding 0 20 · text button 13.5 500 fg-2. */
+.terminal-screen {
+  --ic-control: 2.625rem;
+  --ic-field-h: 3rem;
+  --ic-field: rgb(from var(--fg) r g b / 0.05);
+  --ic-field-focus: rgb(from var(--fg) r g b / 0.09);
+  --ic-ring: var(--accent);
+}
+@media (pointer: coarse) {
+  .terminal-screen { --ic-control: 2.75rem; }
+}
+
+/* ── Overlay: covers its boundary, dims what is under it, and centres the card ── */
+.ic { position: relative; --ic-fg2: color-mix(in oklab, var(--fg-2) 80%, var(--fg)); }
+.ic-overlay { position: absolute; z-index: calc(var(--z-overlay) + 4); inset: 0; }
+.ic-stage {
+  position: absolute;
+  z-index: var(--z-content);
+  inset: 0;
+  display: grid;
+  /* A definite row, so the card's max-height: 100% holds and its footer stays on screen. */
+  grid-template-rows: minmax(0, 1fr);
+  padding: 0.5rem;
+  overflow: hidden;
+}
+.ic-overlay .ic-stage { padding: max(1rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right)) max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)); }
+@media (max-width: 600px) { .ic-overlay .ic-stage { padding: max(0.5rem, env(safe-area-inset-top)) 0.5rem max(0.5rem, env(safe-area-inset-bottom)); } }
+.ic-scrim { position: absolute; inset: 0; background: rgb(from var(--bg) r g b / 0.5); }
+
+/* ── The floating card: the shared overlay material (styles.css), lifted by --elevation ── */
+.ic-float {
+  position: relative;
+  display: flex;
+  width: min(33.75rem, 100%);
+  max-height: 100%;
+  flex-direction: column;
+  margin: auto;
+  border-radius: var(--r-lg);
+  --ui-overlay-shadow: var(--elevation);
+  color: var(--fg);
+  font: var(--fw-body) var(--ui-size-body)/1.55 var(--font-ui, "Geist Mono", ui-monospace, monospace);
+  letter-spacing: var(--ui-tracking);
+  /* The sign-in card's secondary text sits closer to its primary (#a1a1aa on #f4f4f5)
+     than the theme's --fg-2 does; the overlay computes the lift, the card uses it. */
+  --fg-2: var(--ic-fg2);
+}
+.ic-scroll { touch-action: pan-y; min-height: 0; flex: 1 1 auto; overflow: auto; overscroll-behavior: contain; padding: 2.25rem 2rem 2.25rem; }
+/* With actions below, the steps end 20 px above them; the footer's own top padding separates a short step from them. */
+.ic-float:has(.ic-foot:not([hidden])) .ic-scroll { padding-bottom: 1.25rem; }
+.ic-float:not(.is-overflowing):has(.ic-foot:not([hidden])) .ic-scroll { padding-bottom: 0; }
+@media (max-width: 600px) {
+  .ic-float { width: 100%; border-radius: var(--r-lg); }
+  .ic-scroll { padding: 1.75rem 1.375rem 1.75rem; }
+  .ic-float:has(.ic-foot:not([hidden])) .ic-scroll { padding-bottom: 1rem; }
+}
+
+/* ── Type (sign-in roles) ─────────────────────────────────────────────── */
+.ic-title { margin: 0 2.5rem 0.625rem 0; font-size: var(--ui-size-title); font-weight: var(--fw-title); line-height: 1.25; letter-spacing: -0.03em; text-wrap: balance; }
+.ic-lede { margin: 0 0 1.5rem; color: var(--fg-2); text-wrap: pretty; }
+.ic-error { margin: 0.875rem 0 0; color: var(--danger); text-wrap: pretty; animation: ic-error-in 220ms var(--ease-out); }
+@keyframes ic-error-in { from { opacity: 0; transform: translateY(0.25rem); } }
+
+/* ── Field: the sign-in field's metrics ─────────────────────────────────── */
+.ic-input { display: block; width: 100%; height: var(--ic-field-h); margin: 0.75rem 0 0; padding: 0 0.875rem; border: 1px solid var(--line); border-radius: var(--r-md); outline: none; background: var(--ic-field); color: var(--fg); font: var(--fw-body) var(--ui-size-body)/1 var(--font-ui, "Geist Mono", ui-monospace, monospace); }
+.ic-input::placeholder { color: var(--fg-3); opacity: 1; }
+.ic-input:focus { border-color: rgb(from var(--fg) r g b / 0.28); background: var(--ic-field-focus); }
+
+/* ── Actions (the sign-in card's pill and text buttons) ───────────────────── */
+/* Actions sit in the card's own footer, pinned below its scrolling body. */
+.ic-foot { display: flex; flex: none; align-items: center; gap: 0.75rem; padding: 1.625rem 2rem 1.75rem; }
+.ic-foot[hidden] { display: none; }
+.ic-float.is-overflowing .ic-foot { padding-top: 1.125rem; box-shadow: 0 -1px 0 var(--line); }
+@media (max-width: 600px) { .ic-foot { padding: 1.375rem 1.375rem 1.375rem; } }
+/* Button states, material and motion belong to packages/ui; these are instance values. */
+.ic-primary {
+  --ui-button-min-width: 8.75rem;
+  --ui-button-height: var(--ic-control);
+  --ui-button-padding: 0 1.25rem;
+  --ui-button-radius: 999px;
+  --ui-button-font: var(--fw-title) var(--ui-size-button)/1 var(--font-ui, "Geist Mono", ui-monospace, monospace);
+  --ui-button-letter-spacing: var(--ui-tracking);
+  --ui-button-transition: transform var(--t-press) var(--ease-out), background-color var(--t-pop) ease;
+  margin-left: auto;
+}
+.ic-secondary {
+  --ui-button-height: var(--ic-control);
+  --ui-button-padding: 0 0.5rem;
+  --ui-button-font: var(--fw-label) var(--ui-size-button)/1 var(--font-ui, "Geist Mono", ui-monospace, monospace);
+  --ui-button-transition: color var(--t-press) ease, transform var(--t-press) var(--ease-out);
+  margin-left: -0.5rem;
+}
+/* On a phone the short Cancel and the main action share one row, so the footer costs one button's height, not two:
+   stacked, they took about 100 pt a phone's short card could not spare. */
+@media (max-width: 480px) {
+  .ic-foot:has(.ic-secondary) .ic-primary { flex: 1 1 auto; min-width: 0; }
+}
+
+/* ── Focus: rings only during Tab navigation ──────────────────────────────── */
+.ic :focus,
+.ic-float :focus { outline: none; }
+:root[data-focus-ring="on"] .ic .ic-input:focus-visible { outline: 2px solid var(--ic-ring); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .ic * { transition-duration: 0ms !important; }
+  .ic-error { animation: none; }
+}

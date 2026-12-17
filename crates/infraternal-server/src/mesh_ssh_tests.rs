@@ -439,8 +439,8 @@ async fn the_sequence_keeps_rising_across_a_server_restart() {
     assert!(after + 60_000 >= clock, "never far below the clock");
 }
 
-/// Insert a remote host added by the owner with this mode, uid and add-host address.
-async fn remote(plugin: &MeshSshPlugin, mode: &str, uid: i64, address: &str) -> uuid::Uuid {
+/// Insert a remote host added by the owner with this mode and uid.
+async fn remote(plugin: &MeshSshPlugin, mode: &str, uid: i64) -> uuid::Uuid {
     let id = uuid::Uuid::new_v4();
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'kayg',?,?,unixepoch())")
         .bind(id.as_bytes().as_slice())
@@ -449,34 +449,22 @@ async fn remote(plugin: &MeshSshPlugin, mode: &str, uid: i64, address: &str) -> 
         .execute(&plugin.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,?)")
-        .bind(id.as_bytes().as_slice())
-        .bind(address)
-        .execute(&plugin.pool)
-        .await
-        .unwrap();
     id
 }
 
-/// Only the account used to add the machine acts as the person.
+/// Only the account a rootless host runs as acts as the person; a rootful
+/// host names no account.
 #[tokio::test]
 async fn only_the_account_used_to_add_the_machine_acts_as_the_person() {
     // J181 M3.
     let plugin = fixture().await;
-    let rootless = remote(&plugin, "rootless", 1002, "kayg@laptop").await;
-    let rootful = remote(&plugin, "rootful", 0, "kayg@db-01:2222").await;
-    let as_root = remote(&plugin, "rootful", 0, "root@db-02").await;
-    let no_user = remote(&plugin, "rootful", 0, "db-03").await;
+    let rootless = remote(&plugin, "rootless", 1002).await;
+    let rootful = remote(&plugin, "rootful", 0).await;
     assert_eq!(
         plugin.added_with(Some(rootless)).await,
         Some(json!({ "uid": 1002 }))
     );
-    assert_eq!(
-        plugin.added_with(Some(rootful)).await,
-        Some(json!({ "name": "kayg" }))
-    );
-    assert_eq!(plugin.added_with(Some(as_root)).await, None);
-    assert_eq!(plugin.added_with(Some(no_user)).await, None);
+    assert_eq!(plugin.added_with(Some(rootful)).await, None);
     assert_eq!(plugin.added_with(None).await, None);
 }
 

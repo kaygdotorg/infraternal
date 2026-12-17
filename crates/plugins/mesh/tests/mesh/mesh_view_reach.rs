@@ -28,15 +28,10 @@ async fn pool() -> SqlitePool {
     pool
 }
 
-async fn add_host(pool: &SqlitePool, host: &str, address: &str) {
+/// Add `host` (a hyphenated host id) as an admitted rootful host of the owner.
+async fn add_host(pool: &SqlitePool, host: &str) {
     let id = uuid::Uuid::parse_str(host).unwrap();
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)").bind(id.as_bytes().as_slice()).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,?)")
-        .bind(id.as_bytes().as_slice())
-        .bind(address)
-        .execute(pool)
-        .await
-        .unwrap();
 }
 
 /// A non-owner person holding `mesh.manage_nodes`, limited to `scope` (`None`: every node).
@@ -89,8 +84,8 @@ async fn tag(pool: &SqlitePool, tag: &str, node: NodeId) {
 /// Two machines that report their own hostnames, `lab07` in tag `dev` and `lab08` in tag `prod`, plus the server.
 async fn fixture() -> (MeshService, NodeId, NodeId) {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
-    add_host(&pool, B, "root@10.69.69.6").await;
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))

@@ -6,7 +6,7 @@ Stage the native architecture binary with the release's `SHA256SUMS`,
 signer publishes them (see [signed releases](release.md)). The signature covers
 `SHA256SUMS` in the `infraternal-release` namespace, and `SHA256SUMS` lists both
 `VERSION` and the server image `infraternal` (the release's `infraternal-<arch>-musl`
-files are add-host payloads without a `server` command, and are refused here). So the
+files are device payloads without a `server` command, and are refused here). So the
 signature covers the version, and the channel
 comes from that version [226]. `VERSION` must be exactly one stable or edge version
 and a newline. Both compiled release keys remain trusted. This is the only signed

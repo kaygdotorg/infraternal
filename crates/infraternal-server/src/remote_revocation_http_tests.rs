@@ -100,7 +100,6 @@ async fn revocation_fixture() -> (Router, EnrollmentStore, SqlitePool, Uuid, Str
         pool.clone(),
         store.clone(),
         crate::remote_runtime::RemoteHosts::default(),
-        std::env::temp_dir(),
     );
     (
         router_with_store(auth.clone(), pool.clone(), store.clone(), source, endpoint)

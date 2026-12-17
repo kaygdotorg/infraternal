@@ -13,10 +13,10 @@ import { ActionRefused } from "./connection";
 const ROOTLESS = "This server runs without root, so it can't open shells as other accounts. Install the infraternal agent on this device, or add another device.";
 
 /**
- * The one action that helps after a refusal: ask again, add another host, open the host's sessions (to close one), add a
- * host again whose identity no longer matches (D449, #580 JPIN B), or none (only closing the window is left).
+ * The one action that helps after a refusal: ask again, open the host's sessions (to close one), or none (only closing
+ * the window is left; the message says what else works, such as adding another device with `infraternal up`).
  */
-export type RefusalAction = "retry" | "add-host" | "sessions" | "add-again" | "none";
+export type RefusalAction = "retry" | "sessions" | "none";
 
 /** What a refusal says (`message`), whether the sessions list helps (`sessionList`), and its one helpful `action`, and `calm` when the state clears by itself and so is not an error (it gets the info icon, never the red cross; D393). */
 export interface TerminalRefusal { message: string; sessionList: boolean; action: RefusalAction; calm?: true }
@@ -35,27 +35,25 @@ export function terminalRefusal(error: unknown, hostName?: string, remote = fals
       case "invalid": return { message: "This terminal request is not valid. Try opening a new window.", sessionList: false, action: "none" };
       case "permission": return remote
         ? { message: `${host} can't open a shell as the requested account. Check which account runs infraternal on ${host}.`, sessionList: false, action: "retry" }
-        : { message: ROOTLESS, sessionList: false, action: "add-host" };
+        : { message: ROOTLESS, sessionList: false, action: "none" };
       case "no_login": {
-        if (!remote) return { message: ROOTLESS, sessionList: false, action: "add-host" };
+        if (!remote) return { message: ROOTLESS, sessionList: false, action: "none" };
         const account = error.executionUid === undefined ? "its own account" : `the account with user ID ${error.executionUid}`;
         return { message: `${host} couldn't open a shell as ${account}. Check the account on ${host}.`, sessionList: false, action: "retry" };
       }
       // The host has systemd but was too busy to answer when the login started: asking again usually works.
       case "probe_timeout": return { message: `${host} is too busy to start a shell right now.`, sessionList: false, action: "retry" };
       // A root host without systemd cannot prove a revoked login is gone, so it opens none (D354). Name the two ways
-      // that work; the action is a host that can.
+      // that work; neither is a button here.
       case "no_systemd": return {
         message: `${host} has no systemd, so infraternal can't open logins there as root. Reinstall infraternal there without root, or add a device with systemd.`,
-        sessionList: false, action: "add-host",
+        sessionList: false, action: "none",
       };
       // The account may not use this host: only its owner can change that, so there is nothing to retry.
       case "forbidden":
       case "denied": return { message: `You do not have access to ${hostName?.trim() || "this device"}. Ask an admin for access.`, sessionList: false, action: "none" };
       case "host_memory_unavailable": return { message: `${host} couldn't check its available memory.`, sessionList: false, action: "retry" };
       case "resource_unavailable": return { message: `${host} couldn't start a shell.`, sessionList: false, action: "retry" };
-      // A root upgrade (D376) holds the host's shells for a short while; it ends by itself, so name that and the way back (D393).
-      case "host_upgrading": return { message: `${host} is being upgraded and will be back shortly.`, sessionList: false, action: "retry", calm: true };
       // The device could not open a shell just now, for a reason that passes. The sentence names no server: every
       // terminal runs privately on the device (#893, D422), so the server is never the thing to check.
       case "unavailable": return { message: `${host} can't open a shell right now.`, sessionList: false, action: "retry" };
@@ -70,7 +68,7 @@ export function terminalRefusal(error: unknown, hostName?: string, remote = fals
  * A legitimate key change never needs approval here: a reinstall joins again with a join key and an admin device signs it
  * into the approved machine list, so the tab learns the new key before it connects. This stop therefore shows only for a
  * bug or an attack. The window stays closed, with no quiet fallback through the server, no approval and no override
- * (owner: "agreed", 2026-12-09). The one way forward is adding the host again. The copy says what happened, never how
+ * (owner: "agreed", 2026-12-09). The one way forward is adding the device again with `infraternal up`. The copy says what happened, never how
  * the check works (COPY.md §2a).
  *
  * Mockup only for now (D452, D481): preview builds show it with `?identity=changed`; the real stop is wired after the
@@ -78,7 +76,7 @@ export function terminalRefusal(error: unknown, hostName?: string, remote = fals
  */
 export function identityChangedRefusal(hostName?: string): TerminalRefusal {
   const host = hostName?.trim() || "this device";
-  return { message: `Connection stopped: ${host}'s identity doesn't match. Reinstalled it?`, sessionList: false, action: "add-again" };
+  return { message: `Connection stopped: ${host}'s identity doesn't match. Reinstalled it?`, sessionList: false, action: "none" };
 }
 
 /**

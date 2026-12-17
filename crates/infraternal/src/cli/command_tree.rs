@@ -649,11 +649,6 @@ mod tests {
         for (path, action_id, example_argument) in [
             (&["hosts", "list"][..], "remote.host.list", None),
             (
-                &["hosts", "add"][..],
-                "ssh.start",
-                Some("operator@host.example"),
-            ),
-            (
                 &["hosts", "remove"][..],
                 "remote.host.remove",
                 Some("00000000-0000-0000-0000-000000000001"),
@@ -781,21 +776,6 @@ mod tests {
         let command = selected(&matches);
         assert!(command.matches.get_flag("yes"));
         assert!(!command.matches.get_flag("dry_run"));
-    }
-
-    /// `agent move-to-system` reads `dry_run` with and without the flag; an undeclared id panics
-    /// at run time, which the real-server spec caught (#795).
-    #[test]
-    #[cfg(feature = "remote")]
-    fn move_to_system_declares_its_dry_run_flag() {
-        let registry = registry().expect("action registry");
-        let word = infraternal_plugin_api::install_scope::move_to_system_word();
-        for (args, expected) in [(vec!["--dry-run"], true), (vec![], false)] {
-            let matches = build(&registry)
-                .try_get_matches_from(["infraternal", "agent", word].into_iter().chain(args))
-                .expect("agent move-to-system");
-            assert_eq!(selected(&matches).matches.get_flag("dry_run"), expected);
-        }
     }
 
     #[test]

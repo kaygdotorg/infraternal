@@ -43,9 +43,8 @@ p=next(pathlib.Path(sys.argv[1]).glob('infraternal.sqlite'))
 c=sqlite3.connect(p);owner=c.execute("SELECT id FROM users WHERE owner=1").fetchone()[0]
 for n in range(1,int(sys.argv[2])+1):
  h=uuid.UUID(int=n).bytes
- c.execute("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,?,'rootless',1002,100)",(h,owner))
+ c.execute("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,hostname) VALUES(?,?,'rootless',1002,100,?)",(h,owner,'worker-%04d'%n))
  c.execute("INSERT INTO remote_certificates(fingerprint,host_id,issuer_fingerprint,public_key,not_before,not_after) VALUES(?,?,zeroblob(32),zeroblob(32),100,604900)",(h+h,h))
- c.execute("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,?)",(h,'operator@worker-%04d'%n))
 c.commit()`, server.dataDir, String(hostCount)], { stdio: ["ignore", "ignore", "ignore"] });
       if (seeded.status !== 0) throw new Error("Public admitted-host fixture failed");
       await setup.close();

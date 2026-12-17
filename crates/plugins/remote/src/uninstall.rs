@@ -57,34 +57,6 @@ pub fn installation(host: &str, home: &Path, uid: u32) -> Context {
     }
 }
 
-/// Whether `base` still contains exactly the committed transaction that asked
-/// for cleanup. Any staged transaction makes the old marker stale.
-fn committed_transaction_matches(
-    base: &Path,
-    transaction: uuid::Uuid,
-    uid: u32,
-) -> io::Result<bool> {
-    let stage = base.join(".bootstrap-lock");
-    match std::fs::symlink_metadata(stage) {
-        Ok(_) => return Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let marker = base.join(".bootstrap-transaction");
-    let metadata = match std::fs::symlink_metadata(&marker) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    if !metadata.is_file()
-        || metadata.uid() != uid
-        || metadata.mode() & 0o777 != 0o600
-        || metadata.nlink() != 1
-    {
-        return Err(denied());
-    }
-    Ok(public_file(&marker, uid, 33)? == format!("{}\n", transaction.simple()))
-}
 fn layout(context: &Context, home: &Path, uid: u32) -> io::Result<Layout> {
     if context.uid != uid
         || context.host.len() != 32
@@ -842,28 +814,7 @@ pub async fn cleanup_with_state(
     // Held until return: a re-add of this host meanwhile is refused with
     // "Setup is already running" instead of racing the removal (#235).
     let _setup = setup_guard(&paths.base).await?;
-    cleanup_locked(context, &paths, home, uid, kernel, true, keep_state).await
-}
-
-/// Remove a committed root install only while its transaction still owns the
-/// base. Stale abandonment is an idempotent no-op and cannot stop a later install.
-/// # Errors
-/// Reports validation, manager and file cleanup failures without claiming completion.
-pub async fn cleanup_for_promotion(
-    context: &Context,
-    home: &Path,
-    uid: u32,
-    transaction: uuid::Uuid,
-    kernel: Kernel,
-) -> io::Result<bool> {
-    let paths = layout(context, home, uid)?;
-    // Check the transaction under the same lock that fences setup and cleanup.
-    let _setup = setup_guard(&paths.base).await?;
-    if !committed_transaction_matches(&paths.base, transaction, uid)? {
-        return Ok(false);
-    }
-    cleanup_locked(context, &paths, home, uid, kernel, false, false).await?;
-    Ok(true)
+    cleanup_locked(context, &paths, home, uid, kernel, keep_state).await
 }
 
 /// Run the checked removal while the caller holds the setup lock.
@@ -873,7 +824,6 @@ async fn cleanup_locked(
     home: &Path,
     uid: u32,
     kernel: Kernel,
-    stop_agent: bool,
     keep_state: bool,
 ) -> io::Result<Vec<String>> {
     validate_artifacts(context, home, uid, true, true)?;
@@ -885,12 +835,7 @@ async fn cleanup_locked(
     (kernel.inspect)(&context.sessions)?;
     retire_sessions(&context.sessions, uid).await?;
     if optional_unit(paths, uid)?.is_some() {
-        if stop_agent {
-            manager(paths, &["disable", "--now", "infraternal-agent.service"]).await?;
-        } else {
-            // The abandonment reply still needs this daemon's live link.
-            manager(paths, &["disable", "infraternal-agent.service"]).await?;
-        }
+        manager(paths, &["disable", "--now", "infraternal-agent.service"]).await?;
     }
     // Recheck after manager calls; never unlink a replacement made during stop.
     validate_artifacts(context, home, uid, true, true)?;
@@ -976,59 +921,6 @@ pub async fn retire_sessions(runtime: &Path, uid: u32) -> io::Result<()> {
         let path = entry.path();
         if path.extension().is_some_and(|suffix| suffix == "sock") {
             retire_session(&path, uid).await?;
-        }
-    }
-    Ok(())
-}
-/// Retire this account's rootless installation after its host was upgraded
-/// to the root infraternal agent (D376, #399; J415 R5, R6).
-///
-/// Run as the account itself (the root agent starts this binary as the
-/// account; root never touches these files). Like [`cleanup`], ownership is
-/// decided before anything stops, under the setup lock. Unlike it, the
-/// running terminals stay: their shims and session sockets are left in
-/// place, so the person's own process can adopt them. The user unit is
-/// stopped (its `KillMode=process` stops only the agent, never a shim),
-/// disabled and removed with the launcher and the agent's state.
-///
-/// Idempotent: an installation that is already gone is a success, so the
-/// server's outbox can ask again after a lost receipt.
-/// # Errors
-/// Refuses another account's or another host's installation, and reports a
-/// service manager or file removal failure; nothing past the failure changes.
-pub async fn retire_for_promotion(context: &Context, home: &Path, uid: u32) -> io::Result<()> {
-    let paths = layout(context, home, uid)?;
-    if !paths.user {
-        return Err(denied());
-    }
-    if !paths.base.join(".bootstrap-owner").exists() && !paths.unit.exists() {
-        return Ok(());
-    }
-    let _setup = setup_guard(&paths.base).await?;
-    validate(context, home, uid)?;
-    manager(&paths, &["disable", "--now", "infraternal-agent.service"]).await?;
-    // Recheck after the manager call; never unlink a replacement made meanwhile.
-    validate(context, home, uid)?;
-    std::fs::remove_file(&paths.unit)?;
-    infraternal_plugin_api::cli_alias::remove(&paths.launcher, uid)?;
-    std::fs::remove_file(&paths.launcher)?;
-    manager(&paths, &["daemon-reload"]).await?;
-    for directory in ["bin", "state"] {
-        match std::fs::remove_dir_all(paths.base.join(directory)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-    }
-    for file in [
-        ".bootstrap-ready",
-        ".bootstrap-transaction",
-        PLAN,
-        STAGED,
-        ".bootstrap-owner",
-    ] {
-        match std::fs::remove_file(paths.base.join(file)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
         }
     }
     Ok(())
@@ -1773,37 +1665,6 @@ mod tests {
         assert!(intact && matches);
     }
 
-    /// A delayed cleanup for A may finish as a no-op after B has committed, but it cannot claim B's install.
-    #[test]
-    fn promotion_cleanup_matches_only_its_committed_transaction() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let base = std::env::temp_dir().join(format!(
-            "infraternal-promotion-transaction-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&base).unwrap();
-        let transaction_a = uuid::Uuid::from_u128(0xa);
-        let transaction_b = uuid::Uuid::from_u128(0xb);
-        let marker = base.join(".bootstrap-transaction");
-        std::fs::write(&marker, format!("{}\n", transaction_b.simple())).unwrap();
-        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        let uid = nix::unistd::geteuid().as_raw();
-        assert!(!committed_transaction_matches(&base, transaction_a, uid).unwrap());
-        assert!(committed_transaction_matches(&base, transaction_b, uid).unwrap());
-
-        // A remains the last committed transaction while B is staged. A's
-        // delayed cleanup must not treat the old marker as authority over B.
-        std::fs::write(&marker, format!("{}\n", transaction_a.simple())).unwrap();
-        let active = base.join(".bootstrap-lock/transaction");
-        std::fs::create_dir_all(active.parent().unwrap()).unwrap();
-        std::fs::write(&active, format!("{}\n", transaction_b.simple())).unwrap();
-        assert!(!committed_transaction_matches(&base, transaction_a, uid).unwrap());
-
-        std::fs::remove_dir_all(base).unwrap();
-    }
     #[test]
     fn replies_name_the_objects_left_as_valid_json() {
         let json = reply(

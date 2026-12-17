@@ -51,7 +51,7 @@ fn traced<T>(stage: &'static str, result: std::io::Result<T>) -> std::io::Result
 
 /// The server machine also joins its own mesh through its embedded infraternal
 /// agent (D239), with the same fixed interface name and the same component
-/// marker. A bootstrap installation on that machine whose state never recorded
+/// marker. Another installation on that machine whose state never recorded
 /// a mesh node did not make that interface; its uninstall must leave it, or
 /// removing the host cuts the server off its own mesh.
 #[test]

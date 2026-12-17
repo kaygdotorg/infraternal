@@ -1133,8 +1133,7 @@ fn the_joined_line_claims_no_device_name() {
 /// uninstall removes `/usr/local/bin/infraternal`, so no step after it looks `infraternal` up
 /// on the search path, and both the uninstall and the join run the checked copy by its path.
 /// An origin that can't be one shell word ends the list with the line that prints the copy's
-/// path; a device the installer gives no copy for gets `up`'s uninstall then Add device
-/// (#901).
+/// path; a device the installer gives no copy for gets only `up`'s uninstall (#901, #1140).
 #[test]
 fn another_servers_device_moves_here_only_through_a_checked_copy() {
     let text = State::OtherServer.text(Some(ORIGIN));
@@ -1163,7 +1162,7 @@ fn another_servers_device_moves_here_only_through_a_checked_copy() {
     let elsewhere = State::OtherServer.text(Some(ORIGIN));
     super::super::TEST_ARCH.set(None);
     assert!(
-        elsewhere.ends_with(super::super::UNINSTALL_THEN_ADD_DEVICE),
+        elsewhere.ends_with(super::super::UNINSTALL_WITHOUT_FRESH_COPY),
         "{elsewhere}"
     );
 }

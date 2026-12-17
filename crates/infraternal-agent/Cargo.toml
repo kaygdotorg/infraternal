@@ -124,17 +124,9 @@ infraternal-link = { workspace = true, features = ["test-support"] }
 infraternal-plugin-secrets = { path = "../plugins/secrets", version = "0.1.0", default-features = false, features = ["test-support"] }
 base64.workspace = true
 
-# The root upgrade's real-host proof driver seals like the browser (#399).
-aws-lc-rs.workspace = true
-
-# Real-host proof of the root upgrade's host half (#399); never shipped.
 [[example]]
 name = "roster_host_fixture"
 required-features = ["test-only-roster-genesis"]
-
-[[example]]
-name = "privilege-elevate-proof"
-required-features = ["remote"]
 
 # Times key echo on the direct path against the server path (#580); never shipped.
 [[example]]

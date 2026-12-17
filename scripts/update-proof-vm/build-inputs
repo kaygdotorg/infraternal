@@ -15,13 +15,13 @@ It writes, into the (new) output folder:
   more (cli) that root applies and rolls back with `infraternal server update`
   (D400). Each holds the file set `scripts/release/build` publishes (J1134), read
   from that script so the two cannot drift: VERSION, the server image
-  `infraternal` (the staging build), a real x86_64 add-host payload
+  `infraternal` (the staging build), a real x86_64 device payload
   `infraternal-x86_64-musl` (built once with the release's host feature set, so it
   has no `server` command), the web build `infraternal-web.tar`, the license
   notices, and placeholders for the files the x86_64 proof never reads (the arm and
   session payloads, the proxy manifests); then SHA256SUMS over all of them and its
   OpenSSH signature, the format the release signer produces (#211 S1). An updater
-  that picked the add-host payload instead of the server image would start a binary
+  that picked the device payload instead of the server image would start a binary
   that cannot serve, and the proof would fail;
 - `versions`: the twelve versions in that order, for INFRATERNAL_UPDATE_TEST_VERSIONS;
 - `server-tests`: the server crate's test executable with `remote,staging-trust`,
@@ -73,7 +73,7 @@ WEB = "infraternal-web.tar"
 TARGET = "x86_64-unknown-linux-musl"
 #: The server image every release carries, which the updater stages (J1134).
 IMAGE = "infraternal"
-#: The x86_64 add-host payload: a real host build, never a server.
+#: The x86_64 device payload: a real host build, never a server.
 HOST_PAYLOAD = "infraternal-x86_64-musl"
 #: The build folder of the host payload, apart from the server's, as package-release keeps it.
 HOST_TARGET = "bootstrap"
@@ -115,7 +115,7 @@ def release_file_set():
 
 
 def host_cargo_args():
-    """The release's add-host payload cargo arguments, from scripts/release/feature-sets."""
+    """The release's device payload cargo arguments, from scripts/release/feature-sets."""
     listed = subprocess.run(
         ["bash", "-c", 'source scripts/release/feature-sets && printf "%s\\n" "${release_host_cargo_args[@]}"'],
         cwd=REPOSITORY, check=True, stdout=subprocess.PIPE, text=True)
@@ -210,7 +210,7 @@ def main():
         public_key = trust_line.read_text().split()[2].encode()
         command(["scripts/auth-toolchain"], cwd=REPOSITORY, env=env)
         env["PATH"] = str(target / "auth-tools/zig") + ":" + env["PATH"]
-        # One real add-host payload for every release, from its own build folder as
+        # One real device payload for every release, from its own build folder as
         # package-release keeps it. It has no `server` command, which is the point.
         started = time.monotonic()
         host_target = target / HOST_TARGET
@@ -222,7 +222,7 @@ def main():
         refused = subprocess.run([str(host), "server", "--help"], stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, env={}, timeout=30)
         if refused.returncode == 0:
-            raise ValueError("the add-host payload has a server command; the proof would not tell them apart")
+            raise ValueError("the device payload has a server command; the proof would not tell them apart")
         print(f"BUILD role=host-payload bytes={host.stat().st_size} "
               f"sha256={hashlib.sha256(host.read_bytes()).hexdigest()} server_command=absent "
               f"seconds={time.monotonic() - started:.0f}", flush=True)

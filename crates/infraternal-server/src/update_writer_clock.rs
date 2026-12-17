@@ -132,7 +132,7 @@ mod tests {
 
     use super::*;
 
-    /// Create the minimal schema that `bootstrap_remote` uses for writer ID allocation.
+    /// Create the minimal schema the server uses for writer ID allocation.
     fn init_writer_schema(connection: &Connection) {
         connection
             .execute_batch(

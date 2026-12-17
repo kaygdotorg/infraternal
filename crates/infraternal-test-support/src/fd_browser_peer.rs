@@ -770,13 +770,6 @@ impl Bridge {
     async fn open_terminal(&mut self, call_id: u32, input: &[u8]) -> io::Result<()> {
         let values: serde_json::Value =
             serde_json::from_slice(input).unwrap_or(serde_json::Value::Null);
-        if values["readiness"].as_bool() == Some(true) {
-            // The readiness probe opened a shell through the server and read its output; no
-            // path does that any more. The device readiness action replaced it.
-            return self
-                .answer(call_id, false, &refusal("no_private_path"))
-                .await;
-        }
         let account = values["account"].as_str().map(str::to_owned);
         let person = match values["person"].as_str().map(Uuid::parse_str) {
             Some(Ok(person)) => person,

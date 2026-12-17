@@ -258,9 +258,9 @@ async fn nothing_is_signed_or_recorded_without_the_right_to_open_there() {
     assert_eq!(fixture.rows().await, 0);
 }
 
-/// A closed session, a removed machine and an upgrade are refused.
+/// A closed session and a removed device are refused.
 #[tokio::test]
-async fn a_closed_session_a_removed_machine_and_an_upgrade_are_refused() {
+async fn a_closed_session_and_a_removed_device_are_refused() {
     let fixture = Fixture::new().await;
     fixture.unlock();
     let reply = fixture.ask(fixture.host, None).await.unwrap();
@@ -271,17 +271,6 @@ async fn a_closed_session_a_removed_machine_and_an_upgrade_are_refused() {
         .await
         .unwrap();
     assert!(fixture.ask(fixture.host, Some(session)).await.is_err());
-    // A root upgrade closes admission while it runs.
-    let upgrade = fixture
-        .hosts
-        .block_terminal_opens(fixture.host)
-        .await
-        .unwrap();
-    assert!(matches!(
-        fixture.ask(fixture.host, None).await,
-        Err(AgentError::OpenRefused(OpenRefusal::HostUpgrading))
-    ));
-    drop(upgrade);
     sqlx::query("UPDATE remote_hosts SET revoked_at=unixepoch() WHERE id=?")
         .bind(fixture.host.as_bytes().as_slice())
         .execute(&fixture.pool)
@@ -310,11 +299,11 @@ async fn a_malformed_request_is_invalid() {
     }
 }
 
-/// Another person's machine, even one that is upgrading, answers like a machine
-/// that does not exist: the ownership check comes before the admission check, so
-/// nobody learns anything about it (contracts/node-service.md §5).
+/// Another person's device answers like a device that does not exist: the
+/// ownership check comes before the admission check, so nobody learns anything
+/// about it (contracts/node-service.md §5).
 #[tokio::test]
-async fn another_persons_upgrading_machine_is_unavailable_not_upgrading() {
+async fn another_persons_device_is_unavailable() {
     let fixture = Fixture::new().await;
     fixture.unlock();
     let other = Uuid::new_v4();
@@ -326,7 +315,6 @@ async fn another_persons_upgrading_machine_is_unavailable_not_upgrading() {
     let theirs = Uuid::new_v4();
     add_host(&fixture.pool, theirs, other, "rootful").await;
     join_mesh(&fixture.pool, &theirs.to_string(), 3).await;
-    let _upgrade = fixture.hosts.block_terminal_opens(theirs).await.unwrap();
     assert!(matches!(
         fixture.ask(theirs, None).await,
         Err(AgentError::OpenRefused(OpenRefusal::Unavailable))

@@ -12,8 +12,8 @@
 
 use super::{ServerConfig, TlsFiles, open_database, router_with_agent};
 use crate::embedded::EmbeddedAgent;
+use crate::release_fixture::{Bucket, Release};
 use crate::release_latest::test_services;
-use crate::release_payload::tests::{Bucket, Release};
 use axum::{Router, body::Body, extract::ConnectInfo, http::Request, http::StatusCode};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
@@ -429,16 +429,11 @@ async fn seed(pool: &SqlitePool) {
     }
     for (node, tag) in [(COVERED, "web"), (UNCOVERED, "db")] {
         let host = uuid::Uuid::from_u128(u128::try_from(node).unwrap());
-        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)")
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,reported_os) VALUES(?,'owner','rootful',0,1,'Linux')")
             .bind(host.as_bytes().as_slice())
             .execute(pool)
             .await
             .expect("host");
-        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment) VALUES(?,'root@fixture',1)")
-            .bind(host.as_bytes().as_slice())
-            .execute(pool)
-            .await
-            .expect("bootstrap evidence");
         sqlx::query("INSERT INTO mesh_nodes(id,name,public_key,dataplane_host) VALUES(?,?,?,?)")
             .bind(node)
             .bind(format!("node-{node}"))

@@ -14,11 +14,8 @@ use uuid::Uuid;
 /// retain transports, and dead registrations are pruned at the cap.
 ///
 /// Signals are kept per authority epoch: a host *and* the uid its infraternal
-/// agent runs as (J415 R2). A host has one epoch in its life, except during a
-/// root upgrade, when the rootless epoch (host, 1001 say) and the root
-/// successor's epoch (host, 0) briefly coexist. The handover cuts only the old
-/// epoch, so the new one keeps its link. Removing a host cuts every epoch it
-/// has, and keeps refusing new ones until the tombstone commits.
+/// agent runs as (J415 R2). Removing a host cuts every epoch it has, and keeps
+/// refusing new ones until the tombstone commits.
 #[derive(Default)]
 pub(crate) struct Revocations {
     signals: Mutex<HashMap<Epoch, Weak<Revocation>>>,
@@ -37,7 +34,7 @@ pub(crate) struct Revocations {
     pub(crate) auth: Mutex<Option<crate::auth::Auth>>,
     #[cfg(test)]
     pub(crate) publication_pause: Mutex<Option<Arc<PublicationPause>>>,
-    /// Test hook: hold one certificate admission (ordinary or successor) right
+    /// Test hook: hold one certificate admission right
     /// after its final ledger read, before its last checks, so a test can
     /// revoke and cut in that gap (#1097).
     #[cfg(test)]
@@ -54,8 +51,6 @@ pub(crate) type Epoch = (Uuid, u32);
 /// The cuts still held until their tombstone commits.
 #[derive(Default)]
 struct Cuts {
-    /// Cut epochs, each holding its (already cancelled) signal alive.
-    epochs: HashMap<Epoch, Arc<Revocation>>,
     /// Hosts cut as a whole (removal): every epoch, including ones that
     /// register later, starts cancelled until [`Revocations::tombstoned`].
     hosts: std::collections::HashSet<Uuid>,
@@ -151,9 +146,8 @@ pub(crate) struct CertificateCut {
 }
 
 impl CertificateCut {
-    /// A slot that no revocation walk can reach: for a transport whose
-    /// authority is not a certificate (SSH provisioning), or for a fresh one
-    /// before [`Revocation::hold_certificate`] registers it.
+    /// A slot that no revocation walk can reach: a fresh one before
+    /// [`Revocation::hold_certificate`] registers it.
     fn detached(fingerprint: [u8; 32]) -> Arc<Self> {
         Arc::new(Self {
             fingerprint: Mutex::new(fingerprint),
@@ -375,25 +369,6 @@ impl Revocations {
         Ok(Cut(live))
     }
 
-    /// Cut one epoch only: the old rootless authority right after a root
-    /// upgrade's handover commits (J415 R2). The host's other epochs, the new
-    /// root one included, are untouched. Release it with
-    /// [`Self::tombstoned_epoch`] once the change is durable.
-    #[cfg(any(feature = "ssh", test))]
-    pub(crate) fn cut_epoch(&self, host: Uuid, uid: u32) -> io::Result<Arc<Revocation>> {
-        let signal = self.register(host, uid)?;
-        let mut cuts = self
-            .cuts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cuts.epochs.len() >= 10_000 && !cuts.epochs.contains_key(&(host, uid)) {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
-        cuts.epochs.insert((host, uid), signal.clone());
-        signal.changed.send_replace(true);
-        Ok(signal)
-    }
-
     /// Some of `host`'s certificates were just revoked, and the revocation
     /// has committed: end every open transport that holds one of them, now
     /// (#1097). Transports of the same host on other certificates, the
@@ -452,18 +427,6 @@ impl Revocations {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cuts.hosts.remove(&host);
-        cuts.epochs.retain(|(id, _), _| *id != host);
-    }
-
-    /// One epoch's end is durable (its certificates are revoked): release its
-    /// cut. Admission refuses that epoch's certificates from here on anyway.
-    #[cfg(any(feature = "ssh", test))]
-    pub(crate) fn tombstoned_epoch(&self, host: Uuid, uid: u32) {
-        self.cuts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .epochs
-            .remove(&(host, uid));
     }
 }
 
@@ -496,13 +459,8 @@ pub(crate) async fn durable_cleanup(
 #[derive(Clone)]
 pub(crate) struct AuthorityGuard {
     store: EnrollmentStore,
-    provisioning_owner: Option<String>,
     /// A revoked certificate can carry only this retained durable cleanup.
     cleanup_person: Option<Uuid>,
-    /// Set only for a root upgrade's successor (J415 R1, R2): admitted by its
-    /// own check, never published as the host, and limited to proof calls
-    /// (or, once abandoned, to uninstalling itself).
-    successor: Option<crate::enrollment::promotion::SuccessorAuthority>,
     pub(crate) identity: HostAuthority,
     signal: Arc<Revocation>,
     certificate: Arc<watch::Sender<Admission>>,
@@ -559,9 +517,7 @@ impl AuthorityGuard {
             .min(initial_deadline);
         Ok(Self {
             store,
-            provisioning_owner: None,
             cleanup_person: None,
-            successor: None,
             certificate: Arc::new(
                 watch::channel(Admission {
                     fingerprint,
@@ -597,9 +553,6 @@ impl AuthorityGuard {
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
         let now = i64::try_from(elapsed.as_secs()).map_err(io::Error::other)?;
-        if let Ok(successor) = store.admit_successor(&fingerprint, now).await {
-            return Self::successor(store, successor, elapsed, now).await;
-        }
         let (identity, person) = store
             .admit_cleanup(&fingerprint, now)
             .await
@@ -625,9 +578,7 @@ impl AuthorityGuard {
                 .min(Duration::from_secs(300));
         Ok(Self {
             store,
-            provisioning_owner: None,
             cleanup_person: Some(person),
-            successor: None,
             identity: identity.clone(),
             signal,
             certificate: Arc::new(
@@ -647,132 +598,11 @@ impl AuthorityGuard {
         self.cleanup_person
     }
 
-    /// A root upgrade's successor, admitted for its promotion only (J415 R1).
-    ///
-    /// Its signal is the host's root epoch, `(host, 0)`, which the handover's
-    /// cut of the rootless epoch leaves alone, and which host removal cuts
-    /// with every other epoch (R2). Its lifetime ends with the promotion's
-    /// deadline (or its certificate, for an uninstall).
-    async fn successor(
-        store: EnrollmentStore,
-        successor: crate::enrollment::promotion::SuccessorAuthority,
-        elapsed: Duration,
-        now: i64,
-    ) -> io::Result<Self> {
-        let lifetime =
-            Duration::from_secs(u64::try_from(successor.not_after).map_err(|_| denied())?)
-                .checked_sub(elapsed)
-                .ok_or_else(denied)?;
-        let signal = store.1.register(successor.host, 0)?;
-        // Its own slot, before the re-read, as in `admit` (#1097).
-        let certificate_cut = signal.hold_certificate(successor.fingerprint);
-        // Forget can end the promotion's cleanup between the initial lookup
-        // and registration. Check again with the signal already pinned.
-        let live = store
-            .admit_successor(&successor.fingerprint, now)
-            .await
-            .map_err(|_| denied())?;
-        #[cfg(test)]
-        Revocations::hold_at(&store.1.admission_pause).await;
-        // As in `admit`: a slot cut after the read is refused (#1097).
-        if live != successor || *signal.changed.borrow() || certificate_cut.is_cut() {
-            return Err(denied());
-        }
-        let identity = HostAuthority {
-            host: successor.host,
-            mode: crate::enrollment::Mode::Rootful,
-            execution_uid: 0,
-            not_after: successor.not_after,
-        };
-        Ok(Self {
-            store,
-            provisioning_owner: None,
-            cleanup_person: None,
-            certificate: Arc::new(
-                watch::channel(Admission {
-                    fingerprint: successor.fingerprint,
-                    identity: identity.clone(),
-                    expires: Instant::now() + lifetime,
-                })
-                .0,
-            ),
-            successor: Some(successor),
-            identity,
-            signal,
-            certificate_cut,
-        })
-    }
-
-    /// The successor this guard admitted, if it is one. Only the private
-    /// successor path in the runtime consumes it; the host registry refuses it.
-    pub(crate) fn successor_authority(
-        &self,
-    ) -> Option<&crate::enrollment::promotion::SuccessorAuthority> {
-        self.successor.as_ref()
-    }
-
+    /// Ends the held certificate's admission now, so a test can watch the expiry path.
     #[cfg(test)]
     pub(crate) fn expire_for_test(&self) {
         self.certificate
             .send_modify(|admission| admission.expires = Instant::now());
-    }
-
-    /// SSH publication is admitted by exact pending host ownership, never by
-    /// a fabricated certificate. Only the trusted bootstrap backend calls this.
-    #[cfg(feature = "ssh")]
-    pub(crate) async fn provisioning(
-        store: EnrollmentStore,
-        owner: &str,
-        host: Uuid,
-        uid: u32,
-    ) -> io::Result<Self> {
-        let row: Option<(String, i64)> = sqlx::query_as("SELECT mode,execution_uid FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=remote_hosts.id AND q.confirmed=0) AND EXISTS(SELECT 1 FROM remote_bootstrap_retirement_intents WHERE host_id=remote_hosts.id)")
-            .bind(host.as_bytes().as_slice()).bind(owner).fetch_optional(&store.0).await.map_err(|_| denied())?;
-        let (mode, execution_uid) = row.ok_or_else(denied)?;
-        if execution_uid != i64::from(uid) {
-            return Err(denied());
-        }
-        let mode = match mode.as_str() {
-            "rootful" => crate::enrollment::Mode::Rootful,
-            "rootless" => crate::enrollment::Mode::Rootless,
-            _ => return Err(denied()),
-        };
-        let identity = HostAuthority {
-            host,
-            mode,
-            execution_uid: uid,
-            not_after: 0,
-        };
-        let signal = store.1.register(host, uid)?;
-        if *signal.changed.borrow() {
-            return Err(denied());
-        }
-        Ok(Self {
-            store,
-            provisioning_owner: Some(owner.to_owned()),
-            cleanup_person: None,
-            successor: None,
-            signal,
-            // No certificate stands behind SSH provisioning, so nothing can cut this slot.
-            certificate_cut: CertificateCut::detached([0; 32]),
-            certificate: Arc::new(
-                watch::channel(Admission {
-                    // This slot is never read as certificate authority on SSH.
-                    fingerprint: [0; 32],
-                    identity: identity.clone(),
-                    // A failed setup must keep its shell usable. Worker admission has
-                    // its separate 180-second bound; the retained transport uses
-                    // the browser lifetime ceiling and immediate host revocation.
-                    expires: Instant::now() + Duration::from_hours(30 * 24),
-                })
-                .0,
-            ),
-            identity,
-        })
-    }
-
-    pub(crate) fn installed(&self) -> bool {
-        self.provisioning_owner.is_none()
     }
 
     /// Bind only after this exact host's actor has been admitted; weak routing
@@ -849,8 +679,7 @@ impl AuthorityGuard {
             .unwrap_or_else(Instant::now)
     }
     pub(crate) async fn acknowledge(&self, fingerprint: [u8; 32]) -> io::Result<()> {
-        // A successor never renews: its promotion is far shorter than a week.
-        if self.successor.is_some() || !self.permits() {
+        if !self.permits() {
             return Err(denied());
         }
         let fresh = Self::admit(self.store.clone(), fingerprint).await?;
@@ -903,36 +732,6 @@ impl AuthorityGuard {
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
         let now = i64::try_from(now.as_secs()).map_err(io::Error::other)?;
-        if let Some(successor) = &self.successor {
-            // A successor's operations recheck its own admission: the same
-            // promotion and purpose, still live (abandonment or the handover
-            // end it at once).
-            let live = tokio::time::timeout(
-                Duration::from_secs(5),
-                self.store.admit_successor(&successor.fingerprint, now),
-            )
-            .await
-            .map_err(|_| denied())?
-            .map_err(|_| denied())?;
-            return if live.attempt == successor.attempt
-                && live.purpose == successor.purpose
-                && self.permits()
-            {
-                Ok(())
-            } else {
-                Err(denied())
-            };
-        }
-        if let Some(owner) = &self.provisioning_owner {
-            let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=? AND execution_uid=? AND revoked_at IS NULL AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=remote_hosts.id AND q.confirmed=0))")
-                .bind(self.identity.host.as_bytes().as_slice()).bind(owner).bind(i64::from(self.identity.execution_uid))
-                .fetch_one(&self.store.0).await.map_err(|_| denied())?;
-            return if live && self.permits() {
-                Ok(())
-            } else {
-                Err(denied())
-            };
-        }
         let admitted = self.certificate.borrow().clone();
         let live = tokio::time::timeout(
             Duration::from_secs(5),
@@ -984,15 +783,35 @@ mod cut_tests {
         revocations.tombstoned(host);
         drop(reconnect);
         let cuts = revocations.cuts.lock().unwrap();
-        assert!(cuts.hosts.is_empty() && cuts.epochs.is_empty());
+        assert!(cuts.hosts.is_empty());
     }
 
-    /// J415 R2: the handover cuts the rootless epoch only. The root
-    /// successor's signal, on the same host, stays live, and a fresh rootless
-    /// registration stays cancelled until that epoch's end is durable.
+    /// Two live transports of one host (a QUIC link and a WebSocket one) register the
+    /// same host and uid; one host cut ends both, and a certificate cut of one leaves the
+    /// other (#1140 preserved behaviour).
+    #[test]
+    fn overlapping_transports_share_one_host_epoch() {
+        let revocations = Revocations::default();
+        let host = Uuid::new_v4();
+        let quic = revocations.register(host, 1000).unwrap();
+        let websocket = revocations.register(host, 1000).unwrap();
+        assert!(
+            Arc::ptr_eq(&quic, &websocket),
+            "one epoch for both transports"
+        );
+        let quic_certificate = quic.hold_certificate([1; 32]);
+        let websocket_certificate = websocket.hold_certificate([2; 32]);
+        assert_eq!(revocations.cut_certificates(host, &[[1; 32]]), 1);
+        assert!(quic_certificate.is_cut() && !websocket_certificate.is_cut());
+        assert!(!*quic.changed.borrow() && !*websocket.changed.borrow());
+        let cut = revocations.cut(host).unwrap();
+        assert!(*quic.changed.borrow() && *websocket.changed.borrow());
+        drop(cut);
+    }
+
     /// Device links fill their own list: at its cap new devices wait, but a
-    /// host (a reconnect after a restart, a root-upgrade handover) still
-    /// registers, and a host's removal still cuts its device signal (#580).
+    /// host (a reconnect after a restart) still registers, and a host's
+    /// removal still cuts its device signal (#580).
     #[test]
     fn full_device_signals_do_not_lock_out_hosts() {
         let revocations = Revocations::default();
@@ -1019,23 +838,6 @@ mod cut_tests {
         drop(cut);
     }
 
-    #[test]
-    fn an_epoch_cut_leaves_the_hosts_other_epoch_live() {
-        let revocations = Revocations::default();
-        let host = Uuid::new_v4();
-        let rootless = revocations.register(host, 1000).unwrap();
-        let root = revocations.register(host, 0).unwrap();
-        let _cut = revocations.cut_epoch(host, 1000).unwrap();
-        assert!(*rootless.changed.borrow());
-        assert!(!*root.changed.borrow());
-        drop(rootless);
-        assert!(*revocations.register(host, 1000).unwrap().changed.borrow());
-        revocations.tombstoned_epoch(host, 1000);
-        assert!(!*revocations.register(host, 0).unwrap().changed.borrow());
-        // A host-wide cut reaches the root epoch too.
-        let _removal = revocations.cut(host).unwrap();
-        assert!(*root.changed.borrow());
-    }
     /// #1097: a certificate cut ends only the transports holding a revoked
     /// fingerprint. A sibling on the same epoch (the successor of a rotation)
     /// and the epoch itself stay live, device epochs and the cleanup lane are
@@ -1096,46 +898,5 @@ mod cut_tests {
             times[989]
         );
         assert!(slots[0].is_cut() && !slots[1].is_cut());
-    }
-
-    #[cfg(feature = "ssh")]
-    #[tokio::test]
-    async fn provisional_ssh_authority_requires_exact_pending_owner_and_uid() {
-        let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
-        assert!(
-            AuthorityGuard::provisioning(store.clone(), "owner", host, 1002)
-                .await
-                .is_err()
-        );
-        sqlx::query("INSERT INTO remote_bootstrap_retirement_intents(host_id) VALUES(?)")
-            .bind(host.as_bytes().as_slice())
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(
-            AuthorityGuard::provisioning(store.clone(), "foreign", host, 1002)
-                .await
-                .is_err()
-        );
-        assert!(
-            AuthorityGuard::provisioning(store.clone(), "owner", host, 0)
-                .await
-                .is_err()
-        );
-        let guard = AuthorityGuard::provisioning(store.clone(), "owner", host, 1002)
-            .await
-            .unwrap();
-        assert!(!guard.installed());
-        assert!(guard.permits());
-        guard.admit_operation().await.unwrap();
-        store.revoke("owner", host, 2_000_000_000).await.unwrap();
-        assert!(!guard.permits());
-        assert!(guard.admit_operation().await.is_err());
-        guard.cancelled().await;
-        assert!(
-            AuthorityGuard::provisioning(store, "owner", host, 1002)
-                .await
-                .is_err()
-        );
     }
 }

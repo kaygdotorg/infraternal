@@ -316,10 +316,6 @@ impl Drop for Echo {
     }
 }
 impl Echo {
-    pub(crate) fn writer_id(&self) -> u32 {
-        self.input.stream_id()
-    }
-
     pub(crate) async fn start(actor: &EmbeddedAgent, session: Uuid) -> Self {
         let (input, mut output) = actor
             .attach(session.into_bytes(), 0, 0, 2)
@@ -470,6 +466,7 @@ impl Echo {
     }
 }
 
+/// Binds a private home for the fixture's login accounts under `scratch`, inside the test's own mount namespace.
 pub(crate) fn root_fixture_home(scratch: &Path) {
     // Private mount propagation is mandatory before binding public login-account fixtures.
     command("mount", &["--make-rprivate", "/"]);
@@ -496,13 +493,6 @@ pub(crate) fn root_fixture_home(scratch: &Path) {
     ] {
         command("mount", &["--bind", file.to_str().unwrap(), target]);
     }
-}
-
-/// Share the proof-only physical route resolver without exposing listener fields.
-pub(crate) fn proof_routes(
-    listeners: &RemoteListeners,
-) -> Arc<infraternal_plugin_remote::remote_bindings::Bindings> {
-    listeners.bindings.clone()
 }
 
 /// Stops a real-namespace proof that runs the server's mesh node as a bare `agent --fd` child.

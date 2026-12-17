@@ -48,15 +48,13 @@ flags and wording. This is the map:
 | `status` | what runs on this host; exits 5 when an installed service is down |
 | `skill` | the generated instructions for AI agents (below) |
 | `sign-in <server>` | authorise this device on a server with a passkey |
-| `hosts list`, `hosts add`, `hosts remove`, `hosts forget` | manage the hosts a server admits |
+| `hosts list`, `hosts remove`, `hosts forget` | manage the hosts a server admits |
 | `remove-host <HOST>` | remove a host (needs `--server`) |
 | `sessions` | saved-session automation on this host (below) |
 | `up <server>` | join this Linux host to a server (Macs from the next release, D544) |
 | `uninstall --agent`, `--server`, `--all` | remove the infraternal agent, the server, or both from this device; alone, `uninstall` lists what is installed and the command for each, changes nothing and exits non-zero (below) |
 | `permissions` | on a Mac: check Local Network, Screen Recording and Accessibility, and on a terminal guide each one that is off |
 | `agent join`, `agent run` | enrol this host and keep the infraternal agent connected |
-| `agent move-to-system` | move this account's Linux user service to the system service, keeping the host: approve the printed link with your passkey, then type the password for sudo, doas or su (sealed in the terminal, never sent readable). Needs a `hosts:write` sign-in and closed terminals; the session directory is kept, not moved. `--dry-run` only checks and shows the steps (#795). On NixOS the system service comes from the infraternal NixOS module, so add that first (next row) |
-| `agent nixos-module` | print the NixOS module that declares the infraternal agent system service: save it with `infraternal agent nixos-module \| sudo tee /etc/nixos/infraternal-agent.nix`, add `imports = [ ./infraternal-agent.nix ];` and run `sudo nixos-rebuild switch`. The service runs the agent's own binary in /var/lib/infraternal, so agent updates need no rebuild. Remove the import and rebuild to remove the service (#795) |
 | `mesh status`, `mesh up`, `mesh down` | this host's Mesh node |
 | `mesh peers`, `mesh routes` | this host's mesh peers and routes (Linux only for now; a Mac has `mesh status`, `mesh up` and `mesh down`) |
 | `publish`, `unpublish` | expose a local service through the node proxy |
@@ -478,19 +476,9 @@ passkey tap. The stored credential powers hosted actions through
 `Authorization: Bearer`. `--server https://…` selects a stored server
 credential when more than one is present.
 
-The hosted key actions are `status`, `hosts list`, `hosts add`, `hosts remove`,
-`hosts forget` and `sessions list`. Run `infraternal hosts add user@host[:port]`
-from a device that can reach the Linux target over SSH. Load your key into your
-local SSH agent, or enter the target's SSH password when prompted in a terminal.
-Verify the fingerprint with the host operator before accepting a new key.
-The target needs HTTPS access to `infraternal.com` and OpenSSH 8.1 or later to
-download and verify the server's signed release. The device that runs the command
-needs OpenSSH 8.5 or later: setup reads the numeric peer and host key from its
-diagnostic log, and an older client waits 30 seconds and then fails. Direct setup refuses configured
-SSH proxies. Use `--root` to consent to installing as root. Use a known host key
-and a loaded local SSH key when running with `--json`.
-If setup stops, run the same command from the same device. The CLI saves the
-attempt so it can finish a confirmed setup or remove the files from a failed one.
+The hosted key actions are `status`, `hosts list`, `hosts remove`,
+`hosts forget` and `sessions list`. A device is added only by running
+`infraternal up` on it; there is no command that adds a device over SSH.
 
 `hosts remove <id> --dry-run` shows what would be
 removed and changes nothing. `hosts remove <id>` first shows that same dry run, asks

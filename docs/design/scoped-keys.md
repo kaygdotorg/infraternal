@@ -135,7 +135,7 @@ then refuse root installs. D339 still applies to MCP-started installs.
 `remote_hosts` gets:
 
 - `joined_with_key`: the hash of the key that enrolled it. It is NULL for
-  machines that joined by approval or by SSH add-host. It stays when the key
+  machines that joined by approval. It stays when the key
   is revoked (D342), so "remove machines joined with this key" and "last
   machine that joined" work. When the key row is purged at the end of audit
   retention, this column is set to NULL.

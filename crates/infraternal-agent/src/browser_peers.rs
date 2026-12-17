@@ -444,7 +444,6 @@ impl BrowserPeerRefusal {
             OpenRefusal::NoSystemd => Self::NoSystemd,
             OpenRefusal::Invalid => Self::Invalid,
             OpenRefusal::ProbeTimeout
-            | OpenRefusal::HostUpgrading
             | OpenRefusal::Unavailable
             | OpenRefusal::ResourceUnavailable
             | OpenRefusal::HostMemoryUnavailable => Self::ResourceUnavailable,

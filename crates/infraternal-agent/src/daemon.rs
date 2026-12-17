@@ -217,9 +217,6 @@ fn output_waiting_for_key_repaint(
         || (unreturned > 0 && (output.bulk_starved() || unreturned >= relay::KEY_REPAINT_BACKLOG))
 }
 
-/// The device-side readiness check a fresh install answers in one word (#893).
-#[path = "daemon_device_readiness.rs"]
-mod device_readiness;
 #[path = "session_commands.rs"]
 mod session_commands;
 #[path = "terminal_events.rs"]
@@ -290,8 +287,6 @@ struct Open {
     /// without one is refused, so an older server cannot skip the check.
     #[serde(default)]
     grant: Option<infraternal_plugin_api::login_access::LoginGrant>,
-    #[serde(default)]
-    readiness: bool,
     uid: u32,
     cols: u16,
     rows: u16,
@@ -1119,7 +1114,6 @@ pub async fn open_mesh_ssh_shell(
             accounts: [account.to_owned()].into(),
             ..Default::default()
         }),
-        readiness: false,
         uid: nix::unistd::Uid::effective().as_raw(),
         cols,
         rows,
@@ -1174,7 +1168,6 @@ pub(crate) async fn open_direct_shell(
         person: Some(person),
         account,
         grant: Some(grant),
-        readiness: false,
         uid: nix::unistd::Uid::effective().as_raw(),
         cols,
         rows,
@@ -1226,26 +1219,6 @@ async fn open_requested(
     input: Open,
     prepare: bool,
 ) -> io::Result<Opened> {
-    if input.readiness {
-        if prepare || input.person.is_some() || input.account.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "readiness cannot select a person login",
-            ));
-        }
-        crate::logins::own_account_open(input.uid)?;
-        let session = sessions::launch_with_readiness(
-            exe, state, manager, input.uid, input.cols, input.rows, true,
-        )
-        .await?;
-        return Ok(Opened {
-            json: serde_json::to_vec(&OpenReply {
-                session_id: Some(uuid::Uuid::from_bytes(session.id)),
-                ..OpenReply::default()
-            })?,
-            session: Some(session),
-        });
-    }
     let mut json = OpenReply::default();
     let (uid, endpoint) = if let Some(person) = input.person {
         let (user, fallback) = if let Some(account) = input.account.as_deref() {
@@ -1811,13 +1784,6 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
             | plugins
                 .as_ref()
                 .map_or(0, |plugins| plugins.wire_capabilities(socket))
-            // The Hello claims the device-side readiness check exactly where this loop answers
-            // it: a loop with a node registry (#893). A registry-less reattach does not.
-            | if plugins.is_some() {
-                crate::daemon_writer::DEVICE_READINESS
-            } else {
-                0
-            }
     };
     let running = std::env::current_exe()?;
     // An anonymous shim must execute directly. Root retains first-use host
@@ -1953,22 +1919,11 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
         #[cfg_attr(not(all(feature = "remote", target_os = "linux")), allow(unused_mut))]
         let mut host_statements: JoinSet<(u32, Option<Vec<u8>>)> = JoinSet::new();
         let mut terminal_ends = JoinSet::new();
-        // A root upgrade's `privilege.*` calls have their own small lane, so
-        // a stuck relay can never hold up certificate renewal or terminal
-        // startup (J415 B4). Each call is also bounded in time. Builds
-        // without root upgrades keep it empty, which masks its select arm.
-        #[cfg_attr(not(all(feature = "remote", target_os = "linux")), allow(unused_mut))]
-        let mut privileges: JoinSet<(
-            u32,
-            io::Result<infraternal_plugin_api::ActionReply>,
-        )> = JoinSet::new();
         let mut opens: JoinSet<(
             u32,
             u32,
             Result<Opened, infraternal_plugin_api::admission::OpenRefusal>,
         )> = JoinSet::new();
-        // Device-side readiness checks for a fresh install (#893): call id and reply JSON.
-        let mut readiness_checks: JoinSet<(u32, Vec<u8>)> = JoinSet::new();
         loop {
             // One selected source emits at most two replies. The sole producer
             // cannot lose this capacity while polling a branch. Deferring the
@@ -2121,13 +2076,6 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                     };
                     reply(&control, Message::Result(0, call_id, status.is_some(), json))?;
                 }
-                result = join_privilege(&mut privileges), if !SESSION_ONLY && control_ready && !privileges.is_empty() => {
-                    let (call_id, result) = result.ok_or_else(|| sessions::invalid("missing privilege task"))?.map_err(io::Error::other)?;
-                    match result {
-                        Ok(reply_value) => reply(&control, Message::Deferred(0, call_id, reply_value))?,
-                        Err(_) => reply(&control, Message::Result(0, call_id, false, b"{}".to_vec()))?,
-                    }
-                }
                 result = opens.join_next(), if !SESSION_ONLY && control_ready && !opens.is_empty() => {
                     // The private image never starts these jobs. Keep their result
                     // handlers outside that monomorph as well as the select mask.
@@ -2146,14 +2094,6 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                         }
                         Err(reason) => reply(&control, Message::Result(stream, call_id, false, reason.json()?))?,
                     }
-                }
-                result = readiness_checks.join_next(), if !SESSION_ONLY && control_ready && !readiness_checks.is_empty() => {
-                    // The private image never starts these checks (the call arm below needs a
-                    // node registry), so their results never reach this arm there.
-                    if SESSION_ONLY { return Err(sessions::invalid("session image cannot complete a readiness check")); }
-                    let (call_id, json) = result.ok_or_else(|| sessions::invalid("missing readiness task"))?.map_err(io::Error::other)?;
-                    // A finished check is an `ok` frame; its outcome is the JSON's own `ok`.
-                    reply(&control, Message::Result(0, call_id, true, json))?;
                 }
                 decoded = receive.next(socket), if control_ready => {
                     let decoded = decoded?;
@@ -2304,50 +2244,6 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                                 });
                             } else {
                                 reply(&control, Message::Result(stream, call_id, false, OpenRefusal::Invalid.json()?))?;
-                            }
-                        }
-                        // The device checks a fresh install itself and answers one bounded word
-                        // (`device_readiness`, D422 as amended 2026-12-11, D491, #893). It runs the
-                        // shim's fixed readiness command and reads its output here; the server
-                        // only names the enrolled account, checked as a terminal open checked it.
-                        Frame::Call {call_id, action_id: infraternal_plugin_api::channel::DEVICE_READINESS_ACTION, input_json} if !SESSION_ONLY && plugins.is_some() && stream == 0 => {
-                            let answer = match device_readiness::request(input_json, execution_uid) {
-                                Ok(_) if readiness_checks.len() >= device_readiness::MAX_CHECKS => Some(Err(device_readiness::Reason::Unavailable)),
-                                Ok(uid) => {
-                                    // Admission reads the device's load as a terminal open did.
-                                    registry.refresh();
-                                    census_pending = !publish_session_snapshot(&control, &registry, &mut published_sessions)?;
-                                    device_readiness::spawn(&mut readiness_checks, call_id, device_readiness::Task {
-                                        exe: exe.clone(), state: state.clone(), manager: manager.clone(),
-                                        plugins: plugins.clone().ok_or_else(|| sessions::invalid("missing node registry"))?,
-                                        context: registry.context(), uid,
-                                    });
-                                    None
-                                }
-                                Err(reason) => Some(Err(reason)),
-                            };
-                            if let Some(outcome) = answer {
-                                reply(&control, Message::Result(0, call_id, true, device_readiness::reply(outcome)))?;
-                            }
-                        }
-                        // A root upgrade (D376, #399): only from the server's control
-                        // stream, outside the one-at-a-time plugin worker, because an
-                        // elevation takes seconds and the relay carries the payload.
-                        #[cfg(all(feature = "remote", target_os = "linux"))]
-                        Frame::Call {call_id, action_id, input_json} if !SESSION_ONLY && stream == 0 && crate::privilege_agent::ACTIONS.contains(&action_id) => {
-                            if input_json.len() > 2 * 1024 * 1024 || privileges.len() >= crate::privilege_agent::LANE {
-                                reply(&control, Message::Result(0, call_id, false, b"{}".to_vec()))?;
-                            } else {
-                                let action = action_id.to_owned(); let state = state.clone(); let input = input_json.to_vec();
-                                privileges.spawn(async move {
-                                    let bound = if action == "privilege.abandon" {
-                                        crate::privilege_agent::ABANDON_CALL_BOUND
-                                    } else {
-                                        crate::privilege_agent::CALL_BOUND
-                                    };
-                                    let result = tokio::time::timeout(bound, crate::privilege_agent::execute(&action, &input, &state)).await;
-                                    (call_id, result.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())))
-                                });
                             }
                         }
                         // Browser mesh peers (#580): the coordinator opens, closes and feeds
@@ -4002,13 +3898,4 @@ pub(crate) async fn run_bound_terminal_opened_mode(
         Viewer::Coordinator,
     )
     .await
-}
-
-/// The next finished `privilege.*` call. On builds without root upgrades
-/// the lane stays empty, so its select arm is always masked off.
-async fn join_privilege(
-    privileges: &mut JoinSet<(u32, io::Result<infraternal_plugin_api::ActionReply>)>,
-) -> Option<Result<(u32, io::Result<infraternal_plugin_api::ActionReply>), tokio::task::JoinError>>
-{
-    privileges.join_next().await
 }

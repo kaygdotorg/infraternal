@@ -2,15 +2,10 @@
 //! removal is a dry run, then the removal itself, inside the admin window (D339).
 use super::*;
 
-/// A host owned by the fixture's owner, installed by setup at `root@host.example`.
+/// A rootful host owned by the fixture's owner that reported the hostname `worker`.
 async fn owned_host(f: &Fixture) -> Uuid {
     let host = Uuid::new_v4();
-    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,?,'rootful',0,1)").bind(host.as_bytes().as_slice()).bind(&f.user).execute(&f.auth.pool).await.unwrap();
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,trust_lookup) VALUES(?,'root@host.example',NULL)")
-        .bind(host.as_bytes().as_slice())
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,hostname) VALUES(?,?,'rootful',0,1,'worker')").bind(host.as_bytes().as_slice()).bind(&f.user).execute(&f.auth.pool).await.unwrap();
     host
 }
 
@@ -21,7 +16,6 @@ fn removal(f: &Fixture) -> crate::remote_removal::Removal {
         f.auth.pool.clone(),
         crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
         crate::remote_runtime::RemoteHosts::default(),
-        PathBuf::new(),
     )
 }
 
@@ -60,7 +54,7 @@ async fn reviewed_removal_revokes_offline_host_and_cannot_replay() {
     let start = service.start(&f.session, host, true, NOW).await.unwrap();
     // The dry run says what will happen and changes nothing.
     assert_eq!(start["action"]["host_id"], json!(host));
-    assert_eq!(start["action"]["host"], "root@host.example");
+    assert_eq!(start["action"]["host"], "worker");
     assert_eq!(start["review_expires_in"], 120);
     assert!(start.get("ceremony").is_none(), "D339: no passkey ceremony");
     assert!(live(&f, host).await);
@@ -79,29 +73,15 @@ async fn reviewed_removal_revokes_offline_host_and_cannot_replay() {
     // #409: the removal outbox asks the host when it next connects; the
     // removal itself makes no network call.
     assert_eq!(result["host_cleanup"], "pending");
-    // #235: the toast still hands over the commands that remove the rootful
-    // install on the machine itself, for a host that never comes back.
     let message = result["message"].as_str().unwrap();
     assert_eq!(result["state"], "pending");
     assert!(message.contains("revoked, cleanup pending"));
-    let command = result["manual"].as_str().unwrap();
-    assert!(
-        message.contains(command),
-        "pending response hid the manual command: {message}"
-    );
     assert!(
         !message.contains("must reconnect"),
         "online cleanup need not reconnect"
     );
-    // The commands run the installed binary's own ownership-checked uninstall
-    // for exactly this host; they delete nothing by name.
-    assert_eq!(
-        result["manual"],
-        format!(
-            "/usr/local/bin/infraternal --bootstrap-uninstall {}",
-            host.simple()
-        )
-    );
+    // An installation the server did not record gets no command to copy.
+    assert_eq!(result["manual"], Value::Null);
     assert!(
         service
             .finish_host(&f.session, host, review, NOW)
@@ -150,11 +130,6 @@ async fn reviewed_removal_revokes_offline_host_and_cannot_replay() {
         restarted.start(&f.session, host, true, NOW).await.is_err(),
         "a completed removal refuses a fresh review"
     );
-    let coordinates: i64 = sqlx::query_scalar("SELECT count(*) FROM remote_host_bootstrap")
-        .fetch_one(&f.auth.pool)
-        .await
-        .unwrap();
-    assert_eq!(coordinates, 0);
     // The removal is recorded, as before D339.
     let recorded: (String, i64) =
         sqlx::query_as("SELECT owner_id,uninstall FROM remote_host_removals WHERE host_id=?")
@@ -261,12 +236,7 @@ async fn logout_or_account_removal_after_removal_start_preserves_host() {
 async fn a_hosts_write_key_dry_runs_then_removes_without_a_tap() {
     let f = fixture().await;
     let host = Uuid::new_v4();
-    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,?,'rootful',0,1)").bind(host.as_bytes().as_slice()).bind(&f.user).execute(&f.auth.pool).await.unwrap();
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,trust_lookup) VALUES(?,'root@host.example',NULL)")
-        .bind(host.as_bytes().as_slice())
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,hostname) VALUES(?,?,'rootful',0,1,'worker')").bind(host.as_bytes().as_slice()).bind(&f.user).execute(&f.auth.pool).await.unwrap();
     let key_hash = hash("fixture-removal-key-never-print");
     let now = crate::runtime::unix_seconds().unwrap();
     sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'fixture-cli','[\"hosts:write\"]',?,?,0)")
@@ -280,12 +250,11 @@ async fn a_hosts_write_key_dry_runs_then_removes_without_a_tap() {
         f.auth.pool.clone(),
         crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
         crate::remote_runtime::RemoteHosts::default(),
-        PathBuf::new(),
     );
 
     let review = service.review_with_key(&f.user, host).await.unwrap();
     assert_eq!(review["dry_run"], true);
-    assert_eq!(review["host"], "host.example");
+    assert_eq!(review["host"], "worker");
     assert_eq!(review["uninstall"], true);
     let revoked = |pool: sqlx::SqlitePool| async move {
         sqlx::query_scalar::<_, bool>("SELECT revoked_at IS NOT NULL FROM remote_hosts WHERE id=?")
@@ -344,7 +313,6 @@ async fn key_removal_refuses_revoked_keys_foreign_hosts_and_missing_scope() {
         f.auth.pool.clone(),
         crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
         crate::remote_runtime::RemoteHosts::default(),
-        PathBuf::new(),
     );
     for (name, scopes, dead) in [
         ("fixture-dead-removal-key", "[\"hosts:write\"]", 1),
@@ -439,57 +407,6 @@ async fn offline_removals_do_not_block_other_revocations() {
     eprintln!("J196 offline removal flood: nine distinct denials committed, cleanup pending");
 }
 
-/// Bootstrap coordinates remain available while denial is pending, and only
-/// the exact person's durable receipt may remove them.
-#[tokio::test]
-async fn pending_removal_retains_bootstrap_until_durable_receipt() {
-    let f = fixture().await;
-    let host = owned_host(&f).await;
-    let service = removal(&f);
-    let start = service.start(&f.session, host, true, NOW).await.unwrap();
-    let result = service
-        .finish_host(&f.session, host, str_field(&start, "review"), NOW)
-        .await
-        .unwrap();
-    assert_eq!(result["state"], "pending");
-    let coordinates: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM remote_host_bootstrap WHERE host_id=?")
-            .bind(host.as_bytes().as_slice())
-            .fetch_one(&f.auth.pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        coordinates, 1,
-        "pending cleanup discarded its bootstrap coordinates"
-    );
-    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
-    store
-        .confirm_login_cleanup(host, Uuid::new_v4())
-        .await
-        .unwrap();
-    let coordinates: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM remote_host_bootstrap WHERE host_id=?")
-            .bind(host.as_bytes().as_slice())
-            .fetch_one(&f.auth.pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        coordinates, 1,
-        "foreign receipt discarded bootstrap coordinates"
-    );
-    store
-        .confirm_login_cleanup(host, Uuid::parse_str(&f.user).unwrap())
-        .await
-        .unwrap();
-    let coordinates: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM remote_host_bootstrap WHERE host_id=?")
-            .bind(host.as_bytes().as_slice())
-            .fetch_one(&f.auth.pool)
-            .await
-            .unwrap();
-    assert_eq!(coordinates, 0);
-}
-
 /// Pending describes a missing durable receipt, independently of whether the
 /// host is connected or whether its installation is retained.
 #[tokio::test]
@@ -517,44 +434,6 @@ async fn pending_removal_does_not_claim_a_reconnect_is_required() {
     );
 }
 
-/// J269 reproducer: after a pending removal, the production duplicate-address
-/// queries (`bootstrap_remote.rs` `existing_host`, `remote_http.rs` `occupied`,
-/// and `check_stuck_install`'s ownership row) are evaluated verbatim.
-#[tokio::test]
-async fn pending_removal_releases_its_bootstrap_coordinates() {
-    let f = fixture().await;
-    let host = owned_host(&f).await;
-    let service = removal(&f);
-    let start = service.start(&f.session, host, true, NOW).await.unwrap();
-    let result = service
-        .finish_host(&f.session, host, str_field(&start, "review"), NOW)
-        .await
-        .unwrap();
-    assert_eq!(result["state"], "pending");
-    let lookup: Option<&str> = None;
-    let existing: Option<Vec<u8>> = sqlx::query_scalar("SELECT h.id FROM remote_host_bootstrap b JOIN remote_hosts h ON h.id=b.host_id WHERE h.owner_id=? AND h.revoked_at IS NULL AND NOT EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=h.id) AND (b.address=? OR (? IS NOT NULL AND b.trust_lookup=?)) ORDER BY (b.address=?) DESC, h.id LIMIT 1")
-        .bind(&f.user).bind("root@host.example").bind(lookup).bind(lookup).bind("root@host.example")
-        .fetch_optional(&f.auth.pool).await.unwrap();
-    let occupied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_host_bootstrap b JOIN remote_hosts h ON h.id=b.host_id WHERE h.owner_id=? AND h.revoked_at IS NULL AND NOT EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=h.id) AND (b.address=? OR (? IS NOT NULL AND b.trust_lookup=?)))")
-        .bind(&f.user).bind("root@host.example").bind(lookup).bind(lookup)
-        .fetch_one(&f.auth.pool).await.unwrap();
-    let row: Option<(String, bool, bool)> = sqlx::query_as("SELECT h.owner_id, h.revoked_at IS NOT NULL, EXISTS(SELECT 1 FROM remote_host_bootstrap b WHERE b.host_id=h.id AND (b.address=? OR (? IS NOT NULL AND b.trust_lookup=?))) FROM remote_hosts h WHERE h.id=? AND NOT EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=h.id)")
-        .bind("root@host.example").bind(lookup).bind(lookup).bind(host.as_bytes().as_slice())
-        .fetch_optional(&f.auth.pool).await.unwrap();
-    let stuck_ours =
-        row.is_some_and(|(owner, revoked, matches)| owner == f.user && !revoked && matches);
-    let message = result["message"].as_str().unwrap();
-    eprintln!(
-        "J269 pending removal: already_added_host={} issue_occupied={occupied} stuck_install_ours={stuck_ours} message={message:?}",
-        existing.is_some()
-    );
-    assert_eq!(
-        (existing.is_some(), occupied, stuck_ours),
-        (false, false, false),
-        "pending removal still owns bootstrap coordinates"
-    );
-}
-
 /// Pending cleanup names the host once and does not claim its inventory row is gone.
 #[tokio::test]
 async fn pending_removal_describes_one_host_without_claiming_completion() {
@@ -571,7 +450,7 @@ async fn pending_removal_describes_one_host_without_claiming_completion() {
             .await
             .unwrap();
         let message = result["message"].as_str().unwrap();
-        assert_eq!(message.matches("host.example").count(), 1, "{message}");
+        assert_eq!(message.matches("worker").count(), 1, "{message}");
         assert!(!message.contains("was removed"), "{message}");
         assert!(message.contains("revoked, cleanup pending"), "{message}");
         if let Some(manual) = result["manual"].as_str() {
@@ -1065,11 +944,6 @@ async fn forget_message_matches_inventory_name() {
     };
     for hostname in [None, Some("Workshop.local")] {
         let host = forget_fixture(&f, true).await;
-        sqlx::query("DELETE FROM remote_host_bootstrap WHERE host_id=?")
-            .bind(host.as_bytes().as_slice())
-            .execute(&f.auth.pool)
-            .await
-            .unwrap();
         sqlx::query("UPDATE remote_hosts SET hostname=?,reported_os='macOS' WHERE id=?")
             .bind(hostname)
             .bind(host.as_bytes().as_slice())
@@ -1129,11 +1003,7 @@ async fn forget_pending_host_keeps_audit_and_denial() {
     .await
     .unwrap();
     assert_eq!(prior_audit, 1, "earlier audit records stay unchanged");
-    for table in [
-        "remote_host_removals",
-        "remote_login_cleanup",
-        "remote_host_bootstrap",
-    ] {
+    for table in ["remote_host_removals", "remote_login_cleanup"] {
         let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {table} WHERE host_id=?"
         )))
@@ -1825,8 +1695,6 @@ async fn managed_host_removal_routes_cannot_start_a_writer_without_approval() {
             &f.auth,
             &people,
             Some(&service),
-            #[cfg(all(feature = "ssh", feature = "remote"))]
-            None,
             &f.session,
             request,
             str_field(&start, "ceremony"),
@@ -1927,8 +1795,6 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
                 &f.auth,
                 &people,
                 Some(&service),
-                #[cfg(all(feature = "ssh", feature = "remote"))]
-                None,
                 &f.session,
                 request,
                 str_field(&start, "ceremony"),
@@ -2389,48 +2255,6 @@ async fn self_uninstall_ends_linked_console_sign_in() {
     assert_eq!(*revocations.borrow_and_update(), Some(hash(&console)));
 }
 
-/// P1-1: abandoned bootstrap retirement (`deny_abandoned_bootstrap`) and startup retirement
-/// (`retire_unfinished_bootstraps`) both end linked Console sign-ins in the same transaction.
-#[tokio::test]
-async fn bootstrap_retirement_ends_linked_console_sign_in() {
-    let mut f = fixture().await;
-    let abandoned = owned_host(&f).await;
-    let unfinished = owned_host(&f).await;
-    for host in [abandoned, unfinished] {
-        sqlx::query("INSERT INTO remote_bootstrap_retirement_intents(host_id) VALUES(?)")
-            .bind(host.as_bytes().as_slice())
-            .execute(&f.auth.pool)
-            .await
-            .unwrap();
-    }
-    let tok_abandoned = redeem_native_console(&mut f, Some(abandoned))
-        .await
-        .unwrap();
-    let tok_unfinished = redeem_native_console(&mut f, Some(unfinished))
-        .await
-        .unwrap();
-
-    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
-    store.set_auth(f.auth.clone());
-
-    let mut revocations = f.auth.revocation_events(&f.user);
-    store
-        .deny_abandoned_bootstrap(&f.user, abandoned, NOW)
-        .await
-        .unwrap();
-    assert!(f.auth.session(&tok_abandoned, NOW).await.is_err());
-    assert!(revocations.has_changed().unwrap());
-    assert_eq!(*revocations.borrow_and_update(), Some(hash(&tok_abandoned)));
-
-    store.retire_unfinished_bootstraps().await.unwrap();
-    assert!(f.auth.session(&tok_unfinished, NOW).await.is_err());
-    assert!(revocations.has_changed().unwrap());
-    assert_eq!(
-        *revocations.borrow_and_update(),
-        Some(hash(&tok_unfinished))
-    );
-}
-
 /// P3-4: `forget_publish` ends any remaining linked Console sign-in in the same transaction
 /// and publishes its revocation event.
 #[tokio::test]
@@ -2671,7 +2495,6 @@ async fn approved_host_removal_ends_native_console_session_and_socket() {
         f.auth.pool.clone(),
         store.clone(),
         crate::remote_runtime::RemoteHosts::default(),
-        std::env::temp_dir(),
     );
     let people = PeopleRemoval::new(
         store,
@@ -2738,8 +2561,6 @@ async fn approved_host_removal_ends_native_console_session_and_socket() {
             &f.auth,
             &people,
             Some(&service),
-            #[cfg(all(feature = "ssh", feature = "remote"))]
-            None,
             &f.session,
             request,
             str_field(&start, "ceremony"),
@@ -3197,22 +3018,6 @@ async fn owns_host_grant_refuses_marked_host() {
         .await
         .unwrap();
     assert!(service.holds_host_grant_for_test(&f.user, host).await);
-}
-
-/// Startup bootstrap retirement clears the server agent mark in the same transaction (#901).
-#[tokio::test]
-async fn bootstrap_retirement_clears_server_agent_mark() {
-    let f = fixture().await;
-    let host = owned_host(&f).await;
-    mark_server_agent(&f, host).await;
-    sqlx::query("INSERT INTO remote_bootstrap_retirement_intents(host_id) VALUES(?)")
-        .bind(host.as_bytes().as_slice())
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
-    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
-    store.retire_unfinished_bootstraps().await.unwrap();
-    assert_eq!(server_agent_mark(&f).await, None);
 }
 
 /// Device retirement clears the server agent mark in the same transaction (#901).

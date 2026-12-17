@@ -65,8 +65,6 @@ export interface CoreScreenOptions {
   canvas?: "strip" | "clusters";
   /** Reserves the compact phone controls' space while their module loads. */
   phoneContext?: boolean;
-  /** Offers "Add hosts" in the palette (the add-host flow exists). */
-  addHostEntry?: boolean;
   /** Settings is a view on the canvas, not an overlay: every way of opening it dispatches `proto:settings:<section>`. */
   settingsView?: boolean;
   /** The signed-in user's display name, shown in the sidebar footer (canvas preview only). */
@@ -335,7 +333,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   if (__CLUSTERS_PREVIEW__) (window as unknown as { __toast?: ToastController }).__toast = toast;
   // Whether any floating thing is open (the test-double badge steps aside for it). A flag from script:
   // `:has()` selectors on the screen or the body would re-evaluate on every change below them.
-  const OVERLAYS = ".sidebar:not([hidden]), .palette:not([hidden]), .ui-toast:not([hidden]), .ah-float, .canvas-popover, .ui-settings, .ui-shortcuts";
+  const OVERLAYS = ".sidebar:not([hidden]), .palette:not([hidden]), .ui-toast:not([hidden]), .ic-float, .canvas-popover, .ui-settings, .ui-shortcuts";
   let overlayQueued = false;
   const syncOverlay = (): void => {
     overlayQueued = false;
@@ -344,7 +342,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   // Only a change to one of the floating things can change the answer. The terminals add and remove nodes all the time
   // (every window, every output), and re-running `querySelector` over the whole screen for each of those was the top
   // item of the main thread with 54 terminals open (90-120 ms of every second).
-  const OVERLAY_NODE = ".sidebar, .palette, .ui-toast, .ah-float, .canvas-popover, .ui-settings, .ui-shortcuts, .ui-confirm-tip";
+  const OVERLAY_NODE = ".sidebar, .palette, .ui-toast, .ic-float, .canvas-popover, .ui-settings, .ui-shortcuts, .ui-confirm-tip";
   const relevantNode = (n: Node): boolean => n.nodeType === 1 && ((n as Element).matches(OVERLAY_NODE) || (n as Element).querySelector(OVERLAY_NODE) !== null);
   const overlayWatch = new MutationObserver((records) => {
     if (overlayQueued) return;
@@ -611,9 +609,6 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       ...LEVEL_NAMES.map((name, i) => ({ group: "Transparency", glyph: "◫", label: `Card transparency: ${name}`, hint: "popovers, palette, sidebar", action: `card:${i + 1}` })),
       ...LEVEL_NAMES.map((name, i) => ({ group: "Transparency", glyph: "◫", label: `Window transparency: ${name}`, hint: "terminals and window cards", action: `windows:${i + 1}` })),
     ]),
-    ...(options.addHostEntry ? [
-      { group: "Actions", glyph: "+", label: "Add devices", hint: "", action: "proto:addhost" },
-    ] : []),
     ...(options.canvas ? [
       { group: "Help", glyph: "?", label: "Show keyboard shortcuts", hint: keyboardLikely() ? bindingLabel("shortcuts") || "?" : "", action: "shortcuts:open" },
       // The hint carries the aliases, so "version", "build" and "commit" find it.
@@ -1056,7 +1051,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       // An open menu or confirmation (the profile pill's menu, a sign-out question, a row's in-row question) or a revealed row
       // (row-menu.ts closes it) closes first and keeps the sidebar it hangs from.
       if (palette.hidden && document.querySelector(".ui-anchored-popover, .ui-confirm-tip[data-open='true'], .ui-row-ask, [data-swiped]")) return;
-      // The palette owns this Escape: it stops here, so a canvas flow (the add-host wizard listens in the document's
+      // The palette owns this Escape: it stops here, so a canvas card (one that listens in the document's
       // capture phase, after this window listener) stays open. The capture order is what makes stopping necessary.
       if (!palette.hidden) { setPalette(false); event.preventDefault(); event.stopPropagation(); }
       else if (!sidebar.hidden) { setSidebar(false, true); event.preventDefault(); }

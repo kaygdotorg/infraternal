@@ -2,7 +2,7 @@
 //! attach a terminal directly on a node [D10 amended, D416], #580.
 //!
 //! The contract is contracts/node-service.md §5. The checks are those of a
-//! terminal open has always had (ownership, upgrade admission, a fresh login
+//! terminal open has always had (ownership, open admission, a fresh login
 //! grant, the preferred account); only the bytes then go around the server.
 //! The same checks serve the browser mesh lease ([`browser_terminal`]), which is
 //! now the only way a browser opens a terminal (#893, D422 as amended).
@@ -149,17 +149,13 @@ pub(super) async fn permit(
         .await
         .map_err(|_| unavailable())?
         .addresses;
-    // Held until the new session is recorded, so a root upgrade cannot start in
-    // between (D393).
-    let _admission = state
-        .remote_hosts
-        .admit_terminal_open(host)
-        .map_err(|refused| {
-            AgentError::OpenRefused(match refused {
-                crate::remote_runtime::AdmissionRefused::Upgrading => OpenRefusal::HostUpgrading,
-                crate::remote_runtime::AdmissionRefused::Unavailable => OpenRefusal::Unavailable,
-            })
-        })?;
+    // Held until the new session is recorded, so the open is counted while it
+    // is written.
+    let _admission = state.remote_hosts.admit_terminal_open(host).map_err(
+        |crate::remote_runtime::AdmissionRefused::Unavailable| {
+            AgentError::OpenRefused(OpenRefusal::Unavailable)
+        },
+    )?;
     // The committed rule revision, read before the grant: the permission is
     // recorded only if the rules did not change in between, so a rule commit is
     // never missed by the engine that cuts sessions the rules no longer allow.
@@ -288,7 +284,7 @@ pub(super) async fn permit(
     Ok(response)
 }
 
-/// The checks a terminal open or attach on `host` gets after ownership and upgrade admission,
+/// The checks a terminal open or attach on `host` gets after ownership and open admission,
 /// shared by `session.permit` and the browser mesh lease (`crate::browser_mesh`, #580): a fresh
 /// login grant, then for an attach the session's owner, liveness and account, or for a new
 /// shell the preferred account. Returns the login grant, the account the shell runs as, and the
@@ -423,8 +419,8 @@ pub(super) async fn record_open(
 }
 
 /// What a browser mesh lease grants one browser on one host (`crate::browser_mesh`, #580),
-/// once [`browser_terminal`] has checked it. It holds the device's upgrade admission until it
-/// is dropped, so a root upgrade cannot start between the checks and the record (D393).
+/// once [`browser_terminal`] has checked it. It holds the device's open admission until it
+/// is dropped, so the open stays counted between the checks and the record.
 pub(crate) struct BrowserTerminal {
     /// The signed-in person.
     pub(crate) person: Uuid,
@@ -444,7 +440,7 @@ pub(crate) struct BrowserTerminal {
 }
 
 /// Check a browser mesh terminal as a terminal open has always been checked: ownership,
-/// upgrade admission, a fresh login grant, the account, and an unlocked sign-in. Nothing is
+/// open admission, a fresh login grant, the account, and an unlocked sign-in. Nothing is
 /// recorded here: a new shell is recorded by [`record_browser_open`] only after its device
 /// opened it (#893 plan r5 §1). No permission is signed: the coordinator hands the grant to
 /// the device over its authenticated leg B, so there is no classical-only signature on this
@@ -469,15 +465,11 @@ pub(crate) async fn browser_terminal(
     owns_remote_host(state, user, host)
         .await
         .map_err(|()| unavailable())?;
-    let admission = state
-        .remote_hosts
-        .admit_terminal_open(host)
-        .map_err(|refused| {
-            AgentError::OpenRefused(match refused {
-                crate::remote_runtime::AdmissionRefused::Upgrading => OpenRefusal::HostUpgrading,
-                crate::remote_runtime::AdmissionRefused::Unavailable => OpenRefusal::Unavailable,
-            })
-        })?;
+    let admission = state.remote_hosts.admit_terminal_open(host).map_err(
+        |crate::remote_runtime::AdmissionRefused::Unavailable| {
+            AgentError::OpenRefused(OpenRefusal::Unavailable)
+        },
+    )?;
     let (login, account, grant) = terminal_grant(
         state,
         user,
@@ -517,7 +509,7 @@ pub(crate) async fn browser_terminal(
 }
 
 /// Record a new shell that its device has opened, as the account the device reported
-/// (`resolved`), while `terminal` still holds the upgrade admission (#893 plan r5 §1).
+/// (`resolved`), while `terminal` still holds the open admission (#893 plan r5 §1).
 ///
 /// The coordinator checks the account again first: the person's rules must allow it, and
 /// when the person asked for a named account the device must have opened exactly that one.

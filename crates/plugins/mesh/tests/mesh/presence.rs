@@ -25,12 +25,8 @@ async fn service() -> (MeshService, NodeId, NodeId) {
         .unwrap();
     sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
     let host = uuid::Uuid::parse_str(HOST).unwrap();
-    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)").bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,'root@minipc01')")
-        .bind(host.as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
+    // The host's last reported hostname names its node.
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,hostname) VALUES(?,'owner','rootful',0,1,'minipc01')").bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
     let service = MeshService::new(pool);
     let store = service.dataplane();
     let (server, _) =

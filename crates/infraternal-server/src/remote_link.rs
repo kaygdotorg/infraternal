@@ -32,35 +32,12 @@ static TEST_LINKS: std::sync::LazyLock<
 
 /// Remote TCP keeps the existing mux; native QUIC fans raw streams into bounded actor delivery.
 enum LinkTransport {
-    #[cfg(feature = "ssh")]
-    Ssh {
-        channel: infraternal_plugin_ssh::duplex::Duplex,
-        _session: Arc<dyn infraternal_plugin_ssh::transport::SshSession>,
-        prefix: Mutex<Option<Bytes>>,
-    },
     Tcp {
         channel: TcpTls,
         receive: Mutex<Receive>,
         prefix: Mutex<Option<Bytes>>,
     },
     Quic(QuicLink),
-}
-
-/// Drain the authenticated SSH greeting prefix before reading later channel bytes.
-#[cfg(feature = "ssh")]
-async fn read_ssh_transport(
-    channel: &infraternal_plugin_ssh::duplex::Duplex,
-    prefix: &Mutex<Option<Bytes>>,
-    target: &mut BytesMut,
-    scratch: &mut [u8],
-) -> io::Result<usize> {
-    if let Some(prefix) = prefix.lock().await.take() {
-        target.extend_from_slice(&prefix);
-        return Ok(prefix.len());
-    }
-    let count = channel.read(scratch).await?;
-    target.extend_from_slice(&scratch[..count]);
-    Ok(count)
 }
 
 /// Preserve greeting prefixes and decode the bounded TCP-style mux for app-listener links.
@@ -314,29 +291,12 @@ impl Drop for QuicLink {
     }
 }
 
-/// How long a freshly opened SSH link may take to deliver its Hello flight.
-///
-/// Production keeps the tight 5 s bound: a peer that stays silent that long is
-/// not an infraternal agent worth waiting for. Test builds get a hang guard
-/// instead, because their scripted peers are real `python3` processes and a
-/// gate host with a load average far above its core count can take longer than
-/// 5 s just to start one (admission tests failed that way, #443). Nothing
-/// asserts the production expiry, and the wait still ends at the first Hello.
-#[cfg(feature = "ssh")]
-const SSH_GREETING_BOUND: Duration = if cfg!(test) {
-    Duration::from_secs(120)
-} else {
-    Duration::from_secs(5)
-};
-
 impl RemoteLink {
-    /// The admitted logical QUIC tuple; TCP and SSH channels cannot move below their transport.
+    /// The admitted logical QUIC tuple; TCP channels cannot move below their transport.
     pub(crate) fn peer_address(&self) -> Option<std::net::SocketAddr> {
         match &self.transport {
             LinkTransport::Quic(link) => Some(link.connection.remote_address()),
             LinkTransport::Tcp { .. } => None,
-            #[cfg(feature = "ssh")]
-            LinkTransport::Ssh { .. } => None,
         }
     }
     /// Whether this link may carry terminal stream `stream_id`: a stream it
@@ -351,10 +311,6 @@ impl RemoteLink {
         !streams.closed && (streams.terminal.contains_key(&stream_id) || !streams.full())
     }
 
-    #[cfg(feature = "ssh")]
-    pub(crate) fn ssh_backed(&self) -> bool {
-        matches!(&self.transport, LinkTransport::Ssh { .. })
-    }
     pub(crate) fn authorize(mut self, authority: crate::remote_guard::AuthorityGuard) -> Self {
         self.authority = Some(authority);
         self
@@ -368,8 +324,6 @@ impl RemoteLink {
     /// End the link's transport at once, waking its reader and writer.
     pub(crate) fn retire(&self) {
         match &self.transport {
-            #[cfg(feature = "ssh")]
-            LinkTransport::Ssh { .. } => {}
             LinkTransport::Tcp { channel, .. } => channel.retire(),
             LinkTransport::Quic(link) => link.retire(),
         }
@@ -479,27 +433,6 @@ impl RemoteLink {
         if authority.cleanup_person().is_some() && !(stream == 0 && cleanup_frame) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        // A root upgrade's successor answers only its proof calls before the
-        // handover, and only its own uninstall once abandoned (J415 R2, R5):
-        // no terminal, plugin, mesh or native-stream traffic, even if misrouted.
-        if let Some(successor) = authority.successor_authority() {
-            let allowed = match frame {
-                Frame::Hello { .. } | Frame::Ping { .. } | Frame::Pong { .. } => true,
-                Frame::Call { action_id, .. } => match successor.purpose {
-                    crate::enrollment::promotion::SuccessorPurpose::Proof => {
-                        crate::remote_successor::PROOF_ACTIONS.contains(action_id)
-                    }
-                    crate::enrollment::promotion::SuccessorPurpose::Uninstall => {
-                        *action_id == infraternal_plugin_remote::UNINSTALL.id
-                            || *action_id == crate::remote_successor::ABANDON
-                    }
-                },
-                _ => false,
-            };
-            if !(stream == 0 && allowed) {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-        }
         let _permit = authority.write_permit().await?;
         tokio::select! {
             biased;
@@ -509,74 +442,6 @@ impl RemoteLink {
             },
             result = self.write_transport(stream, frame, muxed, open) => result,
         }
-    }
-
-    /// Wrap an opened SSH helper channel as a link, after reading its Hello flight.
-    ///
-    /// The peer's capabilities are read before the link is admitted; every byte
-    /// that arrived coalesced behind the Hello is kept for the actor's ordinary
-    /// greeting. Fails with `TimedOut` if no Hello arrives within
-    /// [`SSH_GREETING_BOUND`].
-    #[cfg(feature = "ssh")]
-    pub(crate) async fn ssh(
-        channel: infraternal_plugin_ssh::duplex::Duplex,
-        session: Arc<dyn infraternal_plugin_ssh::transport::SshSession>,
-    ) -> io::Result<Self> {
-        // Publication already carries Hello behind the session receipt in one
-        // write. Read that same flight before admitting capabilities, retaining
-        // every coalesced byte for the actor's ordinary greeting and replay.
-        let mut prefix = BytesMut::with_capacity(256);
-        let peer_caps = tokio::time::timeout(SSH_GREETING_BOUND, async {
-            let mut scratch = [0; 1024];
-            loop {
-                match infraternal_protocol::decode_muxed_frame(&prefix) {
-                    Ok(decoded) => {
-                        if decoded.stream_id != 0 {
-                            return Err(io::ErrorKind::InvalidData.into());
-                        }
-                        let Frame::Hello {
-                            version: 1, caps, ..
-                        } = decoded.frame
-                        else {
-                            return Err(io::ErrorKind::InvalidData.into());
-                        };
-                        return Ok::<_, io::Error>(caps);
-                    }
-                    Err(infraternal_protocol::DecodeError::Incomplete) => {}
-                    Err(_) => return Err(io::ErrorKind::InvalidData.into()),
-                }
-                // Two canonical u32 varints add at most ten prefix bytes; keep
-                // the wire's existing frame bound, including long client info.
-                let remaining =
-                    (infraternal_protocol::MAX_FRAME_LEN + 10).saturating_sub(prefix.len());
-                if remaining == 0 {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                let limit = remaining.min(scratch.len());
-                let count = channel.read(&mut scratch[..limit]).await?;
-                if count == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                prefix.extend_from_slice(&scratch[..count]);
-            }
-        })
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        Ok(Self {
-            path_proof: None,
-            #[cfg(all(test, feature = "mesh-transport-proof"))]
-            diagnostic_peer: None,
-            transport: LinkTransport::Ssh {
-                channel,
-                _session: session,
-                prefix: Mutex::new(Some(prefix.freeze())),
-            },
-            authority: None,
-            renewal: std::sync::atomic::AtomicBool::new(false),
-            peer_caps: peer_caps.into(),
-            greeting_sent: false,
-            priming: Arc::new(std::sync::Mutex::new(None)),
-        })
     }
 
     #[cfg(test)]
@@ -710,10 +575,6 @@ impl RemoteLink {
         #[allow(unused_variables)] scratch: &mut [u8],
     ) -> io::Result<usize> {
         match &self.transport {
-            #[cfg(feature = "ssh")]
-            LinkTransport::Ssh {
-                channel, prefix, ..
-            } => read_ssh_transport(channel, prefix, target, scratch).await,
             LinkTransport::Tcp {
                 channel,
                 receive,
@@ -833,8 +694,6 @@ impl RemoteLink {
         match &self.transport {
             LinkTransport::Quic(link) => !link.incoming.lock().await.control.is_empty(),
             LinkTransport::Tcp { .. } => false,
-            #[cfg(feature = "ssh")]
-            LinkTransport::Ssh { .. } => false,
         }
     }
     /// Observe bounded native ownership without waiting on an actor-held lock.
@@ -898,8 +757,6 @@ impl RemoteLink {
         match &self.transport {
             LinkTransport::Quic(link) => Some(link.connection.remote_address()),
             LinkTransport::Tcp { .. } => None,
-            #[cfg(feature = "ssh")]
-            LinkTransport::Ssh { .. } => None,
         }
     }
 
@@ -909,8 +766,6 @@ impl RemoteLink {
         match &self.transport {
             LinkTransport::Quic(link) => Some(link.connection.stats().frame_rx.stop_sending),
             LinkTransport::Tcp { .. } => None,
-            #[cfg(feature = "ssh")]
-            LinkTransport::Ssh { .. } => None,
         }
     }
 
@@ -929,8 +784,6 @@ impl RemoteLink {
             connection: match &self.transport {
                 LinkTransport::Quic(link) => Some(link.connection.clone()),
                 LinkTransport::Tcp { .. } => None,
-                #[cfg(feature = "ssh")]
-                LinkTransport::Ssh { .. } => None,
             },
             admitted: false,
         }
@@ -944,12 +797,10 @@ impl RemoteLink {
         match &self.transport {
             LinkTransport::Quic(link) => Some(link.connection.clone()),
             LinkTransport::Tcp { .. } => None,
-            #[cfg(feature = "ssh")]
-            LinkTransport::Ssh { .. } => None,
         }
     }
     /// Whether TLS over TCP carries this link: the web port's `WebSocket` link
-    /// or a direct TCP link, never a QUIC or SSH one.
+    /// or a direct TCP link, never a QUIC one.
     pub(crate) fn over_tcp(&self) -> bool {
         matches!(self.transport, LinkTransport::Tcp { .. })
     }
@@ -1101,8 +952,6 @@ impl RemoteLink {
             return Ok(());
         }
         match &self.transport {
-            #[cfg(feature = "ssh")]
-            LinkTransport::Ssh { channel, .. } => channel.write(muxed).await,
             LinkTransport::Tcp { channel, .. } => channel.write(muxed).await,
             LinkTransport::Quic(link) => {
                 let terminal_close = stream != 0 && matches!(frame, Frame::Close { .. });
@@ -1356,8 +1205,6 @@ impl RemoteLink {
         match &link.transport {
             LinkTransport::Quic(native) => Some(native.connection.clone()),
             LinkTransport::Tcp { .. } => None,
-            #[cfg(feature = "ssh")]
-            LinkTransport::Ssh { .. } => None,
         }
     }
 }
@@ -1445,5 +1292,26 @@ mod pump_regression_tests {
         drop(incoming);
         let mut pumps = quic.pumps.lock().await;
         while pumps.try_join_next().is_some() {}
+    }
+}
+
+/// The transports a host link may ride.
+#[cfg(test)]
+mod transport_tests {
+    use super::LinkTransport;
+
+    /// A link rides TCP or QUIC and nothing else since the SSH carrier went (#1140). The
+    /// match is exhaustive, so a transport added later stops this test from compiling until
+    /// it is reviewed here.
+    #[test]
+    fn link_transport_is_tcp_or_quic() {
+        fn name(transport: &LinkTransport) -> &'static str {
+            match transport {
+                LinkTransport::Tcp { .. } => "tcp",
+                LinkTransport::Quic(_) => "quic",
+            }
+        }
+        let named: fn(&LinkTransport) -> &'static str = name;
+        let _ = named;
     }
 }

@@ -11,7 +11,6 @@ A request binds the authenticated requester, action ID, canonical target, exact 
 | Intent | Proof case |
 | --- | --- |
 | Release and Publish reads and writes | A read needs live authority. Ordinary browser changes can need the admin window. Approved scoped keys and the D400 local recovery path keep their ordinary rules. |
-| Scoped root SSH setup | The validated root intent for `ssh.start` needs an exact owner approval before the first runner operation. Rootless setup keeps its existing checks. Root consent remains a separate input. |
 | Delete a host | A dry run reads the consequences. The mutation needs an exact tap bound to the host and reviewed cleanup options. |
 | Remove a person | Bind the exact person and the reviewed consequences to the tap. The People writer checks both parties before changing access. |
 | Wipe data | Bind the exact data and target to the tap before any deletion. Add the case before the first adapter exposes the operation. |

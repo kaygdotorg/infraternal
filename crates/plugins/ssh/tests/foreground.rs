@@ -1,4 +1,4 @@
-//! Uses the real OpenSSH option parser to verify foreground option precedence for bootstrap children.
+//! Uses the real OpenSSH option parser to verify foreground option precedence for owned SSH children.
 #![allow(clippy::unwrap_used)]
 
 mod common;

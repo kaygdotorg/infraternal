@@ -393,7 +393,7 @@ test("a refusal withdraws every line; a failed fetch keeps what is shown", async
 
 /** The shared Inbox fixture also covers a pending CA copy at sign-in. */
 test.each([true, false])("a pending CA copy offers the right next step with locked=%s", async (locked) => {
-  const { makeAuthorityControl } = await import("./addhost/authority-control.on-demand");
+  const { makeAuthorityControl } = await import("./authority/authority-control.on-demand");
   const notices: Parameters<CoreScreen["toast"]["show"]>[0][] = [];
   const core = {
     addPaletteProvider: () => () => {},
@@ -403,9 +403,9 @@ test.each([true, false])("a pending CA copy offers the right next step with lock
   const service = {
     authorityStatus: async () => ({ initialized: true, locked, pending_copy: setups === 0 }),
     unlockAuthority: async () => { setups++; },
-  } as Pick<import("./addhost/service").ProvisioningService, "authorityStatus" | "unlockAuthority">;
+  } as Pick<import("./authority/authority-service").AuthorityService, "authorityStatus" | "unlockAuthority">;
   const control = makeAuthorityControl(core, {
-    service: async () => service as import("./addhost/service").ProvisioningService,
+    service: async () => service as import("./authority/authority-service").AuthorityService,
     hasRemoteHosts: () => false,
   });
 

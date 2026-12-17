@@ -98,7 +98,7 @@ def seed(state, openssl, host, app_port, remote_port):
                    "SELECT ?, id, ?, ?, ? FROM users WHERE owner=1",
                    (host.bytes, "rootful" if os.getuid() == 0 else "rootless", os.getuid(), start))
         db.execute("INSERT INTO remote_certificates(fingerprint, host_id, issuer_fingerprint, "
-                   "public_key, not_before, not_after, execution_uid, role) VALUES (?, ?, ?, ?, ?, ?, ?, 'active')",
+                   "public_key, not_before, not_after, execution_uid) VALUES (?, ?, ?, ?, ?, ?, ?)",
                    (sha256(host_cert).digest(), host.bytes, sha256(issuer).digest(), raw, start, end, os.getuid()))
     agent = state / "host"
     agent.mkdir(mode=0o700)

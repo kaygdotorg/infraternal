@@ -1,7 +1,7 @@
 /**
  * The build's identity as `build.ts` injected it: the commit id (the output of
  * `git rev-parse HEAD` when the bundle was made), its ISO build time, and the signed release
- * version. They feed Settings, About, and the Add hosts link names the server's release
+ * version. They feed Settings and About, which name the server's release
  * channel from them (#799). Nothing here is hardcoded: a build outside a git checkout reports
  * "dev". The short form is the first seven characters.
  */

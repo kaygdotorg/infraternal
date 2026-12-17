@@ -352,7 +352,6 @@ fn rank(source: &str) -> u8 {
     match source {
         "hand" => 4,
         "server" => 3,
-        "record" => 2,
         "reported" => 1,
         _ => 0,
     }
@@ -446,16 +445,15 @@ fn move_aside(nodes: &[Named], holder: &Named, name: &str) -> Renamed {
         claim: None,
     }
 }
-/// Names a node of `host` (`id`, currently `current`) that `wanted` names, given every other node's name and the
-/// names the owner gave other hosts (`records`). Pure, so the whole decision is one place and testable.
+/// Names a node of `host` (`id`, currently `current`) that `wanted` names, given every other node's name. Pure,
+/// so the whole decision is one place and testable.
 ///
 /// Free: it takes the name. Held by a node of lower rank (an automatic name, never a person's): that node moves
 /// aside to the next free suffix of its *own* claim and this one takes it. Held by an equal or higher rank: this
 /// node, the newcomer, gets the suffix (`minipc01-2` … `-9`). A node that already holds a free suffix of its claim
-/// keeps it rather than shuffling to a lower one, so restarts in any order rename nothing. A reported hostname
-/// also yields to every other host's record name, enrolled or not, so a machine cannot pose as one the owner
-/// named. With no name, a node gets `fallback` (D339: `<os>-<first 6 characters of the id>`), suffixed on a
-/// collision; it keeps that name, suffix included, until a real one is known.
+/// keeps it rather than shuffling to a lower one, so restarts in any order rename nothing. With no name, a node
+/// gets `fallback` (D339: `<os>-<first 6 characters of the id>`), suffixed on a collision; it keeps that name,
+/// suffix included, until a real one is known.
 /// `None` keeps the current name.
 fn naming(
     nodes: &[Named],
@@ -463,7 +461,6 @@ fn naming(
     host: &str,
     current: Option<&str>,
     wanted: Option<(String, &'static str)>,
-    records: &[String],
     fallback: &str,
 ) -> Option<Naming> {
     let free = |base: &str, except: i64, skip: bool, taken: &str| {
@@ -495,9 +492,7 @@ fn naming(
         .iter()
         .find(|node| node.id != id && node.name == wanted);
     let mut moved = Vec::new();
-    let name = if source == "reported" && records.contains(&wanted) {
-        free(&wanted, id, true, "")
-    } else if let Some(holder) = holder.filter(|holder| rank(&holder.source) < rank(source)) {
+    let name = if let Some(holder) = holder.filter(|holder| rank(&holder.source) < rank(source)) {
         moved.push(move_aside(nodes, holder, &wanted));
         Some(wanted)
     } else {
@@ -511,10 +506,10 @@ fn naming(
             claim: Some(claim),
         }),
         (None, Some(current)) if current == format!("mesh-{host}") => {
-            naming(nodes, id, host, Some(current), None, records, fallback)
+            naming(nodes, id, host, Some(current), None, fallback)
         }
         (Some(_), _) | (None, Some(_)) => None,
-        (None, None) => naming(nodes, id, host, None, None, records, fallback),
+        (None, None) => naming(nodes, id, host, None, None, fallback),
     }
 }
 
@@ -596,36 +591,20 @@ fn is_marked(host: &str, marked: Option<uuid::Uuid>) -> bool {
     marked.is_some() && uuid::Uuid::parse_str(host).ok() == marked
 }
 
-/// What names a node of `host`, and who gives it, with the names the owner gave every other host.
+/// What names a node of `host`, and who gives it: the name to ask for (`None` when there is none) and the
+/// fallback name for a node that gets none (D339).
 ///
 /// The server's own device (the host the server agent mark names, #1116) is named after its own hostname, and
-/// `server` until it reports one; any other machine after the name the owner typed when adding it, else its
-/// reported hostname. `server` is never another machine's automatic name.
-/// Coordinates kept for pending cleanup do not reserve a removed machine's name.
+/// `server` until it reports one; any other device after the hostname it reports now, else the one it reported
+/// last (`remote_hosts.hostname`). `server` is never another device's automatic name. The fallback uses the OS the
+/// device's infraternal agent reported (`remote_hosts.reported_os`, D339, #337).
 async fn wanted_name(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     host: &str,
     reported: Option<&str>,
-) -> Result<WantedName, &'static str> {
+) -> Result<(Option<(String, &'static str)>, String), &'static str> {
     let own = host.replace('-', "").to_ascii_lowercase();
-    let mut recorded = None;
-    let mut os = None;
-    let mut records = Vec::new();
-    for row in
-        sqlx::query("SELECT lower(hex(b.host_id)) AS host,b.address,b.os FROM remote_host_bootstrap b WHERE NOT EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=b.host_id)")
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(|_| "Mesh storage unavailable.")?
-    {
-        let name = machine_name(&row.get::<String, _>("address"));
-        if row.get::<String, _>("host") == own {
-            recorded = name;
-            os = row.get::<Option<String>, _>("os");
-        } else {
-            records.extend(name);
-        }
-    }
-    let (cached, reported_os) = if let Ok(id) = uuid::Uuid::parse_str(host) {
+    let (cached, os) = if let Ok(id) = uuid::Uuid::parse_str(host) {
         sqlx::query_as::<_, (Option<String>, Option<String>)>(
             "SELECT hostname,reported_os FROM remote_hosts WHERE id=?",
         )
@@ -637,36 +616,25 @@ async fn wanted_name(
     } else {
         (None, None)
     };
-    // The SSH probe's OS name wins, as in the host list; a host that joined by invitation has no probe row, so
-    // the OS its agent reported in the Hello names its fallback (D339, #337).
-    let os = os.or(reported_os);
     let server = marked_server_device(tx)
         .await
         .map_err(|_| "Mesh storage unavailable.")?
         .is_some_and(|marked| is_marked(host, Some(marked)));
     if server {
         let wanted = reported.and_then(machine_name).map(|name| (name, "server"));
-        return Ok((wanted, records, SERVER_LABEL.to_owned()));
+        return Ok((wanted, SERVER_LABEL.to_owned()));
     }
     let usable = |name: &String| name != SERVER_LABEL;
-    let wanted = recorded
+    let wanted = reported
+        .and_then(machine_name)
         .filter(usable)
-        .map(|name| (name, "record"))
-        .or_else(|| {
-            reported
-                .and_then(machine_name)
-                .filter(usable)
-                .or_else(|| cached.as_deref().and_then(machine_name).filter(usable))
-                .map(|name| (name, "reported"))
-        });
+        .or_else(|| cached.as_deref().and_then(machine_name).filter(usable))
+        .map(|name| (name, "reported"));
     let fallback = infraternal_plugin_api::host_name::fallback_machine_name(os.as_deref(), &own);
-    Ok((wanted, records, fallback))
+    Ok((wanted, fallback))
 }
-/// What `wanted_name` decides: the name to ask for and who gives it, the names the owner gave other hosts, and the
-/// fallback name for a node that gets none (D339).
-type WantedName = (Option<(String, &'static str)>, Vec<String>, String);
 /// Frees `name` for `actor`'s choice on node `id` (`None` while enrolling a new one). A person outranks every
-/// automatic name (migration 0026), so a node holding `name` by record, report, placeholder or the server's own
+/// automatic name (migration 0026), so a node holding `name` by report, placeholder or the server's own
 /// hostname moves aside to a suffix of its own claim, audited under `actor` as an automatic rename with the
 /// change's revision. Returns the nodes moved so their scopes receive the change notice. The caller must
 /// authorize global node management before looking up names: target-only authority would expose hidden names
@@ -1748,10 +1716,9 @@ impl Store {
     /// [`Self::attach`], naming the node after the machine (TASTE "Machines are called by their names", #236).
     ///
     /// Who may name a node, strongest first: a person (`mesh.node.rename`, enrolment), never replaced; the server's
-    /// own hostname, on the server's node; the host record (the host part of the address the owner added it with,
-    /// the name its pill shows); `reported`, the hostname the machine's infraternal agent reports, only for a host
-    /// the record cannot name. A collision suffixes the weaker claim (`minipc01-2`), so a machine can never take
-    /// the server's name, `server`, or a name the owner gave another host. Each automatic rename is audited.
+    /// own hostname, on the server's node; `reported`, the hostname the machine's infraternal agent reports. A
+    /// collision suffixes the weaker claim (`minipc01-2`), so a machine can never take the server's name, `server`,
+    /// or a name a person gave another node. Each automatic rename is audited.
     /// Without any name a node gets `<os>-<first 6 characters of its id>` (D339) until one is known.
     /// # Errors
     /// Returns fixed public errors, not database input or authentication data.
@@ -1932,7 +1899,7 @@ impl Store {
         if removed {
             return Err(MEMBERSHIP_REMOVED);
         }
-        let (wanted, records, fallback) = wanted_name(&mut tx, host, reported).await?;
+        let (wanted, fallback) = wanted_name(&mut tx, host, reported).await?;
         let nodes = named_nodes(&mut tx)
             .await
             .map_err(|_| "Mesh storage unavailable.")?;
@@ -1956,10 +1923,9 @@ impl Store {
             let id: i64 = row.get("id");
             let name: String = row.get("name");
             // A person's name is final. Any automatic name is re-claimed on each attach, so a squatter yields
-            // once the owner's machine (or the server) comes along, and a placeholder heals.
+            // once the server's own device comes along, and a placeholder heals.
             if row.get::<String, _>("name_source") != "hand"
-                && let Some(naming) =
-                    naming(&nodes, id, host, Some(&name), wanted, &records, &fallback)
+                && let Some(naming) = naming(&nodes, id, host, Some(&name), wanted, &fallback)
             {
                 renamed = naming.moved;
                 renamed.push(Renamed {
@@ -2006,7 +1972,7 @@ impl Store {
         } else {
             let high:i64 = sqlx::query_scalar("UPDATE mesh_state SET node_id_high_water=node_id_high_water+1 WHERE singleton=1 AND node_id_high_water<9223372036854775807 RETURNING node_id_high_water").fetch_one(&mut *tx).await.map_err(|_|"Mesh storage unavailable.")?;
             // A new node always gets a name; only the nodes it moves aside are renames.
-            let naming = naming(&nodes, high, host, None, wanted, &records, &fallback)
+            let naming = naming(&nodes, high, host, None, wanted, &fallback)
                 .ok_or("Mesh identity invalid.")?;
             if key_held_by_another_node(&mut tx, key.0.as_slice(), None)
                 .await
@@ -2366,19 +2332,11 @@ impl Store {
         }
         let id: i64 = row.get("id");
         let current: String = row.get("name");
-        let (wanted, records, fallback) = wanted_name(&mut tx, host, None).await?;
+        let (wanted, fallback) = wanted_name(&mut tx, host, None).await?;
         let nodes = named_nodes(&mut tx)
             .await
             .map_err(|_| "Mesh storage unavailable.")?;
-        let Some(naming) = naming(
-            &nodes,
-            id,
-            host,
-            Some(&current),
-            wanted,
-            &records,
-            &fallback,
-        ) else {
+        let Some(naming) = naming(&nodes, id, host, Some(&current), wanted, &fallback) else {
             tx.rollback()
                 .await
                 .map_err(|_| "Mesh storage unavailable.")?;

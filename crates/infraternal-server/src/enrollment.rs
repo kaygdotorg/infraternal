@@ -16,11 +16,6 @@ use crate::identity_key::{IdentityKey, KeyAlgorithm};
 
 #[path = "remote_authority.rs"]
 pub(crate) mod authority;
-#[path = "bootstrap_retirement.rs"]
-mod bootstrap_retirement;
-/// The durable record of upgrading a host to root (D376).
-#[path = "remote_promotion.rs"]
-pub(crate) mod promotion;
 #[cfg(test)]
 pub(crate) use authority::RemovalAnswer;
 pub(crate) use authority::Retirement;
@@ -271,7 +266,8 @@ impl EnrollmentStore {
 
     /// Return the invitation's bound key, falling back to a legacy certificate key.
     /// A missing value covers pending and pre-upgrade invitations, both of which must fail closed.
-    #[cfg(any(feature = "ssh", test))]
+    /// Only the enrollment tests read it now that no setup flow checks a bound key.
+    #[cfg(test)]
     pub(crate) async fn host_key_digest(
         &self,
         host: Uuid,
@@ -518,8 +514,8 @@ impl EnrollmentStore {
         // uid the host row holds (J415 R1). The SELECT reads it in this write.
         let inserted = sqlx::query(
             "INSERT INTO remote_certificates (fingerprint, host_id, issuer_fingerprint, \
-             public_key, key_algorithm, not_before, not_after, role, execution_uid) \
-             SELECT ?, h.id, ?, ?, ?, ?, ?, 'active', h.execution_uid FROM remote_hosts h WHERE h.id=?",
+             public_key, key_algorithm, not_before, not_after, execution_uid) \
+             SELECT ?, h.id, ?, ?, ?, ?, ?, h.execution_uid FROM remote_hosts h WHERE h.id=?",
         )
         .bind(certificate.fingerprint.as_slice())
         .bind(certificate.issuer_fingerprint.as_slice())

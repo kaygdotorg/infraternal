@@ -35,12 +35,9 @@ pub(super) async fn https_listener(
 
 /// Serve `app` over plain HTTP on `listener`, the mode behind a proxy.
 /// Handlers see each connection's peer address through `ConnectInfo`.
-/// `before_serving` runs once the listener is ready and before the first
-/// accept; the server starts its payload warm-up there.
 pub(super) async fn serve_plain(
     listener: std::net::TcpListener,
     app: Router,
-    before_serving: impl FnOnce(),
 ) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
     let listener = TcpListener::from_std(listener)?.tap_io(|socket| {
@@ -53,7 +50,6 @@ pub(super) async fn serve_plain(
         // Keep video and floods out of the kernel's send buffer (#146).
         crate::send_queue::bound_unsent_queue(socket);
     });
-    before_serving();
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -104,7 +100,7 @@ mod tests {
             "/peer",
             get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
         );
-        let server = tokio::spawn(super::serve_plain(listener, app, || {}));
+        let server = tokio::spawn(super::serve_plain(listener, app));
         let mut client = tokio::net::TcpStream::connect(address)
             .await
             .expect("connect to the passed listener");

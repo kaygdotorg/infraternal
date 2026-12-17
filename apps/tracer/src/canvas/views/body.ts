@@ -51,8 +51,7 @@ export function makeBody(cx: Ctx, rec: WinRec): void {
       // A session id the window just learned (a new shell was created on the server): the inventory knows it is open.
       if (m.sessionId) cx.adapters.inventory?.attach(m.host, m.sessionId, m.session ? { name: m.session, pinned: m.sessionPinned === true } : undefined);
     }, exited: (status) => {
-      const setupPending = rec.setup?.isPending() ?? false;
-      if (shouldCloseWindowAfterExit(status, setupPending)) cx.win.close(rec);
+      if (shouldCloseWindowAfterExit(status, false)) cx.win.close(rec);
     }, refused: (message, action, calm) => cx.sessionUi?.refused(rec, message, action, calm) ?? false, unreachable: (message) => cx.sessionUi?.unreachable(rec, message) });
     rec.binding = binding;
     if (binding.connected === false) paintLink(rec, false, undefined);
@@ -99,11 +98,6 @@ export function makeBody(cx: Ctx, rec: WinRec): void {
     }, { rootMargin: "50%" });
     near.observe(body);
     rec.cleanup = () => { gone = true; near.disconnect(); release?.(); };
-    return;
-  }
-  if (m.kind === "flow") {
-    // A flow fills its own body (the add-host wizard); the window only gives it a frame and a place on the canvas.
-    body.classList.add("cl-flow");
     return;
   }
   if (m.kind === "logs") {

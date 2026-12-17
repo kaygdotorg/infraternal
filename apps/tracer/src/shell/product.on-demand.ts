@@ -14,13 +14,13 @@ import type { SettingsPanelContext } from "../canvas/views/settings-body.on-dema
 import { ICON } from "../canvas/views/icons";
 import type { RowsSource } from "../canvas/settings-rows/source";
 import type { MeshSource } from "../canvas/mesh/source";
+import type { LiveSessions } from "../canvas/sessions/live";
 import type { VaultSource } from "./sections/secrets-source";
 import type { PublishSource } from "./sections/publish.on-demand";
 import type { ContainerSource } from "./sections/containers.on-demand";
 import { mountShell, sectionLabel, type NavigationTarget, type Shell } from "./index";
 import { createShellLayout } from "./layout";
 import { createWindowRegistry } from "./registry";
-import type { AddHostServices } from "./sections/add-host.on-demand";
 import { registerDocs } from "./sections/docs";
 import { registerConnection, type ConnectionSource } from "./sections/connection";
 import type { ConsoleServices } from "./sections/console.on-demand";
@@ -28,7 +28,6 @@ import type { QuickTerminalController } from "./sections/quick-terminal.on-deman
 import { bindWorkspaceTransport, createWorkspaceCommands, createWorkspaceMenus, type EncryptedWorkspaceBinding } from "./workspaces";
 import { hostPaletteEntries } from "./host-palette";
 import { newTerminalTarget, terminalTarget } from "./sections/console-targets";
-import { hostAccessTarget } from "./sections/host-access";
 import { PUSH_WINDOW_EVENT } from "../push-link";
 
 /** True only in the preview build; the build replaces it, so a production build drops the mockup branches. */
@@ -41,7 +40,16 @@ export interface ProductShellServices {
   readonly connection: MuxConnection;
   readonly connectionSource: ConnectionSource;
   readonly console: ConsoleServices;
-  readonly addHosts: AddHostServices;
+  /** The host list and the removal flow the palette rows share with the Console. */
+  readonly hostList: {
+    readonly sessions: LiveSessions;
+    /** The same Forget/Remove action used on a host elsewhere in the app. */
+    readonly removal?: {
+      label(): string | undefined;
+      forget?(id: string, name: string, anchor: HTMLElement | null, returnFocus?: () => void): void;
+      remove(id: string, name: string, anchor: HTMLElement | null, returnFocus?: () => void): unknown;
+    };
+  };
   readonly mesh: MeshSource;
   readonly peopleAdmin: boolean;
   readonly settings: SettingsPanelContext["adapters"];
@@ -64,7 +72,7 @@ const SHELL_SHEETS = ["shell-tokens.css", "ui-shell.css", "shell.css", "shell-wo
 /** Load every section module the frame needs. They start together and each stays within the per-chunk transfer budget. */
 const importSections = () => Promise.all([
   import("./appearance.on-demand"), import("./backdrop.on-demand"),
-  import("./sections/add-host.on-demand"), import("./sections/console.on-demand"),
+  import("./sections/console.on-demand"),
   import("./sections/mesh.on-demand"), import("./sections/secrets.on-demand"), import("./sections/publish.on-demand"), import("./sections/containers.on-demand"), import("./sections/quick-terminal.on-demand"), import("./sections/settings.on-demand"),
   import("./phone.on-demand"), import("./window-strip.on-demand"),
 ]);
@@ -131,7 +139,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   // Usually already loaded or on the way: prefetchShell started them while the canvas and the sheets were loading.
   const [
     { mountShellAppearance }, { mountShellBackdrop },
-    { addHostTarget, registerAddHosts }, { consoleNavigation, registerConsole },
+    { consoleNavigation, registerConsole },
     { meshNavigation, registerMesh }, { leaveHiddenSecrets, registerSecrets, secretsNavigation }, { registerPublish }, { registerContainers }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone, mountSlideOver }, { mountShellStrip },
   ] = await loadSections();
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
@@ -154,9 +162,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     canSave = status === "ready";
     if (message) core.toast.show({ message, tone: "error" });
   }) : undefined;
-  // A refused terminal whose way forward is a host (a rootless server, a host whose identity no longer matches) opens
-  // the add-host window from its notice.
-  registerConsole(registry, { ...services.console, addHost: () => shell?.open(addHostTarget) });
+  registerConsole(registry, services.console);
   registerMesh(registry, { core, mesh, actions: connection, peopleAdmin: services.peopleAdmin });
   // The S3 storage mockup (#830, D452) reads host state from the live mesh, also from the Secrets page. Preview build only, and
   // only with `?storage=`; the import sits inside the flag's block so a production build drops it.
@@ -165,7 +171,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       void import("./sections/vault-storage-preview").then(({ vaultStoragePreview }) => vaultStoragePreview()?.attachMesh(mesh));
     }
   }
-  registerAddHosts(registry, services.addHosts);
   registerDocs(registry, core.toast);
   // "Move to a new address" (D478): administrators see it; the server allows every move action to the owner only.
   const move = services.peopleAdmin ? await import("./sections/move-address.on-demand") : undefined;
@@ -179,9 +184,8 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     ...(icon ? { icon } : {}), action: `shell:go:${id}`, open: () => shell?.go(id),
   })));
   const offHosts = core.addPaletteProvider(() => hostPaletteEntries({
-    sessions: services.addHosts.sessions, removal: services.addHosts.removal,
+    sessions: services.hostList.sessions, removal: services.hostList.removal,
     openShell: (hostId, where) => shell?.open(newTerminalTarget(hostId), where),
-    ...(services.console.canManageHosts ? { openAccess: { canManage: services.console.canManageHosts, open: (hostId: string) => shell?.open(hostAccessTarget(hostId), "beside") } } : {}),
   }));
   const stopSettings = registerSettings(registry, {
     core, toast: core.toast, adapters: services.settings, rows: services.rows, createSearchIndex,
@@ -340,7 +344,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       ...(icon ? { icon } : {}),
       open: (where: import("./registry").WindowPlacement) => mounted.open(target, where),
     })),
-    { group: "Devices", title: "Add devices", label: "Add devices", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
     ...(mounted.phone() ? [] : mounted.commands().map(({ label, icon, run }) => ({ group: "Window", title: label, label, hint: "this window", glyph: "", icon, open: run }))),
     ...(quick?.available() ? [
       { group: "Window", title: "Toggle quick terminal", label: "Toggle quick terminal", hint: bindingLabel("toggle-follow-terminal"), glyph: "", icon: ICON.terminal, before: takeAnchor, open: () => quick?.toggle(picked, giveAnchor()) },

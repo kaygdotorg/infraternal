@@ -823,11 +823,6 @@
 /* The address is the one thing typed on its page: give the field room for a full name, never a cut-off one. */
 .sh-move .ui-setting-input { width: min(24rem, 100%); min-width: 14rem; }
 
-/* The "Full access" window (#824): the machine popover's consent pane, one readable column on the heading's left edge. */
-.sh-host-access { display: grid; justify-items: start; }
-.sh-host-access > .cl-pv { width: min(100%, 28rem); }
-.sh-host-access .cl-pv-card { margin: 0; }
-
 /* Cancel and Save of an edited secret, on the page: two 44 px buttons after the fields (J1911). On a wide window the window's own
    actions say the same, so the bar shows on a phone only. */
 .sh-edit-bar { display: flex; justify-content: flex-end; gap: var(--sh-space-8); margin-top: var(--sh-space-12); }

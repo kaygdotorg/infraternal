@@ -506,9 +506,9 @@ async fn an_invitation_without_a_remote_listener_names_only_the_public_origin() 
     assert_eq!(joined.server_name, "localhost");
 }
 
-/// The invitation, the approved device-code join and the root successor's invitation, each
-/// issued through the production assembly (`remote_router`, with the endpoint the runtime
-/// advertises once its listener binds), not a hand-built router (Q15, Q16, #1053). With no
+/// The invitation and the approved device-code join, each issued through the production
+/// assembly (`remote_router`, with the endpoint the runtime advertises once its listener
+/// binds), not a hand-built router (Q15, Q16, #1053). With no
 /// `--remote-listen` none names a direct endpoint; with a specific one, each names the
 /// address the listener actually bound, never port 0; with a wildcard one, each names the
 /// unspecified host with the real port, which devices dial on the origin's host (Q16).
@@ -585,28 +585,6 @@ async fn production_invitations_name_an_endpoint_only_with_a_remote_listener() {
             approved.endpoint, expected,
             "approved join, listen {listen:?}"
         );
-
-        // A root upgrade in its installing step, as `remote_promotion` leaves it.
-        let attempt = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO remote_host_promotions(attempt,host_id,person,method,account,from_uid,\
-             from_fingerprint,link_generation,state,rooted,started_at,expires_at) \
-             VALUES(?,?,'owner','sudo','person',1002,?,?,'installing',1,?,?)",
-        )
-        .bind(attempt.as_bytes().as_slice())
-        .bind(host.as_bytes().as_slice())
-        .bind([1_u8; 32].as_slice())
-        .bind([2_u8; 16].as_slice())
-        .bind(now - 30)
-        .bind(now + 600)
-        .execute(&pool)
-        .await
-        .unwrap();
-        let successor = issuer
-            .issue_successor(attempt, host, &[5; 32], now)
-            .await
-            .unwrap();
-        assert_eq!(successor.endpoint, expected, "successor, listen {listen:?}");
 
         drop((app, listeners, store));
         auth.close_database().await;
@@ -1336,85 +1314,14 @@ async fn concurrent_invitations_beside_other_writers_all_succeed() {
 #[path = "remote_revocation_http_tests.rs"]
 mod revocation;
 
-/// J137 P3-3: a key's expiry is judged by the clock read inside the writer transaction. The
-/// test clock stands in for the time after a wait on the writer: the key expired meanwhile,
-/// so the call archives it and drops its verifier instead of renewing it from a stale timestamp.
-#[tokio::test]
-async fn a_key_that_expires_while_waiting_for_the_writer_is_not_renewed() {
-    let (store, pool, _) = crate::enrollment::authority::tests::enrolled().await;
-    let auth = Auth::new(
-        pool.clone(),
-        "auth.example.test",
-        "https://auth.example.test",
-    )
-    .await
-    .unwrap();
-    let wall = now().unwrap();
-    let key_hash = crate::auth::hash("fixture-expiring-key-never-print");
-    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,'owner','fixture-cli','[\"hosts:write\"]',?,?,0)")
-        .bind(&key_hash)
-        .bind(wall - 7200)
-        .bind(wall + 30)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let public_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE token_hash=?")
-        .bind(&key_hash)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    auth.set_test_http_time(wall + 60);
-    let issuer = InvitationIssuer::new(
-        auth,
-        pool.clone(),
-        store,
-        EnrollmentService {
-            source: Arc::new(crate::ca::tests::source(true)),
-            endpoint: EnrollmentEndpoint {
-                ca_der: Vec::new(),
-                endpoint: Some("127.0.0.1:7443".parse().unwrap()),
-                server_name: "localhost".into(),
-            },
-        },
-    );
-    let refused = issuer
-        .reissue_api_key(
-            &key_hash,
-            InvitationRequest {
-                host_id: Uuid::new_v4(),
-                mode: Mode::Rootless,
-                execution_uid: 1002,
-                expected_key_digest: Some([7; 32]),
-            },
-        )
-        .await;
-    assert_eq!(refused.err(), Some(StatusCode::FORBIDDEN));
-    let ended: (String, String, i64) =
-        sqlx::query_as("SELECT reason,ended_by,expires_at FROM api_key_ended WHERE id=?")
-            .bind(&public_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(ended, ("expired".into(), "system".into(), wall + 30));
-    let verifier_remains: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash=?)")
-            .bind(&key_hash)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(!verifier_remains);
-}
-
 /// #559 F1: a device-code machine join may only publish a receipt for the host row its own
-/// approval created. A promoted host has no join-token row left (the root handover deletes
-/// it), so before this check a passkey-approved request naming that host's id got a fresh
-/// receipt, and its own key then joined as a second active certificate for the host.
+/// approval created. Before this check, a passkey-approved request naming the id of a host
+/// with no join-token row got a fresh receipt, and its own key then joined as a second
+/// active certificate for the host.
 #[tokio::test]
 async fn device_code_machine_join_cannot_name_an_existing_host() {
     let (store, pool, _) = crate::enrollment::authority::tests::enrolled().await;
-    // The state a finished root handover leaves: a live root host with no
-    // join-token row. (Mode changes only through a promotion, so the row is
-    // seeded directly in its final form.)
+    // A live root host with no join-token row, seeded directly.
     let existing = Uuid::new_v4();
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,hostname) VALUES(?,'owner','rootful',0,100,'laptop')")
         .bind(existing.as_bytes().as_slice())
@@ -1565,6 +1472,80 @@ async fn approve_and_redeem_machine_join(
     .await
 }
 
+/// A system join redeemed with an old-install preference gets its invitation and nothing
+/// more: the retired-install answer of the removed root upgrade is gone (#1141).
+#[tokio::test]
+async fn join_has_no_retirement_header() {
+    let (app, auth, _, _, session) = device_app().await;
+    let now = super::now().unwrap();
+    auth.set_test_http_time(now);
+    let host = Uuid::new_v4();
+    let key = PKey::generate_ed25519().unwrap();
+    let key_digest = openssl::sha::sha256(&key.raw_public_key().unwrap());
+    let start = request(
+        &app,
+        "/auth/device-start",
+        json!({
+            "kind": "join_machine",
+            "device": "laptop",
+            "request": {
+                "host_id": host,
+                "hostname": "laptop",
+                "mode": "system",
+                "execution_uid": 0,
+                "key_fingerprint": format!("SHA256:{}", FINGERPRINT_B64.encode(key_digest)),
+            },
+        }),
+        None,
+        "https://auth.example.test",
+    )
+    .await;
+    assert_eq!(start.status(), StatusCode::OK);
+    let approval: Value =
+        serde_json::from_slice(&start.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let inspected = request(
+        &app,
+        "/auth/device-inspect",
+        json!({"code":approval["user_code"]}),
+        Some(&session),
+        "https://auth.example.test",
+    )
+    .await;
+    assert_eq!(inspected.status(), StatusCode::OK);
+    auth.approve_without_passkey_for_tests(&session, approval["user_code"].as_str().unwrap(), now)
+        .await
+        .unwrap();
+    let old_install = format!(
+        "old-install=\"{}/1002/{}\"",
+        Uuid::new_v4().simple(),
+        FINGERPRINT_B64.encode(key_digest)
+    );
+    let redeemed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/device-redeem")
+                .header("content-type", "application/json")
+                .header("prefer", old_install)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({"token":approval["poll_token"]})).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redeemed.status(), StatusCode::OK);
+    assert!(
+        redeemed
+            .headers()
+            .get("infraternal-retired-install")
+            .is_none(),
+        "{:?}",
+        redeemed.headers()
+    );
+}
+
 /// A browser-approved Linux user service can use its issued certificate on
 /// the HTTPS host link and reach the same online state the browser lists.
 #[tokio::test]
@@ -1655,14 +1636,13 @@ async fn approved_rootless_machine_comes_online_over_https() {
     .expect("the approved rootless host should appear online within three seconds");
 }
 
-/// #559 F1, for a host that a device-code approval itself created: after the
-/// host joins and is promoted to root (which deletes its join-token row), a
-/// later approval naming the same id must not get a receipt. Only the
-/// `created_at` match refuses it here, since the row is device-approved. The
-/// owner's own re-enrolment of that promoted host (an invitation, as SSH
-/// setup's Retry uses, #230) must still work.
+/// #559 F1, for a host that a device-code approval itself created: once the
+/// host has joined and its join-token row is gone, a later approval naming the
+/// same id must not get a receipt. Only the `created_at` match refuses it here,
+/// since the row is device-approved. The owner's own re-enrolment of that host
+/// with an invitation must still work.
 #[tokio::test]
-async fn a_promoted_device_approved_host_refuses_a_later_approval_but_rejoins_by_invitation() {
+async fn a_joined_device_approved_host_refuses_a_later_approval_but_rejoins_by_invitation() {
     let (store, pool, _) = crate::enrollment::authority::tests::enrolled().await;
     let auth = Auth::new(
         pool.clone(),
@@ -1725,40 +1705,8 @@ async fn a_promoted_device_approved_host_refuses_a_later_approval_but_rejoins_by
     )
     .await;
     assert_eq!(joined.status(), StatusCode::OK, "the approved host joins");
-    // The writes of a finished root handover that matter here
-    // (`remote_promotion::handover`): the row becomes root, and its join-token
-    // row, the only other guard against a second receipt, is deleted. The
-    // mode trigger allows that change only while an `enrolled` promotion
-    // from this uid exists, so one is seeded in that state and then handed
-    // over; its successor certificate is irrelevant to this check.
-    let attempt = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO remote_host_promotions(attempt,host_id,person,method,account,from_uid,\
-         from_fingerprint,link_generation,state,rooted,successor_fingerprint,successor_key,\
-         started_at,expires_at) VALUES(?,?,'owner','sudo','person',1002,?,?,'enrolled',1,?,?,?,?)",
-    )
-    .bind(attempt.as_bytes().as_slice())
-    .bind(host.as_bytes().as_slice())
-    .bind([1_u8; 32].as_slice())
-    .bind([2_u8; 16].as_slice())
-    .bind([3_u8; 32].as_slice())
-    .bind([4_u8; 32].as_slice())
-    .bind(now - 30)
-    .bind(now + 600)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE remote_hosts SET mode='rootful',execution_uid=0 WHERE id=?")
-        .bind(host.as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE remote_host_promotions SET state='handed_over',ended_at=? WHERE attempt=?")
-        .bind(now - 20)
-        .bind(attempt.as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
+    // The join-token row is the only other guard against a second receipt;
+    // with it gone, only the `created_at` match is left to refuse one.
     sqlx::query("DELETE FROM remote_join_tokens WHERE host_id=?")
         .bind(host.as_bytes().as_slice())
         .execute(&pool)
@@ -1788,14 +1736,29 @@ async fn a_promoted_device_approved_host_refuses_a_later_approval_but_rejoins_by
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(receipts, 0, "no receipt exists for the promoted host");
+    assert_eq!(receipts, 0, "no receipt exists for the joined host");
 
-    let invitation = issue_bound_machine_invitation(&app, &token, host, &host_key).await;
+    let invited = request(
+        &app,
+        "/remote/invitations",
+        json!({
+            "host_id": host,
+            "mode": "rootless",
+            "execution_uid": 1002,
+            "expected_key_digest": openssl::sha::sha256(&host_key.raw_public_key().unwrap()),
+        }),
+        Some(&token),
+        "https://auth.example.test",
+    )
+    .await;
+    assert_eq!(invited.status(), StatusCode::OK);
+    let invitation: JoinInvitation =
+        serde_json::from_slice(&invited.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let rejoined = request(
         &app,
         "/remote/join",
         json!({
-            "host_id": host, "mode": "rootful", "token": invitation.token,
+            "host_id": host, "mode": "rootless", "token": invitation.token,
             "csr_der": B64.encode(csr(&host_key)),
         }),
         None,
@@ -1805,7 +1768,7 @@ async fn a_promoted_device_approved_host_refuses_a_later_approval_but_rejoins_by
     assert_eq!(
         rejoined.status(),
         StatusCode::OK,
-        "the owner can still re-enrol the promoted host with its own key"
+        "the owner can still re-enrol the joined host with its own key"
     );
 }
 

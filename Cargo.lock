@@ -2355,7 +2355,6 @@ dependencies = [
 name = "infraternal-agent"
 version = "0.1.0"
 dependencies = [
- "aws-lc-rs",
  "base16ct",
  "base64 0.23.1",
  "bytes",
@@ -2825,12 +2824,10 @@ dependencies = [
 name = "infraternal-plugin-ssh"
 version = "0.1.0"
 dependencies = [
- "base16ct",
  "futures-util",
  "infraternal-agent",
  "infraternal-mesh",
  "infraternal-plugin-api",
- "infraternal-plugin-remote",
  "infraternal-shim",
  "infraternal-test-support",
  "nix 0.32.0",
@@ -2840,7 +2837,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
- "url",
  "uuid",
  "zeroize",
 ]

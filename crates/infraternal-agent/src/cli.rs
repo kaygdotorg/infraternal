@@ -138,8 +138,8 @@ mod tests {
     fn agent_actions_are_complete_and_unavailable_until_lifecycle_exists() {
         let plugin = plugin();
         assert_eq!(plugin.id, "agent");
-        // join, run, move-to-system and nixos-module (#795), and prepare-join-key.
-        let remote = if cfg!(feature = "remote") { 5 } else { 0 };
+        // join and run.
+        let remote = if cfg!(feature = "remote") { 2 } else { 0 };
         let unbuilt = if infraternal_plugin_api::PLACEHOLDERS {
             3
         } else {

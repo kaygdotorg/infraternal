@@ -224,7 +224,7 @@ for (const resumed of [true, false]) {
   }
 }
 
-for (const refusal of [undefined, "host_upgrading"]) {
+for (const refusal of [undefined, "resource_unavailable"]) {
   test(`automatic replacement holds input after ${refusal ?? "a pending open disconnects"}`, async () => {
     const f = fixture();
     let calls = 0;

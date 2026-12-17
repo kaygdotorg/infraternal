@@ -38,8 +38,6 @@ because a VT parser changes rarely and does not depend on our protocol.
   - systemd --user (rootless): the same, in the user manager.
   - Other init systems: double fork + `setsid`, and the shim reparents to
     PID 1.
-  - The installer tests this: it restarts the agent with a canary session
-    open, and the canary must survive (contracts/bootstrap.md).
 - **Launch lifeline (#324).** A shim that detaches (`--detach`: init systems
   without a transient scope, and macOS) cannot be identified by its launcher:
   the launcher is the first of three processes, and the shim a grandchild that
@@ -418,9 +416,9 @@ error.
 - The infraternal agent forwards it as the leg-B notice `terminal.echo`
   (wire.md §4).
 
-### Readiness probe lifetime (test-only override, #355)
+### Readiness probe lifetime (#355)
 
-A readiness probe ends 10 s after it starts. Debug builds only read an optional `<state>/test-readiness-lifetime-ms` (decimal milliseconds) to hold a probe longer for integration oracles; release builds never read it.
+A readiness probe ends 10 s after it starts.
 
 ### Program status (#209)
 

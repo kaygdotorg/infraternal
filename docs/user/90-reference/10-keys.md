@@ -153,11 +153,9 @@ These keys let a host join, and let the server and the host trust each other.
 
 ### Host join token
 
-Adding a host by SSH gives the host a join token. It works once, for the time [Add link lasts](#add-link-lasts) sets. A host that sends a faulty request does not use it up.
+The server's enrollment API gives a device a join token. It works once, for the time [Add link lasts](#add-link-lasts) sets. A device that sends a faulty request does not use it up.
 
-Adding the same host again replaces the token. If the time runs out, add the host again.
-
-![Adding a Raspberry Pi: pick it from the list, continue, choose a user install, and watch the steps finish.](figure:add-host+clip "Adding a host. The join token it uses works once and runs out.")
+A new token for the same device replaces the old one. Adding a device over SSH from the app is not available; you add a device with [`infraternal up`](#up-join-code).
 
 ### Add link lasts
 

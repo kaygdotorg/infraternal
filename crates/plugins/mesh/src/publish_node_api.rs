@@ -65,22 +65,24 @@ struct PublishNode {
 }
 
 /// Use the same eligibility and OS evidence for assignment and inventory (D408).
-/// Only rootful, active enrollments can contribute evidence. A node report is
-/// acceptable for local assignment when the server has no Linux enrollment check.
+///
+/// Linux is `verified` only for the server's own device (the host the server agent mark names,
+/// #1116) while the server itself runs as root on Linux: the first bound parameter is
+/// [`server_is_rootful_linux`]. Any other node counts as Linux only by the OS its infraternal
+/// agent `reported`, and only for a rootful, active host. A node with neither is ineligible.
 macro_rules! node_details_sql {
     ($suffix:literal) => {
         concat!(
             "SELECT n.id AS node_id,n.name,
-                CASE WHEN (COALESCE(unhex(n.dataplane_host,'-')=",
+                CASE WHEN COALESCE(unhex(n.dataplane_host,'-')=",
             infraternal_plugin_api::marked_server_device_sql!(),
-            ",0) AND ?) OR b.linux_at_enrollment=1 THEN 'verified'
+            ",0) AND ? THEN 'verified'
                      WHEN h.reported_os='Linux' THEN 'reported'
                 END AS linux_source
             FROM mesh_nodes n
             LEFT JOIN remote_hosts h
               ON h.id=unhex(n.dataplane_host,'-')
-              AND h.mode='rootful' AND h.execution_uid=0 AND h.revoked_at IS NULL
-            LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id ",
+              AND h.mode='rootful' AND h.execution_uid=0 AND h.revoked_at IS NULL ",
             $suffix
         )
     };
@@ -336,8 +338,9 @@ async fn resolve(
     }
 }
 
-/// Check the server's own Linux installation directly, without remote host evidence.
-fn server_is_rootful_linux() -> bool {
+/// Check the server's own Linux installation directly, without remote host evidence. Tests read it
+/// to know which answer the server's own device gets on the machine they run on.
+pub(crate) fn server_is_rootful_linux() -> bool {
     #[cfg(target_os = "linux")]
     {
         nix::unistd::Uid::effective().is_root()

@@ -33,11 +33,6 @@ use tokio::{
 const CONTROL_STREAM: u32 = 0;
 // Callers await bounded command capacity; output never waits on a browser receiver.
 const COMMAND_CAPACITY: usize = 64;
-/// Largest input of a `privilege.*` call: one pump of relay bytes, base64 in
-/// JSON (D376, #399). Matches the infraternal agent's own bound for these
-/// actions and stays under the protocol's 4 MiB frame.
-#[cfg(feature = "remote")]
-pub(crate) const PRIVILEGE_INPUT_BYTES: usize = 2 * 1024 * 1024;
 // Trusted lifecycle requests have their own mailbox and never consume ordinary
 // command or pending-call quota. Only authorized host removal can produce them.
 // Call ids are opaque u32 values on the wire. Only login revocations use this
@@ -723,16 +718,6 @@ impl EmbeddedAgent {
         )
     }
 
-    /// Observe the currently greeted route without opening or replaying any remote work.
-    #[cfg(all(feature = "remote", feature = "ssh"))]
-    pub(crate) async fn installed_route(&self) -> Result<bool, AgentError> {
-        let (reply, result) = oneshot::channel();
-        self.commands
-            .send(Command::InstalledRoute(reply))
-            .await
-            .map_err(|_| AgentError::Unavailable)?;
-        result.await.map_err(|_| AgentError::Unavailable)
-    }
     /// The secondary joins this actor only after enrolled identity admission.
     #[cfg(feature = "remote")]
     pub(crate) async fn prime(&self, link: RemoteLink) -> Result<(), AgentError> {
@@ -750,21 +735,6 @@ impl EmbeddedAgent {
             .map_err(|_| AgentError::Unavailable)?;
         admission.admitted = result.is_ok();
         result
-    }
-
-    /// Component shutdown retires SSH fallback without ending installed transports.
-    #[cfg(all(feature = "remote", feature = "ssh"))]
-    pub(crate) async fn retire_ssh(&self) -> Result<(), AgentError> {
-        let (reply, retired) = oneshot::channel();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            self.commands
-                .send(Command::RetireSsh(reply))
-                .await
-                .map_err(|_| AgentError::Unavailable)?;
-            retired.await.map_err(|_| AgentError::Unavailable)
-        })
-        .await
-        .map_err(|_| AgentError::Unavailable)?
     }
 
     /// A bounded control call shares the existing id allocator and reply dispatcher.
@@ -907,43 +877,6 @@ impl EmbeddedAgent {
         result.await.map_err(|_| AgentError::Unavailable)?
     }
 
-    /// Calls one of the rootless infraternal agent's `privilege.*` actions of
-    /// a root upgrade (D376, #399).
-    ///
-    /// Separate from [`Self::call`] because `privilege.pump` carries relay
-    /// bytes (install steps and the payload) and so needs up to
-    /// [`PRIVILEGE_INPUT_BYTES`]; every other action keeps the 8 KiB bound.
-    /// The infraternal agent routes these outside its plugin worker.
-    #[cfg(feature = "remote")]
-    pub(crate) async fn privilege_call(
-        &self,
-        action_id: &'static str,
-        input_json: Vec<u8>,
-    ) -> Result<Vec<u8>, AgentError> {
-        if !action_id.starts_with("privilege.") || input_json.len() > PRIVILEGE_INPUT_BYTES {
-            return Err(AgentError::Rejected);
-        }
-        let (reply, result) = oneshot::channel();
-        self.commands
-            .send(Command::Call {
-                action_id: action_id.to_owned(),
-                input_json,
-                reply: ActionReply {
-                    reply,
-                    publication: None,
-                },
-            })
-            .await
-            .map_err(|_| AgentError::Unavailable)?;
-        result.await.map_err(|_| AgentError::Unavailable)?
-    }
-
-    /// Stand in for an agent census in tests of code that reads it.
-    #[cfg(all(test, feature = "remote", feature = "ssh"))]
-    pub(crate) fn set_session_inventory_for_test(&self, state: SessionInventoryState) {
-        self.session_inventory.send_replace(state);
-    }
-
     /// Watch the latest authoritative live-shim set reported by this infraternal agent.
     pub(crate) fn session_inventory(&self) -> watch::Receiver<SessionInventoryState> {
         self.session_inventory.subscribe()
@@ -965,20 +898,16 @@ impl EmbeddedAgent {
 
     /// The capability bits the host's infraternal agent offered in its latest Hello
     /// (`infraternal_plugin_api::channel`). The browser mesh lease and pin check
-    /// `BROWSER_PEER_CAPABILITY` here, and setup's readiness check
-    /// `DEVICE_READINESS_CAPABILITY`, before they ask the device anything (#893). Zero
+    /// `BROWSER_PEER_CAPABILITY` here before they ask the device anything (#893). Zero
     /// before the first Hello and for the server's own embedded agent.
-    #[cfg_attr(
-        not(all(feature = "remote", any(feature = "mesh", feature = "ssh"))),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(all(feature = "remote", feature = "mesh")), allow(dead_code))]
     pub(crate) fn peer_capabilities(&self) -> u64 {
         self.peer_caps.load(Ordering::Acquire)
     }
 
     /// Pretend the host's agent offered `caps` in its Hello, for fixtures whose fake agent
-    /// is not a remote link (the browser mesh lease, and setup's readiness check, #893).
-    #[cfg(all(test, feature = "remote", any(feature = "mesh", feature = "ssh")))]
+    /// is not a remote link (the browser mesh lease, #893).
+    #[cfg(all(test, feature = "remote", feature = "mesh"))]
     pub(crate) fn with_peer_capabilities(self, caps: u64) -> Self {
         self.peer_caps.store(caps, Ordering::Release);
         self
@@ -1155,10 +1084,6 @@ enum Command {
     /// One browser mesh datagram for the node's link (#580).
     #[cfg(all(feature = "remote", feature = "mesh"))]
     BrowserPeer(u32, Vec<u8>),
-    #[cfg(all(feature = "remote", feature = "ssh"))]
-    InstalledRoute(oneshot::Sender<bool>),
-    #[cfg(all(feature = "remote", feature = "ssh"))]
-    RetireSsh(oneshot::Sender<()>),
     #[cfg(feature = "remote")]
     Prime {
         link: Box<RemoteLink>,
@@ -1983,22 +1908,6 @@ async fn run_actor(
                     hot.start(*secondary, link.execution_uid, &attachments, reply);
                     continue;
                 }
-                #[cfg(all(feature = "remote", feature = "ssh"))]
-                if let Command::RetireSsh(reply) = command {
-                    if fallback.as_ref().is_some_and(ssh_backed)
-                        && let Some(old) = fallback.take()
-                    {
-                        cleanup_connection(old).await;
-                    }
-                    if connection.as_ref().is_some_and(ssh_backed)
-                        && let Some(old) = connection.take()
-                    {
-                        connection_lost(old, &mut attachments, &mut routes, &mut pending);
-                        session_inventory.send_replace(SessionInventoryState::Unavailable);
-                    }
-                    let _ = reply.send(());
-                    continue;
-                }
                 #[cfg(feature = "remote")]
                 if writes.enabled() && matches!(&link.peer, Peer::Remote(remote) if remote.native())
                     && let Some(ok) = retain_owned_input(&command, &mut attachments, &mut routes, &mut writes) {
@@ -2133,11 +2042,6 @@ async fn run_actor(
             }
         }
     }
-}
-
-#[cfg(all(feature = "remote", feature = "ssh"))]
-fn ssh_backed(connection: &AgentConnection) -> bool {
-    matches!(&connection.peer, Peer::Remote(link) if link.ssh_backed())
 }
 
 async fn connect_with_fallback(
@@ -2641,17 +2545,6 @@ async fn process_command(
         Command::TestDispatchBarrier { entered, resume } => {
             let _ = entered.send(());
             let _ = resume.await;
-            true
-        }
-        // The actor consumes this command before entering ordinary dispatch.
-        #[cfg(all(feature = "remote", feature = "ssh"))]
-        Command::RetireSsh(_) => false,
-        #[cfg(all(feature = "remote", feature = "ssh"))]
-        Command::InstalledRoute(reply) => {
-            // Commands run only after greeting. Registry queue admission can
-            // precede replacement, so it cannot stand in for this local fence.
-            let _ =
-                reply.send(matches!(&connection.peer, Peer::Remote(link) if !link.ssh_backed()));
             true
         }
         #[cfg(feature = "remote")]

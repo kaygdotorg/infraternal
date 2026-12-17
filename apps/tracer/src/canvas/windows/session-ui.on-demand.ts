@@ -133,15 +133,13 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
   const closeStrip = (rec: WinRec): StripView["dismiss"] => ({ label: "Close window", run: () => cx.win.close(rec) });
   const refusedStrip = (rec: WinRec, message: string, action: RefusalAction, calm: boolean, session: string | undefined): StripView => ({
     signature: `refused:${action}:${calm ? "calm:" : ""}${message}`, result: "refused", label: message, text: message, ...(calm ? { calm } : {}),
-    // One action at most: asking again, or a host that can do what this one cannot. "none" leaves only closing the window.
+    // One action at most: asking again or the sessions list. "none" leaves only closing the window.
     // Asking again keeps a shown session: the window attaches to it again, since the shell may still run on its device. A
     // window with no session starts a new shell, as before.
     ...(action === "retry" ? { action: { label: "Try again", icon: SESSION_ICON.again, run: () => (session === undefined ? newShell(rec) : askAgain(rec)) } }
-      : action === "add-host" && cx.adapters.addHost ? { action: { label: "Add device", icon: ICON.plus, run: () => cx.adapters.addHost?.() } }
       // A host short of memory asks the person to close sessions: the strip opens that host's list, as the toast's button did.
       : action === "sessions" ? { action: { label: "Sessions", icon: SESSION_ICON.sessions, run: () => cx.sessionUi?.toggleManager(rec, rec.card.root.querySelector<HTMLElement>('[data-action="sessions"]')) } }
-      // A host whose identity doesn't match (#580 JPIN B): adding it again is the only way forward; no retry, no override.
-      : action === "add-again" && cx.adapters.addHost ? { action: { label: "Add it again", icon: ICON.plus, run: () => cx.adapters.addHost?.() } } : {}),
+      : {}),
     dismiss: closeStrip(rec),
   });
   /**

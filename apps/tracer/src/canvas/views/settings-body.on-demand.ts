@@ -11,7 +11,7 @@
  */
 import { renderAccount, renderHosts, renderWindowSizes, type HostsApi, type StatusActionPref, type WindowSizesApi } from "../../../../../packages/ui/src/settings-panels";
 import { askSignOut } from "../../sign-out";
-import type { AuthorityControl } from "../addhost/authority-unlock";
+import type { AuthorityControl } from "../authority/authority-unlock";
 import { SIZE_EVENT, readSizes, writeSize, type DesktopSize, type PhoneSize } from "../window-sizes";
 import type { Ctx } from "../context";
 import { el } from "../dom";

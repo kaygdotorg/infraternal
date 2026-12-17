@@ -568,7 +568,6 @@ async fn owner_removal(
         removed.pool.clone(),
         removed.store.clone(),
         removed.hosts.clone(),
-        std::path::PathBuf::new(),
     );
     (service, token, now, person)
 }

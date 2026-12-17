@@ -99,7 +99,6 @@ export function makeWindow(cx: Ctx, c: ViewRec, m: WindowModel): WinRec {
  * is its machine's pill: it opens the machine's list of windows to add (D208 A1), narrowed to that machine, from the pill.
  */
 function pillPress(cx: Ctx, rec: WinRec, how: "pointer" | "keyboard"): void {
-  if (rec.setup?.handlePill(how)) return;
   if (rec.model.kind === "settings") {
     void onDemand(() => import("../toolbar/settings-title-menu.on-demand")).then((menu) => menu.toggleSettingsTitleMenu(cx, rec, how));
     return;

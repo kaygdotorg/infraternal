@@ -1,16 +1,11 @@
 //! Regressions for inventory hostnames, IP-added hosts, and live Mesh renames.
 use super::*;
 
+/// Insert a rootful host of the fixture owner that has reported nothing yet.
 #[cfg(feature = "mesh")]
-async fn add_host(pool: &SqlitePool, id: Uuid, address: &str) {
+async fn add_host(pool: &SqlitePool, id: Uuid) {
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)")
         .bind(id.as_bytes().as_slice())
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,?)")
-        .bind(id.as_bytes().as_slice())
-        .bind(address)
         .execute(pool)
         .await
         .unwrap();
@@ -26,8 +21,8 @@ async fn mesh_name(pool: &SqlitePool, host: &str) -> String {
 }
 
 /// A server database for the mesh name proofs: the server's own device marked and attached
-/// (#1116), an enrolled host, a host with a record name and two hosts that report the same
-/// name. Returns the pool, those four host ids and the mesh service.
+/// (#1116), an enrolled host, a host the person later names by hand and two hosts that
+/// report the same name. Returns the pool, those four host ids and the mesh service.
 #[cfg(feature = "mesh")]
 async fn mesh_names_fixture() -> (
     SqlitePool,
@@ -40,17 +35,12 @@ async fn mesh_names_fixture() -> (
     use infraternal_plugin_mesh::policy::model::PublicKey;
 
     let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,'root@10.69.69.217')")
-        .bind(host.as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
     let record_host = Uuid::from_u128(2);
     let duplicate_a = Uuid::from_u128(3);
     let duplicate_b = Uuid::from_u128(4);
-    add_host(&pool, record_host, "root@claimed01").await;
-    add_host(&pool, duplicate_a, "root@10.69.69.218").await;
-    add_host(&pool, duplicate_b, "root@10.69.69.219").await;
+    add_host(&pool, record_host).await;
+    add_host(&pool, duplicate_a).await;
+    add_host(&pool, duplicate_b).await;
 
     let mesh = infraternal_plugin_mesh::api::MeshService::new(pool.clone());
     let store = mesh.dataplane();
@@ -100,16 +90,11 @@ async fn mesh_names_fixture() -> (
     (pool, host, record_host, duplicate_a, duplicate_b, mesh)
 }
 
-/// A device added by IP address shows the D339 fallback name until its facts report a
-/// hostname, and later facts without one keep that name.
+/// A device shows the D339 fallback name until its facts report a hostname, and later
+/// facts without one keep that name.
 #[tokio::test]
-async fn an_ip_added_host_uses_its_cached_hostname_and_old_facts_do_not_clear_it() {
+async fn a_host_uses_its_cached_hostname_and_old_facts_do_not_clear_it() {
     let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,'root@10.69.69.217')")
-        .bind(host.as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
     let source = Source {
         pool,
         hosts: RemoteHosts::default(),
@@ -130,7 +115,7 @@ async fn an_ip_added_host_uses_its_cached_hostname_and_old_facts_do_not_clear_it
     assert!(changes.hostname && changes.any);
     let saved = source.list("owner", None).await.unwrap();
     assert_eq!(saved["hosts"][0]["name"], "minipc01");
-    assert_eq!(saved["hosts"][0]["address"], "root@10.69.69.217");
+    assert_eq!(saved["hosts"][0]["address"], Value::Null);
 
     let old_agent = source.save_facts(host, &json!({"os":"Linux"})).await;
     assert!(!old_agent.hostname);
@@ -146,11 +131,6 @@ async fn an_ip_added_host_uses_its_cached_hostname_and_old_facts_do_not_clear_it
 #[tokio::test]
 async fn late_hostname_inventory_renames_the_attached_mesh_node_and_notifies_viewers() {
     let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,'root@10.69.69.217')")
-        .bind(host.as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
     let mesh = infraternal_plugin_mesh::api::MeshService::new(pool.clone());
     crate::server_device::attach(
         &mesh.dataplane(),
@@ -207,16 +187,16 @@ async fn late_hostname_inventory_renames_the_attached_mesh_node_and_notifies_vie
     assert!(update.revision > 0);
 }
 
-/// A reported hostname yields to a record name, two hosts reporting the same name get a suffix,
-/// and the server's own device keeps the name it reported (#1116).
+/// Each host is named by the hostname it reported, two hosts reporting the same name get a
+/// suffix, and the server's own device keeps the name it reported (#1116).
 #[cfg(feature = "mesh")]
 #[tokio::test]
-async fn reported_names_yield_to_records_and_collision_suffixes_and_server_identity_hold() {
+async fn reported_names_take_collision_suffixes_and_server_identity_holds() {
     let (pool, host, record_host, duplicate_a, duplicate_b, _) = mesh_names_fixture().await;
-    assert_eq!(mesh_name(&pool, &host.to_string()).await, "claimed01-2");
+    assert_eq!(mesh_name(&pool, &host.to_string()).await, "claimed01");
     assert_eq!(
         mesh_name(&pool, &record_host.to_string()).await,
-        "claimed01"
+        "ignored01"
     );
     assert_eq!(
         mesh_name(&pool, &duplicate_a.to_string()).await,

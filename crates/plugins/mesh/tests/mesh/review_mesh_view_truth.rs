@@ -1,8 +1,7 @@
 //! Break-it review of the honest Mesh view (#236): naming authority and presence staleness.
 //!
 //! Each test states a claim of the branch and is expected to FAIL on 2b527330f:
-//! - the host record's name (what the owner typed) loses to another machine's self-reported hostname when that
-//!   machine attaches first, and a remote machine can take the server's names;
+//! - a remote machine can take the server's names;
 //! - a name a person chose that equals a placeholder (`server`) is overwritten on the next attach;
 //! - an IPv6 address with a zone becomes a node name;
 //! - presence keeps a peer online forever when the server's node stops answering.
@@ -21,10 +20,9 @@ use std::sync::{
 };
 
 const A: &str = "00000000-0000-4000-8000-00000000000a";
-const B: &str = "00000000-0000-4000-8000-00000000000b";
 
-/// A Mesh service over a migrated database with the owner and `hosts` (id, address).
-async fn service(hosts: &[(&str, &str)]) -> MeshService {
+/// A Mesh service over a migrated database with the owner and `hosts` (hyphenated ids), each a rootful host.
+async fn service(hosts: &[&str]) -> MeshService {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -35,15 +33,9 @@ async fn service(hosts: &[(&str, &str)]) -> MeshService {
         .await
         .unwrap();
     sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
-    for (host, address) in hosts {
+    for host in hosts {
         let id = uuid::Uuid::parse_str(host).unwrap();
         sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)").bind(id.as_bytes().as_slice()).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,?)")
-            .bind(id.as_bytes().as_slice())
-            .bind(*address)
-            .execute(&pool)
-            .await
-            .unwrap();
     }
     MeshService::new(pool)
 }
@@ -71,36 +63,11 @@ async fn name_of(service: &MeshService, id: u64) -> String {
         .host
 }
 
-/// The owner added B as `root@minipc01`. A, added by IP, reports the hostname `minipc01` and happened to attach
-/// first. The doc says the host record wins over what a machine reports; attach order must not decide.
-#[tokio::test]
-async fn a_host_record_name_beats_another_machines_reported_hostname() {
-    let service = service(&[(A, "root@10.69.69.5"), (B, "root@minipc01")]).await;
-    let store = service.dataplane();
-    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
-        .await
-        .unwrap();
-    let (a, _) = store
-        .attach_named(A, PublicKey([10; 32]), None, false, Some("minipc01"))
-        .await
-        .unwrap();
-    let (b, _) = store
-        .attach_named(B, PublicKey([11; 32]), None, false, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        name_of(&service, b.0).await,
-        "minipc01",
-        "the machine the owner named minipc01 is shown as something else; A is {:?}",
-        name_of(&service, a.0).await
-    );
-}
-
 /// After the upgrade every node is still a placeholder. A remote machine whose hostname is the server's hostname
 /// attaches before the server's own channel; the server must still be called by its own name.
 #[tokio::test]
 async fn a_remote_machine_cannot_take_the_servers_hostname() {
-    let service = service(&[(A, "root@10.69.69.5")]).await;
+    let service = service(&[A]).await;
     let store = service.dataplane();
     let (server, _) = crate::server_device::attach(&store, PublicKey([1; 32]), None, None)
         .await
@@ -119,7 +86,7 @@ async fn a_remote_machine_cannot_take_the_servers_hostname() {
 /// server. A remote node must never be called `server`.
 #[tokio::test]
 async fn a_remote_machine_cannot_be_called_server() {
-    let service = service(&[(A, "root@10.69.69.5")]).await;
+    let service = service(&[A]).await;
     let store = service.dataplane();
     crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
@@ -214,7 +181,7 @@ impl NodeChannel for FailingAfterOnce {
 /// 175 s old must not keep the peer online once that handshake is older than 180 s, whatever the node answers.
 #[tokio::test]
 async fn a_peer_does_not_stay_online_past_its_session_when_the_server_node_stops_answering() {
-    let service = service(&[(A, "root@minipc01")]).await;
+    let service = service(&[A]).await;
     let store = service.dataplane();
     crate::server_device::attach(&store, PublicKey([1; 32]), None, None)
         .await

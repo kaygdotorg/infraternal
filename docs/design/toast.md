@@ -46,8 +46,7 @@ against recordings.
    - Disable a repeat Undo while one is pending.
    - Morph to "Undone" only after real success. A failure, refusal or
      partial reversal stays visible and accurate.
-   - Never add Undo to irreversible operations. Root promotion has no undo
-     (D120/D139).
+   - Never add Undo to irreversible operations (D120/D139).
 4. **Loading toasts persist** until the operation resolves, then morph into
    success or error. Long errors stay readable (responsive width and
    wrapping). Routine bursts coalesce; distinct important failures never

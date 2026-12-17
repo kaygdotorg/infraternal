@@ -263,10 +263,10 @@ impl State {
 /// Where the origin can't be one shell word ([`command_word`]), the list stops after the
 /// uninstall with `up`'s line that prints the copy's path, and the text says to run it with
 /// this server's address. Where the installer gives no fresh copy, it is `up`'s uninstall
-/// with the device's own program, then Add device in the app.
+/// with the device's own program, and nothing after it (#1140).
 fn other_server_steps(origin: Option<&str>) -> String {
     if super::fresh_copy_commands().is_none() {
-        return super::UNINSTALL_THEN_ADD_DEVICE.to_owned();
+        return super::UNINSTALL_WITHOUT_FRESH_COPY.to_owned();
     }
     if let Some(word) = origin.and_then(super::command_address) {
         return format!(

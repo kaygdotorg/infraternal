@@ -31,7 +31,7 @@ pub const CHECKPOINT: i64 = 128;
 pub const SQL_SESSION: &str = "UPDATE sessions SET expires=CASE WHEN unlocked=1 THEN ? ELSE expires END WHERE token_hash=? AND expires>? AND (unlocked=1 OR ?) RETURNING user_id,device,fresh,(SELECT username FROM users WHERE id=sessions.user_id) AS username,(SELECT display_name FROM users WHERE id=sessions.user_id) AS display_name,(SELECT aaguid FROM passkeys WHERE id=sessions.passkey_id AND user_id=sessions.user_id) AS aaguid,(SELECT ready FROM recovery WHERE user_id=sessions.user_id) AS recovery_ready,(SELECT owner FROM users WHERE id=sessions.user_id) AS owner";
 
 /// `remote_inventory.rs:170`: the host list page (up to 129 rows).
-pub const SQL_HOSTS: &str = "SELECT h.id,COALESCE(b.address,''),b.os,h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END FROM remote_hosts h LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.owner_id=? AND h.revoked_at IS NULL AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129";
+pub const SQL_HOSTS: &str = "SELECT h.id,'',COALESCE(h.reported_os,h.device_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END FROM remote_hosts h WHERE h.owner_id=? AND h.revoked_at IS NULL AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129";
 
 /// `canvas_store.rs:66`: layout journal resume (head + ops after a cursor).
 pub const SQL_EVENTS: &str = "SELECT 0 AS kind,revision,document,initialized,NULL AS event FROM canvas_heads WHERE account=? UNION ALL SELECT 1,revision,NULL,NULL,event FROM canvas_operations WHERE account=? AND revision>? ORDER BY kind,revision";
@@ -66,7 +66,7 @@ pub const SQL_RECEIPT_INSERT: &str =
     "INSERT INTO canvas_receipts(account,op_id,request,revision) VALUES(?,?,?,?)";
 
 /// Realistic rows at the D170 design point: 50 users, 4,000 live + 4,000
-/// expired sessions, 1,000 hosts with certificates and bootstrap rows, 200
+/// expired sessions, 1,000 hosts with certificates and reported OS, 200
 /// terminal sessions, a ~6 KB layout document per user with 64 journalled ops,
 /// 2,000 receipts and 50 tombstones each. Shared with the D379 compatibility tests.
 pub const SEED: &str = include_str!("seed.sql");

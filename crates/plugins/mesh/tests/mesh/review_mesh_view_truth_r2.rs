@@ -41,15 +41,10 @@ async fn seed_owner(pool: &SqlitePool) {
     sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(pool).await.unwrap();
 }
 
-async fn add_host(pool: &SqlitePool, host: &str, address: &str) {
+/// Add `host` (a hyphenated host id) as an admitted rootful host of the owner.
+async fn add_host(pool: &SqlitePool, host: &str) {
     let id = uuid::Uuid::parse_str(host).unwrap();
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)").bind(id.as_bytes().as_slice()).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,?)")
-        .bind(id.as_bytes().as_slice())
-        .bind(address)
-        .execute(pool)
-        .await
-        .unwrap();
 }
 
 /// A non-owner Mesh manager (unscoped `mesh.manage_nodes`), the role a household member or a co-admin gets.
@@ -108,12 +103,12 @@ async fn rename(
 
 /// A node moved aside takes a suffix of the *claimant's* name, not of its own claim, so it renames again on its
 /// own next attach (a restart): one more DNS change and audit row for nothing. Fleets with numbered names make
-/// this ordinary: two by-IP machines report `web`, and the owner adds the real `web-2` by name.
+/// this ordinary: two machines report `web`, and the owner names a third device `web-2` by hand.
 #[tokio::test]
 async fn a_node_moved_aside_keeps_its_name_on_its_next_attach() {
     let pool = pool().await;
-    add_host(&pool, B, "root@10.0.0.11").await;
-    add_host(&pool, C, "root@10.0.0.12").await;
+    add_host(&pool, B).await;
+    add_host(&pool, C).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
@@ -127,11 +122,12 @@ async fn a_node_moved_aside_keeps_its_name_on_its_next_attach() {
         .attach_named(C, PublicKey([12; 32]), None, false, Some("web"))
         .await
         .unwrap();
-    add_host(&pool, A, "root@web-2").await;
-    store
+    add_host(&pool, A).await;
+    let (a, _) = store
         .attach_named(A, PublicKey([10; 32]), None, false, None)
         .await
         .unwrap();
+    rename(&service, "owner", a.0, "web-2").await.unwrap();
     let moved = names(&service, "owner")
         .await
         .into_iter()
@@ -163,8 +159,8 @@ async fn a_node_moved_aside_keeps_its_name_on_its_next_attach() {
 #[tokio::test]
 async fn a_person_can_take_a_name_a_machine_reported() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
-    add_host(&pool, B, "root@10.69.69.6").await;
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
@@ -192,7 +188,7 @@ async fn a_person_can_take_a_name_a_machine_reported() {
 #[tokio::test]
 async fn no_viewer_sees_a_remote_machine_called_server() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
+    add_host(&pool, A).await;
     add_guest_manager(&pool).await;
     let service = MeshService::new(pool);
     let store = service.dataplane();
@@ -221,8 +217,8 @@ async fn no_viewer_sees_a_remote_machine_called_server() {
 #[tokio::test]
 async fn a_viewer_without_host_facts_still_sees_distinct_names() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
-    add_host(&pool, B, "root@10.69.69.6").await;
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
     add_guest_manager(&pool).await;
     let service = MeshService::new(pool);
     let store = service.dataplane();

@@ -777,10 +777,6 @@ async fn claude_review_idle_anonymous_sockets_cannot_starve_host_handshakes() {
 
 #[path = "remote_probe_tests.rs"]
 mod candidate_proofs;
-#[cfg(feature = "ssh")]
-#[path = "remote_ssh_tests.rs"]
-pub(crate) mod ssh_bridge;
-
 #[path = "remote_standby_tests.rs"]
 mod standby;
 
@@ -1238,35 +1234,13 @@ async fn late_native_detach_after_peer_stop_keeps_the_control_connection() {
 #[path = "remote_ping_flood_tests.rs"]
 mod ping_flood;
 
-/// A promotion closes host terminal admission until its final census and handover finish.
+/// A full open counter and a poisoned admission map are refused as `Unavailable`, and a
+/// device whose admission state is healthy is admitted again once an open drops.
 #[tokio::test]
-async fn promotion_blocks_new_terminal_admission_until_its_guard_drops() {
-    let hosts = RemoteHosts::default();
-    let host = Uuid::from_u128(0x522);
-
-    let promotion = hosts.block_terminal_opens(host).await.unwrap();
-    assert!(hosts.admit_terminal_open(host).is_err());
-
-    drop(promotion);
-    assert!(hosts.admit_terminal_open(host).is_ok());
-}
-
-/// D393: only the promotion guard's bit reads as "being upgraded", and it ends with the guard.
-///
-/// A full open counter and a poisoned admission map are refused too, but as `Unavailable`: a broken
-/// map must not tell every person that every host is being upgraded.
-#[tokio::test]
-async fn only_the_promotion_guard_refuses_as_upgrading() {
+async fn a_full_counter_or_poisoned_map_refuses_as_unavailable() {
     let hosts = RemoteHosts::default();
     let host = Uuid::from_u128(0x524);
-    let promotion = hosts.block_terminal_opens(host).await.unwrap();
-    assert_eq!(
-        hosts.admit_terminal_open(host).err(),
-        Some(AdmissionRefused::Upgrading)
-    );
     assert!(hosts.admit_terminal_open(Uuid::from_u128(0x525)).is_ok());
-    drop(promotion);
-    assert!(hosts.admit_terminal_open(host).is_ok());
 
     let full = hosts.terminal_admission(host).unwrap();
     full.state.store(OPEN_COUNT_MASK, AtomicOrdering::Release);
@@ -1275,8 +1249,12 @@ async fn only_the_promotion_guard_refuses_as_upgrading() {
         Some(AdmissionRefused::Unavailable)
     );
     full.state.store(0, AtomicOrdering::Release);
+    let open = hosts.admit_terminal_open(host).unwrap();
+    assert_eq!(full.state.load(AtomicOrdering::Acquire), 1);
+    drop(open);
+    assert_eq!(full.state.load(AtomicOrdering::Acquire), 0);
 
-    let map = std::sync::Arc::clone(&hosts.10);
+    let map = std::sync::Arc::clone(&hosts.9);
     let poisoned = std::thread::spawn(move || {
         let _held = map.lock().unwrap();
         panic!("poison the admission map on purpose");
@@ -1287,44 +1265,6 @@ async fn only_the_promotion_guard_refuses_as_upgrading() {
         hosts.admit_terminal_open(host).err(),
         Some(AdmissionRefused::Unavailable)
     );
-}
-
-/// A promotion waits for open sessions admitted before it closed the host gate.
-#[tokio::test]
-async fn promotion_waits_for_an_admitted_terminal_open_to_finish() {
-    let hosts = std::sync::Arc::new(RemoteHosts::default());
-    let host = Uuid::from_u128(0x523);
-    let in_flight = hosts.admit_terminal_open(host).unwrap();
-    let promotion_hosts = std::sync::Arc::clone(&hosts);
-    let (ready, mut promotion_ready) = tokio::sync::oneshot::channel();
-    let promotion = tokio::spawn(async move {
-        let guard = promotion_hosts.block_terminal_opens(host).await.unwrap();
-        let _ = ready.send(());
-        guard
-    });
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if hosts.admit_terminal_open(host).is_err() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(!promotion.is_finished());
-    assert!(promotion_ready.try_recv().is_err());
-
-    drop(in_flight);
-    tokio::time::timeout(Duration::from_secs(5), &mut promotion_ready)
-        .await
-        .unwrap()
-        .unwrap();
-    let promotion = promotion.await.unwrap();
-    assert!(hosts.admit_terminal_open(host).is_err());
-    drop(promotion);
-    assert!(hosts.admit_terminal_open(host).is_ok());
 }
 
 /// A server that is not root refuses to lease a remote listener port below

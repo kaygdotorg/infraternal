@@ -62,11 +62,11 @@ fn real_binary_preserves_input_and_output_across_24_abrupt_stops() {
     print!("{}", String::from_utf8_lossy(&output.stdout));
 }
 
-/// Runs the rootless logins oracle: a person's terminal and the device readiness check run as
-/// the agent's own account, never through su, and revocation ends the shell.
+/// Runs the rootless logins oracle: a person's terminal runs as the agent's own account,
+/// never through su, and revocation ends the shell.
 #[cfg(feature = "plugin-agent")]
 #[test]
-fn real_binary_rootless_readiness_and_person_terminal_use_own_account() {
+fn real_binary_rootless_person_terminal_uses_own_account() {
     if nix::unistd::Uid::effective().is_root() {
         return; // This contract concerns a daemon without root privileges.
     }
@@ -92,8 +92,8 @@ fn real_binary_rootless_readiness_and_person_terminal_use_own_account() {
     );
     print!("{}", String::from_utf8_lossy(&output.stdout));
 }
-/// Runs the explicit-state oracle: with no `XDG_RUNTIME_DIR`, the readiness check passes and a
-/// person's own-account preparation is accepted.
+/// Runs the explicit-state oracle: with no `XDG_RUNTIME_DIR`, a person's own-account
+/// preparation is accepted.
 #[cfg(feature = "plugin-agent")]
 #[test]
 fn real_binary_rootless_person_preparation_honors_explicit_state_without_runtime_environment() {
@@ -293,35 +293,6 @@ fn real_binary_rootless_retirement_releases_person_terminal_records() {
     assert!(
         output.status.success(),
         "rootless retired-attribution oracle failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// A private canary is not a person terminal and cannot invalidate cleanup proof.
-#[cfg(feature = "plugin-agent")]
-#[test]
-fn real_binary_rootless_private_readiness_does_not_refuse_person_revocation() {
-    if nix::unistd::Uid::effective().is_root() {
-        return;
-    }
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    // The test stand-in browser: the oracle reaches its terminals over the private path (#893).
-    let browser = infraternal_test_support::fd_browser_peer::FdBrowserPeer::start().unwrap();
-    let output = Command::new("python3")
-        .env(
-            infraternal_test_support::fd_browser_peer::SOCKET_ENV,
-            browser.socket(),
-        )
-        .current_dir(root)
-        .arg("-B")
-        .arg("scripts/test-rootless-revoke-readiness.py")
-        .arg(env!("CARGO_BIN_EXE_infraternal"))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "private readiness cleanup oracle refused:\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );

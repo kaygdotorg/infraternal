@@ -196,7 +196,6 @@ mount. Access comes from the same live service as the view.
 | Access rules or a rule | `#/mesh/access-rules` or `#/mesh/access-rules/<rule-id>` |
 | Connection | `#/settings/connection` |
 | Settings page or group | `#/settings/<page>` or `#/settings/<page>/<group>` |
-| Add hosts | `#/mesh/add-host` |
 | Docs | `#/docs` or `#/docs/<path-segment>/…` |
 | Named workspace | `#/workspaces/<workspace-id>` or `#/workspaces/<workspace-id>/window/<slot-id>` |
 

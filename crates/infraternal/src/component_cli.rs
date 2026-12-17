@@ -301,34 +301,33 @@ fn user_service() -> bool {
 /// Report a component action the running infraternal agent refused.
 ///
 /// The control socket carries no reason, so this says what is known. On a Linux user service
-/// `mesh up` fails because a user service cannot create the mesh interface; say so and name
-/// the command that moves the install to the system service (#795). Anything else is a plain
-/// refusal, not an account problem: the account check happens before the call.
+/// `mesh up` fails because a user service cannot create the mesh interface; say so (#795). It
+/// has no next step: no command moves a user service to the system service. Anything else is a
+/// plain refusal, not an account problem: the account check happens before the call.
 fn refused_action(json_output: bool, command: &str, user_service: bool) -> ExitCode {
     let (message, why, next, exit) = refusal(command, user_service);
-    emit(
-        CommandResult::new(command, CommandState::Failed, message, json!({}))
-            .with_details(why)
-            .with_next_step(next),
-        json_output,
-        exit,
-    )
+    let mut result =
+        CommandResult::new(command, CommandState::Failed, message, json!({})).with_details(why);
+    if let Some(next) = next {
+        result = result.with_next_step(next);
+    }
+    emit(result, json_output, exit)
 }
 
-/// The message, reason, next step and exit status for [`refused_action`].
-fn refusal(command: &str, user_service: bool) -> (String, &'static str, String, Exit) {
+/// The message, reason, next step (if there is one) and exit status for [`refused_action`].
+fn refusal(command: &str, user_service: bool) -> (String, &'static str, Option<String>, Exit) {
     if user_service && command == "mesh up" {
         (
             infraternal_plugin_api::install_scope::needs_system_service("The mesh"),
             "Turning the mesh on creates a network interface, which needs root.",
-            infraternal_plugin_api::install_scope::MOVE_TO_SYSTEM.to_owned(),
+            None,
             Exit::NotAllowed,
         )
     } else {
         (
             "The infraternal agent refused this request.".to_owned(),
             "The component could not complete it; the infraternal agent's log has the reason.",
-            "infraternal status".to_owned(),
+            Some("infraternal status".to_owned()),
             Exit::Failed,
         )
     }
@@ -486,11 +485,10 @@ async fn execute(
     .with_exact_panel(presented.body.clone());
     let mesh_status = presentation.unwrap_or(action) == "mesh.status";
     let mesh_off = mesh_status && presented.data["state"].as_str() == Some("Off");
-    // `mesh up` cannot succeed on a Linux user service, so its next step is the move (#795).
+    // `mesh up` cannot succeed on a Linux user service, so the status says why instead (#795).
     if mesh_off && user_service() {
         let hint = infraternal_plugin_api::install_scope::needs_system_service("The mesh");
         let result = result
-            .with_next_step(infraternal_plugin_api::install_scope::MOVE_TO_SYSTEM)
             .with_text_message("Mesh is off.")
             .with_text_next(vec![hint]);
         print(&result, json_output, false);

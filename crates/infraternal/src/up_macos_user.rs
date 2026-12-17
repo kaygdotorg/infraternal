@@ -1524,7 +1524,7 @@ async fn enroll_and_start(
             link.wait(server, &approval.poll_token, approval.lifetime)
                 .await?;
         }
-        let invitation = wait_for_approval(server, &approval, host_id, origin, join, None).await?;
+        let invitation = wait_for_approval(server, &approval, host_id, origin, join).await?;
         drop(progress);
         Ok::<_, Failure>((invitation, key_pkcs8, fingerprint, short_key))
     };

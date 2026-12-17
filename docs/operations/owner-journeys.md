@@ -48,24 +48,17 @@ directory. Reserve the Mac VM with the existing Mac lease. Use a disposable Linu
 with its own network and resolver and a hostname beginning with
 `owner-journey-`. Linux `up` installs a system service. A separate user on a
 shared Linux VM still reaches the system installer. Revert or replace a tainted fixture before
-using it again. Supply each SSH address as reachable **from the test server**
-and pin the fingerprint through the fixture's provisioning channel. Omit the SSH address and fingerprint to record a skip while exercising local enrollment. Any
-optional `keyFile` holds an SSH key issued to this fixture only and must have
-mode 0600. The test-admin passkey stays in its existing helper.
+using it again. Each device joins only through `infraternal up`. The test-admin passkey stays
+in its existing helper.
 
 ```json
 {
   "linux": {
     "name": "owner-journey-linux",
-    "ssh": "fixture@owner-journey-linux.example",
-    "fingerprint": "SHA256:<pinned Linux host key>",
-    "keyFile": "/home/claude/.config/owner-journey/linux-ssh-key",
     "driver": "/home/claude/infraternal-ops/owner-journey-linux"
   },
   "mac": {
     "name": "owner-journey-mac",
-    "ssh": "fixture@owner-journey-mac.example",
-    "fingerprint": "SHA256:<pinned Mac host key>",
     "driver": "/home/claude/infraternal-ops/owner-journey-mac"
   },
   "warmUpdate": "/home/claude/infraternal-ops/owner-journey-warm-test"
@@ -102,8 +95,7 @@ candidate binary path and the edge version as its last two arguments. The
 server CLI waits through the warm restart. The journey requires its success
 message and then asks the browser for a **new** shell.
 
-The SSH journey accepts a ready host or a clear refusal that points to
-`infraternal up`. The up journey compares the code, machine name, key and
+The up journey compares the code, machine name, key and
 service mode before approving with the passkey. It exercises status and mesh
 status, opens a shell, stops the fixture's own service so cleanup stays
 pending, cancels the first Remove confirmation, then removes and forgets.

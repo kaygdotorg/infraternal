@@ -8,14 +8,14 @@ use super::{Installation, outcome};
 
 const HOST: &str = "0123456789abcdef0123456789abcdef";
 
-/// Extract the ownership-checked command from a completed removal response.
+/// Extract the checked local command from a completed removal response.
 fn manual(mode: &str) -> String {
     outcome(
         "unreachable",
         mode,
         "host.example",
         &[],
-        Some(Installation::Bootstrap(HOST)),
+        Some(Installation::Mac(HOST)),
         false,
     )
     .1
@@ -36,25 +36,21 @@ fn review_manual_rootful_commands_delete_only_marked_kernel_objects() {
 }
 
 /// `~/.local/share/infraternal` is also the XDG parent of the server's CA
-/// (`infraternal/ca`) and a joined node's data (`infraternal/agent`). The
-/// commands are shown for every unreachable host, bootstrap-installed or not;
-/// an unconditional `rm -rf` of the parent wipes those on a shared account.
+/// (`infraternal/ca`) and a joined node's data (`infraternal/agent`). An
+/// unconditional `rm -rf` of the parent wipes those on a shared account.
 ///
-/// Fix (#235): the command is the installed binary's own uninstall for this
-/// host id, which refuses unless `.bootstrap-owner` names it
-/// (`manual_uninstall_refuses_another_hosts_installation` in the remote
-/// plugin) and keeps entries setup did not create; no path is deleted by name.
+/// Fix (#235): the command is the installed binary's own uninstall, which keeps
+/// entries setup did not create; no path is deleted by name.
 #[test]
-fn review_manual_commands_are_gated_on_this_hosts_bootstrap_owner() {
-    for (mode, launcher) in [
-        ("rootful", "/usr/local/bin/infraternal"),
-        ("rootless", "~/.local/bin/infraternal"),
+fn review_manual_commands_run_the_installed_uninstall() {
+    for (mode, expected) in [
+        ("rootful", "infraternal uninstall --agent --system"),
+        ("rootless", "infraternal uninstall --agent"),
     ] {
         let commands = manual(mode);
         assert_eq!(
-            commands,
-            format!("{launcher} --bootstrap-uninstall {HOST}"),
-            "{mode}: the commands do not run the ownership-checked uninstall"
+            commands, expected,
+            "{mode}: the commands do not run the installed uninstall"
         );
         assert!(!commands.contains("rm "), "{mode}: {commands}");
     }
@@ -94,7 +90,7 @@ fn accepted_uninstall_names_the_objects_it_leaves() {
         "rootful",
         "host.example",
         &["infraternal0"],
-        Some(Installation::Bootstrap(HOST)),
+        Some(Installation::Up),
         false,
     );
     assert_eq!(
@@ -102,50 +98,6 @@ fn accepted_uninstall_names_the_objects_it_leaves() {
         "host.example was removed. Its infraternal agent is uninstalling itself. Left infraternal0 because infraternal didn't create it here."
     );
     assert!(manual.is_none());
-}
-
-/// A person's removal is delivered by the outbox when the host next connects
-/// (#409). The toast says so, and still hands over the manual command for a
-/// machine that never comes back; the command ends the text verbatim.
-#[test]
-fn pending_uninstall_says_when_and_keeps_the_manual_command() {
-    let (message, manual) = outcome(
-        "pending",
-        "rootless",
-        "host.example",
-        &[],
-        Some(Installation::Bootstrap(HOST)),
-        true,
-    );
-    let command = format!("~/.local/bin/infraternal --bootstrap-uninstall {HOST}");
-    assert_eq!(
-        message,
-        format!(
-            "host.example: revoked, cleanup pending; its infraternal agent uninstalls itself as soon as it connects. If it never does, remove it there as the account it was added with by running: {command}"
-        )
-    );
-    assert_eq!(manual.as_deref(), Some(command.as_str()));
-}
-
-/// A rootless leftover names its account once: "as the account it was added
-/// with by running", never "added with with" (#409).
-#[test]
-fn rootless_manual_wording_reads_once() {
-    for pending in [true, false] {
-        let (message, _) = outcome(
-            "unreachable",
-            "rootless",
-            "host.example",
-            &[],
-            Some(Installation::Bootstrap(HOST)),
-            pending,
-        );
-        assert!(
-            message.contains("as the account it was added with by running: ~/.local/bin/"),
-            "{message}"
-        );
-        assert!(!message.contains("with with"), "{message}");
-    }
 }
 
 /// Offline Macs offer their checked uninstaller even if the PATH link is already gone.
@@ -180,10 +132,6 @@ fn refused_managed_removal_offers_the_local_command() {
         (
             Installation::Mac(HOST),
             "infraternal uninstall --agent --system".to_owned(),
-        ),
-        (
-            Installation::Bootstrap(HOST),
-            format!("/usr/local/bin/infraternal --bootstrap-uninstall {HOST}"),
         ),
     ] {
         let (message, command) = outcome(

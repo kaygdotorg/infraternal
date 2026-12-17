@@ -20,7 +20,7 @@
 # RESULT=<number of BAD cases>.
 set -u
 BIN=${BIN:?set BIN to the infraternal binary under test}
-HIDDEN=".bootstrap-owner .promotion-transaction .superseded-unit"
+HIDDEN=".bootstrap-owner .superseded-unit"
 BAD=0
 [ "$(id -u)" = 0 ] && grep -Eq '^ +0 +0 +4294967295$' /proc/self/uid_map \
     || { echo "SETUP_FAILED: needs real root under unshare -nm"; exit 2; }

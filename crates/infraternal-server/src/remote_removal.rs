@@ -12,7 +12,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
@@ -58,7 +58,6 @@ pub(crate) struct Removal {
     pool: SqlitePool,
     store: EnrollmentStore,
     hosts: RemoteHosts,
-    trust: PathBuf,
     pending: Arc<Mutex<HashMap<String, Pending>>>,
     /// Renewal ceremonies belong to one session and host, separate from removal reviews (#498).
     taps: Arc<Mutex<HashMap<String, Pending>>>,
@@ -150,7 +149,6 @@ impl Removal {
         pool: SqlitePool,
         store: EnrollmentStore,
         hosts: RemoteHosts,
-        trust: PathBuf,
     ) -> Self {
         store.set_auth(auth.clone());
         Self {
@@ -158,7 +156,6 @@ impl Removal {
             pool,
             store,
             hosts,
-            trust,
             pending: Arc::default(),
             taps: Arc::default(),
             admission: Arc::new(Semaphore::new(8)),
@@ -171,7 +168,7 @@ impl Removal {
         host: Uuid,
         now: i64,
     ) -> Result<Value, crate::auth::Error> {
-        let user = self.auth.bootstrap_person(token, now).await?;
+        let user = self.auth.session(token, now).await?.user_id;
         // Both Remove and Forget renew the same owner session. A host
         // awaiting cleanup still qualifies, matching the finish check below.
         let owned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL)")
@@ -252,7 +249,7 @@ impl Removal {
         }
         Ok(())
     }
-    /// Keep a recorded SSH address for reviews and use the inventory label for a local join.
+    /// The host's inventory label, as reviews name it.
     /// Ownership and the server agent mark come from one statement, so they are read from one
     /// snapshot, and a host that is not the person's is refused before its mark is ever told
     /// (#901, Q10).
@@ -261,16 +258,11 @@ impl Removal {
         person: &str,
         host: Uuid,
     ) -> Result<String, crate::auth::Error> {
-        let (address, hostname, os, protected): (
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            bool,
-        ) = sqlx::query_as(
-            "SELECT b.address,h.hostname,COALESCE(b.os,h.reported_os,h.device_os),
+        let (hostname, os, protected): (Option<String>, Option<String>, bool) = sqlx::query_as(
+            "SELECT h.hostname,COALESCE(h.reported_os,h.device_os),
              EXISTS(SELECT 1 FROM server_settings s WHERE s.id=1 AND s.server_agent_host_id=h.id)
              FROM remote_hosts h
-             JOIN users u ON u.id=h.owner_id LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id
+             JOIN users u ON u.id=h.owner_id
              WHERE h.id=? AND h.owner_id=? AND h.revoked_at IS NULL AND u.removed_at IS NULL",
         )
         .bind(host.as_bytes().as_slice())
@@ -281,8 +273,12 @@ impl Removal {
         if protected {
             return Err(crate::auth::Error::ServerAgentProtected);
         }
-        Ok(address
-            .unwrap_or_else(|| host_display_name(host, "", hostname.as_deref(), os.as_deref())))
+        Ok(host_display_name(
+            host,
+            "",
+            hostname.as_deref(),
+            os.as_deref(),
+        ))
     }
 
     /// Dry run of a host removal: names the host (a device by its name) and hands back a single-use review.
@@ -354,7 +350,7 @@ impl Removal {
                 .collect();
             shown.push(json!({
                 "host_id": item.host,
-                "host": display_name(&item.host_name),
+                "host": item.host_name,
                 "person_id": item.person,
                 "person_name": crate::access_report::person_name(&self.pool, item.person).await?,
                 "recorded_at": item.recorded_at,
@@ -479,7 +475,7 @@ impl Removal {
     ) -> Result<infraternal_plugin_api::authority::ChallengeEvent<'static>, crate::auth::Error>
     {
         use infraternal_plugin_api::authority::{ActionCall, Challenge, Refusal};
-        let name = display_name(&self.removal_address(&person, host).await?).to_owned();
+        let name = self.removal_address(&person, host).await?;
         let descriptor = infraternal_plugin_remote::REMOVE;
         let action = descriptor.with_api_access(descriptor.api_scope, true);
         let gate = crate::action_authority::Gate {
@@ -598,8 +594,7 @@ impl Removal {
         person: &str,
         host: Uuid,
     ) -> Result<Value, crate::auth::Error> {
-        let address = self.removal_address(person, host).await?;
-        let name = display_name(&address);
+        let name = self.removal_address(person, host).await?;
         Ok(json!({
             "dry_run": true,
             "host_id": host,
@@ -727,9 +722,9 @@ impl Removal {
         if owns_server_agent(&mut **tx, host, person).await? {
             return Err(crate::auth::Error::ServerAgentProtected);
         }
-        let (address, hostname, os, detail) =
-            sqlx::query_as::<_, (String, Option<String>, Option<String>, String)>(
-            "SELECT COALESCE(b.address,''),h.hostname,COALESCE(b.os,h.reported_os),
+        let (hostname, os, detail) =
+            sqlx::query_as::<_, (Option<String>, Option<String>, String)>(
+            "SELECT h.hostname,h.reported_os,
              json_object('owner_id',h.owner_id,'removal_owner_id',r.owner_id,
                          'cleanup_person_id',q.person_id,'cleanup_confirmed',q.confirmed,
                          'requested_at',r.requested_at,'uninstall',r.uninstall,
@@ -737,7 +732,6 @@ impl Removal {
              FROM remote_hosts h JOIN users u ON u.id=h.owner_id
              JOIN remote_login_cleanup q ON q.host_id=h.id
              LEFT JOIN remote_host_removals r ON r.host_id=h.id
-             LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id
              WHERE h.id=? AND h.owner_id=? AND u.removed_at IS NULL AND h.revoked_at IS NULL AND q.confirmed=0
              AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id)",
         )
@@ -747,7 +741,7 @@ impl Removal {
         .await?
         .ok_or(crate::auth::Error::Invalid)?;
         Ok((
-            host_display_name(host, &address, hostname.as_deref(), os.as_deref()),
+            host_display_name(host, "", hostname.as_deref(), os.as_deref()),
             detail,
         ))
     }
@@ -823,30 +817,11 @@ impl Removal {
             .bind(entry.host.as_bytes().as_slice())
             .execute(&mut *tx)
             .await?;
-        // A successor can deliver its own cleanup after ordinary removal
-        // tombstones the host. Forget ends that delivery as well, preserving
-        // the promotion and certificate records without claiming a receipt.
-        sqlx::query(crate::enrollment::promotion::ABANDON_WHERE_HOST)
-            .bind(live)
-            .bind(entry.host.as_bytes().as_slice())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("UPDATE remote_host_promotions SET cleanup='none' WHERE host_id=? AND cleanup IN ('uninstall','retire')")
-            .bind(entry.host.as_bytes().as_slice())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("UPDATE remote_certificates SET revoked_at=COALESCE(revoked_at,?) WHERE host_id=? AND role='successor'")
-            .bind(live)
-            .bind(entry.host.as_bytes().as_slice())
-            .execute(&mut *tx)
-            .await?;
         // Retirement's trigger creates a cleanup obligation. Forget deliberately cancels it,
-        // along with the uninstall outbox and unfinished-bootstrap intent, after recording history.
+        // along with the uninstall outbox, after recording history.
         for statement in [
             "DELETE FROM remote_host_removals WHERE host_id=?",
             "DELETE FROM remote_login_cleanup WHERE host_id=?",
-            "DELETE FROM remote_host_bootstrap WHERE host_id=?",
-            "DELETE FROM remote_bootstrap_retirement_intents WHERE host_id=?",
         ] {
             sqlx::query(statement)
                 .bind(entry.host.as_bytes().as_slice())
@@ -921,15 +896,14 @@ impl Removal {
             "host_id": entry.host,
             "state": "removed",
             "host_cleanup": "none",
-            "message": format!("{} was removed. It no longer takes part in the mesh.", display_name(&name)),
+            "message": format!("{name} was removed. It no longer takes part in the mesh."),
             "manual": null,
             "left": [],
         }))
     }
 
     /// Persist verified denial and return pending instead of retaining admission
-    /// until an offline host returns. Only its durable receipt completes retirement
-    /// and removes bootstrap coordinates needed for manual uninstall.
+    /// until an offline host returns. Only its durable receipt completes retirement.
     async fn publish(
         &self,
         entry: Pending,
@@ -1008,32 +982,20 @@ impl Removal {
         if is_device {
             return self.retire_device(tx, &entry, audit_id, live).await;
         }
-        // SSH setup records coordinates. A device-approved install instead
-        // records its origin on the host row and must have redeemed its join.
-        let bootstrap: Option<Option<String>> =
-            sqlx::query_scalar("SELECT trust_lookup FROM remote_host_bootstrap WHERE host_id=?")
-                .bind(entry.host.as_bytes().as_slice())
-                .fetch_optional(&mut *tx)
-                .await?;
-        let installed_by_setup = bootstrap.is_some();
-        let lookup = bootstrap.flatten();
-        let (mode, address, hostname, os, approved, mac): (String, Option<String>, Option<String>, Option<String>, bool, bool) = sqlx::query_as(
-            "SELECT h.mode,b.address,h.hostname,COALESCE(b.os,h.reported_os,h.device_os),
+        // A device-approved install records its origin on the host row and
+        // must have redeemed its join.
+        let (mode, hostname, os, approved, mac): (String, Option<String>, Option<String>, bool, bool) = sqlx::query_as(
+            "SELECT h.mode,h.hostname,COALESCE(h.reported_os,h.device_os),
              h.device_approved=1 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id),
              h.mode='rootful' AND (COALESCE(h.device_os,h.reported_os) IS NULL OR COALESCE(h.device_os,h.reported_os)='macOS')
-             FROM remote_hosts h LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.id=?",
+             FROM remote_hosts h WHERE h.id=?",
         )
         .bind(entry.host.as_bytes().as_slice())
         .fetch_one(&mut *tx)
         .await?;
-        let name = address.as_deref().map_or_else(
-            || host_display_name(entry.host, "", hostname.as_deref(), os.as_deref()),
-            |address| display_name(address).to_owned(),
-        );
+        let name = host_display_name(entry.host, "", hostname.as_deref(), os.as_deref());
         let host = entry.host.simple().to_string();
-        let installation = if installed_by_setup {
-            Some(Installation::Bootstrap(&host))
-        } else if approved && mac {
+        let installation = if approved && mac {
             Some(Installation::Mac(&host))
         } else {
             approved.then_some(Installation::Up)
@@ -1126,37 +1088,6 @@ impl Removal {
                 .execute(&mut *tx)
                 .await?;
         }
-        // UUID owners need a durable person-cleanup receipt. Keep their install
-        // coordinates until that receipt; legacy identities retire immediately.
-        if Uuid::parse_str(&entry.user).is_err() {
-            sqlx::query("DELETE FROM remote_host_bootstrap WHERE host_id=?")
-                .bind(entry.host.as_bytes().as_slice())
-                .execute(&mut *tx)
-                .await?;
-        }
-        #[cfg(feature = "ssh")]
-        if let Some(lookup) = lookup {
-            // Retained pending removal coordinates are history, not another live user
-            // of this pin. They must not prevent forgetting the last live pin.
-            let shared: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM remote_host_bootstrap b WHERE b.trust_lookup=? AND b.host_id<>? AND NOT EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=b.host_id))",
-            )
-            .bind(&lookup)
-            .bind(entry.host.as_bytes().as_slice())
-            .fetch_one(&mut *tx)
-            .await?;
-            if !shared {
-                let root = self.trust.clone();
-                tokio::task::spawn_blocking(move || {
-                    infraternal_plugin_ssh::trust::forget_pin(&root, &lookup)
-                })
-                .await
-                .map_err(|_| crate::auth::Error::Denied)?
-                .map_err(|_| crate::auth::Error::Denied)?;
-            }
-        }
-        #[cfg(not(feature = "ssh"))]
-        let _ = (&self.trust, lookup);
         let pending = self
             .store
             .commit_revocation_intent(tx, entry.host, live)
@@ -1198,8 +1129,6 @@ impl Removal {
 /// The local installation whose own executable recognizes the host receipt.
 #[derive(Clone, Copy)]
 enum Installation<'a> {
-    /// SSH bootstrap uses the canonical launcher for its recorded mode.
-    Bootstrap(&'a str),
     /// A Mac checks its launchd installation and can recover without its PATH link.
     Mac(&'a str),
     /// A device-approved installation made with `infraternal up`.
@@ -1218,7 +1147,7 @@ fn outbox_cleanup(value: &str) -> &str {
 
 /// Describe removal once, distinguishing pending cleanup from completed retirement.
 /// Pending responses keep the ownership-checked manual command available.
-/// Bootstrap commands in the message end it verbatim so they can be copied.
+/// Commands in the message end it verbatim so they can be copied.
 ///
 /// `installation` is the host id for a managed install with a local ownership check.
 fn outcome(
@@ -1237,7 +1166,6 @@ fn outcome(
     if cleanup == "refused" {
         let command = match installation {
             Some(Installation::Mac(_) | Installation::Up) => Some(native_command.to_owned()),
-            Some(Installation::Bootstrap(_)) => Some(manual_uninstall(mode, installation)),
             None => None,
         };
         let next = if command.is_some() {
@@ -1293,7 +1221,7 @@ fn outcome(
             // The outbox asks the host when it next connects (#409). Hand over
             // the manual command too, for a machine that never comes back.
             "pending" if installation.is_some() => {
-                let commands = manual_uninstall(mode, installation);
+                let commands = manual_uninstall(installation);
                 (
                     format!(
                         "its infraternal agent uninstalls itself as soon as it connects. If it never does, remove it there {account} by running: {commands}"
@@ -1306,7 +1234,7 @@ fn outcome(
                 None,
             ),
             _ => {
-                let commands = manual_uninstall(mode, installation);
+                let commands = manual_uninstall(installation);
                 (
                     format!(
                         "infraternal is still installed on it, so remove it there {account} by running: {commands}"
@@ -1346,7 +1274,7 @@ fn outcome(
         // Say plainly that the machine still runs it, and how to remove it
         // there while automatic cleanup remains unconfirmed (#235).
         _ => {
-            let commands = manual_uninstall(mode, installation);
+            let commands = manual_uninstall(installation);
             (
                 format!(
                     "{name} was removed here, but infraternal is still installed on it. Remove it there {account} by running: {commands}"
@@ -1458,13 +1386,7 @@ fn admit(
         .map_err(|_| crate::auth::Error::Throttled)
 }
 
-/// The machine part of a stored `account@machine` address, as people name the host.
-fn display_name(address: &str) -> &str {
-    address
-        .rsplit_once('@')
-        .map_or(address, |(_, machine)| machine)
-}
-/// The command that removes a leftover installation of `mode` on its machine.
+/// The command that removes a leftover installation on its machine.
 ///
 /// It runs the installed binary's own uninstall, the same ownership-checked
 /// cleanup the host runs when asked (#235): nothing is removed unless that
@@ -1473,17 +1395,11 @@ fn display_name(address: &str) -> &str {
 /// installation recorded them, in either packet-filter frontend; the server's
 /// CA and a joined node's data stay. It stops at its first failure. No
 /// names are deleted directly.
-fn manual_uninstall(mode: &str, installation: Option<Installation<'_>>) -> String {
+fn manual_uninstall(installation: Option<Installation<'_>>) -> String {
     match installation {
         Some(Installation::Mac(host)) => format!(
             "'/Library/Application Support/infraternal/bin/infraternal' --bootstrap-uninstall {host}"
         ),
-        Some(Installation::Bootstrap(host)) if mode == "rootful" => {
-            format!("/usr/local/bin/infraternal --bootstrap-uninstall {host}")
-        }
-        Some(Installation::Bootstrap(host)) => {
-            format!("~/.local/bin/infraternal --bootstrap-uninstall {host}")
-        }
         Some(Installation::Up) | None => String::new(),
     }
 }

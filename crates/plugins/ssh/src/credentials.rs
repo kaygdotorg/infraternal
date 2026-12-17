@@ -87,22 +87,12 @@ impl CredentialSession {
     /// loaded into the scoped agent and the passphrase task is stopped again right
     /// after. For a password, the askpass task stays alive until
     /// `Self::authenticated` or drop. Network identity and the local SSH agent
-    /// only need the control socket directory. `Credentials::Automatic` must go through the
-    /// ordered auth adapter first.
+    /// only need the control socket directory.
     /// # Errors
     /// Refuses invalid material, long socket paths or unavailable/refusing helpers.
     pub async fn prepare(
         adapter: &CredentialConfig,
         credentials: Credentials,
-    ) -> Result<Self, Failure> {
-        Self::prepare_bound(adapter, credentials, None).await
-    }
-
-    /// Optionally wait for the master to match the saved target before serving its password.
-    pub(crate) async fn prepare_bound(
-        adapter: &CredentialConfig,
-        credentials: Credentials,
-        approval: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<Self, Failure> {
         let (mode, key, prompt_secret) = match credentials {
             Credentials::Network => (CredentialMode::Network, None, None),
@@ -111,11 +101,6 @@ impl CredentialSession {
                 (CredentialMode::ScopedKey, Some(key), passphrase)
             }
             Credentials::Password(password) => (CredentialMode::Password, None, Some(password)),
-            Credentials::Automatic(_) => {
-                return Err(Failure::install(
-                    "Automatic SSH authentication requires its ordered adapter.",
-                ));
-            }
         };
         let mut session = Self {
             directory: None,
@@ -164,7 +149,7 @@ impl CredentialSession {
                 "The SSH helper socket directory is too long.",
             ));
         }
-        // scratch is explicit trusted server configuration. Do not follow a request path.
+        // scratch is explicit trusted caller configuration. Do not follow a request path.
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&directory)
@@ -180,7 +165,7 @@ impl CredentialSession {
         }
         // Missing passphrases must refuse through the private route rather than
         // allowing ssh-add to open the server operator's controlling terminal.
-        session.prepare_prompt(adapter, &directory, prompt_secret, approval)?;
+        session.prepare_prompt(adapter, &directory, prompt_secret)?;
         if let Some(key) = key {
             session.prepare_key(adapter, &directory, key).await?;
             // The key is now inside the scoped ssh-agent. Its passphrase is no
@@ -205,7 +190,6 @@ impl CredentialSession {
         adapter: &CredentialConfig,
         directory: &std::path::Path,
         secret: Option<Secret>,
-        approval: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<(), Failure> {
         if secret.as_ref().is_some_and(|secret| {
             secret.expose().is_empty()
@@ -260,14 +244,7 @@ impl CredentialSession {
             let image =
                 image.ok_or_else(|| Failure::install("The SSH prompt image is unavailable."))?;
             let parent = self.prompt_parent.clone();
-            self.askpass = Some(crate::tasks::spawn(async move {
-                if let Some(approval) = approval
-                    && approval.await.is_err()
-                {
-                    return;
-                }
-                serve(listener, secret, parent, image).await;
-            }));
+            self.askpass = Some(crate::tasks::spawn(serve(listener, secret, parent, image)));
         }
         Ok(())
     }
@@ -597,12 +574,10 @@ pub fn runtime_root() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    //! The retry's password waits for the target approval. A real helper process asks over the
-    //! private askpass route, so these tests need Linux `/proc` and a C compiler.
+    //! The askpass helper's reply read waits for a late reply instead of dropping it.
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use std::{os::unix::fs::DirBuilderExt, path::Path, time::Duration};
-    use tokio::{process::Command, sync::oneshot};
+    use std::{os::unix::fs::DirBuilderExt, time::Duration};
 
     /// A private scratch root that its owner removes on drop, also when an assertion fails.
     struct Root(PathBuf);
@@ -611,98 +586,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
-    }
-
-    /// Build the one-reply helper and a password session that waits for `approval`.
-    /// The helper accepts only the exact reply `synthetic-reply`.
-    async fn session(approval: oneshot::Receiver<()>) -> (Root, CredentialSession) {
-        let root = std::env::temp_dir().join(format!(
-            "a-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
-        let root = Root(root);
-        let helper = root.0.join("reply");
-        assert!(
-            std::process::Command::new("cc")
-                .args(["-O2", "-o"])
-                .arg(&helper)
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/prompt-reply.c"))
-                .status()
-                .unwrap()
-                .success()
-        );
-        let session = CredentialSession::prepare_bound(
-            &CredentialConfig {
-                ssh_agent: "unused".into(),
-                ssh_add: "unused".into(),
-                askpass_binary: helper,
-                scratch: root.0.clone(),
-            },
-            Credentials::Password(Secret::new(b"synthetic-reply".to_vec())),
-            Some(approval),
-        )
-        .await
-        .unwrap();
-        (root, session)
-    }
-
-    /// Start a login stand-in that asks for the password, registered as the prompt's parent.
-    /// It exits 0 only if the exact reply arrived.
-    fn ask(session: &CredentialSession) -> (tokio::process::Child, crate::prompt::PromptLease) {
-        let directory = session.directory.clone().unwrap();
-        let child = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(r#""$1" "user@host's password: "; exit $?"#)
-            .arg("login")
-            .arg(directory.join("askpass"))
-            .env("INFRATERNAL_PROMPT_FIXTURE", directory.join("askpass.sock"))
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let lease = session.prompt_parent.register(&child).unwrap();
-        (child, lease)
-    }
-
-    /// No reply is served before approval; the same pending prompt is answered after it.
-    #[tokio::test]
-    async fn password_waits_for_the_target_approval() {
-        let (approve, approval) = oneshot::channel();
-        let (_root, session) = session(approval).await;
-        let (mut child, _lease) = ask(&session);
-        // A real helper process waits on real I/O, so this wait uses the wall clock.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(500), child.wait())
-                .await
-                .is_err(),
-            "the password was served before the target was approved"
-        );
-        approve.send(()).unwrap();
-        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await
-            .expect("the approved prompt must be answered")
-            .unwrap();
-        assert!(status.success(), "the approved prompt got the wrong reply");
-    }
-
-    /// A refused or abandoned approval never serves the password.
-    #[tokio::test]
-    async fn dropped_approval_never_serves_the_password() {
-        let (approve, approval) = oneshot::channel();
-        let (_root, session) = session(approval).await;
-        drop(approve);
-        let (mut child, _lease) = ask(&session);
-        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await
-            .expect("the helper must not hang once approval is gone")
-            .unwrap();
-        assert!(
-            !status.success(),
-            "the password was served without approval"
-        );
     }
 
     /// A reply that arrives after the old 3 s read bound is still delivered,

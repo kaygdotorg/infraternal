@@ -6,7 +6,6 @@
  * let the backdrop show through the glyphs. The token audit (`theme-audit.test.ts`) only checks colours, so this spec measures
  * what the page paints. It opens the product's own disabled buttons, one per surface they live on:
  *
- * - the add-host Continue, a shared `.ui-button` primary on the glass overlay of the add-host card;
  * - the Access "Add rule" Continue, a shell `.ui-btn` primary on the window's card;
  * - the steps of that flow that cannot be reached yet, shell step pills on the same card. An enabled step pill has only a
  *   faint hairline, so a disabled one is not held to a 3:1 edge; it drops the hairline instead, and that is checked here,
@@ -54,7 +53,6 @@ interface Place {
 
 /** The product places measured: one disabled button per surface a disabled button lives on (see the module note). */
 const PLACES: readonly Place[] = [
-  { id: "add-host continue", surface: "glass", hash: "#/mesh/add-host", selector: '.ah-float [data-ah="continue"]', edge: "measured" },
   { id: "add rule continue", surface: "card", hash: "#/mesh/access-rules/add/who", selector: ".sh-step-pane .ui-btn-primary", edge: "measured" },
   { id: "add rule step", surface: "card", hash: "#/mesh/access-rules/add/who", selector: ".sh-step-pill:disabled", edge: "dropped" },
   { id: "approve button busy", surface: "sign-in card", hash: "approval", selector: "#device-approval-approve", edge: "skipped", extra: { selector: ".busy-count", text: "2.4s" } },

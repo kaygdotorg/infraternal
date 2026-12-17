@@ -20,13 +20,6 @@ use url::Url;
 use zeroize::Zeroizing;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-/// Local transport for the scoped add-host command.
-#[cfg(feature = "ssh")]
-#[path = "client_host_setup.rs"]
-mod client_host_setup;
-/// The no-echo terminal prompt, shared with `infraternal agent move-to-system` (#795), whose driver needs both features.
-#[cfg(all(feature = "release", feature = "ssh"))]
-pub(crate) use client_host_setup::prompt_tty;
 /// A governed action may download and verify a release; wait a little longer than the server does.
 #[cfg(feature = "release")]
 const GOVERNED_TIMEOUT: Duration = Duration::from_secs(160);
@@ -257,10 +250,6 @@ pub fn run(
             emit(result, json_output, Exit::Ok)
         }
         Err(mut failure) => {
-            #[cfg(feature = "ssh")]
-            if failure.exit == Exit::Interrupted {
-                client_host_setup::interrupted(&command, json_output);
-            }
             // Shared refusals such as "your key expired … `infraternal sign-in <server>`"
             // cannot know the server; this one does, so the step can be copied as is (#794).
             let server = terminal_safe(&credential.server);
@@ -395,33 +384,6 @@ fn command_input(
             input["yes"] = json!(matches.get_flag("yes"));
             Ok(input)
         }
-        "ssh.start" => {
-            #[cfg(feature = "ssh")]
-            {
-                let address = matches
-                    .get_one::<String>("address")
-                    .map(String::as_str)
-                    .ok_or_else(|| {
-                        ActionFailure::new(Exit::Usage, "Provide an SSH address such as kayg@host.")
-                    })?;
-                infraternal_plugin_ssh::model::Destination::parse(address).map_err(|_| {
-                    ActionFailure::new(
-                        Exit::Usage,
-                        "Use a valid SSH address such as kayg@host[:port].",
-                    )
-                })?;
-                let root = matches.get_flag("root");
-                Ok(json!({"address":address,"root":root}))
-            }
-            #[cfg(not(feature = "ssh"))]
-            {
-                let _ = matches;
-                Err(ActionFailure::new(
-                    Exit::NotAllowed,
-                    "Host setup is not enabled in this build.",
-                ))
-            }
-        }
         _ => Err(ActionFailure::new(
             Exit::NotAllowed,
             "This shared action is not available through the hosted CLI adapter.",
@@ -503,8 +465,6 @@ async fn dispatch(
     json_output: bool,
 ) -> Result<Value, ActionFailure> {
     match action.id {
-        #[cfg(feature = "ssh")]
-        "ssh.start" => client_host_setup::run(server, api_key, &input, json_output).await,
         "remote.host.list" => list_hosts(server, api_key, input).await,
         "remote.host.remove" | "remote.host.forget" => {
             let input = resolve_host_name(server, api_key, input).await?;
@@ -1028,8 +988,7 @@ fn unix_now() -> u64 {
 fn host_list_message(data: &Value) -> String {
     let hosts = data["hosts"].as_array().map_or(&[][..], Vec::as_slice);
     match hosts.len() {
-        0 => "No hosts yet. Add one with `infraternal up` on the machine, or `infraternal hosts add`."
-            .to_owned(),
+        0 => "No hosts yet. Add one with `infraternal up` on the machine.".to_owned(),
         count => {
             let online = hosts.iter().filter(|host| host["online"] == true).count();
             let noun = if count == 1 { "host" } else { "hosts" };
@@ -1259,6 +1218,7 @@ fn key_list_body(data: &Value, options: RenderOptions) -> String {
     )
 }
 
+/// Lists the server's devices one page at a time, from `input.after`.
 async fn list_hosts(server: &Url, api_key: &str, input: Value) -> Result<Value, ActionFailure> {
     let mut after = input
         .get("after")
@@ -1295,52 +1255,6 @@ async fn list_hosts(server: &Url, api_key: &str, input: Value) -> Result<Value, 
         format!("Continue with `infraternal hosts list --after {cursor}`."),
         json!({"hosts":hosts,"next":cursor}),
     ))
-}
-
-/// Convert a scoped host setup failure into the shared CLI envelope.
-#[cfg(any(feature = "ssh", test))]
-fn host_setup_failure(event: Value) -> ActionFailure {
-    let failure = &event["failure"];
-    let reason = failure["message"]
-        .as_str()
-        .or_else(|| event["message"].as_str())
-        .unwrap_or("The remote host setup failed.");
-    let mut details = terminal_safe(reason);
-    if let Some(stderr) = failure["captured_stderr"]
-        .as_str()
-        .filter(|text| !text.is_empty())
-    {
-        details.push_str("\n\nCaptured remote setup stderr:\n");
-        details.push_str(&terminal_safe(stderr));
-    }
-    let exit = match failure["kind"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "unreachable" => Exit::Unreachable,
-        _ => Exit::Failed,
-    };
-    ActionFailure::new(exit, "Host setup failed.").with_details(details, event)
-}
-
-/// Present the bootstrap route’s refusal without choosing the required proof.
-#[cfg(any(feature = "ssh", test))]
-fn bootstrap_event_failure(event: Value) -> ActionFailure {
-    let (exit, message) = match event["error"].as_str().unwrap_or_default() {
-        "rate_limited" => (
-            Exit::NotAllowed,
-            "The server rate limit blocked this host setup action. Wait a minute before retrying.",
-        ),
-        "unauthorized" => (
-            Exit::NotAllowed,
-            "The saved server key is no longer authorized. Sign in again with hosts:write.",
-        ),
-        _ => (Exit::Failed, "The server refused the host setup request."),
-    };
-    let details = event["error"].as_str().map_or_default(terminal_safe);
-    ActionFailure::new(exit, message).with_details(details, event)
 }
 
 async fn post_json(
@@ -1664,9 +1578,8 @@ impl Remote {
         self.post(&path, &body).await
     }
 
-    /// Post `body` to the server route `path` with the saved key, as [`Self::call`] does for
-    /// a governed action. For the routes that are not actions, such as the steps of
-    /// `infraternal agent move-to-system` (#795).
+    /// Post `body` to the server route `path` with the saved key; [`Self::call`] uses it for
+    /// every governed action once it has chosen the route.
     ///
     /// # Errors
     /// See [`RemoteFailure`].
@@ -1825,7 +1738,6 @@ fn success_message(action_id: &str) -> &'static str {
         "people.remove.request" => "Person removed.",
         "remote.host.remove" => "Access was revoked. Check the host list for cleanup.",
         "remote.host.forget" => "The host was forgotten here.",
-        "ssh.start" => "Host setup completed.",
         "secrets.proxy.grant.request" => "Credential proxy grant approved.",
         "secrets.proxy.grant.revoke" => "Credential proxy revocation checked.",
         "secrets.proxy.mark" => "Credential proxy role assigned.",
@@ -1956,10 +1868,7 @@ impl Drop for Connection {
 /// Check hosted-action diagnostics, confirmation handling, and safe error output.
 #[cfg(test)]
 mod tests {
-    use super::{
-        Exit, bootstrap_event_failure, host_setup_failure, scrub_failure, scrub_value,
-        status_failure,
-    };
+    use super::{ActionFailure, Exit, scrub_failure, scrub_value, status_failure};
     use hyper::StatusCode;
     use serde_json::json;
 
@@ -2289,49 +2198,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rate_limited_bootstrap_event_uses_d303_not_allowed() {
-        let failure = bootstrap_event_failure(json!({"error":"rate_limited"}));
-        assert_eq!(failure.exit, Exit::NotAllowed);
-        assert!(failure.message.contains("Wait a minute"));
-        assert_eq!(failure.data, json!({"error":"rate_limited"}));
-    }
-
-    #[test]
-    fn add_host_failure_keeps_captured_stderr_and_redacts_key_material() {
-        let key = "fixture-api-key-never-print";
-        let failure = host_setup_failure(json!({
-            "step":"failed",
-            "message":"Remote setup failed",
-            "failure":{
-                "kind":"install",
-                "message":"SSH command failed",
-                "captured_stderr":format!("Permission denied for {key}")
-            }
-        }));
-        let failure = scrub_failure(failure, key);
-        let details = failure.details.unwrap();
-        assert!(details.contains("Captured remote setup stderr:"));
-        assert!(details.contains("Permission denied for [redacted]"));
-        assert!(!details.contains(key));
-        assert!(!serde_json::to_string(&failure.data).unwrap().contains(key));
-    }
-
     /// J137 P3-2: server-supplied text cannot reorder or hide what the operator reads. Bidi
     /// overrides, invisible format characters and escapes are shown as code points, in
     /// values and in object keys alike.
     #[test]
     fn bidi_invisible_and_escape_characters_are_escaped_in_values_and_keys() {
         let key = "fixture-api-key-never-print";
-        let failure = host_setup_failure(json!({
-            "step":"failed",
-            "message":"Remote setup failed",
-            "failure":{
-                "kind":"install",
-                "message":"SSH command failed",
-                "captured_stderr":format!("ok\u{202e}txt.exe \u{1b}[2J\u{2066}x\u{200b}y\u{feff}z {key}")
-            }
-        }));
+        let failure = ActionFailure::new(Exit::Failed, "The server refused the request.")
+            .with_details(
+                format!("ok\u{202e}txt.exe \u{1b}[2J\u{2066}x\u{200b}y\u{feff}z {key}"),
+                json!({}),
+            );
         let details = scrub_failure(failure, key).details.unwrap();
         for hidden in ['\u{202e}', '\u{1b}', '\u{2066}', '\u{200b}', '\u{feff}'] {
             assert!(!details.contains(hidden), "{hidden:?} reached the terminal");

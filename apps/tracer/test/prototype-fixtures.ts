@@ -1,5 +1,4 @@
-/** Test-double host and terminal data for the gated windows and add-host prototypes. */
-import type { AddHostFixture } from "../src/add-host-contract";
+/** Test-double host and terminal data for the gated windows prototype. */
 import { forDocs } from "../docs-dataset";
 import { docsPrototypeHosts } from "./docs-fixtures";
 
@@ -109,82 +108,5 @@ const plainPrototypeHosts: PrototypeHostFixture[] = [
   },
 ];
 
-/** Discovery and SSH-only probe outcomes used by the add-host mock, with no login attempt. */
-const plainAddHostFixtures: AddHostFixture[] = [
-  {
-    id: "build-01", user: "ops", address: "10.69.69.71", operatingSystem: "Ubuntu 24.04",
-    architecture: "x86_64", sources: ["netbird", "ssh-config"], reachability: "ready",
-    evidence: "SSH answers on port 22.", alreadyAdded: true, rootAvailable: true,
-    credentialRequired: false, authentication: "accepted",
-  },
-  {
-    id: "edge-arm", user: "ops", address: "10.69.69.72", operatingSystem: "Debian 12",
-    architecture: "aarch64", sources: ["tailscale", "known-hosts"], reachability: "ready",
-    evidence: "SSH answers on port 22.", alreadyAdded: false, rootAvailable: true,
-    credentialRequired: false, authentication: "accepted",
-  },
-  {
-    id: "nix-cache", user: "builder", address: "10.69.69.73", operatingSystem: "RHEL 9.5",
-    architecture: "x86_64", sources: ["ssh-config"], reachability: "ready",
-    evidence: "SSH answers on port 22.", alreadyAdded: false, rootAvailable: true,
-    credentialRequired: true, authentication: "refused",
-  },
-  {
-    id: "pve01", user: "root", address: "10.69.69.74", operatingSystem: "Proxmox VE 8.4",
-    architecture: "x86_64", sources: ["netbird"], reachability: "mesh-policy",
-    evidence: "The mesh peer is connected, but its policy denies TCP 22.", alreadyAdded: false,
-    rootAvailable: false, credentialRequired: false, authentication: "accepted",
-  },
-  {
-    id: "rhel-build", user: "builder", address: "10.69.69.75", operatingSystem: "RHEL 9.5",
-    architecture: "x86_64", sources: ["known-hosts", "ssh-config"], reachability: "ready",
-    evidence: "SSH answers on port 22.", alreadyAdded: false, rootAvailable: true,
-    credentialRequired: false, authentication: "accepted",
-  },
-  {
-    id: "o1", user: "kayg", address: "10.69.69.41", operatingSystem: "Ubuntu 24.04",
-    architecture: "aarch64", sources: ["netbird"], reachability: "ready",
-    evidence: "SSH answers on port 22.", alreadyAdded: false, rootAvailable: true,
-    credentialRequired: false, authentication: "accepted",
-  },
-  {
-    id: "o2", user: "kayg", address: "10.69.69.52", operatingSystem: "Ubuntu 24.04",
-    architecture: "aarch64", sources: ["netbird", "ssh-config"], reachability: "ready",
-    evidence: "SSH answers on port 22.", alreadyAdded: false, rootAvailable: false,
-    credentialRequired: false, authentication: "accepted",
-  },
-  {
-    id: "remoternal", user: "kayg", address: "10.69.69.60", operatingSystem: "Debian 13",
-    architecture: "x86_64", sources: ["tailscale", "known-hosts"], reachability: "ready",
-    evidence: "SSH answers on port 22.", alreadyAdded: false, rootAvailable: true,
-    credentialRequired: false, authentication: "accepted",
-  },
-  {
-    id: "db-01", user: "ops", address: "10.69.69.81", operatingSystem: "RHEL 9.4",
-    architecture: "x86_64", sources: ["ssh-config"], reachability: "ready",
-    evidence: "SSH answers on port 22.", alreadyAdded: false, rootAvailable: true,
-    credentialRequired: false, authentication: "accepted",
-  },
-  {
-    id: "web-01", user: "deploy", address: "10.69.69.82", operatingSystem: "Ubuntu 22.04",
-    architecture: "x86_64", sources: ["known-hosts"], reachability: "ready",
-    evidence: "SSH answers on port 22.", alreadyAdded: false, rootAvailable: false,
-    credentialRequired: false, authentication: "accepted",
-  },
-  {
-    id: "mon-02", user: "ops", address: "10.69.69.83", operatingSystem: "Debian 12",
-    architecture: "x86_64", sources: ["netbird", "known-hosts"], reachability: "ready",
-    evidence: "SSH answers on port 22.", alreadyAdded: false, rootAvailable: true,
-    credentialRequired: false, authentication: "accepted",
-  },
-  {
-    id: "archive-01", user: "ops", address: "10.69.69.76", operatingSystem: "Debian 12",
-    architecture: "x86_64", sources: ["known-hosts"], reachability: "unreachable",
-    evidence: "A TCP connection to port 22 timed out; no login was attempted.",
-    alreadyAdded: false, rootAvailable: false, credentialRequired: false, authentication: "accepted",
-  },
-];
-
 /** What the double serves: these fixtures, or the docs' own when the double runs for the docs' figures (docs-dataset.ts). */
 export const prototypeHosts: PrototypeHostFixture[] = process.env.TRACER_DATASET === "docs" ? forDocs(docsPrototypeHosts(plainPrototypeHosts)) : plainPrototypeHosts;
-export const addHostFixtures: AddHostFixture[] = forDocs(plainAddHostFixtures);

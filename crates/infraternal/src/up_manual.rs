@@ -534,7 +534,7 @@ fn steps_for(
             "then run the fresh copy as the last one says (this program moves too, so the first commands get a fresh copy, which the installer checks)"
         }
         (true, false, _) => {
-            "then add this device from Devices in the app, which installs the build for this device (this program moves too, and up can get a fresh copy of infraternal only on x86-64 Linux)"
+            "then stop: this program moves too, and up can get a fresh copy of infraternal only on x86-64 Linux, so up cannot go on with this device"
         }
         (false, _, Rerun::Same) => "then run the same infraternal up command again",
         (false, _, Rerun::StartOver) => {
@@ -1603,7 +1603,7 @@ mod tests {
 
     /// Where the installer gives no fresh copy (any Linux but x86-64, #1014), the D545 steps
     /// for a moving program move the install aside all the same, with no download and no
-    /// path to run, and say to add the device from the app (#801 L1). The preflight's refusal
+    /// path to run, and say that up cannot go on with this device (#801 L1, #1140). The preflight's refusal
     /// of a finished install prints the uninstall with the device's own program, which works
     /// pasted: the program is still on `PATH` when it runs.
     #[test]
@@ -1612,7 +1612,7 @@ mod tests {
         let (root, home, text) = running_program_moves();
         let local = root.join("usr/local/bin/infraternal");
         assert!(
-            text.contains("then add this device from Devices in the app, which installs the build for this device (this program moves too, and up can get a fresh copy of infraternal only on x86-64 Linux):"),
+            text.contains("then stop: this program moves too, and up can get a fresh copy of infraternal only on x86-64 Linux, so up cannot go on with this device:"),
             "{text}"
         );
         assert!(!text.contains("curl"), "{text}");
@@ -1631,7 +1631,7 @@ mod tests {
         };
         assert_eq!(
             text,
-            "This device already has a finished infraternal up install, so up changed nothing. up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --agent --system"
+            "This device already has a finished infraternal up install, so up changed nothing. up can get a fresh copy of infraternal only on x86-64 Linux, so it cannot install this device again. To remove this install, run this command, which uninstalls it with its own program:\n  sudo infraternal uninstall --agent --system"
         );
         let home = root.join("home");
         fs::DirBuilder::new().mode(0o700).create(&home).unwrap();

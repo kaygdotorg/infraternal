@@ -89,7 +89,7 @@ describe("shared button labels", () => {
   test("the walk found the button makers", () => {
     // Guards the walk itself: a moved folder must not turn this into a test that checks nothing.
     const names = files.map((path) => relative(resolve(import.meta.dir, "../../.."), path));
-    expect(names).toContain("apps/tracer/src/canvas/addhost/wizard.ts");
+    expect(names).toContain("apps/tracer/src/canvas/windows/details-removal.ts");
     expect(names).toContain("packages/ui/src/button-label.ts");
   });
 
@@ -123,8 +123,8 @@ describe("shared button labels", () => {
         if (!labelInSpan(body)) found.push(`${relative(import.meta.dir, path)}: ${body.slice(0, 60)}`);
       }
     }
-    // The wizard alone has more than a dozen; zero means the pattern stopped matching.
-    expect(seen).toBeGreaterThan(10);
+    // The removal footer keeps a template button; zero means the pattern stopped matching.
+    expect(seen).toBeGreaterThan(0);
     expect(found).toEqual([]);
   });
 

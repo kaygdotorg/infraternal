@@ -1,0 +1,55 @@
+# Removed by the B7/B8 deletion (#1140, #1141). One extended regular expression per line, read by
+# scripts/check-b78-removed.sh. Lines starting with # are notes. Plan r3 §5.1 lists the sources.
+# Server: the SSH bootstrap installer and its key.
+bootstrap_(api|remote|runtime|direct|setup_api|retirement|authorization)
+crate::ssh_key::|infraternal_server::ssh_key
+LinkTransport::Ssh
+ssh_backed
+server_ssh_key
+issue_bootstrap
+remote_host_bootstrap
+retired_bootstrap
+Installation::Bootstrap
+bootstrap_person
+v1/bootstrap
+# The root upgrade (promotion) and its approval.
+host_promot|HostPromote|host-promote
+remote\.host\.promote
+privilege\.promote
+host_privilege
+remote_promotion|remote_host_promotions
+remote_successor|issue_successor
+reissue_api_key
+promotion_payload|release_payload
+retire_for_promotion|cleanup_for_promotion
+retirement_intents
+HostUpgrading|host_upgrading
+PromotionApproval
+block_terminal_opens
+host_activity
+hosts/privilege
+# The privilege relay on the device.
+privilege_(agent|elevate|relay|take_over|seal)
+privilege\.(probe|key|elevate|pump|end|take_over|abandon)
+relay_session
+join_privilege
+__privilege-(channel|relay)
+--promotion-(retire|abandon)
+# Device commands that served only the removed flows.
+move_to_system|move-to-system|MOVE_TO_SYSTEM
+client_host_
+up_retire_previous
+retired-install|(^|[^A-Za-z])old-install
+prepare-join-key|prepare_join_key
+nixos-module|nixos_module|NIXOS_MODULE
+infraternal-promotion
+# The SSH plugin's add-host actions and events.
+"ssh\.(start|start-fresh|batch|retry|confirm-host-key|confirmed|replay|events|event|setup-watch|setup-event|setup-retry|progress|setup)"
+# The web add-host flow.
+addhost/(real|wizard|setup-|model|service|flow-host|host-key|icons)
+add-host-contract
+provisioning-client
+privilege-(seal|live|hosts)
+access-level
+# Text the slice keeps only where #1147 rewords it.
+unavailable during host provisioning

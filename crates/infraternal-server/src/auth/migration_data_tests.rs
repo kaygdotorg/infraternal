@@ -142,3 +142,128 @@ async fn fresh_schemas_defaults_indexes_and_foreign_keys_match_original_sql() {
         }
     }
 }
+
+/// The squashed schema keeps nothing of the removed add-a-device-over-SSH and
+/// root upgrade flows (#1140, #1141): no table of theirs, no certificate `role`, and
+/// exactly the surviving triggers on hosts and certificates.
+#[tokio::test]
+async fn fresh_schema_has_no_tables_or_columns_of_the_removed_flows() {
+    let pool = database().await;
+    MIGRATIONS.run(&pool).await.unwrap();
+    let removed: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE name IN ('server_ssh_key','remote_host_bootstrap',\
+         'remote_bootstrap_retirement_intents','remote_host_promotions','host_activity') ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(removed, [] as [String; 0]);
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_table_info('remote_certificates') ORDER BY cid",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        columns,
+        [
+            "fingerprint",
+            "host_id",
+            "issuer_fingerprint",
+            "public_key",
+            "not_before",
+            "not_after",
+            "revoked_at",
+            "execution_uid",
+            "key_algorithm",
+        ]
+    );
+    let triggers: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type='trigger' \
+         AND tbl_name IN ('remote_hosts','remote_certificates') ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        triggers,
+        [
+            "remote_certificates_key_matches_host_mode",
+            "remote_certificates_key_write_once",
+            "remote_certificates_role_write_once",
+            "remote_hosts_mode_write_once",
+            "remote_hosts_retire_mesh",
+            "remote_login_cleanup_on_retirement",
+        ]
+    );
+}
+
+/// A host's mode and uid, and a certificate's uid, never change once written: there is
+/// no exception for a move to the system service any more. Other writes to the same rows,
+/// and a write that leaves the value as it is, still succeed.
+#[tokio::test]
+async fn host_mode_and_certificate_uid_are_write_once() {
+    let pool = database().await;
+    MIGRATIONS.run(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let host = [7_u8; 16];
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootless',1002,1)")
+        .bind(host.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO remote_certificates(fingerprint,host_id,issuer_fingerprint,public_key,not_before,not_after,execution_uid) VALUES(?,?,zeroblob(32),zeroblob(32),100,604900,1002)")
+        .bind([8_u8; 32].as_slice())
+        .bind(host.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    for change in [
+        "UPDATE remote_hosts SET mode='rootful',execution_uid=0 WHERE id=?",
+        "UPDATE remote_hosts SET execution_uid=1003 WHERE id=?",
+        "UPDATE remote_hosts SET mode='rootful' WHERE id=?",
+    ] {
+        let refused = sqlx::query(change)
+            .bind(host.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("remote host mode and uid are write-once"),
+            "{change}: {refused}"
+        );
+    }
+    let refused = sqlx::query("UPDATE remote_certificates SET execution_uid=0 WHERE host_id=?")
+        .bind(host.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("certificate uid is write-once"),
+        "{refused}"
+    );
+    for unchanged in [
+        "UPDATE remote_hosts SET mode=mode,execution_uid=execution_uid,hostname='worker' WHERE id=?",
+        "UPDATE remote_certificates SET execution_uid=execution_uid,revoked_at=200 WHERE host_id=?",
+    ] {
+        let changed = sqlx::query(unchanged)
+            .bind(host.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(changed, 1, "{unchanged}");
+    }
+    let (mode, uid): (String, i64) =
+        sqlx::query_as("SELECT mode,execution_uid FROM remote_hosts WHERE id=?")
+            .bind(host.as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((mode.as_str(), uid), ("rootless", 1002));
+}

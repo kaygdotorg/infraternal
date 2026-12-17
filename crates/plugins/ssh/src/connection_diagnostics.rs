@@ -55,29 +55,6 @@ fn receipt<'a>(line: &'a str, scope: &str) -> Option<&'a str> {
     .then_some(message)
 }
 
-/// Identify the product token from the protocol identification log. This is a hint,
-/// never a trust or authentication decision.
-pub(crate) fn netbird(text: &str) -> bool {
-    text.lines().any(|line| {
-        receipt(line, "kex.c:kex_exchange_identification():")
-            .and_then(|line| {
-                line.strip_prefix("Remote protocol version 2.0, remote software version ")
-            })
-            .and_then(|software| software.split_ascii_whitespace().next())
-            .is_some_and(|product| {
-                product == "NetBird-SSH-Server"
-                    || product
-                        .strip_prefix("NetBird-SSH-Server-")
-                        .is_some_and(|version| {
-                            version.starts_with(|ch: char| ch.is_ascii_digit())
-                                && version.bytes().all(|byte| {
-                                    byte.is_ascii_alphanumeric() || b".+-".contains(&byte)
-                                })
-                        })
-            })
-    })
-}
-
 /// Add the fixed names of methods offered by the peer or selected by the local client.
 pub(crate) fn authentication(text: &str, failure: &mut Failure) {
     for line in text.lines() {

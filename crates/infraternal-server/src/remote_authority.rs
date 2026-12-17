@@ -113,7 +113,7 @@ impl EnrollmentStore {
              WHERE c.fingerprint=? AND c.not_before<=? AND c.not_after>? \
              AND c.revoked_at IS NULL AND h.revoked_at IS NULL \
              AND h.mode='device' AND h.execution_uid IS NULL \
-             AND c.role='active' AND c.execution_uid IS NULL AND c.key_algorithm='p256' \
+             AND c.execution_uid IS NULL AND c.key_algorithm='p256' \
              AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0)",
         )
         .bind(fingerprint.as_slice())
@@ -130,12 +130,8 @@ impl EnrollmentStore {
 
     /// Admit an exact certificate fingerprint against live, persisted host authority.
     ///
-    /// Only the host's ordinary identity passes: a certificate with
-    /// `role='active'` issued for the host's current uid (J415 R1). A root
-    /// upgrade's successor certificate never does; it has its own check,
-    /// [`EnrollmentStore::admit_successor`], whose result this guard can't take.
-    /// After an upgrade, a leftover rootless certificate (issued for the old
-    /// uid) is refused here too, even before the handover revoked it.
+    /// Only the host's ordinary identity passes: a certificate issued for the
+    /// host's current uid (J415 R1).
     /// A `device` certificate is refused as well (#580): this is the guard of
     /// the link that runs terminals and logins, and a device never does. A
     /// device is admitted by [`EnrollmentStore::admit_device`] for what it may do.
@@ -155,7 +151,7 @@ impl EnrollmentStore {
              WHERE c.fingerprint=? AND c.not_before<=? AND c.not_after>? \
              AND c.revoked_at IS NULL AND h.revoked_at IS NULL \
              AND h.mode IN ('rootless','rootful') \
-             AND c.role='active' AND c.execution_uid=h.execution_uid \
+             AND c.execution_uid=h.execution_uid \
              AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0)",
         )
         .bind(fingerprint.as_slice())
@@ -222,57 +218,13 @@ impl EnrollmentStore {
             "SELECT EXISTS(SELECT 1 FROM remote_certificates c
              JOIN remote_hosts h ON c.host_id=h.id
              WHERE c.fingerprint=? AND h.mode IN ('rootless','rootful')
-             AND ((h.revoked_at IS NOT NULL AND NOT EXISTS(
+             AND h.revoked_at IS NOT NULL AND NOT EXISTS(
                  SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0
-             ) AND NOT EXISTS(
-                 SELECT 1 FROM remote_host_promotions p WHERE p.host_id=h.id AND p.cleanup='uninstall'
-             )) OR (h.mode='rootful' AND c.role='active' AND c.execution_uid>0
-                 AND c.revoked_at IS NOT NULL)))",
+             ))",
         )
         .bind(fingerprint.as_slice())
         .fetch_one(&self.0)
         .await?)
-    }
-
-    /// Match an earlier bootstrap's local enrollment to the same person's retired host.
-    /// The exact mode, execution uid and newest certificate key bind the old install.
-    #[cfg(feature = "remote")]
-    pub(crate) async fn retired_bootstrap_matches(
-        &self,
-        owner: &str,
-        host: Uuid,
-        uid: u32,
-        digest: &[u8; 32],
-    ) -> Result<bool, EnrollmentError> {
-        let key = self.retired_bootstrap_key(owner, host, uid).await?;
-        Ok(key.is_some_and(|key| openssl::sha::sha256(&key) == *digest))
-    }
-
-    /// Look up a retired enrollment by owner, host, and Unix account before runtime inspection.
-    #[cfg(feature = "remote")]
-    pub(crate) async fn retired_bootstrap_key(
-        &self,
-        owner: &str,
-        host: Uuid,
-        uid: u32,
-    ) -> Result<Option<[u8; 32]>, EnrollmentError> {
-        let key: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT c.public_key FROM remote_hosts h
-             JOIN remote_certificates c ON c.host_id=h.id
-             WHERE h.owner_id=? AND h.id=? AND h.execution_uid=?
-               AND h.mode IN ('rootless','rootful') AND c.execution_uid=h.execution_uid
-               AND c.role='active' AND c.key_algorithm='ed25519'
-               AND (h.revoked_at IS NOT NULL OR EXISTS(
-                   SELECT 1 FROM remote_host_removals r WHERE r.host_id=h.id AND r.owner_id=h.owner_id
-               ))
-             ORDER BY c.not_before DESC LIMIT 1",
-        )
-        .bind(owner)
-        .bind(host.as_bytes().as_slice())
-        .bind(i64::from(uid))
-        .fetch_optional(&self.0)
-        .await?;
-        Ok(key.and_then(|key| key.try_into().ok()))
     }
 
     /// Admit a pending or retired host only for retained cleanup, never new work.
@@ -289,7 +241,7 @@ impl EnrollmentStore {
              WHERE c.fingerprint=? AND c.not_before<=? AND c.not_after>? \
              AND c.revoked_at IS NULL AND q.confirmed=0 \
              AND h.mode IN ('rootless','rootful') \
-             AND c.role='active' AND c.execution_uid=h.execution_uid",
+             AND c.execution_uid=h.execution_uid",
         )
         .bind(fingerprint.as_slice())
         .bind(now)
@@ -317,10 +269,9 @@ impl EnrollmentStore {
     }
 
     /// Finalize retirement only on a durable daemon reply; lost replies stay pending.
-    /// A removal keeps bootstrap coordinates for manual cleanup until this receipt.
     /// For a confirmation that carries no D356 report (the agent is gone), no
-    /// report is kept (D398).
-    #[cfg(any(feature = "ssh", test))]
+    /// report is kept (D398). Only tests call it directly.
+    #[cfg(test)]
     pub(crate) async fn confirm_login_cleanup(
         &self,
         host: Uuid,
@@ -521,14 +472,6 @@ impl EnrollmentStore {
         if revoked > 0 {
             clear_server_agent_mark(&mut transaction, host).await?;
         }
-        sqlx::query("DELETE FROM remote_bootstrap_retirement_intents WHERE host_id=? AND EXISTS(SELECT 1 FROM remote_hosts WHERE id=host_id AND revoked_at IS NOT NULL)")
-            .bind(host.as_bytes().as_slice()).execute(&mut *transaction).await?;
-        // Only removal owns this deletion. Other revocation paths may retain
-        // bootstrap coordinates for their existing restoration contract; a
-        // foreign receipt cannot erase either kind of installation information.
-        sqlx::query("DELETE FROM remote_host_bootstrap WHERE host_id=? AND EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=remote_host_bootstrap.host_id) AND EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=remote_host_bootstrap.host_id AND q.person_id=? AND q.confirmed=1)")
-            .bind(host.as_bytes().as_slice()).bind(person.to_string())
-            .execute(&mut *transaction).await?;
         crate::access_report::commit_inbox(transaction, recipient).await?;
         self.1.tombstoned(host);
         self.publish_revoked_authority().await;
@@ -538,9 +481,8 @@ impl EnrollmentStore {
 
     /// Persist a renewed certificate only for the live predecessor's same host key.
     ///
-    /// The renewal inherits the predecessor's role and uid in the same
-    /// statement, and only an admissible (`active`, current uid) predecessor
-    /// renews; a successor never renews (its promotion is shorter than a week).
+    /// The renewal inherits the predecessor's uid in the same statement, and
+    /// only an admissible (current uid) predecessor renews.
     /// # Errors
     /// Refuses expired/revoked predecessors, changed keys, invalid validity or storage failure.
     pub async fn renew(
@@ -561,12 +503,12 @@ impl EnrollmentStore {
         // INSERT SELECT is one serialized write. Revocation either precedes this
         // statement and refuses it, or follows it and denies both generations.
         let changed = sqlx::query(
-            "INSERT INTO remote_certificates (fingerprint, host_id, issuer_fingerprint, public_key, key_algorithm, not_before, not_after, role, execution_uid) \
-             SELECT ?, old.host_id, ?, ?, old.key_algorithm, ?, ?, old.role, old.execution_uid FROM remote_certificates old \
+            "INSERT INTO remote_certificates (fingerprint, host_id, issuer_fingerprint, public_key, key_algorithm, not_before, not_after, execution_uid) \
+             SELECT ?, old.host_id, ?, ?, old.key_algorithm, ?, ?, old.execution_uid FROM remote_certificates old \
              JOIN remote_hosts h ON h.id=old.host_id \
              WHERE old.fingerprint=? AND old.public_key=? AND old.key_algorithm=? AND old.not_before<=? AND old.not_after>? \
              AND old.revoked_at IS NULL AND h.revoked_at IS NULL \
-             AND old.role='active' AND old.execution_uid IS h.execution_uid \
+             AND old.execution_uid IS h.execution_uid \
              AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0)",
         ).bind(certificate.fingerprint.as_slice()).bind(certificate.issuer_fingerprint.as_slice())
             .bind(certificate.public_key.as_bytes()).bind(certificate.not_before).bind(certificate.not_after)
@@ -639,7 +581,7 @@ impl EnrollmentStore {
     }
 
     /// Retire only the installation that signed this request with its enrolled host key.
-    /// Recheck authority under the writer lock so a replaced certificate cannot retire its successor.
+    /// Recheck authority under the writer lock so a replaced certificate cannot retire the host.
     ///
     /// An `unfinished` join (#713) is accepted only within [`UNFINISHED_JOIN_SECONDS`] of the
     /// host's approval, and its removal completes at once: its service never ran, so no
@@ -692,7 +634,7 @@ impl EnrollmentStore {
         let changed = sqlx::query(
             "UPDATE remote_hosts SET id=id WHERE id=? AND created_at<=? AND created_at>=? \
              AND mode IN ('rootless','rootful') AND EXISTS(SELECT 1 FROM remote_certificates c \
-             WHERE c.fingerprint=? AND c.host_id=remote_hosts.id AND c.role='active' \
+             WHERE c.fingerprint=? AND c.host_id=remote_hosts.id \
              AND c.execution_uid=remote_hosts.execution_uid AND c.key_algorithm='ed25519' AND c.public_key=? \
              AND c.not_before<=? AND c.not_after>? AND c.revoked_at IS NULL)",
         )
@@ -797,7 +739,7 @@ impl EnrollmentStore {
              AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.fingerprint=? \
              AND c.host_id=remote_hosts.id AND c.key_algorithm='p256' AND c.public_key=? \
              AND c.not_before<=? AND (remote_hosts.revoked_at IS NOT NULL \
-             OR (c.role='active' AND c.revoked_at IS NULL)))",
+             OR c.revoked_at IS NULL))",
         )
         .bind(host.as_bytes().as_slice())
         .bind(now)
@@ -840,7 +782,7 @@ impl EnrollmentStore {
 
     /// Preserve the synchronous revocation contract for callers that require a
     /// durable host receipt. Only this request's watch is retained while offline.
-    #[cfg(any(feature = "ssh", feature = "mesh-transport-proof", test))]
+    #[cfg(any(feature = "mesh-transport-proof", test))]
     pub(crate) async fn commit_revocation(
         &self,
         transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
@@ -876,14 +818,6 @@ impl EnrollmentStore {
         let person = owner
             .as_deref()
             .and_then(|owner| Uuid::parse_str(owner).ok());
-        // A removal ends any root upgrade of the host in the same write, so
-        // its handover can never commit afterwards; a successor that had
-        // joined is asked to uninstall itself (D376, J415 R5).
-        sqlx::query(super::promotion::ABANDON_WHERE_HOST)
-            .bind(now)
-            .bind(host.as_bytes().as_slice())
-            .execute(&mut *transaction)
-            .await?;
         if let Some(person) = person {
             sqlx::query("INSERT INTO remote_login_cleanup(host_id,person_id) VALUES(?,?) ON CONFLICT(host_id) DO NOTHING")
                 .bind(host.as_bytes().as_slice()).bind(person.to_string())
@@ -891,10 +825,6 @@ impl EnrollmentStore {
         } else {
             sqlx::query("UPDATE remote_hosts SET revoked_at=COALESCE(revoked_at,?) WHERE id=?")
                 .bind(now)
-                .bind(host.as_bytes().as_slice())
-                .execute(&mut *transaction)
-                .await?;
-            sqlx::query("DELETE FROM remote_bootstrap_retirement_intents WHERE host_id=?")
                 .bind(host.as_bytes().as_slice())
                 .execute(&mut *transaction)
                 .await?;
@@ -1110,7 +1040,7 @@ pub(crate) mod tests {
 
     /// Turns the fixture's enrolled host into a `device` row (#580) so a test can give
     /// it P-256 certificates. The mode and uid are write-once for hosts, so the guard
-    /// trigger is dropped for this fixture only, as the bootstrap tests do. The host's
+    /// trigger is dropped for this fixture only. The host's
     /// certificates and invitation are replaced: they were issued for a uid.
     pub(crate) async fn into_device(pool: &sqlx::SqlitePool, host: Uuid) {
         for statement in [

@@ -38,7 +38,7 @@ whole list. Anything not on it counts as content.
 | Metadata | Why the server sees it | Minimising (Q7: starts now) |
 |---|---|---|
 | Who signs in, from which IP and when; the device list | it runs sign-in | none planned |
-| Which person opens a terminal or screen on which host, and when; session start and end (`terminal_sessions`, `host_activity`) | it relays and, until U12, issues permits | coarser session times |
+| Which person opens a terminal or screen on which host, and when; session start and end (`terminal_sessions`) | it relays and, until U12, issues permits | coarser session times |
 | Mesh candidates: public and LAN IPs, NAT type (`mesh_direct_candidates`, `mesh_reflexive_history`) | it introduces peers | none planned |
 | Relay traffic volume and timing (keystroke timing is visible on a relayed tunnel) | it relays ciphertext | relay padding |
 | "Session X ended at T" push events (D475) | it delivers push | none planned |
@@ -135,7 +135,6 @@ meets D491. Evidence for each row is in inventory comment 1 on #801.
 | Embedded node mesh key (the node inside the server process) | end terminal tunnels for the server's own host, so a server compromise reads those terminals | kept only for coordinator roles (relay, roster keeper); never ends terminal or screen traffic. Terminals on the server's own host move to a separate infraternal agent service (D436) | before U10/U11 (§7) |
 | Web app JavaScript | serve a page that steals keys or typed text | extension verifies the served bundle (§6) | U22 |
 | Host install commands | run anything at install time | generated on the person's device (D416) | U15 |
-| Root upgrade password sealed to a server-delivered key | possibly read the sudo password | sealed to the roster-pinned host key | U15 |
 | Sessions, passkey checks, API keys (bearer tokens) | act as any user for server-side actions | — | keep, once those actions reach no content or authority |
 
 ## 6. Web client integrity (Q2)

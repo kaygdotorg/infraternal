@@ -202,7 +202,6 @@
 .ui-button[data-button="primary"]:disabled { background: var(--ui-disabled-fill); box-shadow: inset 0 0 0 1px var(--ui-disabled-edge); }
 .ui-button-pair > .ui-button[data-button="secondary"]:disabled { border-color: var(--ui-disabled-edge); background: var(--ui-disabled-fill); }
 @media (hover: hover) and (pointer: fine) { .ui-button[data-button="secondary"]:hover:not(:disabled) { color: var(--ui-button-hover-color, var(--fg)); } }
-.ui-source-icon { display: block; width: var(--ui-icon); height: var(--ui-icon); flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 /* } @shared rows */
 
 /* One native switch keeps pointer, keyboard, and assistive-technology state aligned. */

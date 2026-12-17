@@ -12,7 +12,7 @@ import type { MeshNetwork } from "../mesh/networks";
  * An `app` window streams one app window of a machine and a `screen` window streams a whole display (D208); neither is saved (see `WindowModel.stream`).
  * A `docs` window reads one page of the docs (the Docs view, never saved).
  */
-export type WindowKind = "terminal" | "containers" | "logs" | "node" | "settings" | "flow" | "docs" | "app" | "screen";
+export type WindowKind = "terminal" | "containers" | "logs" | "node" | "settings" | "docs" | "app" | "screen";
 
 /** The built-in views have fixed ids; a view someone shared with you gets an id of its own. */
 export type ViewId = string;

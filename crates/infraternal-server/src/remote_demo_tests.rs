@@ -579,13 +579,11 @@ async fn fixture_at_with_options(
         roots: vec![root.clone()],
         clock_health: Arc::new(crate::clock_health::ClockHealth::default()),
     };
-    let (app, listeners, _, auth) = build_router_core(
+    let (app, listeners, auth) = build_router_core(
         config,
         Some(EmbeddedAgent::unavailable()),
         Some(service.enrollment.clone()),
         Some(service),
-        None,
-        None,
         None,
     )
     .await

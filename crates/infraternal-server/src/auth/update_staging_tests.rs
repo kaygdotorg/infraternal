@@ -75,7 +75,7 @@
 //! `unhealthy`, `timeout`, `migration`, `exec`, `kill` and `reboot` releases, then the
 //! good release. No signing key is present.
 use super::*;
-use crate::release_payload::tests::Bucket;
+use crate::release_fixture::Bucket;
 use futures_util::FutureExt;
 use std::{collections::HashMap, path::Path, sync::Arc};
 

@@ -45,7 +45,6 @@ Some rows describe today's code, while the server still relays terminals
 |---|---|---|---|
 | Machine name, mesh public key, last seen, last round-trip time | To build the mesh and show the list | `mesh_nodes`: `m/0012_mesh_api.sql:8-14`; `crates/plugins/mesh/src/api.rs:1511` | Until the machine is removed (`crates/plugins/mesh/src/api.rs:1622`) |
 | Host name, reported OS, device OS (remote hosts) | Shown in the host list | `remote_hosts`: `m/0029:2`, `m/20261109105650:9`, `m/20261120025000:8`; `srv/remote_inventory.rs:109,120,154` | **Forever**: removed hosts stay as tombstones (gap G1) |
-| Install address `user@host` and OS | To install and upgrade the infraternal agent | `remote_host_bootstrap`: `m/0019:3`, `m/0025:2`; `srv/remote_http.rs:734` | Until the host is forgotten (`srv/remote_removal.rs:765`) |
 | Host names that joined with a join key; join-key removals | To list what a key joined | `api_join_hosts` `m/20261205075450:24` (`srv/auth/join_keys.rs:434`); `api_join_removals` `:76` (`srv/auth/join_key_removals.rs:188`) | **Forever** (gap G1) |
 | The network (IPv4 /24 or IPv6 /48) each join came from | To warn when a key is used from a new network (D370) | `api_join_networks`: `m/20261205075450:46`; `srv/auth/join_key_inbox.rs:156` | 30 days (`srv/auth/join_key_inbox.rs:10`), pruned only on the next join (gap G3) |
 | The roster: each machine's install id, identity key, WireGuard key, kind, mode, uid, mesh addresses, opaque tag ids | So every machine can check every other machine's keys (D449) | `crates/infraternal-roster/src/record.rs:169-188`; stored in `keeper.db` (`crates/infraternal-roster/src/keeper.rs:1258-1275`) and `changes.log`/`pin.bin` (`crates/infraternal-roster/src/store.rs:196,395`) | An append-only chain, compacted into checkpoints (`store.rs:232`). **The roster holds no names or labels.** |
@@ -65,12 +64,11 @@ Some rows describe today's code, while the server still relays terminals
 
 | What | Why | Where | How long |
 |---|---|---|---|
-| Each terminal session: whose, which host, opened, **last active**, closed, exit status. No bytes, no commands. | To list and reattach sessions | `terminal_sessions`: `m/0002_runtime.sql:2-10`, `m/0016:5`; opened `srv/terminal_session_record.rs:22`, `srv/bootstrap_remote.rs:132,145`; last active on **every input acknowledgement** `srv/terminal_input_ack.rs:43` **(until U11)**; closed `srv/terminal_exit.rs:15` | Closed sessions 30 days (`srv/terminal_session_prune.rs:20,41`, every 6 h). Open sessions, and sessions still in your layout, have no limit. |
+| Each terminal session: whose, which host, opened, **last active**, closed, exit status. No bytes, no commands. | To list and reattach sessions | `terminal_sessions`: `m/0002_runtime.sql:2-10`, `m/0016:5`; opened `srv/terminal_session_record.rs:22`; last active on **every input acknowledgement** `srv/terminal_input_ack.rs:43` **(until U11)**; closed `srv/terminal_exit.rs:15` | Closed sessions 30 days (`srv/terminal_session_prune.rs:20,41`, every 6 h). Open sessions, and sessions still in your layout, have no limit. |
 | Which person is signed in to which host right now | To let the node service check access | `node_authorizations`, `node_shells`: `m/20261202140612:13,30`; `srv/node_sign_in.rs:489,515,624` | Deleted when the sign-in or terminal ends (`srv/node_sign_in.rs:680-816`) |
 | Who changed what in the mesh, and when (rules, renames, SSH logins, cut terminals) | Admin history | `mesh_audit`: `m/0012:62`; ~20 writers, e.g. `crates/plugins/mesh/src/api.rs:2252`, `srv/node_sign_in.rs:669`, `srv/mesh_ssh.rs:773` | **Forever**, except `keys.list`/`keys.revoke` rows at 90 days (`srv/auth/keys.rs:816-823`) (gap G1) |
 | Governed actions (who, from which surface, on what, result) | Admin history | `action_audit`: `m/20261130101115:9`; `srv/action_authority.rs:228,466` | 90 days (`srv/action_authority.rs:57,813`), only when another action is written (gap G3) |
 | API reads and actions by keys | Admin history | `api_action_audit` `m/0043:2`, `api_read_audit` `m/0046:4`; `srv/api_actions.rs:529,574` | 90 days (`srv/api_actions.rs:101-121`), only on write (gap G3) |
-| Root upgrades on a host (who, how, when) | Host history | `host_activity`: `m/20261109070409:12`; `srv/host_activity.rs:85` | **Forever**, and it outlives the host (gap G1) |
 | Access-file changes reported when a login is revoked | To show what revocation changed | `remote_access_reports`: `m/20261120173229:6`; `srv/access_report.rs:623` | **Forever** in practice (gap G1) |
 | SSH certificates issued (person, host, source address, principals) | Mesh SSH login (D235) | `mesh_ssh_certificates` `m/20261104132439_login_access.sql:40`, `mesh_ssh_issued` `:56`; `srv/mesh_ssh.rs:289,527` | Issued: **forever**; per-host row replaced, expired rows not pruned (gap G1). Goes away with the CA (#801 U14). |
 | Screen sharing sessions | (not stored) | memory only, no table | **Memory only** |
@@ -111,7 +109,7 @@ The retention rules are already decided: D147 and D430 ("Changes stay 90 days.
 Connections stay 30 days"), D375 A12 (logs 30 days in the community edition,
 not configurable). The code does not follow them everywhere:
 
-- **G1 kept forever:** `mesh_audit` (all but key rows), `host_activity`,
+- **G1 kept forever:** `mesh_audit` (all but key rows),
   `recovery_audit`, `remote_access_reports`, `mesh_ssh_issued`,
   `mesh_ssh_certificates` (expired), `api_join_hosts`, `api_join_removals`,
   `remote_hosts` tombstones, the proxy's `audit.jsonl`.
@@ -154,8 +152,8 @@ issuing access (U12–U14).
 
 ### M2. Coarser session times
 
-- Store `terminal_sessions.created_at`, `last_seen`, `closed_at` and
-  `host_activity.at` rounded **down to the hour**. Live state (is the
+- Store `terminal_sessions.created_at`, `last_seen` and `closed_at`
+  rounded **down to the hour**. Live state (is the
   session open, who is attached) stays exact in memory, where the server
   needs it.
 - `last_seen` today moves on every input acknowledgement
@@ -281,7 +279,7 @@ not there is data, and data waits for the next tick.
 
 - The roster already holds no names. Names live in plaintext in
   `mesh_nodes.name`, `remote_hosts.hostname`, `api_join_hosts.hostname`,
-  `remote_host_bootstrap.address`, canvas targets (until U17), and the
+  canvas targets (until U17), and the
   `detail_json` of rename rows in `mesh_audit`.
 - Design: one **names key** per account. A name is padded to 64 bytes (so
   its length does not show) and sealed with AEAD; the server stores only the
@@ -328,8 +326,7 @@ not there is data, and data waits for the next tick.
   trade-off on who can read names: owner question JU7-Q2. Not startable
   now beyond removing copies the server does not need (M5a below).
 - **M5a (start now):** drop the plaintext copies no feature needs: the
-  `user@host` address in `remote_host_bootstrap` after install is done, and
-  the host name in `api_join_hosts` (keep the machine id; the list resolves
+  host name in `api_join_hosts` (keep the machine id; the list resolves
   names like the rest of the UI). Cost: none.
 
 ### M6. Push events

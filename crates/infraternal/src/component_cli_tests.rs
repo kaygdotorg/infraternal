@@ -300,14 +300,14 @@ fn root_add_host_refuses_a_writable_unit_path_chain() {
     );
 }
 
-/// A refused `mesh up` on a Linux user service names the permission limit and the move
-/// command; it no longer blames the account (#795).
+/// A refused `mesh up` on a Linux user service names the permission limit and offers no
+/// next step; it no longer blames the account (#795).
 #[test]
 fn a_user_service_mesh_up_refusal_points_to_the_system_service() {
     let (message, why, next, exit) = refusal("mesh up", true);
     assert!(message.contains("needs the system service"), "{message}");
     assert!(why.contains("network interface"), "{why}");
-    assert_eq!(next, infraternal_plugin_api::install_scope::MOVE_TO_SYSTEM);
+    assert_eq!(next, None);
     assert_eq!(exit, Exit::NotAllowed);
 }
 
@@ -318,7 +318,7 @@ fn other_refusals_are_not_reported_as_an_account_problem() {
         let (message, _, next, exit) = refusal(command, user_service);
         assert_eq!(message, "The infraternal agent refused this request.");
         assert!(!message.contains("account"));
-        assert_eq!(next, "infraternal status");
+        assert_eq!(next.as_deref(), Some("infraternal status"));
         assert_eq!(exit, Exit::Failed);
     }
 }

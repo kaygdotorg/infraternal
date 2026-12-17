@@ -262,10 +262,10 @@ fn challenges_use_one_event_shape() {
     use serde_json::json;
 
     assert_eq!(
-        serde_json::to_value(ChallengeEvent::new("ssh.start", Challenge::APPROVE_ACTION)).unwrap(),
+        serde_json::to_value(ChallengeEvent::new("keys.list", Challenge::APPROVE_ACTION)).unwrap(),
         json!({
             "type": "challenge", "code": "approval_needed", "error": "approval needed",
-            "action_id": "ssh.start", "challenge": {"kind": "passkey", "purpose": "approve_action"}
+            "action_id": "keys.list", "challenge": {"kind": "passkey", "purpose": "approve_action"}
         })
     );
     assert_eq!(

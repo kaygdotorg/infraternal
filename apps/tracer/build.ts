@@ -58,8 +58,8 @@ const plugins: BunPlugin[] = [...(docsDataset ? [docsDatasetPlugin] : []), ...(c
     // `../updates/double.preview` from src/canvas/settings-rows/product-source.ts, #935).
     name: "leave-out-mockups",
     setup(builder: PluginBuilder) {
-      builder.onResolve({ filter: /^(\.\/(canvas\/mock(\/windows-proto\/canvas)?|canvas\/model\/layout-review-double|add-host-prototype|perf-hud\.on-demand|mock-private-path\.preview)|\.\.\/\.\.\/mock-private-path\.preview|\.\.\/updates\/double\.preview)$/ }, (args) => ({ path: args.path, namespace: "left-out" }));
-      builder.onLoad({ filter: /.*/, namespace: "left-out" }, () => ({ contents: "export const mountMockup = undefined; export const mountAddHostPrototype = undefined; export const mountCanvas = undefined; export const mountPerfHud = undefined; export const createLayoutReviewDouble = undefined; export const previewPrivatePath = undefined; export const previewOwnDevice = undefined; export const previewUpdatesSource = undefined;", loader: "js" }));
+      builder.onResolve({ filter: /^(\.\/(canvas\/mock(\/windows-proto\/canvas)?|canvas\/model\/layout-review-double|perf-hud\.on-demand|mock-private-path\.preview)|\.\.\/\.\.\/mock-private-path\.preview|\.\.\/updates\/double\.preview)$/ }, (args) => ({ path: args.path, namespace: "left-out" }));
+      builder.onLoad({ filter: /.*/, namespace: "left-out" }, () => ({ contents: "export const mountMockup = undefined; export const mountCanvas = undefined; export const mountPerfHud = undefined; export const createLayoutReviewDouble = undefined; export const previewPrivatePath = undefined; export const previewOwnDevice = undefined; export const previewUpdatesSource = undefined;", loader: "js" }));
     },
   }])];
 /** Emit the page and independent worker entries for the browser. */
@@ -92,7 +92,7 @@ await Promise.all([
   cp("clusters.css", `${dist}/clusters.css`),
   cp("mesh.css", `${dist}/mesh.css`),
   cp("sessions.css", `${dist}/sessions.css`),
-  cp("addhost.css", `${dist}/addhost.css`),
+  cp("invite-card.css", `${dist}/invite-card.css`),
   cp("appwin.css", `${dist}/appwin.css`),
   cp("version.css", `${dist}/version.css`),
   // A docs page in a window of the Docs view loads this the first time one comes near the screen (#302).

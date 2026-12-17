@@ -1,11 +1,11 @@
-<!-- Operator contract for immutable signed releases and architecture-specific bootstrap payloads [184,213,220,224,225,226]; S3 publication #211. -->
+<!-- Operator contract for immutable signed releases and architecture-specific device payloads [184,213,220,224,225,226]; S3 publication #211. -->
 # Signed releases
 
 Stable releases use the workspace `x.y.z` version in `Cargo.toml`. Edge releases
 use `edge-YYYYMMDDTHHMMSSZ`, stamped from UTC at build time [226]. The Pages Function serves the
 `infraternal-builds` bucket at `https://infraternal.com/releases/…` [401]. The bucket
-contains `releases/<version>/infraternal-{x86_64,aarch64}-musl` (the add-host
-payloads, without a `server` command), the initial-shell
+contains `releases/<version>/infraternal-{x86_64,aarch64}-musl` (the device
+payloads a joining Linux device installs, without a `server` command), the initial-shell
 `infraternal-{x86_64,aarch64}-session-musl` images, the x86_64 server image
 `infraternal` (the only file a server's updater stages, J1134), the web app `infraternal-web.tar` (#211 S6), `VERSION`, `SHA256SUMS`, `SHA256SUMS.csig` (composite signature, #823), `SHA256SUMS.sig` (OpenSSH signature), `releases/index.json`, and `releases/channels/<channel>.json`.
 The release-signer Worker hashes R2 objects itself, signs the manifest and adds
@@ -212,8 +212,8 @@ release handoff, so it does not publish a release.
 `scripts/release/sign_staged_test.py` runs the script on Linux against stand-ins
 for Apple's tools; the gate row is "staged Mac signing".
 
-To add an Apple silicon Mac, open Add hosts, choose Mac, and copy the command
-into Terminal on that Mac. It downloads the verified bundle from the official
+To add an Apple silicon Mac, run the join command from the user guide's
+"Joining a device" page in Terminal on that Mac. It downloads the verified bundle from the official
 release site and shows the server, exact version and service scope. Confirm
 the prompt, allow the mesh helper and use a passkey at the approval link.
 Running the command again with the same release and server keeps the
@@ -527,7 +527,7 @@ verifier as `restart --binary` (signed `SHA256SUMS`, its composite signature
 `SHA256SUMS.csig` and `VERSION`) and keeps them in `<data>/updates/staged/`. The same version does
 nothing. A release whose signed list names no `infraternal` is refused before any
 image download ("the release does not publish a server image for this host"):
-the `infraternal-<arch>-musl` files beside it are the add-host payloads, which have no
+the `infraternal-<arch>-musl` files beside it are the device payloads, which have no
 `server` command and are never staged (J1134). Releases publish one server image,
 built for x86_64 (`scripts/release/build` pins it), so the check runs only on x86_64
 Linux; an aarch64 server reports updates off until the pipeline publishes an aarch64
@@ -706,7 +706,7 @@ only when the owner or the orchestrator says so.
 
 **What starts.** A server that follows its updates is started from
 `<data>/updates/current/infraternal`, the release's server image (never the
-`infraternal-<arch>-musl` add-host payloads). `current` is the boot pointer: it
+`infraternal-<arch>-musl` device payloads). `current` is the boot pointer: it
 names `releases/<version>/`, and only a release that passed its health check moves it
 (D295). So a cold start (a crash, `systemctl restart`, a reboot) starts the newest
 healthy release, and after an undone update it starts the previous one.
@@ -800,7 +800,7 @@ Production today: root, data `/var/lib/infraternal`, unit
    <version>`.
 4. **Fetch its server files onto the server** into a root-only folder. The server
    image is `infraternal`; `infraternal-x86_64-musl` in the same release is the
-   add-host payload, which has no `server` command, so never use it here:
+   device payload, which has no `server` command, so never use it here:
    ```sh
    v=<version>; b=https://infraternal.com/releases/$v
    sudo install -d -m 700 /root/releases/$v && cd /root/releases/$v
@@ -865,36 +865,7 @@ CA unlocked), `adopt` warm, `server update apply` to a newer release, a cold
 `systemctl restart` that starts the newer release from the boot pointer and serves its
 web build, and a cold start after an undone update that starts the previous release.
 
-# Add-host payloads
-
-For the server's own architecture, bootstrap copies the running executable.
-For another architecture, it requests that exact server version from the
-public builds host and verifies before SSH uploads anything [225]. Channel
-settings never change this selection: an edge server installs its exact edge
-version on the new host, even while its future release channel remains stable. The existing
-configured server state directory determines the rootful/rootless location;
-verified files live under `releases/<version>/<architecture>/`. Each cache hit
-reverifies the signed manifest, exact version and payload. A cold miss makes
-four bounded requests (manifest, signature, VERSION, payload); warm reuse
-makes none. Downloads use private `download-<canonical UUID>/` staging
-in the same version directory. Only after signature, version and payload
-verification does one atomic directory rename publish the complete bundle.
-At resolver startup and before a newly verified bundle is published, cleanup
-reclaims abandoned staging for that version. It only unlinks recognized,
-owned, private regular files with a single link inside owned private staging.
-Other names, symlinks, shared files and unknown contents remain untouched.
-A lifetime directory flock protects each active download; creation and cleanup
-also share a short version-directory flock to avoid collecting a just-created
-directory before its lifetime lock is acquired. No background task runs for this
-resolver. A failed fetch or check stops at “Get the arm64 binary” (or x86_64)
-with a plain reason. Payload resolution has a 60-second maximum, shortened to
-finish before the enclosing installation deadline, so a stalled builds host
-also retains its named architecture step.
-
-A development binary is built without `INFRATERNAL_RELEASE_BUILD=1`. Only a
-404 for its version's manifest permits the adjacent local static payload
-fallback. Network, TLS, missing payload and signature failures never enable it.
-Existing explicit bootstrap payload paths apply to this development fallback.
+# Verifying a release file
 
 The update handoff (#154) calls
 `infraternal_server::release_verify::verify_release_file(&File, name, sums, sig)`.
@@ -909,7 +880,6 @@ TRACER_TEST_PORT=4357 bun test scripts/release/review.test.ts scripts/release/wo
 cargo build -p infraternal
 INFRATERNAL_BIN="$CARGO_TARGET_DIR/debug/infraternal" python3 scripts/release/channel_cli_test.py
 cargo test -p infraternal-server release_verify
-cargo test -p infraternal-server release_payload
 cargo test -p infraternal-server release_latest
 cargo test -p infraternal-plugin-release
 cargo test -p infraternal-plugin-api release_version
@@ -921,8 +891,6 @@ systemd-run --user --scope -p CPUWeight=10000 \
   cargo test --release -p infraternal-plugin-release channel_reads_at_fifty_concurrent_callers -- --ignored --nocapture
 systemd-run --user --scope -p CPUWeight=10000 \
   cargo test --release -p infraternal-server verification_twenty_megabytes_fifty_runs -- --ignored --nocapture
-systemd-run --user --scope -p CPUWeight=10000 \
-  cargo test --release -p infraternal-server cross_architecture_cold_and_warm_cache_measurements -- --ignored --nocapture
 ASAN_OPTIONS=detect_odr_violation=0 \
 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_STRIP=none \
   systemd-run --user --scope -p CPUWeight=30 cargo +nightly-2026-10-01 fuzz run release_channel -- -max_total_time=300 -max_len=70000 -rss_limit_mb=2048
@@ -956,9 +924,6 @@ bucket or Worker.
   opens reject unsafe cache state. The caller must prevent local writes until use.
 - Downloads enforce HTTPS peer/hostname verification, request/body deadlines,
   byte ceilings and no redirects. HTTP/trust overrides exist only in test builds.
-- SSH is the existing removable plugin, and its existing installation transaction
-  does all host writes. A failed payload source never uploads; no background
-  release work runs while the component is off.
 - Environment tokens reach curl through stdin, with tracing disabled. No signing
   key, credential file, secret argument or provider diagnostic is recorded.
 - The R2 key is bucket-scoped. The preflight XML is decoded strictly and
