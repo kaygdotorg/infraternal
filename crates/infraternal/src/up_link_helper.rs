@@ -636,7 +636,7 @@ impl Settle {
     }
 
     /// The same settle, whose [`Self::undo`] fails at `step`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "plugin-mesh"))]
     pub(super) const fn failing_undo_at(mut self, step: UndoStep) -> Self {
         self.fail_undo = Some(step);
         self
@@ -976,10 +976,10 @@ pub(super) enum Undone {
     /// The failed start made a link, so its `WireGuard` key cannot be kept: the device runs
     /// `up --start-over` and joins again as a new device, with a new ID and keys.
     #[cfg_attr(
-        not(target_os = "linux"),
+        not(all(feature = "plugin-mesh", target_os = "linux")),
         expect(
             dead_code,
-            reason = "a Mac's failed start keeps its key in the state folder, so only Linux starts over (#876)"
+            reason = "only the Linux mesh build resets a key and so starts over: a Mac keeps its key in the state folder (#876), and a build without the mesh has none"
         )
     )]
     StartOver,

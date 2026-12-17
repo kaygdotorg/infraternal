@@ -643,7 +643,7 @@ mod tests {
 
     /// Hosted command syntax preserves the shared action identity and server selection.
     #[test]
-    #[cfg(feature = "remote")]
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     fn server_action_commands_use_the_shared_action_definitions() {
         let registry = registry().expect("action registry");
         for (path, action_id, example_argument) in [
@@ -697,7 +697,14 @@ mod tests {
                 "{action_id}"
             );
         }
+    }
 
+    /// `status` reads a signed-in server through the shared core action in any build with the
+    /// remote runtime, not only one that also builds the server's own commands.
+    #[test]
+    #[cfg(feature = "remote")]
+    fn status_command_uses_the_shared_core_action() {
+        let registry = registry().expect("action registry");
         let matches = build(&registry)
             .try_get_matches_from([
                 "infraternal",
@@ -718,7 +725,7 @@ mod tests {
 
     /// Forget shares the hosted dry-run and explicit-confirmation flags (D369).
     #[test]
-    #[cfg(feature = "remote")]
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     fn hosts_forget_takes_dry_run_and_yes_flags() {
         let registry = registry().expect("action registry");
         let matches = build(&registry)
@@ -739,7 +746,7 @@ mod tests {
 
     /// D333 keeps the dry run of a key-driven removal: `--dry-run` reaches the shared input.
     #[test]
-    #[cfg(feature = "remote")]
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     fn hosts_remove_takes_a_dry_run_flag() {
         let registry = registry().expect("action registry");
         let matches = build(&registry)
@@ -759,7 +766,7 @@ mod tests {
     /// D28: removal always shows its dry run first; `--yes` skips only the question, for
     /// scripts that reviewed it already.
     #[test]
-    #[cfg(feature = "remote")]
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     fn hosts_remove_takes_a_yes_flag() {
         let registry = registry().expect("action registry");
         let matches = build(&registry)

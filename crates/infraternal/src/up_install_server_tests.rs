@@ -5,6 +5,10 @@
 //! what `up` accepts there (docs/design/server-own-device.md §4.2) and that it never takes the
 //! release helper's link over.
 #![allow(clippy::unwrap_used)]
+#[cfg(any(
+    feature = "release",
+    all(feature = "remote", feature = "plugin-server")
+))]
 use super::super::RELEASE_CLI_IMAGE;
 use super::*;
 
@@ -186,6 +190,7 @@ fn every_entry_server_init_writes_in_the_base_is_listed() {
 /// The base check reads the device from each entry itself: a real private `join` folder
 /// passes on the base's own device and refuses for any other one, so the flag the table tests
 /// set by hand is the one production derives (#901).
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
 #[test]
 fn a_real_base_entry_is_judged_on_its_own_device() {
     let fixture = crate::restart_binary::fixture::Directory::new();
@@ -208,6 +213,7 @@ fn a_real_base_entry_is_judged_on_its_own_device() {
 
 /// The whole layout `server init --system` leaves passes the filesystem walk, and one extra
 /// entry beside it refuses.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
 #[test]
 fn a_system_server_base_passes_and_a_stranger_beside_it_refuses() {
     let fixture = crate::restart_binary::fixture::Directory::new();
@@ -254,6 +260,7 @@ fn a_system_server_base_passes_and_a_stranger_beside_it_refuses() {
 /// The release helper's link passes the preflight only while its image is proven (slice a's
 /// [`known_path_link`], one rule with the printed commands); a link anywhere else, or to an
 /// image that isn't there, still refuses.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
 #[test]
 fn preflight_accepts_the_release_cli_link_only() {
     for (target, image, allowed) in [
@@ -287,6 +294,7 @@ fn preflight_accepts_the_release_cli_link_only() {
 /// A PATH link whose target only reads like a known image, with a trailing slash or a `.`
 /// component, can't be run, so the real preflight refuses it and the own-device step names
 /// it to move, even with the proven image in place.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
 #[test]
 fn preflight_refuses_a_link_that_only_reads_like_a_known_image() {
     let slashed = format!("{RELEASE_CLI_IMAGE}/");
@@ -314,6 +322,7 @@ fn preflight_refuses_a_link_that_only_reads_like_a_known_image() {
 
 /// `up` installs beside the release helper's link without touching it, and keeps it out of
 /// its journal, so `up --uninstall` (which removes only journaled entries) leaves it.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
 #[test]
 fn install_leaves_the_release_cli_link_alone_and_out_of_the_journal() {
     let fixture = crate::restart_binary::fixture::Directory::new();
@@ -352,6 +361,7 @@ fn install_leaves_the_release_cli_link_alone_and_out_of_the_journal() {
 
 /// A shell left by an earlier install keeps its socket in the agent's runtime: `up` refuses
 /// until it is gone, and an empty folder is fine.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
 #[test]
 fn preflight_refuses_while_an_earlier_shell_holds_a_session_socket() {
     let fixture = crate::restart_binary::fixture::Directory::new();
@@ -386,6 +396,7 @@ fn the_release_cli_image_is_the_release_plugins_path() {
 /// publishes a copy of its binary in the release layout and links the PATH command to it with
 /// the exact absolute link, so `known_path_link` keeps it, the own-device step finds nothing to
 /// move or name, and the preflight passes. The scratch root stands in for `/`.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
 #[cfg(feature = "release")]
 #[test]
 fn the_command_init_publishes_is_kept_by_up_and_names_nothing() {
@@ -428,6 +439,7 @@ fn the_command_init_publishes_is_kept_by_up_and_names_nothing() {
 /// A PATH command linked straight to an unpacked release (what init made before #1062) is
 /// still an install `up` didn't make, even with a proven server copy beside it: the copy is
 /// kept only through its own exact link.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
 #[test]
 fn a_direct_link_to_the_unpacked_release_is_still_foreign() {
     let fixture = crate::restart_binary::fixture::Directory::new();

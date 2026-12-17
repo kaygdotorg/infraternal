@@ -1018,6 +1018,7 @@ fn base_entry_fits(name: &[u8], metadata: &fs::Metadata, device: u64, owners: Ba
 
 /// A pending join link's private `join` folder may wait beside the install; one that others
 /// may read, or a link in its place, is refused like any other stranger in the base.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
 #[cfg(test)]
 #[test]
 fn preflight_accepts_a_private_pending_join_only() {
@@ -1041,6 +1042,7 @@ fn preflight_accepts_a_private_pending_join_only() {
 }
 
 /// Run the ordinary installer preflight against a system base with split server state.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
 #[cfg(test)]
 #[test]
 fn preflight_accepts_protected_server_child_but_refuses_data_alias() {
@@ -2484,6 +2486,7 @@ mod tests {
     }
 
     /// Unsupported no-replace syscalls must preserve exclusive creation and durable rollback ownership.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn directory_publication_fallback_is_exclusive_and_owned() {
         for unsupported in [nix::libc::ENOSYS, nix::libc::EINVAL, nix::libc::EOPNOTSUPP] {
@@ -2554,6 +2557,7 @@ mod tests {
     /// The binary copy runs while enrollment waits for the server. An
     /// installation abandoned meanwhile removes its staging file, and the copy,
     /// still holding it open, publishes nothing.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn abandoning_an_install_during_the_binary_copy_leaves_nothing() {
         let fixture = crate::restart_binary::fixture::Directory::new();
@@ -2869,6 +2873,7 @@ mod tests {
 
     /// Rollback must neither stop nor delete a foreign firewall unit that kept the recorded
     /// inode (#1075).
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[cfg(feature = "plugin-mesh")]
     #[test]
     fn rollback_does_not_stop_or_delete_a_foreign_firewall_unit_in_the_recorded_inode() {
@@ -3286,6 +3291,7 @@ mod tests {
     }
 
     /// Keep a hand-loaded infraternal firewall unit recoverable if the agent install rolls back.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[cfg(feature = "plugin-mesh")]
     #[test]
     fn agent_firewall_takeover_persists_policy_and_restores_hand_unit_on_rollback() {
@@ -3333,6 +3339,7 @@ mod tests {
     }
 
     /// A hand-written firewall loader unit as `known_hand_firewall_unit` accepts it.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[cfg(feature = "plugin-mesh")]
     const HAND_UNIT: &[u8] =
         b"[Service]\nExecStart=/nix/store/test-nftables/bin/nft -f /etc/nftables/infraternal-host.nft\n";
@@ -3341,6 +3348,7 @@ mod tests {
     /// arguments in `tools/calls` and does only `stop`, `daemon-reload` and `restart`, and a
     /// `busctl` that answers as systemd 257 would for [`HAND_UNIT`] with the drop-ins written
     /// in `tools/drop-ins` (a `busctl` `as` value). Starts with none.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[cfg(feature = "plugin-mesh")]
     fn manager_stand_ins(tools: &Path) -> (PathBuf, PathBuf) {
         fs::create_dir_all(tools).unwrap();
@@ -3382,6 +3390,7 @@ done
     }
 
     /// A drop-in of the firewall unit's own in a folder `up` never lists.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[cfg(feature = "plugin-mesh")]
     const OTHER_DROP_IN: &str =
         "/usr/local/lib/systemd/system/infraternal-firewall.service.d/10-x.conf";
@@ -3389,6 +3398,7 @@ done
     /// A hand-written firewall unit that a drop-in of its own changes, in a
     /// folder `up` never lists, is never taken over: the proof runs before anything is
     /// replaced, names the drop-in, and the unit stays as it was.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[cfg(feature = "plugin-mesh")]
     #[test]
     fn a_hand_firewall_unit_a_drop_in_changes_is_never_taken_over() {
@@ -3428,6 +3438,7 @@ done
     /// only when the manager, reloaded, would run that file alone. A drop-in that turned up
     /// after the takeover keeps the journal and starts nothing; once it is gone, the next
     /// install's recovery restarts the unit and finishes.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[cfg(feature = "plugin-mesh")]
     #[test]
     fn a_rollback_restarts_the_hand_firewall_unit_only_when_proven() {
@@ -3483,6 +3494,7 @@ done
     /// fails the reload exactly once, so the `Drop` that follows must not try the rollback
     /// again: one reload, no restart, the journal kept. The next install's recovery then
     /// reloads, restarts the unit and finishes.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[cfg(feature = "plugin-mesh")]
     #[test]
     fn a_failed_reload_keeps_the_journal_and_restarts_nothing() {

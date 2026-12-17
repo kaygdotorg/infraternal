@@ -2133,6 +2133,7 @@ mod tests {
     }
 
     /// The public command can preview a key revoke without sending confirmation.
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
     #[test]
     fn key_revoke_cli_accepts_a_review_only_request() {
         use crate::cli::{actions::registry_for, command_tree};

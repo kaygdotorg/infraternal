@@ -7,9 +7,11 @@
 //! - `up_uninstall::review_at` / `host` using `owns_unit`
 //! - `up_uninstall::remove_at_with_stop_check` refusing to delete binary and data while running
 
+#[cfg(all(feature = "remote", feature = "plugin-server", feature = "plugin-mesh"))]
+use super::HOST_FIREWALL_SERVICE;
 use super::{
-    Created, HOST_FIREWALL_SERVICE, SERVICE_NAME, cut_off_before_commit, inspect, j218_review,
-    journal, manual, set_aside, systemd_unit, uninstall,
+    Created, SERVICE_NAME, cut_off_before_commit, inspect, j218_review, journal, manual, set_aside,
+    systemd_unit, uninstall,
 };
 use std::{
     fs, io,
@@ -85,6 +87,7 @@ fn manual_foreign_paths_names_same_inode_foreign_unit_and_accepts_own_bytes_at_n
 
 /// `Install::restore_replaced_units` must not delete a foreign firewall unit that kept the
 /// recorded inode after taking over a hand-written firewall unit (#1075).
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
 #[cfg(feature = "plugin-mesh")]
 #[test]
 fn rollback_restore_replaced_firewall_leaves_foreign_unit_in_recorded_inode() {
