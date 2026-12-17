@@ -294,8 +294,10 @@ you go back. Never run OLD and NEW at the same time.
 ## 9. Cleaning up
 
 When you are sure, remove the server from OLD by hand. `infraternal
-uninstall --system` is not the tool here: it removes a host's infraternal
-agent and leaves the server unit alone.
+uninstall --agent --system` is not the tool here: it removes a device's
+infraternal agent and leaves the server unit alone. `sudo infraternal
+uninstall --server` removes a server that `server init --system` set up;
+the hand steps below are for a server it did not record.
 
 ```sh
 sudo systemctl disable --now infraternal-server

@@ -41,7 +41,7 @@
 //! root-owned link to the copy is left alone; a relative link, or one another account owns, is
 //! replaced when it points at one of our releases and refused otherwise.
 //!
-//! `server uninstall` takes the command away again ([`plan_removal`], [`remove`], #1064) once
+//! `uninstall --server` takes the command away again ([`plan_removal`], [`remove`], #1064) once
 //! init's record says init published it: the copy and `infraternal.previous` only while each is
 //! still a regular file root alone can change (a copy a later server update published belongs to
 //! the same install), the link only while it still names the copy exactly (D395), and the
@@ -416,7 +416,7 @@ pub(crate) fn plan(binary: &Path) -> String {
     )
 }
 
-/// What `server uninstall` found of the system command, before it changes anything (#1064).
+/// What `uninstall --server` found of the system command, before it changes anything (#1064).
 ///
 /// The folders are held open from the walk that checked them, and each copy is named by the
 /// inode it had then, so [`remove`] never takes away a file put there after the check.
@@ -454,7 +454,7 @@ impl Removal {
     }
 }
 
-/// Look at the system command under `layout` for `server uninstall`, changing nothing
+/// Look at the system command under `layout` for `uninstall --server`, changing nothing
 /// (#1064). A copy is removed only while it is a regular file root alone can change, and the
 /// link only while it names the copy exactly; anything else is kept and named in
 /// [`Removal::kept`].
@@ -473,7 +473,7 @@ pub(crate) fn plan_removal(layout: &Layout<'_>) -> Result<Removal, InstallError>
                 path.display()
             ),
             None => format!(
-                "could not {what}: {error}; server uninstall stopped before changing anything."
+                "could not {what}: {error}; uninstall --server stopped before changing anything."
             ),
         })
     };
@@ -550,7 +550,7 @@ pub(crate) fn remove(
 ) -> Result<Vec<String>, InstallError> {
     let failed = |what: String, error: &dyn std::fmt::Display| {
         InstallError::Hardened(format!(
-            "could not remove {what}: {error}; server uninstall stopped, and running it again \
+            "could not remove {what}: {error}; uninstall --server stopped, and running it again \
              finishes the rest."
         ))
     };

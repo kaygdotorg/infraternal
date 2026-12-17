@@ -1,4 +1,5 @@
-//! Preview and remove one native host installation using its existing ownership checks.
+//! `uninstall --agent`: preview and remove the infraternal agent installation on this device
+//! using its existing ownership checks. The command itself, with its scopes, is [`scope`].
 
 use crate::cli::output::{CommandResult, CommandState, Exit, Progress, emit, print};
 use serde_json::{Value, json};
@@ -9,6 +10,11 @@ use std::{
     path::PathBuf,
     process::{Command, ExitCode},
 };
+
+/// `uninstall --agent`, `--server` and `--all`, and the listing with no scope (#1126). It is
+/// the command's entry point; this module is the infraternal agent's removal it calls.
+#[path = "uninstall_scope.rs"]
+pub(crate) mod scope;
 
 /// Trusted per-platform details found before any removal or elevation.
 struct Plan {
@@ -270,12 +276,19 @@ fn review_message(system: bool) -> String {
     format!("Nothing was removed. Uninstalling would remove {what}:")
 }
 
-/// Run a read-only review, or collect consent and remove the reviewed installation.
+/// `uninstall --agent`: run a read-only review, or collect consent and remove the reviewed
+/// infraternal agent installation. [`scope::run`] calls it.
 pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
+    review_and_remove(matches, json, matches.get_flag("system"))
+}
+
+/// [`run`] with the installation chosen by the caller: `system` reviews the system service
+/// whatever `--system` says. `uninstall --all` in a build without `server init` uses it, since
+/// `--all` always means the system service (#1126).
+pub(crate) fn review_and_remove(matches: &clap::ArgMatches, json: bool, system: bool) -> ExitCode {
     let keep = matches.get_flag("keep_state");
     let yes = matches.get_flag("yes");
     let scripted = yes || json || !io::stdin().is_terminal();
-    let system = matches.get_flag("system");
     let mut plan = match discover(system, scripted) {
         Ok(plan) => plan,
         Err(error)
@@ -292,7 +305,7 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
                     json!({}),
                 )
                 .with_next_step(
-                    "Use infraternal uninstall --system to review a system installation.",
+                    "Use infraternal uninstall --agent --system to review a system installation.",
                 ),
                 json,
                 Exit::Ok,
@@ -312,7 +325,7 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
         preview.message = review_message(plan.system);
         return emit(
             preview
-                .with_next_step(format!("Run infraternal uninstall{system_flag}{keep_flag} --yes to remove this installation.")),
+                .with_next_step(format!("Run infraternal uninstall --agent{system_flag}{keep_flag} --yes to remove this installation.")),
             json,
             Exit::Ok,
         );
@@ -347,7 +360,8 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
 }
 
 /// Enter keeps the install. This is the only destructive confirmation; the word to type is
-/// shown in the failure color on a color terminal. `server uninstall` asks with it too (#1064).
+/// shown in the failure color on a color terminal. `uninstall --server` and `uninstall --all`
+/// ask with it too (#1064, #1126).
 pub(crate) fn confirm(
     input: &mut impl io::BufRead,
     output: &mut impl Write,
@@ -377,7 +391,7 @@ fn elevate(plan: &Plan, identity: &str, keep: bool, json: bool) -> ExitCode {
     let (Ok(sudo), Some(executable)) = (sudo, executable) else {
         return emit(CommandResult::new("uninstall", CommandState::Refused,
             "Couldn't start the system uninstall.", json!({}))
-            .with_next_step("Run an up-to-date, administrator-owned infraternal binary with uninstall --system."), json, Exit::NotAllowed);
+            .with_next_step("Run an up-to-date, administrator-owned infraternal binary with uninstall --agent --system."), json, Exit::NotAllowed);
     };
     let mut command = Command::new(sudo);
     command.env_clear();
@@ -426,7 +440,7 @@ fn run_elevation(command: &mut Command, json: bool) -> ExitCode {
             json!({}),
         )
         .with_next_step(
-            "Check your administrator access and run an up-to-date infraternal uninstall --system.",
+            "Check your administrator access and run an up-to-date infraternal uninstall --agent --system.",
         ),
         json,
         Exit::Failed,
@@ -476,27 +490,41 @@ pub(crate) fn elevated_if_requested() -> Option<ExitCode> {
 
 /// Keep a discovery failure distinct from a failure after cleanup has started.
 fn discovery_error(error: &io::Error, json: bool) -> ExitCode {
+    let (result, exit) = discovery_result(error);
+    emit(result, json, exit)
+}
+
+/// The result and exit status [`discovery_error`] prints; `uninstall --all` folds it into its
+/// own result (#1126).
+fn discovery_result(error: &io::Error) -> (CommandResult<Value>, Exit) {
     if error.kind() == io::ErrorKind::NotFound {
-        return emit(
+        return (
             CommandResult::new(
                 "uninstall",
                 CommandState::Stopped,
                 "No infraternal installation found for this account or system.",
                 json!({}),
             ),
-            json,
             Exit::Ok,
         );
     }
-    emit(CommandResult::new("uninstall", CommandState::Refused, "Couldn't verify the infraternal installation.", json!({}))
+    (CommandResult::new("uninstall", CommandState::Refused, "Couldn't verify the infraternal installation.", json!({}))
         .with_details(error.to_string())
-        .with_next_step("Check the service with infraternal status, then run uninstall from the account that installed it."), json, Exit::NotAllowed)
+        .with_next_step("Check the service with infraternal status, then run uninstall --agent from the account that installed it."), Exit::NotAllowed)
 }
 
 /// Ask the server before stopping its local link, then carry out owned cleanup.
 fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
+    let (result, exit) = execute_result(plan, keep, json_output);
+    emit(result, json_output, exit)
+}
+
+/// [`execute`] without printing its result: the result and exit status, so `uninstall --all`
+/// can report the infraternal agent's removal inside its own result (#1126). `json_output`
+/// only decides whether the progress line and the note before it are shown.
+fn execute_result(plan: &Plan, keep: bool, json_output: bool) -> (CommandResult<Value>, Exit) {
     let Some(host) = plan.host.as_deref() else {
-        return discovery_error(&io::ErrorKind::PermissionDenied.into(), json_output);
+        return discovery_result(&io::ErrorKind::PermissionDenied.into());
     };
     let backup = (keep && !plan.retired)
         .then(|| infraternal_plugin_api::uninstall_state::destination(&plan.base, host));
@@ -507,7 +535,7 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
             nix::unistd::Uid::effective().as_raw(),
         )
     {
-        return discovery_error(&error, json_output);
+        return discovery_result(&error);
     }
     // Printed before the progress line starts, which redraws its own line.
     if !plan.retired && !json_output {
@@ -533,7 +561,7 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
     let left = match removed {
         Ok(left) => left,
         Err(error) => {
-            return emit(
+            return (
                 CommandResult::new(
                     "uninstall",
                     CommandState::Failed,
@@ -541,8 +569,9 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
                     json!({"host_id": host, "server_retired": server}),
                 )
                 .with_details(error.to_string())
-                .with_next_step("Check the reported resource and run infraternal uninstall again."),
-                json_output,
+                .with_next_step(
+                    "Check the reported resource and run infraternal uninstall --agent again.",
+                ),
                 Exit::Failed,
             );
         }
@@ -577,7 +606,7 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
     if let Some(step) = server_next_step(retirement) {
         result = result.with_next_step(step);
     }
-    emit(result, json_output, Exit::Ok)
+    (result, Exit::Ok)
 }
 
 /// Apply the plan's sign-in key choice after the install is gone: the JSON facts and the

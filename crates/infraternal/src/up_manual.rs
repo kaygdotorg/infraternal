@@ -1145,19 +1145,19 @@ mod tests {
         assert_eq!(printed, "", "{text}");
         assert_eq!(
             fs::read_to_string(&runs).unwrap(),
-            "fresh uninstall --system\nfresh up https://infra.example.org\n",
+            "fresh uninstall --agent --system\nfresh up https://infra.example.org\n",
             "{text}"
         );
         assert!(fs::symlink_metadata(&installed).is_err(), "{text}");
 
         install_program();
         fs::remove_file(&runs).unwrap();
-        let named = "header\n  sudo infraternal uninstall --system &&\n  sudo infraternal up https://infra.example.org";
+        let named = "header\n  sudo infraternal uninstall --agent --system &&\n  sudo infraternal up https://infra.example.org";
         let (ok, _) = paste(&root, &home, named, &fetch);
         assert!(!ok);
         assert_eq!(
             fs::read_to_string(&runs).unwrap(),
-            "installed uninstall --system\n"
+            "installed uninstall --agent --system\n"
         );
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1482,7 +1482,7 @@ mod tests {
         assert!(ok, "{text}");
         assert_eq!(
             fs::read_to_string(&runs).unwrap(),
-            "fresh uninstall --system\n",
+            "fresh uninstall --agent --system\n",
             "{text}"
         );
         assert!(fs::symlink_metadata(&installed).is_err(), "{text}");
@@ -1498,7 +1498,7 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(
             fs::read_to_string(&runs).unwrap(),
-            "fresh uninstall --system\nfresh up https://infra.example.org\n"
+            "fresh uninstall --agent --system\nfresh up https://infra.example.org\n"
         );
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1596,7 +1596,7 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(
             fs::read_to_string(&runs).unwrap(),
-            "fresh uninstall --system\nfresh up https://infra.example.org\n"
+            "fresh uninstall --agent --system\nfresh up https://infra.example.org\n"
         );
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1631,7 +1631,7 @@ mod tests {
         };
         assert_eq!(
             text,
-            "This device already has a finished infraternal up install, so up changed nothing. up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --system"
+            "This device already has a finished infraternal up install, so up changed nothing. up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --agent --system"
         );
         let home = root.join("home");
         fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
@@ -1650,7 +1650,10 @@ mod tests {
         fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
         let (ok, _) = paste(&root, &home, &text, "#!/bin/sh\nexit 22\n");
         assert!(ok, "{text}");
-        assert_eq!(fs::read_to_string(&runs).unwrap(), "uninstall --system\n");
+        assert_eq!(
+            fs::read_to_string(&runs).unwrap(),
+            "uninstall --agent --system\n"
+        );
         super::super::super::TEST_ARCH.set(None);
         fs::remove_dir_all(&root).unwrap();
     }

@@ -432,7 +432,7 @@ final class AppModel: ObservableObject {
         let host = status?.host
         let answer: CommandAnswer?
         do {
-            let run = try await BridgeRun.capture(command: command, arguments: ["uninstall", "--yes", "--json"])
+            let run = try await BridgeRun.capture(command: command, arguments: ["uninstall", "--agent", "--yes", "--json"])
             answer = try? JSONDecoder().decode(CommandAnswer.self, from: run.output)
         } catch {
             answer = nil

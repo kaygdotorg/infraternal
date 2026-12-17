@@ -256,7 +256,7 @@ fn other_server_steps(origin: Option<&str>) -> String {
         );
     }
     let mut commands = Vec::from(super::TRUSTED_COPY_COMMANDS.map(str::to_owned));
-    commands.push(r#"sudo "$copy" uninstall --system"#.to_owned());
+    commands.push(r#"sudo "$copy" uninstall --agent --system"#.to_owned());
     commands.push(super::TRUSTED_COPY_RUN.to_owned());
     format!(
         "To add it here as a new device instead, run these commands. They make a new folder only you can open, get a fresh copy there, which the installer checks, check that no other account can change either, then uninstall this install with that copy. They stop at the first one that fails, and the last one prints the copy's path: run that path's up with this server's address.\n{}",

@@ -18,7 +18,7 @@
 //!   marker goes once it is shown to be this install's ([`proven_settle_marker`]), and only
 //!   while it is still the file that was proven, then the pending folder when nothing else
 //!   is in it. Anything else there stays and is named, as
-//!   `uninstall --system` does (`clear_pending_join`).
+//!   `uninstall --agent --system` does (`clear_pending_join`).
 //! - **The install is unfinished** (records, no commit). The settle is undone the way
 //!   [`Settle::undo`](super::Settle::undo) does it, without the accepted roster in memory:
 //!   reset the mesh folder where the identity is, move the identity back into the pending
@@ -141,7 +141,7 @@ pub(super) fn recover_with(
     open_join_folder(join)?;
     if install == InstallState::Committed {
         // The marker goes only once it is shown to be this install's; anything else in the
-        // pending join stays and is named, as `uninstall --system` does (#801 L1).
+        // pending join stays and is named, as `uninstall --agent --system` does (#801 L1).
         let (marker, cleared) =
             super::clear_pending_join(join, proven_settle_marker(join, agent)?)?;
         for line in left_lines(join, marker, cleared) {
@@ -196,7 +196,7 @@ pub(super) fn recover_with(
     }
 }
 
-/// What `uninstall --system` found of a [`SETTLING`] marker in the pending join
+/// What `uninstall --agent --system` found of a [`SETTLING`] marker in the pending join
 /// (`proven_settle_marker`, on a Mac `proven_mac_settle_marker`), and what a clear of the
 /// pending join left at the marker's name ([`clear_pending_join`](super::clear_pending_join)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +210,7 @@ pub(crate) enum MarkerProof {
     Unproven,
 }
 
-/// For `uninstall --system` of a committed install (#801 L1): whether the pending join
+/// For `uninstall --agent --system` of a committed install (#801 L1): whether the pending join
 /// `join` holds a [`SETTLING`] marker this install's settle wrote. It is proven when its
 /// installation ID is the one of the identity in the agent's folder `agent` (key rotation
 /// changes the keys, never that ID; `host_rotation` binds its journal to the same ID), or,
@@ -363,7 +363,7 @@ pub(crate) fn recover_mac(
     if install == InstallState::Committed {
         // As on Linux (#801 L1): the marker goes only once it is shown to be this install's,
         // a committed journal goes with it, and anything else in the pending join stays and
-        // is named, as a Mac's `uninstall --system` does.
+        // is named, as a Mac's `uninstall --agent --system` does.
         let proof = proven_mac_settle_marker(join, agent, state)?;
         let (left, cleared) = super::clear_mac_pending_join(join, proof)?;
         for line in left_lines(join, left, cleared) {

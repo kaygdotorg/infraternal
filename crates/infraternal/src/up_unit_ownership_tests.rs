@@ -289,7 +289,7 @@ fn uninstall_review_and_host_use_unit_ownership_proof() {
         "host refusal did not say why the unit failed: {message}"
     );
     assert!(
-        message.contains('→') && message.contains("infraternal uninstall --system"),
+        message.contains('→') && message.contains("infraternal uninstall --agent --system"),
         "host refusal missing next-step arrow or command: {message}"
     );
     assert!(
@@ -324,7 +324,7 @@ fn uninstall_host_names_changed_data_folder_and_next_step() {
         "data refusal also named the unit: {message}"
     );
     assert!(
-        message.contains('→') && message.contains("infraternal uninstall --system"),
+        message.contains('→') && message.contains("infraternal uninstall --agent --system"),
         "data refusal missing next-step arrow or command: {message}"
     );
     assert!(
@@ -443,7 +443,7 @@ fn uninstall_refuses_to_delete_binary_and_data_when_unit_fails_proof_and_service
         "uninstall stop refusal did not say the unit is missing: {message}"
     );
     assert!(
-        message.contains('→') && message.contains("infraternal uninstall --system"),
+        message.contains('→') && message.contains("infraternal uninstall --agent --system"),
         "uninstall stop refusal missing next-step arrow or command: {message}"
     );
     let logged = calls.into_inner();

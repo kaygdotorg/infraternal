@@ -159,10 +159,13 @@ fn pending_mac_removal_offers_the_installed_binary() {
         Some(Installation::Mac(HOST)),
         true,
     );
-    assert_eq!(manual.as_deref(), Some("infraternal uninstall --system"));
+    assert_eq!(
+        manual.as_deref(),
+        Some("infraternal uninstall --agent --system")
+    );
     assert_eq!(
         message,
-        "Access revoked for host.example. Already uninstalled infraternal? Choose Forget. If it's still installed, run infraternal uninstall --system on host.example."
+        "Access revoked for host.example. Already uninstalled infraternal? Choose Forget. If it's still installed, run infraternal uninstall --agent --system on host.example."
     );
 }
 
@@ -172,11 +175,11 @@ fn refused_managed_removal_offers_the_local_command() {
     for (installation, expected) in [
         (
             Installation::Up,
-            "infraternal uninstall --system".to_owned(),
+            "infraternal uninstall --agent --system".to_owned(),
         ),
         (
             Installation::Mac(HOST),
-            "infraternal uninstall --system".to_owned(),
+            "infraternal uninstall --agent --system".to_owned(),
         ),
         (
             Installation::Bootstrap(HOST),

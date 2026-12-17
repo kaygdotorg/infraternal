@@ -158,7 +158,7 @@ pub(crate) fn check(facts: &Facts) -> Result<Vec<String>, Refusal> {
     if facts.system_unit {
         return Err(Refusal {
             message: "This host already has the infraternal agent system service.",
-            next: "Remove one of the two installs: infraternal uninstall, or infraternal uninstall --system.",
+            next: "Remove one of the two installs: infraternal uninstall --agent, or infraternal uninstall --agent --system.",
         });
     }
     if facts.nixos == Nixos::WithoutModule {

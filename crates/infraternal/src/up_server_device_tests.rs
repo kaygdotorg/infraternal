@@ -1117,7 +1117,7 @@ fn the_joined_line_claims_no_device_name() {
 fn another_servers_device_moves_here_only_through_a_checked_copy() {
     let text = State::OtherServer.text(Some(ORIGIN));
     assert!(
-        text.contains(r#"sudo "$copy" uninstall --system"#),
+        text.contains(r#"sudo "$copy" uninstall --agent --system"#),
         "{text}"
     );
     assert!(
@@ -1128,7 +1128,7 @@ fn another_servers_device_moves_here_only_through_a_checked_copy() {
     assert!(!text.contains("Devices"), "{text}");
     let unusable = State::OtherServer.text(Some("https://a$(id).example"));
     assert!(
-        unusable.contains(r#"sudo "$copy" uninstall --system"#),
+        unusable.contains(r#"sudo "$copy" uninstall --agent --system"#),
         "{unusable}"
     );
     assert!(

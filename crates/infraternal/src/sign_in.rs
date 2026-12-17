@@ -762,7 +762,7 @@ pub(crate) fn credential_directory() -> io::Result<PathBuf> {
     Ok(base.join("infraternal"))
 }
 
-/// The CLI sign-in keys this account keeps, as `infraternal uninstall` reviews them (#802).
+/// The CLI sign-in keys this account keeps, as `infraternal uninstall --agent` reviews them (#802).
 /// It names servers only; no key is copied out of the store.
 #[cfg(any(machine_up, test))]
 pub(crate) struct StoredSignIns {

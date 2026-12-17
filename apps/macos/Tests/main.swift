@@ -573,7 +573,7 @@ await checks.asyncTest("an uninstall shows everything the command says stays") {
     try Data(answer.utf8).write(to: command.folder.appendingPathComponent("answer"))
     let app = model(command, FakeMac(home: command.folder))
     await app.uninstall()
-    checks.equal(command.calls.first, "uninstall --yes --json")
+    checks.equal(command.calls.first, "uninstall --agent --yes --json")
     let shown = app.afterUninstall.joined(separator: "\n")
     for part in [
         "The server may still list this host.", "Left a file.", "export PATH='/x'",

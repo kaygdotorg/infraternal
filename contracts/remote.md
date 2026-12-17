@@ -512,7 +512,7 @@ the installed program (a private copy where a link cannot cross filesystems).
 The handler syncs the uninstall intent before returning acceptance. It keeps
 the journal locked during the reply. The unit can resume the durable request
 after the connection or the process ends.
-The unit then runs the journaled removal of `infraternal uninstall --system`
+The unit then runs the journaled removal of `infraternal uninstall --agent --system`
 across reboots and removes itself last. A local `--keep` records its intent under
 the journal lock before stopping the idle unit. The first recorded choice wins.
 A data-preserving removal can only be resumed with `--keep`.

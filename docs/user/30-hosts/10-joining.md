@@ -113,12 +113,14 @@ The device decides what it asks for: your own password when you may use `sudo` o
 ## Uninstall from this device
 
 ```sh
-infraternal uninstall
+infraternal uninstall --agent
 ```
 
 Review the service, files, and mesh settings the command lists. Type `Remove`
 to uninstall, or press Enter to keep it. Run as the person who
 installed it in user mode. Use `--system` to select the system installation.
+`infraternal uninstall` alone changes nothing: it lists what is installed on
+this device and the command to remove each.
 Removing a system installation may ask for your administrator password.
 
 Use `--keep-state` to save a private copy of the enrollment outside the old

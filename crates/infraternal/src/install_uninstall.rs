@@ -1,4 +1,4 @@
-//! `server uninstall`: take away what a system `server init` made, as init's record names it
+//! `uninstall --server`: take away what a system `server init` made, as init's record names it
 //! (#1064).
 //!
 //! Init writes [`RECORD_NAME`] into `/var/lib/infraternal` (root, `0600`) before its first change
@@ -286,6 +286,11 @@ pub(crate) struct Outcome {
     pub(crate) removed: Vec<String>,
     /// One sentence per thing found that stays, and why.
     pub(crate) kept: Vec<String>,
+    /// The command copy stays only because an infraternal agent on this device still uses it,
+    /// and the record now names only the command (in a dry run: would). `uninstall --all`'s review
+    /// uses it to say the copy goes too there, since `--all` removes the infraternal agent
+    /// first (#1126).
+    pub(crate) command_waits: bool,
 }
 
 /// The sentence that closes every result: what uninstall never removes.
@@ -360,7 +365,9 @@ fn command_still_needed(
 fn command_kept(reason: &str) -> String {
     format!(
         "The infraternal command's copy in {} and the link {} stay: {reason}. Run sudo \
-         infraternal server uninstall again after removing the infraternal agent to remove them.",
+         infraternal uninstall --server again after removing the infraternal agent to remove \
+         them; sudo infraternal uninstall --all removes the infraternal agent first, then all \
+         of this.",
         CliPaths::system().lib_dir.display(),
         CliPaths::system().path_link.display()
     )
@@ -371,12 +378,12 @@ fn command_kept(reason: &str) -> String {
 fn refused(what: &str, error: &io::Error) -> InstallError {
     InstallError::Hardened(match pinned::untrusted_path(error) {
         Some(path) => format!(
-            "{} is a link, or an account other than root can change it, so server uninstall \
+            "{} is a link, or an account other than root can change it, so uninstall --server \
              won't remove anything through it; nothing was changed.",
             path.display()
         ),
         None => format!(
-            "could not open {what}: {error}; server uninstall stopped before changing anything."
+            "could not open {what}: {error}; uninstall --server stopped before changing anything."
         ),
     })
 }
@@ -440,7 +447,7 @@ pub(crate) fn uninstall_with(
     let root = pinned::open_root(context.cli.root, owner).map_err(|error| refused("/", &error))?;
     let no_record = |shown: &Path| {
         InstallError::Hardened(format!(
-            "{} is not there, so no server install is recorded and server uninstall has \
+            "{} is not there, so no server install is recorded and uninstall --server has \
              nothing it may remove; nothing was changed.",
             shown.display()
         ))
@@ -451,7 +458,9 @@ pub(crate) fn uninstall_with(
         .ok_or_else(|| no_record(&base_shown.join(RECORD_NAME)))?;
     let record_path = base.path.join(RECORD_NAME);
     let (record, record_identity) = read_record_at(&base, owner)
-        .map_err(|why| InstallError::Hardened(format!("{why}; server uninstall changed nothing.")))?
+        .map_err(|why| {
+            InstallError::Hardened(format!("{why}; uninstall --server changed nothing."))
+        })?
         .ok_or_else(|| no_record(&record_path))?;
     let unit_folder = pinned::walk(&root, relative(units::UNIT_DIR), owner)
         .map_err(|error| refused(units::UNIT_DIR, &error))?;
@@ -495,7 +504,10 @@ pub(crate) fn uninstall_with(
         let needed = command_still_needed(unit_folder.as_ref(), owner, !record.firewall)
             .map_err(|error| refused(units::UNIT_DIR, &error))?;
         match (&planned, needed) {
-            (Some(_), Some(reason)) => outcome.kept.push(command_kept(&reason)),
+            (Some(_), Some(reason)) => {
+                outcome.kept.push(command_kept(&reason));
+                outcome.command_waits = true;
+            }
             (Some(plan), None) => {
                 outcome.removed.extend(plan.planned());
                 outcome.kept.extend(plan.kept.iter().cloned());
@@ -509,7 +521,7 @@ pub(crate) fn uninstall_with(
     for unit in &unit_files {
         if !(context.systemctl)(&["disable", "--now", unit.name])? {
             return Err(InstallError::Hardened(format!(
-                "systemctl disable --now {} failed; server uninstall stopped before removing its \
+                "systemctl disable --now {} failed; uninstall --server stopped before removing its \
                  unit files, and running it again finishes the rest.",
                 unit.name
             )));
@@ -535,7 +547,7 @@ pub(crate) fn uninstall_with(
     if record.firewall {
         let report = (context.clear_firewall)().map_err(|why| {
             InstallError::Hardened(format!(
-                "the server's host firewall role could not be cleared: {why}; server uninstall \
+                "the server's host firewall role could not be cleared: {why}; uninstall --server \
                  stopped, and running it again finishes the rest."
             ))
         })?;
@@ -583,8 +595,8 @@ fn finish_record(
         .is_some_and(|stat| (stat.st_dev, stat.st_ino) == identity);
     if !same {
         outcome.kept.push(format!(
-            "{shown} stays: it changed while server uninstall ran, so another server init may \
-             have run; run server uninstall again"
+            "{shown} stays: it changed while uninstall --server ran, so another server init may \
+             have run; run uninstall --server again"
         ));
         return Ok(());
     }
@@ -597,6 +609,7 @@ fn finish_record(
         outcome
             .kept
             .push(format!("{shown} stays, naming only the command now"));
+        outcome.command_waits = true;
         return Ok(());
     }
     if unlink_same(base, RECORD_NAME, identity)? {
@@ -606,7 +619,7 @@ fn finish_record(
     Ok(())
 }
 
-/// `server uninstall` on the real system, as root: [`uninstall_with`] on `/` with the real
+/// `uninstall --server` on the real system, as root: [`uninstall_with`] on `/` with the real
 /// `systemctl` and firewall step. Root is checked first in every mode, since even a dry run
 /// reads init's record, which only root may read.
 ///
@@ -615,8 +628,8 @@ fn finish_record(
 pub(crate) fn run(dry_run: bool) -> Result<Outcome, InstallError> {
     if !nix::unistd::geteuid().is_root() {
         return Err(InstallError::Hardened(
-            "server uninstall needs root, since only root may read init's record; run sudo \
-             infraternal server uninstall. Nothing was changed."
+            "uninstall --server needs root, since only root may read init's record; run sudo \
+             infraternal uninstall --server. Nothing was changed."
                 .to_owned(),
         ));
     }

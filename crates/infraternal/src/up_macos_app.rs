@@ -21,7 +21,7 @@
 //! `repair` first pass every other check, then print `helper_needed`; the app asks macOS
 //! for administrator approval, runs the helper's install entry and writes `ready`.
 //!
-//! Removal is the ordinary `infraternal uninstall --yes --json`.
+//! Removal is the ordinary `infraternal uninstall --agent --yes --json`.
 //!
 //! A join or repair stops, and rolls back, when its standard input closes, so quitting
 //! or crashing the app cancels it. The approval link is a live capability for ten minutes: it goes only to

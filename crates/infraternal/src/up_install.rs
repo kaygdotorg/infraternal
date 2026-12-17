@@ -901,7 +901,7 @@ pub(super) const SERVER_BASE_ENTRIES: [&str; 6] = [
 /// - `releases/`: root's release folder, a root directory, 0755;
 /// - `tls/`: root's copies of the HTTPS files, a root directory in the server's group, 0750;
 /// - `host-firewall-server.json`: the server's firewall policy, a root file, 0600;
-/// - `server-install.json`: what `server init` made, for `server uninstall` (#1064), a root
+/// - `server-install.json`: what `server init` made, for `uninstall --server` (#1064), a root
 ///   file, 0600;
 /// - `join/`: a pending join link's key (`up_link_helper.rs`), a root directory, 0700. The
 ///   installer moves its identity in; it never fixes one.
