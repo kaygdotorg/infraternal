@@ -309,7 +309,7 @@ pub enum Error {
     #[error("enrollment unavailable")]
     RemoteUnavailable,
     /// The roster genesis start found no record from the server's own infraternal agent (the
-    /// K1 gate, #801): its default Secrets host isn't answering yet. Still a 503, so the
+    /// K1 gate, #801): the server's own host isn't answering yet. Still a 503, so the
     /// owner page keeps retrying, but with its own code so the page can say why it waits.
     #[error("the server's own device isn't answering")]
     ServerHostSilent,

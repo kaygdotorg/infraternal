@@ -2,9 +2,9 @@
 //!
 //! The server's host runs its own infraternal agent: the socketpair child the server starts
 //! (`agent --fd`). Every other host has an installation ID and a node identity key that the
-//! roster names; this module gives the server's host the same, so the genesis can list it (and
-//! give it `secrets`, K1), it can verify the roster at link time, and other hosts' peer gates
-//! keep its mesh node.
+//! roster names; this module gives the server's host the same, so the genesis can list it (with
+//! the relay role, never `secrets`: D537 Q3, #1134), it can verify the roster at link time, and
+//! other hosts' peer gates keep its mesh node.
 //!
 //! The folder is `<server data>/host`, mode 0700, owned by the server's user:
 //! - `installation-id`: this host's installation ID as hyphenated UUID text, mode 0600, written

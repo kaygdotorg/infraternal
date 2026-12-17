@@ -11,15 +11,17 @@
 //!    ID, the delegation of the keeper key the server just made, the server's
 //!    own host with the possession proof its infraternal agent signed
 //!    ([`crate::cutover::prove_for_cutover`]), and the role tags genesis
-//!    gives ([`GenesisRoles`]: the server host's `secrets`, owner K1, and
-//!    its other assignments today, owner G6).
+//!    gives ([`GenesisRoles`]: the server host's assignments today, owner G6;
+//!    never `secrets`, which genesis does not give, #1134).
 //! 2. **Sign, on the admin's device.** [`sign_offer`] keeps only the entry
 //!    of the named server host, and only if it is a host (join link §9,
 //!    owner answer (b)): any other entry the server offers is left out with
 //!    its roles, and those hosts re-join by link. It then runs
 //!    [`plan_genesis_with_roles`] itself, so the device checks the
 //!    possession proof; a server host whose proof is missing or wrong is
-//!    refused (K1).
+//!    refused (K1), and so is one whose own record already holds `secrets`
+//!    (D537 Q3, #1134). The admitted tags are checked once more for `secrets`
+//!    before anything is signed.
 //!    It adds its own admin record and the keeper delegation and signs the
 //!    genesis digest with its unlocked signer (Q5 (c): the seed its passkey
 //!    PRF unwrapped). It sends [`AdminSignedGenesis::bytes`]: the signed part
@@ -235,8 +237,9 @@ pub struct CountersignedGenesis {
 ///
 /// [`RosterError::Signature`] when `record` is not `signer`'s or signing
 /// fails; [`RosterError::Refused`] when the offered delegation is not a
-/// keeper, or the server host is not named or was set aside (owner K1); or
-/// the invariant the assembled genesis breaks.
+/// keeper, the server host is not named or was set aside (owner K1), or a
+/// record genesis would admit holds `secrets` (#1134); or the invariant the
+/// assembled genesis breaks. Every refusal comes before the admin signs.
 pub fn sign_offer(
     offer: GenesisOffer,
     signer: &dyn AdminSigner,
@@ -252,8 +255,9 @@ pub fn sign_offer(
             "the offered delegation is not a keeper",
         ));
     }
-    // K1: the server host's own infraternal agent is the default Secrets host. A genesis
-    // without it would leave Secrets with nowhere to store, so it is refused, never skipped.
+    // K1: genesis needs the server host's own infraternal agent, which answers for the
+    // server's host record (and the relay role it carries); an offer without it is refused,
+    // never skipped. That host never gets `secrets` here (D537 Q3, #1134).
     let Some(server_host) = offer.roles.server_host else {
         return Err(RosterError::Refused("the offer names no server host"));
     };
@@ -275,6 +279,13 @@ pub fn sign_offer(
     let mut roles = offer.roles;
     roles.carried.retain(|host, _| *host == server_host);
     let plan = plan_genesis_with_roles(offer.deployment, inventory, &roles);
+    if plan.set_aside.iter().any(|(entry, why)| {
+        *why == SetAside::HoldsSecrets && entry.record.installation_id == server_host
+    }) {
+        return Err(RosterError::Refused(
+            "the server host's record holds the secrets role",
+        ));
+    }
     if !plan
         .admitted
         .iter()
@@ -282,6 +293,13 @@ pub fn sign_offer(
     {
         return Err(RosterError::Refused(
             "the server host did not prove its key",
+        ));
+    }
+    // No admitted record may hold `secrets` (#1134). The plan already sets such a record
+    // aside; this is the last check before the admin signs, and it refuses rather than edits.
+    if plan.admitted.iter().any(crate::cutover::holds_secrets) {
+        return Err(RosterError::Refused(
+            "a genesis record holds the secrets role",
         ));
     }
     set_aside.extend(

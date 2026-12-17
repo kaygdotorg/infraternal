@@ -309,6 +309,7 @@ impl GenesisInventory for OneHost {
                 server_host: Some(record.installation_id),
                 ..GenesisRoles::default()
             };
+            // A stale `secrets` hint: genesis leaves it out (#1134).
             roles.carry_named(record.installation_id, ["secrets", "relay"]);
             Collected {
                 inventory: vec![InventoryEntry {
@@ -485,9 +486,11 @@ async fn an_admin_creates_the_genesis_and_the_keeper_serves_at_once() {
     };
     let view = Verifier::from_genesis(&genesis, &pin).unwrap().view();
     let host = view.machine(&InstallationId([9; 16])).unwrap();
-    let mut expected = vec![HostRole::Relay.tag(), HostRole::Secrets.tag()];
-    expected.sort();
-    assert_eq!(host.tags, expected);
+    assert_eq!(
+        host.tags,
+        [HostRole::Relay.tag()],
+        "relay only, never secrets (#1134)"
+    );
     assert_eq!(view.admins().next().unwrap().account_id, account(ADMIN));
 
     assert_eq!(feed.head().await.unwrap().generation, 0, "hosts see it too");
@@ -579,7 +582,7 @@ async fn no_keeper_folder_means_no_offer() {
     assert_eq!(started, json!({ "state": "unavailable" }));
 }
 
-/// An inventory whose server host never answered (K1 needs it as the default Secrets host).
+/// An inventory whose server host never answered (K1 needs the server's host record).
 struct NoServerHost;
 
 impl GenesisInventory for NoServerHost {
@@ -593,8 +596,8 @@ impl GenesisInventory for NoServerHost {
     }
 }
 
-/// Without the server's host the start fails loudly instead of offering a genesis that leaves
-/// Secrets with no default storing host; nothing is pending afterwards. The refusal is the
+/// Without the server's host the start fails loudly instead of offering a genesis without the
+/// server's host record; nothing is pending afterwards. The refusal is the
 /// K1 gate's own error, so the owner page can say the server's own device isn't answering.
 #[tokio::test]
 async fn no_server_host_means_no_offer() {

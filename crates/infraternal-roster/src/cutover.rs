@@ -22,11 +22,17 @@
 //! record it asked for; the tags added here are covered by the admin and
 //! keeper signatures over genesis, as every role tag is):
 //!
-//! - The server host's own infraternal agent (D436) gets `secrets`, so a
-//!   person with no other host has a default storing host (owner K1, #830).
 //! - Today's role assignments move over silently, with no review step (owner
 //!   G6). The caller reads them once from the server's own records and passes
 //!   them in [`GenesisRoles::carried`].
+//! - `secrets` is never given at genesis (D537 Q3, #1134). Vaults are never
+//!   stored on the relay or the server, and genesis holds only the server's own
+//!   host, so a genesis `secrets` could only land there. A carried `secrets` is
+//!   left out and listed in [`GenesisPlan::roles_left_out`], and a machine whose
+//!   own proven record already holds the tag is set aside
+//!   ([`SetAside::HoldsSecrets`]) rather than edited: the proof covers the record
+//!   as the machine asked for it. A host gets `secrets` only in a later
+//!   generation, from an admin.
 //!
 //! Each host still checks its own capability after the switch and signs
 //! applied or refused; a tag here is an assignment, not a promise that the
@@ -71,6 +77,11 @@ pub enum SetAside {
     /// The production genesis admits hosts only; an entry of any other kind is left out
     /// (join link §9).
     NotAHost,
+    /// Its own proven record already holds the `secrets` role tag, which genesis never gives
+    /// (D537 Q3, #1134). The record is not edited, because its possession proof covers it
+    /// exactly as the machine asked; it is left out instead. The production ceremony then has
+    /// no server host and refuses before the admin signs anything.
+    HoldsSecrets,
 }
 
 /// The reviewed outcome of an inventory.
@@ -82,16 +93,18 @@ pub struct GenesisPlan {
     pub admitted: Vec<MachineRecord>,
     /// Machines set aside for explicit re-enrollment after the switch.
     pub set_aside: Vec<(InventoryEntry, SetAside)>,
-    /// Roles that could not be added because the record would pass the tag
-    /// limit. The host is admitted without them; show them to the owner.
+    /// Roles that could not be added: one that would pass the tag limit, or a
+    /// carried `secrets`, which genesis never gives (#1134). The host is admitted
+    /// without them; show them to the owner.
     pub roles_left_out: Vec<(InstallationId, HostRole)>,
 }
 
 /// The role tags a genesis gives on top of what each machine asked for.
 #[derive(Debug, Clone, Default)]
 pub struct GenesisRoles {
-    /// The server host's own infraternal agent (D436). It gets
-    /// [`HostRole::Secrets`] (owner K1).
+    /// The server host's own infraternal agent (D436). The production ceremony
+    /// needs its answer (`ceremony::sign_offer`); genesis gives it no role of its
+    /// own, and never `secrets` (#1134).
     pub server_host: Option<InstallationId>,
     /// Today's assignments, read once from the server (owner G6).
     pub carried: BTreeMap<InstallationId, BTreeSet<HostRole>>,
@@ -119,13 +132,16 @@ impl GenesisRoles {
         unknown
     }
 
-    /// Every role genesis gives `host`, in a stable order.
-    fn for_host(&self, host: InstallationId) -> BTreeSet<HostRole> {
+    /// Every role genesis gives `host`, in a stable order, and whether a carried
+    /// `secrets` was left out of it.
+    ///
+    /// This is the one place a carried `secrets` is removed (D537 Q3, #1134): the
+    /// caller lists the omission for the owner, since [`give_roles`] never sees a
+    /// role that is not in the set.
+    fn for_host(&self, host: InstallationId) -> (BTreeSet<HostRole>, bool) {
         let mut roles = self.carried.get(&host).cloned().unwrap_or_default();
-        if self.server_host == Some(host) {
-            roles.insert(HostRole::Secrets);
-        }
-        roles
+        let secrets_left_out = roles.remove(&HostRole::Secrets);
+        (roles, secrets_left_out)
     }
 }
 
@@ -194,9 +210,23 @@ pub fn plan_genesis_with_roles(
             set_aside.push((entry, SetAside::Conflict));
             continue;
         }
-        let mut record = entry.record;
-        let given = roles.for_host(record.installation_id);
+        // After conflict counting, so a pre-tagged copy of a machine still puts a clean copy
+        // with the same claims in conflict instead of letting it through alone.
+        if holds_secrets(&entry.record) {
+            set_aside.push((entry, SetAside::HoldsSecrets));
+            continue;
+        }
+        let (given, secrets_left_out) = roles.for_host(entry.record.installation_id);
+        if secrets_left_out {
+            roles_left_out.push((entry.record.installation_id, HostRole::Secrets));
+        }
+        let mut record = entry.record.clone();
         give_roles(&mut record, &given, &mut roles_left_out);
+        // The final tags are checked, never edited: nothing above may have let `secrets` in.
+        if holds_secrets(&record) {
+            set_aside.push((entry, SetAside::HoldsSecrets));
+            continue;
+        }
         builder = builder.machine(record.clone());
         admitted.push(record);
     }
@@ -206,6 +236,11 @@ pub fn plan_genesis_with_roles(
         set_aside,
         roles_left_out,
     }
+}
+
+/// Whether `record` holds the `secrets` role tag, which no genesis record may (#1134).
+pub(crate) fn holds_secrets(record: &MachineRecord) -> bool {
+    record.tags.contains(&HostRole::Secrets.tag())
 }
 
 /// Add the tags of `roles` to `record`, keeping its tags sorted and unique.
@@ -260,4 +295,37 @@ pub fn prove_for_cutover(
     secret
         .sign(contexts::MACHINE_POSSESSION, &statement.0)
         .map(|s| RawSignature::from_sig(&s))
+}
+
+/// [`GenesisRoles::for_host`] on its own, before any signer or verifier runs.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Genesis gives the server host nothing of its own and never `secrets` (#1134): an empty
+    /// carried set stays empty, `[relay]` stays `[relay]`, and a carried `secrets` is removed
+    /// and reported as left out.
+    #[test]
+    fn for_host_never_gives_secrets() {
+        let server = InstallationId([3; 16]);
+        let mut roles = GenesisRoles {
+            server_host: Some(server),
+            ..GenesisRoles::default()
+        };
+        assert_eq!(roles.for_host(server), (BTreeSet::new(), false));
+        roles
+            .carried
+            .insert(server, BTreeSet::from([HostRole::Relay]));
+        assert_eq!(
+            roles.for_host(server),
+            (BTreeSet::from([HostRole::Relay]), false)
+        );
+        roles
+            .carried
+            .insert(server, BTreeSet::from([HostRole::Relay, HostRole::Secrets]));
+        assert_eq!(
+            roles.for_host(server),
+            (BTreeSet::from([HostRole::Relay]), true)
+        );
+    }
 }
