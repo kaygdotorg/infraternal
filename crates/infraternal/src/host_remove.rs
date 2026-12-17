@@ -279,8 +279,7 @@ mod tests {
     #[test]
     fn pending_removal_prints_manual_command_for_people() {
         use crate::cli::output::{RenderOptions, render_pretty};
-        let command =
-            "/usr/local/bin/infraternal --bootstrap-uninstall 0123456789abcdef0123456789abcdef";
+        let command = "infraternal uninstall --agent --system";
         let value = serde_json::json!({"state":"pending", "message":"worker: revoked, cleanup pending.", "manual":command});
         let result = super::command_result(value, true, false);
         let output = render_pretty(

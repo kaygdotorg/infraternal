@@ -2,11 +2,9 @@
 //!
 //! The person pastes these into a root or account shell on a machine the server
 //! can no longer see. They must delete no more than the automatic cleanup would:
-//! only an installation whose `.bootstrap-owner` names this host, and only a mesh
-//! interface or packet filter carrying our ownership marker.
+//! the command is the installed binary's own uninstall, which removes only what its
+//! installation created.
 use super::{Installation, outcome};
-
-const HOST: &str = "0123456789abcdef0123456789abcdef";
 
 /// Extract the checked local command from a completed removal response.
 fn manual(mode: &str) -> String {
@@ -15,7 +13,7 @@ fn manual(mode: &str) -> String {
         mode,
         "host.example",
         &[],
-        Some(Installation::Mac(HOST)),
+        Some(Installation::Mac),
         false,
     )
     .1
@@ -108,7 +106,7 @@ fn pending_mac_removal_offers_the_installed_binary() {
         "rootful",
         "host.example",
         &[],
-        Some(Installation::Mac(HOST)),
+        Some(Installation::Mac),
         true,
     );
     assert_eq!(
@@ -130,7 +128,7 @@ fn refused_managed_removal_offers_the_local_command() {
             "infraternal uninstall --agent --system".to_owned(),
         ),
         (
-            Installation::Mac(HOST),
+            Installation::Mac,
             "infraternal uninstall --agent --system".to_owned(),
         ),
     ] {

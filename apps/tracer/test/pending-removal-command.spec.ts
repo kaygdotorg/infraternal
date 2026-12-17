@@ -18,7 +18,7 @@ async function removeOffline(
   await page.request.post("/__mock/reset");
   const id = "11111111-2222-3333-4444-555555555555";
   const name = upInstall ? "mbp" : "offline-worker";
-  const manual = `/usr/local/bin/infraternal --bootstrap-uninstall ${id.replaceAll("-", "")}`;
+  const manual = "infraternal uninstall --agent --system";
   let pending = false;
   let finishes = 0;
   await addHostApprovalPasskey(page);
@@ -232,7 +232,7 @@ for (const width of [1440, 393]) {
       await page.keyboard.press("Control+Shift+K");
       await page.locator("#palette-input").fill("offline-worker");
       await expect(page.getByRole("option").filter({ hasText: "offline-worker" })).toContainText("removal pending");
-      expect(manual).toBe(`/usr/local/bin/infraternal --bootstrap-uninstall ${"11111111-2222-3333-4444-555555555555".replaceAll("-", "")}`);
+      expect(manual).toBe("infraternal uninstall --agent --system");
     });
     /** A connected refusal and its local recovery action are visible together. */
     test("a refused uninstall explains what happened and keeps Copy command", async ({ page }) => {

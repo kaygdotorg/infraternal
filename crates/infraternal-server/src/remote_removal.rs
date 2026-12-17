@@ -994,13 +994,12 @@ impl Removal {
         .fetch_one(&mut *tx)
         .await?;
         let name = host_display_name(entry.host, "", hostname.as_deref(), os.as_deref());
-        let host = entry.host.simple().to_string();
         let installation = if approved && mac {
-            Some(Installation::Mac(&host))
+            Some(Installation::Mac)
         } else {
             approved.then_some(Installation::Up)
         };
-        let up_install = matches!(installation, Some(Installation::Mac(_) | Installation::Up));
+        let up_install = matches!(installation, Some(Installation::Mac | Installation::Up));
         // A host's id is the durable key for its one removal request. A repeat
         // observes that outbox entry under the writer lock, preserving the
         // original uninstall choice and avoiding another cleanup attempt. A host
@@ -1128,9 +1127,10 @@ impl Removal {
 }
 /// The local installation whose own executable recognizes the host receipt.
 #[derive(Clone, Copy)]
-enum Installation<'a> {
-    /// A Mac checks its launchd installation and can recover without its PATH link.
-    Mac(&'a str),
+enum Installation {
+    /// A device-approved system install on a Mac: the owner is handed its uninstall
+    /// command even after a clean answer, because a Mac can recover without its PATH link.
+    Mac,
     /// A device-approved installation made with `infraternal up`.
     Up,
 }
@@ -1146,16 +1146,16 @@ fn outbox_cleanup(value: &str) -> &str {
 }
 
 /// Describe removal once, distinguishing pending cleanup from completed retirement.
-/// Pending responses keep the ownership-checked manual command available.
 /// Commands in the message end it verbatim so they can be copied.
 ///
-/// `installation` is the host id for a managed install with a local ownership check.
+/// `installation` names a device-approved install, whose own uninstall command the owner
+/// can run; `None` is an install infraternal cannot vouch for, which gets no command.
 fn outcome(
     cleanup: &str,
     mode: &str,
     name: &str,
     left: &[&str],
-    installation: Option<Installation<'_>>,
+    installation: Option<Installation>,
     pending: bool,
 ) -> (String, Option<String>) {
     let native_command = if mode == "rootful" {
@@ -1165,7 +1165,7 @@ fn outcome(
     };
     if cleanup == "refused" {
         let command = match installation {
-            Some(Installation::Mac(_) | Installation::Up) => Some(native_command.to_owned()),
+            Some(Installation::Mac | Installation::Up) => Some(native_command.to_owned()),
             None => None,
         };
         let next = if command.is_some() {
@@ -1180,7 +1180,9 @@ fn outcome(
             command,
         );
     }
-    if matches!(installation, Some(Installation::Mac(_) | Installation::Up))
+    // Past this point an installation is named only together with an answered cleanup
+    // ("requested" or "retained"), so no later branch hands over a command.
+    if matches!(installation, Some(Installation::Mac | Installation::Up))
         && !matches!(cleanup, "requested" | "retained")
     {
         let command = native_command;
@@ -1193,18 +1195,11 @@ fn outcome(
                 "{name} was removed from the list. If infraternal is still installed, run {command} on {name}."
             )
         };
-        let manual = matches!(installation, Some(Installation::Mac(_))).then(|| command.to_owned());
+        let manual = matches!(installation, Some(Installation::Mac)).then(|| command.to_owned());
         return (message, manual);
     }
-    // Hosts that enrolled before platform facts were retained can be offline
-    // today. The command is explicitly for macOS and checks ownership locally.
-    let account = match installation {
-        Some(Installation::Mac(_)) => "on macOS as root",
-        _ if mode == "rootful" => "as root",
-        _ => "as the account it was added with",
-    };
     if pending {
-        let (detail, manual) = match cleanup {
+        let detail = match cleanup {
             "requested" => {
                 let mut detail = "its infraternal agent is uninstalling itself".to_owned();
                 for object in left {
@@ -1212,42 +1207,12 @@ fn outcome(
                     detail.push_str(object);
                     detail.push_str(" stays because this installation did not create it");
                 }
-                (detail, None)
+                detail
             }
-            "retained" => (
-                "its infraternal agent stays installed on it".to_owned(),
-                None,
-            ),
-            // The outbox asks the host when it next connects (#409). Hand over
-            // the manual command too, for a machine that never comes back.
-            "pending" if installation.is_some() => {
-                let commands = manual_uninstall(installation);
-                (
-                    format!(
-                        "its infraternal agent uninstalls itself as soon as it connects. If it never does, remove it there {account} by running: {commands}"
-                    ),
-                    Some(commands),
-                )
-            }
-            _ if installation.is_none() => (
-                "choose Forget if you've already uninstalled infraternal from the host".to_owned(),
-                None,
-            ),
-            _ => {
-                let commands = manual_uninstall(installation);
-                (
-                    format!(
-                        "infraternal is still installed on it, so remove it there {account} by running: {commands}"
-                    ),
-                    Some(commands),
-                )
-            }
+            "retained" => "its infraternal agent stays installed on it".to_owned(),
+            _ => "choose Forget if you've already uninstalled infraternal from the host".to_owned(),
         };
-        let punctuation = if manual.is_some() { "" } else { "." };
-        return (
-            format!("{name}: revoked, cleanup pending; {detail}{punctuation}"),
-            manual,
-        );
+        return (format!("{name}: revoked, cleanup pending; {detail}."), None);
     }
     match cleanup {
         "requested" => {
@@ -1265,23 +1230,12 @@ fn outcome(
             format!("{name} was removed here. Its infraternal agent stays installed on it."),
             None,
         ),
-        _ if installation.is_none() => (
+        _ => (
             format!(
                 "{name} was removed from the list. If infraternal is still installed, remove it on {name}."
             ),
             None,
         ),
-        // Say plainly that the machine still runs it, and how to remove it
-        // there while automatic cleanup remains unconfirmed (#235).
-        _ => {
-            let commands = manual_uninstall(installation);
-            (
-                format!(
-                    "{name} was removed here, but infraternal is still installed on it. Remove it there {account} by running: {commands}"
-                ),
-                Some(commands),
-            )
-        }
     }
 }
 /// How a host's infraternal agent answered one uninstall request.
@@ -1386,23 +1340,6 @@ fn admit(
         .map_err(|_| crate::auth::Error::Throttled)
 }
 
-/// The command that removes a leftover installation on its machine.
-///
-/// It runs the installed binary's own uninstall, the same ownership-checked
-/// cleanup the host runs when asked (#235): nothing is removed unless that
-/// account's `.bootstrap-owner` names `host`; only that installation's shells
-/// are retired; the mesh interface and packet filter go only when that
-/// installation recorded them, in either packet-filter frontend; the server's
-/// CA and a joined node's data stay. It stops at its first failure. No
-/// names are deleted directly.
-fn manual_uninstall(installation: Option<Installation<'_>>) -> String {
-    match installation {
-        Some(Installation::Mac(host)) => format!(
-            "'/Library/Application Support/infraternal/bin/infraternal' --bootstrap-uninstall {host}"
-        ),
-        Some(Installation::Up) | None => String::new(),
-    }
-}
 /// The removal service reports a full admission as busy, not as refused (#519).
 #[cfg(test)]
 #[path = "remote_removal_admission_tests.rs"]
