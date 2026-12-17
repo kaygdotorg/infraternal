@@ -106,10 +106,11 @@ pub fn load(directory: &std::path::Path) -> RelayList {
 
 /// Read one owned regular file without following links, and stop at the action-frame limit.
 /// # Errors
-/// Refuses links, special files, unowned or multiply-linked files, oversized input and I/O errors.
+/// Refuses links, special files, unowned or multiply-linked files, a mode other than `0600`,
+/// oversized input and I/O errors.
 fn read_saved(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -118,14 +119,12 @@ fn read_saved(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     if !metadata.file_type().is_file()
         || metadata.uid() != nix::unistd::Uid::effective().as_raw()
         || metadata.nlink() != 1
+        || metadata.mode() & 0o7777 != 0o600
         || metadata.len() > MAX_FILE_BYTES
     {
+        // `save` always writes `0600`. A looser file was not written by this build: an earlier
+        // one created it under the process umask, but nothing has been deployed (D548, #1137).
         return Err(std::io::ErrorKind::InvalidData.into());
-    }
-    // Older releases created this public cache with the process umask. Keep it readable across
-    // upgrade, but tighten its mode as soon as we have opened the owned file without following links.
-    if metadata.mode() & 0o7777 != 0o600 {
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     let capacity = usize::try_from(metadata.len()).map_err(|_| std::io::ErrorKind::InvalidData)?;
     let mut bytes = Vec::with_capacity(capacity);
@@ -628,14 +627,15 @@ mod tests {
         std::fs::remove_file(target).unwrap();
     }
 
-    /// Loading a legacy umask-created cache preserves it while tightening its file mode.
+    /// A saved list whose mode is not `0600` is refused like any other unsafe file: it loads as
+    /// no relays, and its mode is left as it was, not repaired.
     #[cfg(unix)]
     #[test]
-    fn loading_legacy_relay_list_secures_its_mode() {
+    fn a_relay_list_with_a_loose_mode_is_refused_not_repaired() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let directory =
-            std::env::temp_dir().join(format!("relay-list-legacy-{}", std::process::id()));
+            std::env::temp_dir().join(format!("relay-list-loose-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let list = RelayList {
             relays: vec![RelayEntry {
@@ -647,13 +647,14 @@ mod tests {
             serve: None,
         };
         save(&directory, &list).unwrap();
+
+        assert_eq!(load(&directory), list, "the saved list loads at 0600");
         std::fs::set_permissions(directory.join(FILE), std::fs::Permissions::from_mode(0o644))
             .unwrap();
-
-        assert_eq!(load(&directory), list);
+        assert_eq!(load(&directory), RelayList::default());
         assert_eq!(
             std::fs::metadata(directory.join(FILE)).unwrap().mode() & 0o777,
-            0o600
+            0o644
         );
         std::fs::remove_dir_all(&directory).unwrap();
     }
