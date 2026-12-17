@@ -14,7 +14,6 @@ base64.workspace = true
 # The shared composite release verifier (#823, D434).
 infraternal-sig.workspace = true
 nix.workspace = true
-openssl.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -38,6 +37,8 @@ expect_used = "deny"
 
 [dev-dependencies]
 infraternal-sig = { workspace = true, features = ["test-support"] }
+# Only the namespace_pebble integration test uses it; the plugin itself does not (#1125).
+openssl.workspace = true
 flate2 = "1"
 tar = "0.4"
 xattr = "1"
