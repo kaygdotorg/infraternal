@@ -9136,3 +9136,15 @@ access (#341 B19).
        of 2026-12-17 (Q2, Q4, Q5).
      - Research: `research-edge-1124.md` and
        `research-tls-terminating-proxy-1124.md` (orch/reviews).
+
+556. **One `uninstall` command with a scope (owner, 2026-12-16 ~23:20 IST,
+     #1126; follows D548):** asked how uninstall should look, kayg said
+     "infraternal uninstall --all or infraternal uninstall --server or
+     infraternal uninstall --agent sounds better? right?". Orch recorded it
+     as agreed.
+     - There is one `infraternal uninstall` command with `--agent`,
+       `--server` and `--all`.
+     - With no scope it changes nothing and lists what is installed.
+     - `infraternal server uninstall` goes away. There is no old spelling
+       kept (D548).
+     - Work starts after #1064 lands.
