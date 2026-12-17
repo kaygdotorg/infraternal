@@ -2012,6 +2012,15 @@ access (#341 B19).
        strips aggressively (features off by default where D198 allows,
        no duplicated dependencies, size-focused build settings), and each
        job reports its size change with what it comes from.
+       - *Amended (owner, 2026-12-16 ~23:20 IST, #1125): under 10 MiB.*
+         Told that the release candidate's server binary is 51.8 MB and
+         its device binary 28 MB, kayg said "get it under 10 MiB please".
+         Each shipped infraternal binary must be under 10 MiB (10,485,760
+         B). This tightens B1: growth is now bounded by this limit. Which
+         levers to use (one crypto stack, splitting roles, removing
+         duplicate dependencies, `panic=abort`) is still open and goes to
+         kayg where a lever is a foundational choice.
+         Relaxed on 2026-12-17: see D551 (cut as much as possible, one file).
      - **Image limits (I3):** up to 4096 px on a side and 4 megapixels per
        image, about 32 MB of images kept per terminal with the oldest
        dropped first; a larger image shows a "too large, open original"
