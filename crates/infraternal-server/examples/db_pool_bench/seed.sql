@@ -3,8 +3,8 @@
 -- a ~6 KB layout document per user with 64 journalled ops, 100,000 receipts, 2,500 tombstones.
 -- Used by the db_pool_bench example and the D379 migration-compatibility tests.
 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<49)
-INSERT INTO users(id,owner,recovery_hash,username,display_name,recovery_version,recovery_wrap_version)
-SELECT printf('u%02d',i), CASE WHEN i=0 THEN 1 ELSE 0 END, hex(randomblob(32)), 'user'||i, 'User Number '||i, 2, 2 FROM n;
+INSERT INTO users(id,owner,recovery_hash,username,display_name)
+SELECT printf('u%02d',i), CASE WHEN i=0 THEN 1 ELSE 0 END, hex(randomblob(32)), 'user'||i, 'User Number '||i FROM n;
 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<99)
 INSERT INTO passkeys(id,user_id,credential,aaguid) SELECT printf('pk-u%02d-%d',i/2,i%2), printf('u%02d',i/2), hex(randomblob(300)), 'fbfc3007-154e-4ecc-8c0b-6e020557d7bd' FROM n;
 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<7999)

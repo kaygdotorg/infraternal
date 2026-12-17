@@ -177,12 +177,6 @@ fn delay(ready: i64, elapsed: i64) -> i64 {
     estimate(ready, elapsed, 0).max(0)
 }
 
-/// The one recovery format (v2): the browser derives a verifier and a wrap key from the phrase,
-/// and the server stores only an Argon2 hash of the verifier. `users.recovery_version` and
-/// `recovery_wrap_version` still record it until the migration squash removes them (D548,
-/// #1137). Their column default is the retired format 1, so every account write binds this.
-pub(super) const RECOVERY_FORMAT: i64 = 2;
-
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
     /// Obtain the writer lock before sampling uptime, including any database wait.
@@ -511,15 +505,11 @@ pub(super) async fn complete(
     ] {
         sqlx::query(statement).bind(user).execute(&mut **tx).await?;
     }
-    sqlx::query(
-        "UPDATE users SET recovery_hash=?,recovery_version=?,recovery_wrap_version=? WHERE id=?",
-    )
-    .bind(verifier_hash)
-    .bind(RECOVERY_FORMAT)
-    .bind(RECOVERY_FORMAT)
-    .bind(user)
-    .execute(&mut **tx)
-    .await?;
+    sqlx::query("UPDATE users SET recovery_hash=? WHERE id=?")
+        .bind(verifier_hash)
+        .bind(user)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 

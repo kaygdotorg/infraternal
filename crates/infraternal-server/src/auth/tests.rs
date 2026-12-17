@@ -2594,6 +2594,28 @@ async fn account_identity_schema_has_unique_usernames_and_display_names() {
     assert_eq!(username_index, 1);
 }
 
+/// Recovery has one format, so accounts no longer record which one they use: the
+/// `recovery_version` and `recovery_wrap_version` columns, whose default named the retired
+/// format 1, are gone (#1137, D548).
+#[tokio::test]
+async fn users_keep_no_recovery_format_columns() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let _auth = Auth::new(pool.clone(), "auth.example.test", ORIGIN)
+        .await
+        .unwrap();
+    let retired: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_table_info('users') WHERE name IN ('recovery_version','recovery_wrap_version')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retired, [] as [String; 0]);
+}
+
 /// Release-only scale evidence; no authenticator signing cost is included in server finish latency.
 #[tokio::test]
 #[ignore = "run --release --ignored --nocapture without concurrent builds"]
@@ -3664,7 +3686,7 @@ async fn recovery_unknown_identity_pays_the_same_database_and_verifier_work() {
     let auth = Auth::new(pool, "auth.example.test", ORIGIN).await.unwrap();
     let user = uuid::Uuid::new_v4().to_string();
     let stored = auth.kdf.recovery_hash_fixture(random()).await.unwrap();
-    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name,recovery_version) VALUES (?,1,?,'owner','Owner',2)")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,1,?,'owner','Owner')")
         .bind(&user).bind(stored).execute(&auth.pool).await.unwrap();
     let wrong_secret = random();
     let mut attempts = Vec::new();

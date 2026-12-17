@@ -2,7 +2,7 @@
 -- The server's whole schema before the first numbered release, in one file (D347 as amended,
 -- #1137). It replaces every earlier migration; later changes are new timestamped files after it.
 -- Its version sorts below every timestamped file so it always runs first on a fresh database.
-CREATE TABLE users (id TEXT PRIMARY KEY, owner INTEGER NOT NULL CHECK(owner IN (0,1)), recovery_hash TEXT NOT NULL, username TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', recovery_version INTEGER NOT NULL DEFAULT 1 CHECK(recovery_version IN (1,2)), recovery_wrap_version INTEGER NOT NULL DEFAULT 1 CHECK(recovery_wrap_version IN (1,2)), admin INTEGER NOT NULL DEFAULT 0 CHECK(admin IN (0,1)), joined_at INTEGER NOT NULL DEFAULT 0, removed_at INTEGER);
+CREATE TABLE users (id TEXT PRIMARY KEY, owner INTEGER NOT NULL CHECK(owner IN (0,1)), recovery_hash TEXT NOT NULL, username TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', admin INTEGER NOT NULL DEFAULT 0 CHECK(admin IN (0,1)), joined_at INTEGER NOT NULL DEFAULT 0, removed_at INTEGER);
 CREATE TABLE setup (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), token_hash TEXT NOT NULL, expires BIGINT NOT NULL);
 CREATE TABLE passkeys (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), credential TEXT NOT NULL, prf_input TEXT, aaguid TEXT, rp_id TEXT);
 CREATE TABLE wraps (user_id TEXT NOT NULL REFERENCES users(id), kind TEXT NOT NULL, key_id TEXT NOT NULL, blob TEXT NOT NULL, PRIMARY KEY(user_id,kind,key_id));
