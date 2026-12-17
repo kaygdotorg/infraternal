@@ -205,6 +205,44 @@ fn existing_component_is_verified_before_requesting_an_archive_again() {
     assert_eq!(reused, installed_path);
 }
 
+/// An installed executable whose mode is not the one the installer writes is refused and left
+/// as it was, never repaired, even when the archive source is offline (D548, #1137).
+#[test]
+fn an_installed_executable_with_another_mode_is_refused_not_repaired() {
+    let executable = b"signed executable bytes";
+    let archive = archive(executable, None);
+    let manifest = verified_manifest(&archive, executable);
+    let state = TempState::new();
+    let installer = ComponentInstaller::new(&state.0);
+    let path = installer
+        .install_archive(&manifest, Cursor::new(&archive), "linux", "amd64")
+        .expect("install component once");
+    let written = fs::symlink_metadata(&path).expect("binary metadata").mode() & 0o777;
+    let other = if written == 0o550 { 0o500 } else { 0o550 };
+    fs::set_permissions(&path, fs::Permissions::from_mode(other)).expect("change mode");
+
+    let error = installer
+        .install_stream(
+            &manifest,
+            |_output| {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "archive source is offline",
+                ))
+            },
+            "linux",
+            "amd64",
+        )
+        .expect_err("an executable with another mode is refused");
+
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        fs::symlink_metadata(&path).expect("binary metadata").mode() & 0o777,
+        other,
+        "the mode is not repaired"
+    );
+}
+
 #[test]
 fn installer_accepts_the_signed_release_changelog_without_extracting_it() {
     let executable = b"signed executable bytes";
