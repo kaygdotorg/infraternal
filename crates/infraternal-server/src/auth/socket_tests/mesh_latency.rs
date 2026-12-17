@@ -16,21 +16,21 @@ async fn mesh_snapshot_keystroke_latency_at_10000_nodes() {
         std::path::PathBuf::from,
     );
     let path = root.join(format!("mesh-headroom-{}.sqlite", Uuid::new_v4()));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true)
-                .foreign_keys(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
-                .busy_timeout(Duration::from_secs(5)),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new()
+            .max_connections(8)
+            .idle_timeout(None)
+            .max_lifetime(None),
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(5)),
+    )
+    .await
+    .unwrap();
     let (auth, token) = empty_with_pool(pool).await;
     let f = fixture_with_bootstrap(auth, token).await;
     // Launch a real infraternal daemon in private scratch state; the wrapper is

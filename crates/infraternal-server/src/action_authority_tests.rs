@@ -549,11 +549,12 @@ async fn measure_the_check_on_a_file_database() {
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(8)
-        .connect_with(options)
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        sqlx::sqlite::SqlitePoolOptions::new().max_connections(8),
+        options,
+    )
+    .await
+    .unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'x','owner','Owner')")
         .execute(&pool)

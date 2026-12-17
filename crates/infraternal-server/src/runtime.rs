@@ -1155,7 +1155,7 @@ const SQLX_WAL_RETAINED_BYTES: u64 = 8 * 1024 * 1024;
 /// is resolved: the setup-token socket keeps the folder as given, because a
 /// Unix socket path is capped at 108 bytes and a relative one is shorter.
 /// `std::path::absolute` doesn't touch the disk or follow symlinks.
-async fn open_database(data_dir: &std::path::Path) -> Result<SqlitePool, ServerError> {
+pub(crate) async fn open_database(data_dir: &std::path::Path) -> Result<SqlitePool, ServerError> {
     create_data_directory(data_dir).map_err(|_| ServerError::InvalidConfiguration)?;
     let database = std::path::absolute(data_dir.join("infraternal.sqlite"))
         .map_err(|_| ServerError::InvalidConfiguration)?;
@@ -4688,43 +4688,4 @@ mod temporal_admission_tests {
             std::fs::read_to_string("/proc/loadavg").unwrap().trim()
         );
     }
-}
-
-/// How long a test waits to open a SQLite pool on disk before calling it stuck.
-///
-/// A hang guard, not a speed check. Opening a pool creates the database and switches it to WAL,
-/// which waits on fsync. On a CI host busy linking release builds, that wait passed 30 s and 60 s
-/// and failed two tests with `PoolTimedOut` (#798). Only a disk that is really stuck runs out
-/// this bound. Product pools keep their own acquire timeouts.
-#[cfg(all(test, feature = "remote", feature = "ssh"))]
-pub(crate) const TEST_POOL_OPEN_HANG: Duration = Duration::from_secs(300);
-
-/// Share the live runtime pool with verification so connection replacement keeps authority.
-#[cfg(all(test, feature = "remote", feature = "ssh"))]
-pub(crate) async fn test_open_database(
-    data_dir: &std::path::Path,
-) -> Result<SqlitePool, ServerError> {
-    // This test-only copy preserves production pool setup while allowing shared-disk startup slack.
-    create_data_directory(data_dir).map_err(|_| ServerError::InvalidConfiguration)?;
-    let database = data_dir.join("infraternal.sqlite");
-    protect_database(&database).map_err(|_| ServerError::InvalidConfiguration)?;
-    let options = SqliteConnectOptions::new()
-        .filename(database)
-        .create_if_missing(true)
-        .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
-        // Bound retained high-water allocation on every SQLx writer, including lazy replacements.
-        // Active readers can still pin a larger live WAL; reuse shrinks it after they release.
-        .pragma("journal_size_limit", SQLX_WAL_RETAINED_BYTES.to_string())
-        .busy_timeout(Duration::from_secs(5));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .acquire_timeout(TEST_POOL_OPEN_HANG)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(options)
-        .await
-        .map_err(ServerError::Storage)?;
-    Ok(pool)
 }

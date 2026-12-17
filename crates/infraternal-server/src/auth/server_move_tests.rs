@@ -1707,17 +1707,16 @@ async fn move_start_wake_measurement() {
     let path = std::path::absolute("target/l1042-probes")
         .unwrap()
         .join(format!("wake-{}.sqlite", uuid::Uuid::new_v4()));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(4)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_secs(10)),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(4),
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap();
     let (auth, token) = empty_with_pool(pool).await;
     let f = fixture_with_auth(auth, token).await;
     assert!(

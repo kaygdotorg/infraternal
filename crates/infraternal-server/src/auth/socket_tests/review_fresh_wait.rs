@@ -39,18 +39,17 @@ async fn refused_when_freshness_expires_during_writer_wait(action: &str, input_j
     // Live SQLite data must not contend with compiler artifacts on the build disk.
     let root = std::env::temp_dir();
     let path = root.join(format!("mesh-fresh-wait-{}.sqlite", Uuid::new_v4()));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true)
-                .foreign_keys(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_secs(5)),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(8),
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5)),
+    )
+    .await
+    .unwrap();
     let (auth, token) = empty_with_pool(pool).await;
     let f = fixture_with_bootstrap(auth, token).await;
     let (f, address, server) = socket_fixture_from_fixture(f, Some(Duration::from_secs(2))).await;

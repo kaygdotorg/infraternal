@@ -4105,15 +4105,14 @@ async fn a_relative_database_path_is_refused_not_downgraded() {
     absolute_pool.close().await;
     let relative = relative_to_current_dir(&path);
     assert!(relative.is_relative());
-    let pool = SqlitePoolOptions::new()
-        .max_connections(2)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&relative)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(2),
+        SqliteConnectOptions::new()
+            .filename(&relative)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+    )
+    .await
+    .unwrap();
     let outcome = Auth::new(pool.clone(), "auth.example.test", ORIGIN).await;
     let refused = match &outcome {
         Err(error) => error.to_string(),

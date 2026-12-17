@@ -123,19 +123,22 @@ async fn review_account_scope_committed_logout_keeps_wake_when_waiter_is_cancell
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .busy_timeout(Duration::from_secs(10));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .test_before_acquire(false)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .test_before_acquire(false),
+        options.clone(),
+    )
+    .await
+    .unwrap();
     let (auth, setup) = empty_with_pool(pool).await;
     let f = fixture_with_bootstrap(auth, setup).await;
-    let observer = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
+    let observer = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(1),
+        options,
+    )
+    .await
+    .unwrap();
     let events = f.auth.revocation_events(&f.user);
     let mut writer = observer.begin().await.unwrap();
     sqlx::query("UPDATE users SET recovery_hash=recovery_hash")

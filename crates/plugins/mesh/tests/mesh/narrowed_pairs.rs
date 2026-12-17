@@ -49,17 +49,16 @@ async fn audit_reads_live_wal_without_touching_source_entries() {
         let folder = root.join(if running { "live" } else { "stopped" });
         fs::create_dir(&folder).unwrap();
         let path = folder.join("infraternal.sqlite");
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(&path)
-                    .create_if_missing(true)
-                    .journal_mode(SqliteJournalMode::Wal)
-                    .pragma("wal_autocheckpoint", "0"),
-            )
-            .await
-            .unwrap();
+        let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+            SqlitePoolOptions::new().max_connections(1),
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                .pragma("wal_autocheckpoint", "0"),
+        )
+        .await
+        .unwrap();
         sqlx::migrate!("../../infraternal-server/migrations")
             .run(&pool)
             .await

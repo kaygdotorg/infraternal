@@ -10,16 +10,12 @@ async fn file_service() -> (std::path::PathBuf, MeshService) {
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(8)
-        // The pool reports a slow open as `PoolTimedOut` after its acquire
-        // timeout (30 s by default). Creating and switching a new WAL database
-        // is disk-bound; on a host running other gates it stretched past 30 s
-        // and failed the fixture, not the behaviour under test (#553).
-        .acquire_timeout(std::time::Duration::from_secs(300))
-        .connect_with(options)
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        sqlx::sqlite::SqlitePoolOptions::new().max_connections(8),
+        options,
+    )
+    .await
+    .unwrap();
     (directory, service_on_pool(pool).await)
 }
 
@@ -638,16 +634,12 @@ async fn canceled_receipt_commit_is_not_lost_on_worker_replacement() {
             }
             left.cmp(right)
         });
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(8)
-        // The pool reports a slow open as `PoolTimedOut` after its acquire
-        // timeout (30 s by default). Creating and switching a new WAL database
-        // is disk-bound; on a host running other gates it stretched past 30 s
-        // and failed the fixture, not the behaviour under test (#553).
-        .acquire_timeout(std::time::Duration::from_secs(300))
-        .connect_with(options)
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        sqlx::sqlite::SqlitePoolOptions::new().max_connections(8),
+        options,
+    )
+    .await
+    .unwrap();
     let service = service_on_pool(pool.clone()).await;
     let store = service.dataplane();
     let (peer, _) = store
@@ -925,7 +917,7 @@ fn stopped_runtime_receipt_is_reacknowledged_by_a_fresh_service() {
                 }
                 left.cmp(right)
             });
-        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(8).connect_with(options).await.unwrap();
+        let pool = infraternal_test_support::sqlite::fresh_wal_pool(sqlx::sqlite::SqlitePoolOptions::new().max_connections(8), options).await.unwrap();
         let service = service_on_pool(pool.clone()).await;
         let node = service.dataplane().node_for_host(crate::server_device_fixture::SERVER_DEVICE).await.unwrap();
         sqlx::query("UPDATE mesh_node_key_rotation SET rotation_phase='preparing',operation_id='00000000-0000-4000-8000-000000000537',sequence=1")
