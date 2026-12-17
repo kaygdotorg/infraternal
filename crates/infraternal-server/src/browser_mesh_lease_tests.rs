@@ -10,9 +10,11 @@
 //! - a successful open records the account the device reports, and an older device that
 //!   reports none is refused;
 //! - one account holds at most 32 relay streams;
-//! - a new enrollment's one-time login restore is spent by the first new-shell lease only,
-//!   once even when leases race, never by an attach or another person, and is kept when the
-//!   device does not confirm it.
+//! - a lease never restores or prepares a login on the device (#1118): a fixture puts the
+//!   device in the exact state where a lease used to send `terminal.login.restore` (a new,
+//!   approved system enrollment that still owes it) and answers the open, so the lease
+//!   completes and every call it made is on record. A device's refusal of the open (C1)
+//!   cannot hide a restore that way, because the open succeeds here.
 
 use super::*;
 use crate::{auth::Auth, embedded::EmbeddedAgent, remote_runtime::RemoteHosts};
@@ -172,8 +174,10 @@ impl Fixture {
         .await
     }
 
-    /// Make the device a new, passkey-approved system enrollment that still owes its owner
-    /// the one-time login restore: approved, its join receipt consumed, the flag set.
+    /// Put the device where a new-shell lease used to send `terminal.login.restore` before
+    /// its open: a new, passkey-approved system enrollment, its join receipt consumed, and
+    /// the old restore flag still set. Nothing reads the flag any more (#1118); the state is
+    /// kept so a restore that came back would fire here.
     async fn owe_login_restore(&self) {
         sqlx::query(
             "UPDATE remote_hosts SET device_approved=1, login_restore_pending=1 WHERE id=?",
@@ -189,7 +193,7 @@ impl Fixture {
             .unwrap();
     }
 
-    /// Whether the device still owes the login restore.
+    /// Whether the old restore flag is still set: a lease must leave it alone.
     async fn restore_owed(&self) -> bool {
         sqlx::query_scalar("SELECT login_restore_pending FROM remote_hosts WHERE id=?")
             .bind(self.host.as_bytes().as_slice())
@@ -230,8 +234,9 @@ impl Device {
         .expect("the coordinator sent a frame")
     }
 
-    /// The next `browser_peer.*`, `terminal.end` or `terminal.login.restore` call: its id,
-    /// action and input. Any other frame (the coordinator's own upkeep) is skipped.
+    /// The next `browser_peer.*`, `terminal.end` or `terminal.login.*` call: its id, action
+    /// and input. Any other frame (the coordinator's own upkeep) is skipped. A login call is
+    /// returned, never skipped, so a test that forbids it sees it.
     async fn next_call(&mut self) -> (u32, String, serde_json::Value) {
         loop {
             let wire = self.next_frame().await;
@@ -242,7 +247,7 @@ impl Device {
             } = decode_muxed_frame(&wire).unwrap().frame
                 && (action_id.starts_with("browser_peer.")
                     || action_id == "terminal.end"
-                    || action_id == "terminal.login.restore")
+                    || action_id.starts_with("terminal.login."))
             {
                 return (
                     call_id,
@@ -443,142 +448,89 @@ fn an_account_holds_at_most_32_relay_streams() {
     assert!(limiter.try_acquire("person").is_some());
 }
 
-/// The first new-shell lease on a device that owes its owner the login restore sends the
-/// device exactly one `terminal.login.restore` for that person, before it asks for the link,
-/// and clears the flag only once the device confirmed. The next lease sends none (#893).
-#[tokio::test]
-async fn the_first_new_shell_lease_spends_the_login_restore_once() {
-    let (fixture, mut device) = Fixture::new(BROWSER_PEER_CAPABILITY).await;
-    fixture.owe_login_restore().await;
-    let terminal = fixture.check().await;
-    let session = terminal.session;
-    let (result, ()) = tokio::join!(fixture.lease(&terminal), async {
+/// Answer every call a lease makes until its `browser_peer.open`, which is answered as a
+/// device that opened the shell (as account `kayg` for a new shell). Any other call, a
+/// login restore or preparation included, gets an empty success so a lease that sent one
+/// is not stuck on it and still completes. Returns every action, in order.
+async fn answer_through_the_open(
+    device: &mut Device,
+    link: u64,
+    session: uuid::Uuid,
+) -> Vec<String> {
+    let mut actions = Vec::new();
+    loop {
         let (call_id, action, input) = device.next_call().await;
-        assert_eq!(action, "terminal.login.restore", "restored before the link");
-        assert_eq!(input, json!({ "person": fixture.person }));
-        device
-            .answer(call_id, true, &json!({ "restored": true }))
-            .await;
-        let (call_id, action, _) = device.next_call().await;
-        assert_eq!(action, "browser_peer.open");
-        device
-            .answer(call_id, false, &json!({ "error": "permission" }))
-            .await;
-    });
-    assert_eq!(result.err(), Some(MeshRefusal::Permission));
-    device.expect_end(session).await;
-    drop(terminal);
-    assert!(!fixture.restore_owed().await, "spent once confirmed");
-
-    let terminal = fixture.check().await;
-    let session = terminal.session;
-    let (result, ()) = tokio::join!(fixture.lease(&terminal), async {
-        let (call_id, action, _) = device.next_call().await;
-        assert_eq!(action, "browser_peer.open", "nothing left to restore");
-        device
-            .answer(call_id, false, &json!({ "error": "permission" }))
-            .await;
-    });
-    assert_eq!(result.err(), Some(MeshRefusal::Permission));
-    device.expect_end(session).await;
-}
-
-/// A device that does not confirm the restore keeps owing it: the lease is refused with the
-/// same `unavailable` a busy device gets, so the refusal says nothing about a pending
-/// restore, and no link is asked for and no shell started.
-#[tokio::test]
-async fn an_unconfirmed_restore_refuses_the_lease_and_stays_owed() {
-    let (fixture, mut device) = Fixture::new(BROWSER_PEER_CAPABILITY).await;
-    fixture.owe_login_restore().await;
-    for reply in [
-        (false, json!({ "error": "permission" })),
-        (true, json!({ "restored": false })),
-    ] {
-        let terminal = fixture.check().await;
-        let (result, ()) = tokio::join!(fixture.lease(&terminal), async {
-            let (call_id, action, _) = device.next_call().await;
-            assert_eq!(action, "terminal.login.restore");
-            device.answer(call_id, reply.0, &reply.1).await;
-        });
-        assert_eq!(result.err(), Some(MeshRefusal::Unavailable));
-        drop(terminal);
-        assert!(
-            !device.asked_within_300_ms().await,
-            "no link and no shell after an unconfirmed restore"
-        );
-        assert!(fixture.restore_owed().await);
-    }
-    assert_eq!(fixture.records().await, (0, 0));
-}
-
-/// Two new-shell leases that race on a device owing the restore spend it once: the device
-/// receives one `terminal.login.restore`, and both leases go on to ask for their links.
-#[tokio::test]
-async fn racing_new_shell_leases_spend_the_restore_once() {
-    let (fixture, mut device) = Fixture::new(BROWSER_PEER_CAPABILITY).await;
-    fixture.owe_login_restore().await;
-    let first = fixture.check().await;
-    let second = fixture.check().await;
-    let (a, b, restores) = tokio::join!(fixture.lease(&first), fixture.lease(&second), async {
-        let (mut restores, mut opens, mut ends) = (0, 0, 0);
-        while opens < 2 || ends < 2 {
-            let (call_id, action, _) = device.next_call().await;
-            match action.as_str() {
-                "terminal.login.restore" => {
-                    restores += 1;
-                    // Answer late, so the other lease is likely waiting on the restore lock.
-                    // Either order must spend it once; the wait only makes the race likely.
-                    // sleep: hold the restore unanswered while the other lease races it
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    device
-                        .answer(call_id, true, &json!({ "restored": true }))
-                        .await;
-                }
-                "browser_peer.open" => {
-                    opens += 1;
-                    device
-                        .answer(call_id, false, &json!({ "error": "permission" }))
-                        .await;
-                }
-                "terminal.end" => {
-                    ends += 1;
-                    device.answer(call_id, true, &json!(0)).await;
-                }
-                other => panic!("unexpected call {other}"),
-            }
+        actions.push(action.clone());
+        if action == "browser_peer.open" {
+            let account = input["account"].as_str().unwrap_or("kayg").to_owned();
+            device
+                .answer(
+                    call_id,
+                    true,
+                    &json!({
+                        "link": link,
+                        "node_wg": BASE64.encode([9_u8; 32]),
+                        "session": session,
+                        "account": account,
+                    }),
+                )
+                .await;
+            return actions;
         }
-        restores
-    });
-    assert_eq!(restores, 1, "the restore was spent once");
-    assert_eq!(a.err(), Some(MeshRefusal::Permission));
-    assert_eq!(b.err(), Some(MeshRefusal::Permission));
-    assert!(!fixture.restore_owed().await);
+        device.answer(call_id, true, &json!({})).await;
+    }
 }
 
-/// Neither an attach nor another person spends the restore: an attach lease on a device that
-/// owes it asks only for the link, and another signed-in person's check is refused before
-/// the device is asked anything.
+/// A new-shell lease on a device in the state where the lease used to restore the owner's
+/// login first completes, and the only call it made is `browser_peer.open`: no
+/// `terminal.login.restore` and no `terminal.login.prepare` (#1118, signed opens C2s). The
+/// device answers the open, so the lease reaches and passes the old restore point; a C1
+/// refusal of the open cannot stand in for the missing restore. The old flag is left as it
+/// was, and the shell is recorded.
 #[tokio::test]
-async fn an_attach_or_another_person_never_spends_the_restore() {
+async fn a_lease_at_the_old_restore_point_completes_without_restoring_a_login() {
     let (fixture, mut device) = Fixture::new(BROWSER_PEER_CAPABILITY).await;
-    let node_wg = BASE64.encode([9_u8; 32]);
-    // A recorded shell to attach to.
+    fixture.owe_login_restore().await;
+    let terminal = fixture.check().await;
+    assert!(
+        terminal.opens,
+        "a new shell, the only kind that used to restore"
+    );
+    let session = terminal.session;
+    let (result, actions) = tokio::join!(
+        fixture.lease(&terminal),
+        answer_through_the_open(&mut device, 1, session)
+    );
+    assert_eq!(
+        actions,
+        ["browser_peer.open"],
+        "the lease sent the device a login call"
+    );
+    let answer = result.expect("the lease completes");
+    assert_eq!(answer["session_id"], json!(session));
+    drop(terminal);
+    assert_eq!(fixture.records().await, (1, 1), "the shell is on record");
+    assert!(
+        fixture.restore_owed().await,
+        "the lease left the old flag alone"
+    );
+}
+
+/// An attach lease on the same device also asks only for its link: neither kind of lease
+/// restores or prepares a login (#1118).
+#[tokio::test]
+async fn an_attach_lease_at_the_old_restore_point_sends_no_login_call() {
+    let (fixture, mut device) = Fixture::new(BROWSER_PEER_CAPABILITY).await;
+    fixture.owe_login_restore().await;
     let terminal = fixture.check().await;
     let session = terminal.session;
-    let (result, ()) = tokio::join!(fixture.lease(&terminal), async {
-        let (call_id, _, input) = device.next_call().await;
-        let account = input["account"].as_str().unwrap_or("kayg").to_owned();
-        device
-            .answer(
-                call_id,
-                true,
-                &json!({ "link": 1, "node_wg": node_wg, "session": session, "account": account }),
-            )
-            .await;
-    });
+    let (result, actions) = tokio::join!(
+        fixture.lease(&terminal),
+        answer_through_the_open(&mut device, 1, session)
+    );
+    assert_eq!(actions, ["browser_peer.open"]);
     result.unwrap();
     drop(terminal);
-    fixture.owe_login_restore().await;
 
     let attach = crate::websocket::browser_terminal(
         &fixture.terminals,
@@ -590,81 +542,15 @@ async fn an_attach_or_another_person_never_spends_the_restore() {
     .await
     .unwrap();
     assert!(!attach.opens);
-    let (_, ()) = tokio::join!(fixture.lease(&attach), async {
-        let (call_id, action, input) = device.next_call().await;
-        assert_eq!(action, "browser_peer.open", "an attach restores nothing");
-        assert_eq!(input["opens"], false);
-        device
-            .answer(call_id, false, &json!({ "error": "permission" }))
-            .await;
-    });
-    drop(attach);
+    let (result, actions) = tokio::join!(
+        fixture.lease(&attach),
+        answer_through_the_open(&mut device, 2, session)
+    );
+    assert_eq!(
+        actions,
+        ["browser_peer.open"],
+        "the attach sent the device a login call"
+    );
+    result.expect("the attach lease completes");
     assert!(fixture.restore_owed().await);
-
-    let other = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'other','other',0,'t')",
-    )
-    .bind(&other)
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,?,'d',unixepoch()+60,unixepoch(),1)")
-        .bind(crate::auth::hash("other-session-token"))
-        .bind(&other)
-        .execute(&fixture.pool)
-        .await
-        .unwrap();
-    let refused = crate::websocket::browser_terminal(
-        &fixture.terminals,
-        &other,
-        &crate::auth::hash("other-session-token"),
-        fixture.host,
-        None,
-    )
-    .await;
-    assert!(refused.is_err(), "another person cannot check this device");
-    assert!(!device.asked_within_300_ms().await);
-    assert!(fixture.restore_owed().await);
-}
-
-/// A lease dropped while its restore is unanswered (the browser went away) still finishes
-/// the restore: once the device confirms, the flag is cleared, and the next lease, which waits
-/// on the restore lock, sends no second restore.
-#[tokio::test]
-async fn a_dropped_lease_still_finishes_its_restore() {
-    let (fixture, mut device) = Fixture::new(BROWSER_PEER_CAPABILITY).await;
-    fixture.owe_login_restore().await;
-    let terminal = fixture.check().await;
-    let call_id = {
-        let lease = fixture.lease(&terminal);
-        tokio::pin!(lease);
-        tokio::select! {
-            _ = &mut lease => panic!("the lease ended before the device answered"),
-            (call_id, action, _) = device.next_call() => {
-                assert_eq!(action, "terminal.login.restore");
-                call_id
-            }
-        }
-    };
-    drop(terminal);
-    device
-        .answer(call_id, true, &json!({ "restored": true }))
-        .await;
-
-    let terminal = fixture.check().await;
-    let session = terminal.session;
-    let (result, ()) = tokio::join!(fixture.lease(&terminal), async {
-        let (call_id, action, _) = device.next_call().await;
-        assert_eq!(
-            action, "browser_peer.open",
-            "the dropped lease's restore was spent"
-        );
-        device
-            .answer(call_id, false, &json!({ "error": "permission" }))
-            .await;
-    });
-    assert_eq!(result.err(), Some(MeshRefusal::Permission));
-    device.expect_end(session).await;
-    assert!(!fixture.restore_owed().await);
 }
