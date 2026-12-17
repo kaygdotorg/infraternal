@@ -8,10 +8,13 @@ import { startRealServer, type RealServer } from "./server";
 import { openInfraternalAfterSetup } from "../test/helpers/owner-setup";
 
 const MACHINE = "up-e2e-node";
-/** Read the four public key groups from the terminal's approval panel. */
-const SHORT_KEY = /(?:Host|Machine) key[ \t]+([A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4})/;
-/** Read the short-lived approval code from the terminal without logging it. */
-const USER_CODE = /Code[ \t]+([A-Za-z0-9_-]{16})/;
+/**
+ * The join link `up` writes to its terminal: `<origin>/#join=<code>&k=<secret>` (contracts/join-link.md §3), with the
+ * 16-character user code and the 43-character join secret captured. The link is a secret: it is never logged.
+ */
+const JOIN_LINK = /(https:\/\/[^\s/]+)\/#join=([A-Za-z0-9_-]{16})&k=([A-Za-z0-9_-]{43})/;
+/** The last line `up` writes after the link and its QR code, so the whole QR has arrived once it is seen. */
+const LINK_END = "Don't paste this link anywhere but your own device.";
 const SERVICE_BINARY = "/var/lib/infraternal/bin/infraternal";
 
 let server: RealServer;
@@ -73,6 +76,8 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
     throw new Error("The namespace proof did not provide its private fixture paths");
   }
   const requestLines: string[] = [];
+  /** Every request the page made, as `METHOD path?query`, with its body, to prove the join secret never left it. */
+  const sentRequests: { line: string; body: string }[] = [];
   const responseLines: string[] = [];
   const failedRequests: string[] = [];
   let inspectedResponse: import("playwright/test").Response | undefined;
@@ -86,8 +91,8 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   await writeFile(sudoCalls, "");
   await writeFile(helperOutput, "");
 
-  // `up` shows its code only on a terminal (#263): run it on a pseudo-terminal whose output is
-  // `output.terminal`, with stdout (the final JSON) redirected to its own file.
+  // `up` shows its join link only on its controlling terminal (#263, join-link §4): run it on a pseudo-terminal whose
+  // output is `output.terminal`, with stdout (the final JSON) redirected to its own file.
   const stdoutFile = join(control, "up-stdout");
   await writeFile(stdoutFile, "");
   const upCommand = [
@@ -132,7 +137,7 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
     expect(await waitForExit(cli, 10_000)).toEqual({ code: 3, signal: null });
     await closed;
     expect(refused.includes("The host mesh interface is already present")).toBe(true);
-    expect(USER_CODE.test(refused)).toBe(false);
+    expect(refused.includes("#join="), "a refused up shows no join link").toBe(false);
     expect((await readFile(sudoCalls, "utf8")).length).toBe(0);
     console.log("existing_client_mesh=refused_before_approval");
   } finally {
@@ -143,16 +148,15 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   cli.stdout?.on("data", (chunk: Buffer) => { output.terminal += chunk.toString("utf8"); });
   cli.stderr?.on("data", (chunk: Buffer) => { output.terminal += chunk.toString("utf8"); });
 
-  // Wait for the end of the prompt before checking the preceding QR, whose
-  // bytes can arrive in a later pseudo-terminal chunk than the text fields.
-  await waitFor(() => output.terminal.includes("Waiting for approval."), 45_000);
+  // Wait for the closing line `up` writes after the link and its QR (up_link.rs `show_on_terminal`), so the QR,
+  // whose bytes can arrive in a later pseudo-terminal chunk than the link, is all there.
+  await waitFor(() => output.terminal.includes(LINK_END), 45_000);
   expect((await stdout()).length, "up --json must keep pending progress off stdout").toBe(0);
-  const code = output.terminal.match(USER_CODE)?.[1];
-  const machineKey = output.terminal.match(SHORT_KEY)?.[1];
-  const approvalOrigin = new URL(server.origin).origin;
-  expect(/^[A-Za-z0-9_-]{16}$/.test(code ?? "")).toBe(true);
-  expect(/^[A-Za-z0-9+/]{4}( [A-Za-z0-9+/]{4}){3}$/.test(machineKey ?? "")).toBe(true);
-  expect(output.terminal.includes(`${approvalOrigin}/#join=${code}`)).toBe(true);
+  const [link, linkOrigin, code, secret] = output.terminal.match(JOIN_LINK) ?? [];
+  if (link === undefined || linkOrigin === undefined || code === undefined || secret === undefined) {
+    throw new Error("the terminal shows no join link of the contract's shape");
+  }
+  expect(linkOrigin).toBe(new URL(server.origin).origin);
   expect(/[█▀▄]{3,}/.test(output.terminal), "the terminal approval output must include a QR").toBe(true);
   expect(!/poll_token|"token"\s*:/i.test(output.terminal)).toBe(true);
 
@@ -171,6 +175,7 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   });
   page.on("request", (request) => {
     const url = new URL(request.url());
+    sentRequests.push({ line: `${request.method()} ${url.pathname}${url.search}`, body: request.postData() ?? "" });
     if (url.pathname.startsWith("/auth/")) {
       requestLines.push(url.pathname);
     }
@@ -189,7 +194,7 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
     }
   });
   await page.goto("about:blank");
-  await gotoWithNetworkRetry(page, `${server.origin}/#join=${code}`);
+  await gotoWithNetworkRetry(page, link);
   try {
     await expect.poll(() => inspectedResponse, { timeout: 15_000 }).toBeDefined();
   } catch (error) {
@@ -209,7 +214,8 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   expect(inspected.status()).toBe(200);
   const inspection = await inspected.json() as Record<string, unknown>;
   try {
-    await expect(page.getByRole("heading", { name: `Add ${MACHINE} to localhost` })).toBeVisible({ timeout: 15_000 });
+    // The link screen names the device only after the page checked the link's secret against its offer.
+    await expect(page.locator("#device-approval-title")).toHaveText(`Add ${MACHINE}`, { timeout: 30_000 });
   } catch (error) {
     const headings = await page.locator("h1, h2").allTextContents();
     const statuses = await page.locator('[role="status"], [role="alert"]').allTextContents();
@@ -224,38 +230,31 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
     console.log(`JOIN_APPROVAL_DIAGNOSTIC ${JSON.stringify(diagnostic)}`);
     throw error;
   }
-  expect((await page.locator("#device-approval-code").textContent()) === code).toBe(true);
   await expect(page.getByText("System service", { exact: true })).toBeVisible();
-  await expect(page.getByText(machineKey!, { exact: true })).toBeVisible();
-  expect(Object.keys(inspection).sort()).toEqual(["hostname", "key_fingerprint", "kind", "mode"]);
+  // The review now carries the link's start fields (and whether the viewer owns the server) beside the device's facts.
+  expect(Object.keys(inspection).sort()).toEqual(["hostname", "key_fingerprint", "kind", "link", "mode", "owner"]);
   expect(inspection.kind).toBe("join_machine");
   expect(inspection.hostname).toBe(MACHINE);
   expect(inspection.mode).toBe("system");
   expect(inspection.key_fingerprint).toEqual(expect.stringMatching(/^SHA256:[A-Za-z0-9+/]{43}$/));
-  const encodedKey = String(inspection.key_fingerprint).slice("SHA256:".length, "SHA256:".length + 16);
-  expect(machineKey).toBe(encodedKey.match(/.{4}/g)?.join(" "));
-  await expect(page.getByRole("button", { name: "Approve with passkey" })).toBeDisabled();
+  await expect(page.locator("#device-approval-approve")).toBeEnabled();
   expect(await page.evaluate(() => location.hash)).toBe("");
   expect(requestLines.length).toBeGreaterThan(0);
-  expect(requestLines.every((line) => !line.includes(code!))).toBe(true);
+  expect(sentRequests.every(({ line }) => !line.includes(code)), "the user code is in no request address").toBe(true);
+  expectSecretNeverSent(sentRequests, secret);
   const hashes = await page.evaluate(() => Reflect.get(window, "upAuthHashPresent") as boolean[]);
   expect(hashes.length).toBeGreaterThan(0);
   expect(hashes).not.toContain(true);
 
   if (evidence) {
     await mkdir(evidence, { recursive: true });
-    await page.screenshot({
-      path: join(evidence, "up-join-approval.png"),
-      animations: "disabled",
-      mask: [page.locator("#device-approval-code")],
-      maskColor: "#111111",
-    });
+    // The link screen shows no code or secret, so nothing on it needs a mask.
+    await page.screenshot({ path: join(evidence, "up-join-approval.png"), animations: "disabled" });
   }
 
-  await page.locator("label.auth-check").click();
-  await page.getByRole("button", { name: "Approve with passkey" }).click();
+  await page.locator("#device-approval-approve").click();
   try {
-    await expect(page.getByRole("heading", { name: "Host approved" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Device approved" })).toBeVisible({ timeout: 120_000 });
   } catch (error) {
     const diagnostic = {
       headings: await page.locator("h1, h2").allTextContents(),
@@ -267,6 +266,11 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
     console.log(`JOIN_APPROVAL_PASSKEY_DIAGNOSTIC ${JSON.stringify(diagnostic)}`);
     throw error;
   }
+  // The approval went out through the link-mode requests, and the secret stayed in the page through all of them.
+  for (const call of ["/auth/device-approve-start", "/auth/device-approve-finish", "/auth/link-propose", "/auth/link-status"]) {
+    expect(requestLines, `the page called ${call}`).toContain(call);
+  }
+  expectSecretNeverSent(sentRequests, secret);
   const result = await waitForExit(cli, 90_000);
   const finalStdout = await stdout();
   const jsonResult = JSON.parse(finalStdout) as Record<string, unknown>;
@@ -292,8 +296,11 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   }
   expect(jsonResult.command === "up" && jsonResult.state === "ready").toBe(true);
   expect(finalStdout.trim().split(/\r?\n/).length).toBe(1);
-  expect(!finalStdout.includes(code!)).toBe(true);
+  expect(!finalStdout.includes(code)).toBe(true);
+  expect(!finalStdout.includes(secret)).toBe(true);
   expect(!finalStdout.includes("#join=")).toBe(true);
+  // The device the owner approved is the one that installed: its key is the one the review showed.
+  expect((jsonResult.data as Record<string, unknown>).key_fingerprint).toBe(inspection.key_fingerprint);
   expect(!/user_code|poll_token|approval_(url|qr)|"token"\s*:/i.test(finalStdout)).toBe(true);
   expect(finalStdout.includes("/usr/local/bin/infraternal")).toBe(true);
   expect(finalStdout.includes("active")).toBe(true);
@@ -459,6 +466,18 @@ async function provisionRemoteAuthority(target: Page): Promise<void> {
   }
 }
 
+/**
+ * Fails when the join secret `k` reached the server: in any request address (path or query) or any request body the
+ * page sent. The secret proves the approver to the device and must stay in the page (join-link §1). The failure
+ * message names only the request, never the secret.
+ */
+function expectSecretNeverSent(requests: readonly { line: string; body: string }[], secret: string): void {
+  expect(requests.length, "the page made requests to check").toBeGreaterThan(0);
+  const leaked = requests.filter(({ line, body }) => line.includes(secret) || body.includes(secret)).map(({ line }) => line);
+  expect(leaked, "requests that carried the join secret").toEqual([]);
+}
+
+/** Quotes one word for a POSIX shell. */
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
