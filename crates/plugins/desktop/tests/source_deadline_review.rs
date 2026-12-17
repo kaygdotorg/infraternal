@@ -6,6 +6,12 @@ use infraternal_plugin_api::{AgentPlugin, ComponentPlugin};
 use infraternal_plugin_desktop::source::SourceBridge;
 use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf, time::Duration};
 
+/// Hang guard for the fixture recording the request and for the call ending. Both waits check
+/// that something happens, not how fast: the fixture never answers, so only the control deadline
+/// can end the call. On a loaded build host a 3 s wait for the fixture's marker ran out before
+/// the interpreter got there (#963), as the sibling test's did in #798.
+const FIXTURE_HANG: Duration = Duration::from_secs(300);
+
 /// The silent inventory helper must release control admission at its deadline.
 #[tokio::test]
 async fn silent_inventory_helper_releases_control_admission_after_deadline() {
@@ -22,17 +28,18 @@ async fn silent_inventory_helper_releases_control_admission_after_deadline() {
     bridge.set_enabled(true).await.unwrap();
     let operation = bridge.call_async("desktop.source.windows", b"{}").unwrap();
     let mut worker = tokio::spawn(operation);
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(FIXTURE_HANG, async {
         while !runtime.join("received").exists() {
+            // sleep: poll for the fixture's marker; FIXTURE_HANG bounds the loop.
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("the inventory helper never recorded the request"));
     assert_eq!(fs::read_to_string(runtime.join("received")).unwrap(), "1");
-    // Start the observation after real request receipt, excluding process startup.
-    // This is a functional deadline check, not a performance measurement.
-    let completed = tokio::time::timeout(Duration::from_secs(4), &mut worker).await;
+    // The fixture never answers, so ending at all proves the control deadline; how fast is not
+    // this test's question, and the bound only has to catch a call that never ends.
+    let completed = tokio::time::timeout(FIXTURE_HANG, &mut worker).await;
     let bounded = matches!(completed, Ok(Ok(Err(_))));
     let active = bridge.status().active_work;
     bridge.set_enabled(false).await.unwrap();
