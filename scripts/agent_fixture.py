@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Shared real-binary socket and shim-barrier fixtures for issue #20 [13][41]."""
+import collections
 import json
 import os
 from pathlib import Path
@@ -97,8 +98,50 @@ def browser_peer_pair(client_id):
         end.connect(path)
     child_end.sendall(b'A' + token)
     plain_end.sendall(b'P' + token + client_id)
+    # Neither end keeps the connect bound. `child_end` belongs to the agent. `plain_end` becomes
+    # one leg of the latency relay, whose reader treats a socket timeout as the end of the
+    # stream: with HANG left on it, an agent that was only quiet for HANG seconds reached the
+    # oracle as "binary closed connection" while it still ran (#1094). The oracle's own socket
+    # keeps HANG, so a real hang still fails, and says it timed out.
     child_end.settimeout(None)
+    plain_end.settimeout(None)
     return child_end, plain_end
+
+
+class StderrTail:
+    """Keep the last bytes an agent wrote to stderr, read on a thread so the pipe never fills.
+
+    The agent logs only static protocol and I/O lines (never shell output). They are the one
+    record of why it dropped a link or refused a frame, so a failed read reports them. Reading
+    continuously also keeps a chatty agent from blocking on a full pipe. Shims inherit the same
+    pipe, so the thread ends when the last writer closes it, not when the agent exits.
+    """
+
+    LIMIT = 64 * 1024
+
+    def __init__(self, pipe):
+        self.pipe = pipe
+        self.chunks = collections.deque()
+        self.size = 0
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._drain, name='agent-stderr', daemon=True)
+        self.thread.start()
+
+    def _drain(self):
+        with self.pipe:
+            while chunk := self.pipe.read1(4096):
+                with self.lock:
+                    self.chunks.append(chunk)
+                    self.size += len(chunk)
+                    while self.size - len(self.chunks[0]) >= self.LIMIT:
+                        self.size -= len(self.chunks.popleft())
+
+    def text(self, settle=0.0):
+        """The kept tail as text; `settle` seconds let the thread reach the end of the pipe."""
+        self.thread.join(settle)
+        with self.lock:
+            data = b''.join(self.chunks)
+        return data.decode(errors='replace')
 
 
 def event_object(body):
@@ -354,6 +397,7 @@ class Binary:
         self.child = subprocess.Popen(
             [str(self.binary), 'agent', '--fd', str(control), '--state', str(self.state)],
             pass_fds=(control,), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.stderr = StderrTail(self.child.stderr)
         child_peer.close()
         stream, kind, _ = self.read()
         assert (stream, kind) == (0, 0)
@@ -376,10 +420,20 @@ class Binary:
             try:
                 self.child.wait(timeout=1)
             except subprocess.TimeoutExpired:
+                # Still running: the error keeps its type (callers match on it), and its
+                # traceback carries what the agent logged so far (#1094).
+                error.add_note(f'client cursors: {self.describe()}')
+                error.add_note(f'infraternal agent still running; its stderr so far:\n{self.stderr.text()}')
                 raise error
             # The daemon emits only static protocol/IO errors; shell output
             # travels exclusively over the fixture socket and is never logged.
-            raise AssertionError(f'daemon exit {self.child.returncode}: {self.child.stderr.read().decode()}') from error
+            raise AssertionError(f'daemon exit {self.child.returncode}: {self.stderr.text(settle=1)}') from error
+
+    def describe(self):
+        """This client's cursors in one line, for a failure note: where its stream stood (#1094)."""
+        return (f'stream={self.stream} out={self.out} entered={self.entered} acked={self.acked} '
+                f'data={len(self.data)} credit_available={self.credit_available} '
+                f'credit_pending={self.credit_pending} events={len(self.events)}')
 
     def read_without_inventory(self):
         """Read the next reply while validating censuses within one socket budget."""
@@ -439,7 +493,11 @@ class Binary:
                 self.process(frame=(stream, kind, body))
             else:
                 assert stream == self.stream or stream in self.retired, (stream, kind)
-        assert (stream, kind) == (0, 0x31) and body[4] == 1, body
+        if body[4] != 1:
+            # A refusal such as resource_unavailable names its cause only on the agent's stderr
+            # (#562), so the failure carries it (#1094).
+            raise AssertionError(f'terminal.open refused: {bytes(body)!r}; infraternal agent '
+                                 f'stderr so far:\n{self.stderr.text()}')
         self.id = uuid.UUID(json.loads(body[5:])['session_id'])
         self.benchmark_scope()
         self.prepare_shell()
@@ -680,7 +738,7 @@ class Binary:
         if self.child.poll() is None:
             self.child.kill()
         self.child.wait()
-        self.child.stderr.close()
+        # StderrTail closes the pipe once every writer (the agent and its shims) is gone.
         if self.link:
             self.link.close()
             self.link = None

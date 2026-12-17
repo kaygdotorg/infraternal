@@ -17,6 +17,24 @@ from agent_fixture import Binary, AckBarrier, cleanup, fixture_state, rss, varin
 from idle_canary import assert_process_idle, session_shim_pid
 from latency_proxy import LatencyConfig, percentile
 
+# The largest Input body this oracle sends in one frame. The stand-in browser refuses a frame
+# that needs more than 448 tunnel datagrams (about 448 KiB; see `MAX_MESSAGE_DATAGRAMS` in
+# fd_browser_peer.rs, #1094), and the restart payloads below reach 512 KiB. A payload goes out
+# in frames of at most this size, so every iteration still moves its full 128-512 KiB through
+# the restart. Four frames plus the fence stay well inside the device's eight Input slots per
+# stream, which retire a stream when they overflow.
+INPUT_FRAME = 128 * 1024
+
+
+def send_input(client, cursor, data):
+    """Send `data` as Input on stream 1 from byte `cursor`, in frames of at most INPUT_FRAME.
+
+    Used for the restart replay, which deliberately resends from an older cursor; the frames
+    carry consecutive cursors, so the shim sees the same byte range as one large frame.
+    """
+    for start in range(0, len(data), INPUT_FRAME):
+        client.send(1, 0x10, struct.pack('<Q', cursor + start) + data[start:start + INPUT_FRAME])
+
 
 def run(binary, state, functional=False, seed=20):
     state.mkdir(mode=0o700)
@@ -91,7 +109,9 @@ def run(binary, state, functional=False, seed=20):
                 # are event barriers, independent of scheduling or sleep timing.
                 barrier.kind = 0x17 if position == 'before-forward' else 0x18
                 barrier.threshold = cursor if position == 'before-forward' else cursor + len(payload)
-            client.input(payload)
+            # Frames of INPUT_FRAME: the before-forward barrier holds the first one.
+            for start in range(0, len(payload), INPUT_FRAME):
+                client.input(payload[start:start + INPUT_FRAME])
             if position in ('before-forward', 'PTY-write-before-Ack'):
                 assert barrier.held.wait(20), f'never reached {position} barrier'
             elif position == 'mid-stream':
@@ -106,7 +126,7 @@ def run(binary, state, functional=False, seed=20):
             client.attach()
             # Deliberately replay the whole submitted range, including overlap
             # with accepted/written bytes: only the surviving shim owns truth.
-            client.send(1, 0x10, struct.pack('<Q', cursor) + payload)
+            send_input(client, cursor, payload)
             fence = f'<REPLAY_FENCE_{iteration:02d}>'.encode()
             client.input(fence)
             try:

@@ -53,7 +53,10 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -115,15 +118,102 @@ const DEVICE_LINK_QUEUE: usize = 512;
 /// ping) are never paced.
 const PACE_BATCH: usize = DEVICE_LINK_QUEUE / 8;
 
-/// The pause between two batches of one long message. 64 datagrams per 20 ms is about 3 MB/s:
-/// a 512 KiB paste takes about 160 ms, and the device's link task needs far less than 20 ms for
-/// a batch even in a debug build.
+/// The pause between two batches of one long message. 64 datagrams per 20 ms is about 3 MB/s,
+/// so a 440 KiB paste takes about 140 ms. The pause only spreads a burst out. It proves nothing
+/// about the device, whose link task may not run at all under load (#1094), so
+/// [`MAX_MESSAGE_DATAGRAMS`] is what keeps a message inside the queue.
 const PACE_PAUSE: Duration = Duration::from_millis(20);
+
+/// The most datagrams one leg-A message may take: [`DEVICE_LINK_QUEUE`] less one
+/// [`PACE_BATCH`] (448, about 448 KiB of payload). The device's leg-B loop and its link tasks
+/// share one thread, and the loop can queue a whole message before the link task runs, so only
+/// a message that fits the queue, with room left for tunnel timers and the next small frames,
+/// arrives whatever the scheduling. A longer one is refused here with its size, before it is
+/// sent. Otherwise the device drops the link without a word on the stream, and the oracle waits
+/// for output that never comes (#1094: a 512 KiB Input is 513 datagrams).
+const MAX_MESSAGE_DATAGRAMS: usize = DEVICE_LINK_QUEUE - PACE_BATCH;
+
+/// Whether a leg-A message of `datagrams` tunnel datagrams always fits the device's link queue
+/// (see [`MAX_MESSAGE_DATAGRAMS`]).
+fn fits_link_queue(datagrams: usize) -> bool {
+    datagrams <= MAX_MESSAGE_DATAGRAMS
+}
 
 /// Whether the datagram at `index` within one message waits for [`PACE_PAUSE`] first: the
 /// first of every batch after the first.
 fn paces_before(index: usize) -> bool {
     index > 0 && index.is_multiple_of(PACE_BATCH)
+}
+
+/// Frames one [`Outbox`] may hold before the bridge waits for its writer: far more than any
+/// oracle sends in one burst (the resume oracle's paste is 441 datagrams).
+///
+/// The bounded queue is what keeps the bridge reading while a write waits. The device reads its
+/// `--fd` link only while its own queue toward this side has room (the `control_ready` gate on
+/// the leg-B read in the agent's daemon loop). A bridge that writes inline stops reading while
+/// its write waits. When the oracle pastes into the tunnel while the shell's output fills the
+/// other way, each side then waits for the other to read, for good (#1094: the resume oracle
+/// after its restart, on a loaded or paused agent).
+const OUTBOX_FRAMES: usize = 1 << 16;
+
+/// One direction of a bridge's output, written by its own task.
+///
+/// [`Bridge`] queues every frame here instead of writing it, so its single loop never stops
+/// reading the agent and the oracle while a write waits for the other side (see
+/// [`OUTBOX_FRAMES`]). Frames leave in the order they were queued. When the writer fails (the
+/// other side closed), it says so on the test's captured output and every later
+/// [`Outbox::send`] fails with `BrokenPipe`.
+struct Outbox {
+    /// Where the bridge queues frames.
+    frames: mpsc::Sender<Vec<u8>>,
+    /// Frames queued so far.
+    queued: u64,
+    /// Frames the writer task has written so far.
+    written: Arc<AtomicU64>,
+    /// Which side this writes to, for the captured output.
+    name: &'static str,
+}
+
+impl Outbox {
+    /// Start the writer task for `half`. Call it from inside the bridge's runtime.
+    fn start(mut half: OwnedWriteHalf, name: &'static str) -> Self {
+        let (frames, mut queue) = mpsc::channel::<Vec<u8>>(OUTBOX_FRAMES);
+        let written = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&written);
+        tokio::spawn(async move {
+            while let Some(frame) = queue.recv().await {
+                if let Err(error) = half.write_all(&frame).await {
+                    eprintln!("fd-browser-peer: writing to the {name} failed: {error}");
+                    return;
+                }
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        Self {
+            frames,
+            queued: 0,
+            written,
+            name,
+        }
+    }
+
+    /// Queue one whole frame for writing.
+    async fn send(&mut self, frame: Vec<u8>) -> io::Result<()> {
+        self.queued += 1;
+        self.frames
+            .send(frame)
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+
+    /// One line for the test's captured output: how far the writer got.
+    fn summary(&self) -> String {
+        let written = self.written.load(Ordering::Relaxed);
+        format!(
+            "{written} of {} frames queued for the {} were written",
+            self.queued, self.name
+        )
+    }
 }
 
 /// Which link a key belongs to: (client id, oracle stream, session).
@@ -231,8 +321,16 @@ async fn serve(listener: UnixListener) {
                     | (Some(Half::Plain(plain, client)), Half::Agent(agent)) => {
                         tokio::spawn(async move {
                             // An agent that exits ends its bridge; the oracle sees the plain
-                            // connection close, as it saw the agent's socket close before.
-                            let _ = Bridge::new(agent, plain, client).run().await;
+                            // connection close, as it saw the agent's socket close before. The
+                            // reason goes to the test's captured output: a bridge that ends on
+                            // its own error otherwise looks to the oracle like an agent that
+                            // closed its connection (#1094).
+                            if let Err(error) = Bridge::new(agent, plain, client).run().await {
+                                eprintln!(
+                                    "fd-browser-peer: a bridge ended: {error} ({:?})",
+                                    error.kind()
+                                );
+                            }
                         });
                     }
                     (_, half) => {
@@ -370,6 +468,54 @@ struct Link {
     tunnel: BrowserPeer,
     /// Leg-A bytes from the device not yet decoded into whole frames.
     pending: Vec<u8>,
+    /// What crossed this link, printed when it ends (see [`LinkStats`]).
+    stats: LinkStats,
+}
+
+/// Counters of one link, printed to the test's captured output when the link or its bridge
+/// ends. A stalled oracle then shows which side went quiet: the device (no datagrams back),
+/// the tunnel (datagrams but no terminal frames) or this side (#1094).
+struct LinkStats {
+    /// When the link came up.
+    since: tokio::time::Instant,
+    /// Datagrams this side sent the device on the link.
+    to_device: u64,
+    /// Datagrams the device sent on the link.
+    from_device: u64,
+    /// When the device last sent a datagram on the link.
+    last_from_device: Option<tokio::time::Instant>,
+    /// Terminal frames handed to the oracle.
+    to_oracle: u64,
+    /// Frames the device sent on the tunnel's control stream, which the oracle never sees.
+    control: u64,
+}
+
+impl LinkStats {
+    /// Fresh counters for a link that just came up.
+    fn new() -> Self {
+        Self {
+            since: tokio::time::Instant::now(),
+            to_device: 0,
+            from_device: 0,
+            last_from_device: None,
+            to_oracle: 0,
+            control: 0,
+        }
+    }
+
+    /// One line for the test's captured output.
+    fn summary(&self) -> String {
+        let age = self.since.elapsed().as_millis();
+        let quiet = self.last_from_device.map_or_else(
+            || "never".to_owned(),
+            |at| format!("{} ms ago", at.elapsed().as_millis()),
+        );
+        format!(
+            "up {age} ms, {} datagrams to the device, {} from it (last {quiet}), {} terminal \
+             frames to the oracle, {} control frames",
+            self.to_device, self.from_device, self.to_oracle, self.control
+        )
+    }
 }
 
 /// A link whose shell this side opened for `terminal.open`, before a stream attaches to it.
@@ -387,9 +533,11 @@ struct Bridge {
     /// The host id bound into every link's transcript; any value both ends agree on.
     host: Uuid,
     agent_in: Reader,
-    agent_out: OwnedWriteHalf,
+    /// Frames for the agent's leg B, written by their own task.
+    agent_out: Outbox,
     plain_in: Reader,
-    plain_out: OwnedWriteHalf,
+    /// Frames for the oracle's plain connection, written by their own task.
+    plain_out: Outbox,
     next_call: u32,
     /// The device's browser identity key, read from `browser_peer.identity` once per agent.
     identity: Option<Vec<u8>>,
@@ -397,6 +545,45 @@ struct Bridge {
     links: HashMap<u32, Link>,
     /// Shells opened by `terminal.open` and not yet attached, by session.
     opened: HashMap<Uuid, Opened>,
+    /// Oracle frames dropped because their stream had no link, by stream (#1094).
+    unlinked: HashMap<u32, u64>,
+    /// Device datagrams for a link this side does not know (#1094).
+    stray: u64,
+}
+
+impl Drop for Bridge {
+    /// Say what every link carried when the bridge ends, so a stalled oracle's output shows
+    /// where the bytes stopped (#1094).
+    fn drop(&mut self) {
+        for (stream, link) in &self.links {
+            eprintln!(
+                "fd-browser-peer: at bridge end, link {} of oracle stream {stream}: {}",
+                link.number,
+                link.stats.summary()
+            );
+        }
+        for (session, opened) in &self.opened {
+            eprintln!(
+                "fd-browser-peer: at bridge end, unattached link {} of session {session}: {}",
+                opened.link.number,
+                opened.link.stats.summary()
+            );
+        }
+        for (stream, dropped) in &self.unlinked {
+            eprintln!("fd-browser-peer: {dropped} oracle frames on stream {stream} had no link");
+        }
+        eprintln!(
+            "fd-browser-peer: at bridge end, {}; {}",
+            self.agent_out.summary(),
+            self.plain_out.summary()
+        );
+        if self.stray > 0 {
+            eprintln!(
+                "fd-browser-peer: {} device datagrams named no known link",
+                self.stray
+            );
+        }
+    }
 }
 
 impl Bridge {
@@ -404,6 +591,10 @@ impl Bridge {
     fn new(agent: UnixStream, plain: UnixStream, client: [u8; 16]) -> Self {
         let (agent_read, agent_out) = agent.into_split();
         let (plain_read, plain_out) = plain.into_split();
+        let (agent_out, plain_out) = (
+            Outbox::start(agent_out, "agent"),
+            Outbox::start(plain_out, "oracle"),
+        );
         Self {
             client,
             person: Uuid::from_bytes(client),
@@ -422,6 +613,8 @@ impl Bridge {
             identity: None,
             links: HashMap::new(),
             opened: HashMap::new(),
+            unlinked: HashMap::new(),
+            stray: 0,
         }
     }
 
@@ -476,7 +669,7 @@ impl Bridge {
             }
         }
         if raw.stream == 0 {
-            return self.agent_out.write_all(&raw.wire).await;
+            return self.agent_out.send(raw.wire.clone()).await;
         }
         if raw.kind == KIND_ATTACH {
             let decoded = decode_muxed_frame(&raw.wire).map_err(io::Error::other)?;
@@ -488,6 +681,14 @@ impl Bridge {
         // A frame for a stream with no link (its attach was refused) is dropped, as the device
         // drops frames for a stream that already ended.
         let Some(link) = self.links.get_mut(&raw.stream) else {
+            let dropped = self.unlinked.entry(raw.stream).or_default();
+            *dropped += 1;
+            if *dropped == 1 {
+                eprintln!(
+                    "fd-browser-peer: oracle stream {} has no link; dropping its frames",
+                    raw.stream
+                );
+            }
             return Ok(());
         };
         let wire = restream(&raw.wire, TUNNEL_STREAM)?;
@@ -495,7 +696,21 @@ impl Bridge {
             .tunnel
             .send_message_frames(&wire)
             .map_err(io::Error::other)?;
+        if !fits_link_queue(datagrams.len()) {
+            // The frame never reaches the device, so this side has to end the oracle's run.
+            // Ending the bridge fails the oracle at once, and the bridge error names the frame.
+            let (bytes, stream, needed) = (raw.wire.len(), raw.stream, datagrams.len());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a {bytes}-byte frame on oracle stream {stream} needs {needed} datagrams, \
+                     more than the {MAX_MESSAGE_DATAGRAMS} that always fit the device's link \
+                     queue; send it in smaller frames"
+                ),
+            ));
+        }
         let number = link.number;
+        link.stats.to_device += u64::try_from(datagrams.len()).unwrap_or(u64::MAX);
         for (index, datagram) in datagrams.iter().enumerate() {
             if paces_before(index) {
                 // The tunnel has no flow control and the device drops a link whose queue
@@ -533,7 +748,9 @@ impl Bridge {
         };
         keys().insert(ids, Arc::clone(&key));
         let grant = self.grant(&key, session, false, self.person, None, None);
+        let started = tokio::time::Instant::now();
         let (ok, answer) = self.call("browser_peer.open", &grant).await?;
+        timed("browser_peer.open to attach", ok, started);
         if !ok {
             // The oracle attached a session the device will not reach (it ended, or never
             // existed): leave the stream without a link, so its frames are dropped.
@@ -541,6 +758,8 @@ impl Bridge {
         }
         if let Some(link) = self.connect(&key, session, &answer).await? {
             self.links.insert(stream, link);
+        } else {
+            eprintln!("fd-browser-peer: the attach answer for stream {stream} named no link");
         }
         Ok(())
     }
@@ -573,7 +792,9 @@ impl Bridge {
                     "rows": 24,
                     "grant": {"accounts": [user]},
                 }))?;
+                let started = tokio::time::Instant::now();
                 let (ok, answer) = self.call("terminal.login.prepare", &prepare).await?;
+                timed("terminal.login.prepare", ok, started);
                 if !ok {
                     return self.answer(call_id, false, &answer).await;
                 }
@@ -588,7 +809,9 @@ impl Bridge {
         let session = Uuid::new_v4();
         let key = Arc::new(LocalKey::generate_native().map_err(io::Error::other)?);
         let grant = self.grant(&key, session, true, person, account.as_deref(), Some(login));
+        let started = tokio::time::Instant::now();
         let (ok, answer) = self.call("browser_peer.open", &grant).await?;
+        timed("browser_peer.open", ok, started);
         if !ok {
             let reason = serde_json::from_slice::<serde_json::Value>(&answer)
                 .ok()
@@ -686,6 +909,7 @@ impl Bridge {
             session,
             tunnel,
             pending: Vec::new(),
+            stats: LinkStats::new(),
         };
         for event in link
             .tunnel
@@ -764,7 +988,7 @@ impl Bridge {
             &mut wire,
         )
         .map_err(io::Error::other)?;
-        self.agent_out.write_all(&wire).await?;
+        self.agent_out.send(wire).await?;
         tokio::time::timeout(HANG, async {
             loop {
                 let raw = self.agent_in.next().await?;
@@ -825,7 +1049,7 @@ impl Bridge {
             let bytes = bytes.to_vec();
             return self.link_datagram(number, &bytes).await;
         }
-        self.plain_out.write_all(&raw.wire).await
+        self.plain_out.send(raw.wire.clone()).await
     }
 
     /// A datagram for link `number`: decrypt it and hand the oracle the terminal frames inside.
@@ -842,32 +1066,60 @@ impl Bridge {
                 .find_map(|(session, opened)| (opened.link.number == number).then_some(*session));
             if let Some(session) = session {
                 if bytes.is_empty() {
+                    eprintln!(
+                        "fd-browser-peer: the device ended link {number} of opened session {session}"
+                    );
                     self.opened.remove(&session);
                     return Ok(());
                 }
                 if let Some(mut opened) = self.opened.remove(&session) {
+                    opened.link.stats.from_device += 1;
+                    opened.link.stats.last_from_device = Some(tokio::time::Instant::now());
                     let frames = self.open_datagram(&mut opened.link, bytes).await;
                     self.opened.insert(session, opened);
                     frames?;
                 }
+            } else {
+                self.stray += 1;
             }
             return Ok(());
         };
         if bytes.is_empty() {
-            // The device ended the link; the stream's own frames already said why.
-            self.links.remove(&stream);
+            // The device ended the link. A Close on the stream usually said why first; a link
+            // the device dropped (a full datagram queue) says nothing on the stream, and the
+            // oracle would only wait. Name it in the test's captured output (#1094).
+            if let Some(link) = self.links.remove(&stream) {
+                eprintln!(
+                    "fd-browser-peer: the device ended link {number} of oracle stream {stream}: {}",
+                    link.stats.summary()
+                );
+            }
             return Ok(());
         }
         let Some(mut link) = self.links.remove(&stream) else {
             return Ok(());
         };
+        link.stats.from_device += 1;
+        link.stats.last_from_device = Some(tokio::time::Instant::now());
         let frames = self.open_datagram(&mut link, bytes).await;
+        let frames = match frames {
+            Ok(frames) => frames,
+            Err(error) => {
+                self.links.insert(stream, link);
+                return Err(error);
+            }
+        };
+        for frame in &frames {
+            if frame.stream == 0 {
+                link.stats.control += 1;
+            } else {
+                link.stats.to_oracle += 1;
+            }
+        }
         self.links.insert(stream, link);
-        for frame in frames? {
+        for frame in frames {
             if frame.stream != 0 {
-                self.plain_out
-                    .write_all(&restream(&frame.wire, stream)?)
-                    .await?;
+                self.plain_out.send(restream(&frame.wire, stream)?).await?;
             }
         }
         Ok(())
@@ -905,7 +1157,7 @@ impl Bridge {
             &mut wire,
         )
         .map_err(io::Error::other)?;
-        self.agent_out.write_all(&wire).await
+        self.agent_out.send(wire).await
     }
 
     /// Tell the agent a link ended, as the coordinator does when its browser leaves.
@@ -919,8 +1171,21 @@ impl Bridge {
         let mut wire = Vec::new();
         encode_muxed_frame_into(0, &Frame::Result { call_id, ok, json }, &mut wire)
             .map_err(io::Error::other)?;
-        self.plain_out.write_all(&wire).await
+        self.plain_out.send(wire).await
     }
+}
+
+/// Print how long the device took to answer `action` for an oracle's `terminal.open`, and
+/// whether it agreed, to the test's captured output.
+///
+/// The device answers a shell it could not start within its own bound (`OPEN_BOUND` in the
+/// agent's `browser_peers`) as `resource_unavailable`. That answer looks the same as a real
+/// shortage, so these lines show how close a loaded host came to the bound. Run a test with
+/// `--nocapture` to collect them from passing runs too (#1094).
+fn timed(action: &str, ok: bool, started: tokio::time::Instant) {
+    let millis = started.elapsed().as_millis();
+    let outcome = if ok { "ok" } else { "refused" };
+    eprintln!("fd-browser-peer: {action} {outcome} in {millis} ms");
 }
 
 /// The process-wide key table, tolerating a test that panicked while holding it.
@@ -978,14 +1243,13 @@ mod tests {
         );
     }
 
-    /// A 512 KiB Input (513 segments) goes out in batches of [`PACE_BATCH`], so no run of
-    /// unpaced datagrams comes near the device's link queue; a message of one batch or less is
-    /// never paced.
+    /// A long message goes out in batches of [`PACE_BATCH`], so no run of unpaced datagrams
+    /// comes near the device's link queue; a message of one batch or less is never paced.
     #[test]
     fn long_messages_are_paced_below_the_device_link_queue() {
         let mut run = 0;
         let mut longest = 0;
-        for index in 0..513 {
+        for index in 0..MAX_MESSAGE_DATAGRAMS {
             if paces_before(index) {
                 run = 0;
             }
@@ -995,5 +1259,34 @@ mod tests {
         assert_eq!(longest, PACE_BATCH);
         assert!(longest * 4 <= DEVICE_LINK_QUEUE);
         assert!((0..PACE_BATCH).all(|index| !paces_before(index)));
+    }
+
+    /// The resume oracle's 440 KiB Input fits the device's link queue even if the device drains
+    /// none of it before the last datagram arrives. The 512 KiB Input it sent before (513
+    /// datagrams, one more than the whole queue) is refused before it is sent (#1094).
+    #[test]
+    fn only_messages_that_fit_the_device_link_queue_are_sent() {
+        // An established tunnel sends one datagram per segment of the leg-A frame.
+        let datagrams = |payload: usize| {
+            let mut wire = Vec::new();
+            let bytes = vec![b'z'; payload];
+            encode_muxed_frame_into(
+                TUNNEL_STREAM,
+                &Frame::Input {
+                    in_seq: 0,
+                    bytes: &bytes,
+                },
+                &mut wire,
+            )
+            .unwrap();
+            wire.len()
+                .div_ceil(infraternal_browser_peer::MAX_SEGMENT_PAYLOAD)
+        };
+        assert_eq!(datagrams(512 * 1024), 513);
+        assert!(!fits_link_queue(datagrams(512 * 1024)));
+        assert_eq!(datagrams(440 * 1024), 441);
+        assert!(fits_link_queue(datagrams(440 * 1024)));
+        assert!(fits_link_queue(MAX_MESSAGE_DATAGRAMS));
+        assert!(!fits_link_queue(MAX_MESSAGE_DATAGRAMS + 1));
     }
 }
