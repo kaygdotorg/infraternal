@@ -333,7 +333,9 @@ impl Revocations {
         host: Uuid,
     ) -> io::Result<(Cut, Vec<tokio::sync::OwnedRwLockWriteGuard<()>>)> {
         let cleanup = self.register_cleanup(host)?;
-        let _successor = self.register(host, 0)?;
+        // Hold the uid-0 lane too, so a root link of this host that connects while Forget
+        // runs meets a cut lane instead of a fresh one.
+        let _root_lane = self.register(host, 0)?;
         let mut cut = self.cut(host)?;
         cleanup.changed.send_replace(true);
         cut.0.push(cleanup);

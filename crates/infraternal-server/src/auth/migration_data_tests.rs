@@ -190,7 +190,7 @@ async fn fresh_schema_has_no_tables_or_columns_of_the_removed_flows() {
         [
             "remote_certificates_key_matches_host_mode",
             "remote_certificates_key_write_once",
-            "remote_certificates_role_write_once",
+            "remote_certificates_uid_write_once",
             "remote_hosts_mode_write_once",
             "remote_hosts_retire_mesh",
             "remote_login_cleanup_on_retirement",

@@ -840,7 +840,7 @@ BEGIN
         (SELECT 1 FROM mesh_nodes WHERE replace(dataplane_host,'-','')=lower(hex(NEW.host_id)));
     DELETE FROM mesh_nodes WHERE replace(dataplane_host,'-','')=lower(hex(NEW.host_id));
 END;
-CREATE TRIGGER remote_certificates_role_write_once
+CREATE TRIGGER remote_certificates_uid_write_once
 BEFORE UPDATE OF execution_uid ON remote_certificates
 WHEN NEW.execution_uid IS NOT OLD.execution_uid
 BEGIN
