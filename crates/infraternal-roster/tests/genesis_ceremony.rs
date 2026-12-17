@@ -11,9 +11,11 @@ mod common;
 use common::{Fixture, machine};
 use infraternal_roster::ceremony::{GenesisOffer, countersign_genesis, sign_offer};
 use infraternal_roster::cutover::{GenesisRoles, InventoryEntry, SetAside, prove_for_cutover};
+use infraternal_roster::object::RawSignature;
 use infraternal_roster::roles::HostRole;
 use infraternal_roster::{
-    AccountId, LocalAdminKey, MachineKind, MachineRecord, Role, RoleKey, RosterError, Verifier,
+    AccountId, AdminId, AdminSigner, CompositeKey, LocalAdminKey, MachineKind, MachineRecord, Role,
+    RoleKey, RosterError, SignError, Verifier,
 };
 
 /// An inventory entry with a valid possession proof for `record`.
@@ -30,7 +32,8 @@ fn proven(
 }
 
 /// An offer with one proven server host (hinted `secrets` and `relay`), one
-/// proxy host, and one offline host without a proof.
+/// proxy host, and one offline host without a proof. The `secrets` hint
+/// stands for a stale assignment: genesis leaves it out (#1134).
 fn offer(fx: &Fixture, keeper: &RoleKey) -> (GenesisOffer, [MachineRecord; 3]) {
     let (server, server_secret) = machine(Vec::new());
     let (proxy, proxy_secret) = machine(Vec::new());
@@ -39,8 +42,8 @@ fn offer(fx: &Fixture, keeper: &RoleKey) -> (GenesisOffer, [MachineRecord; 3]) {
         server_host: Some(server.installation_id),
         ..GenesisRoles::default()
     };
-    // The hint reader already lists `secrets` for the server host (K1); the
-    // genesis must still give it exactly once.
+    // A stale hint may still list `secrets` for the server host; genesis
+    // leaves it out and lists it for the owner (D537 Q3, #1134).
     assert_eq!(
         roles.carry_named(server.installation_id, ["secrets", "relay"]),
         [] as [&str; 0]
@@ -90,7 +93,8 @@ fn an_offer_round_trips_and_refuses_junk() {
 
 /// The full ceremony: the device signs the offer it verified, the keeper
 /// countersigns, and every verifier accepts the result with the server host
-/// holding `secrets` once and its carried roles. The proven remote host and
+/// holding its carried `relay` and no `secrets`, the stale `secrets` hint
+/// listed as left out. The proven remote host and
 /// the offline one are both left out (join link §9): remote hosts re-join by
 /// link.
 #[test]
@@ -114,7 +118,10 @@ fn device_signs_and_keeper_countersigns_a_genesis_peers_accept() {
             (offline.installation_id, SetAside::RemoteHost),
         ]
     );
-    assert_eq!(signed.roles_left_out, []);
+    assert_eq!(
+        signed.roles_left_out,
+        [(server.installation_id, HostRole::Secrets)]
+    );
 
     let countersigned = countersign_genesis(&signed.bytes, &keeper).unwrap();
     assert_eq!(countersigned.pin.digest, signed.pin.digest);
@@ -127,9 +134,7 @@ fn device_signs_and_keeper_countersigns_a_genesis_peers_accept() {
         .unwrap()
         .view();
     let server_tags = &view.machine(&server.installation_id).unwrap().tags;
-    let mut expected = vec![HostRole::Relay.tag(), HostRole::Secrets.tag()];
-    expected.sort();
-    assert_eq!(server_tags, &expected);
+    assert_eq!(server_tags, &[HostRole::Relay.tag()]);
     assert!(view.machine(&proxy.installation_id).is_none());
     assert!(view.machine(&offline.installation_id).is_none());
     assert_eq!(view.machines().count(), 1);
@@ -169,6 +174,172 @@ fn genesis_leaves_out_a_remote_host_and_a_device_entry() {
     assert!(view.machine(&proxy.installation_id).is_none());
     assert!(view.machine(&device.installation_id).is_none());
     assert_eq!(view.machines().count(), 1);
+}
+
+/// An admin signer that counts its signing calls, so a test can show a refusal
+/// came before any admin signature, not after one.
+struct Counting<'a> {
+    /// The real key the calls go to.
+    key: &'a LocalAdminKey,
+    /// Signing calls so far.
+    calls: std::cell::Cell<usize>,
+}
+
+impl<'a> Counting<'a> {
+    /// Count the calls made to `key`.
+    fn new(key: &'a LocalAdminKey) -> Self {
+        Self {
+            key,
+            calls: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl AdminSigner for Counting<'_> {
+    /// The wrapped key's admin ID.
+    fn admin_id(&self) -> AdminId {
+        self.key.admin_id()
+    }
+
+    /// The wrapped key's public key.
+    fn public_key(&self) -> CompositeKey {
+        self.key.public_key()
+    }
+
+    /// Count the call, then sign with the wrapped key.
+    fn sign(&self, context: &str, message: &[u8]) -> Result<RawSignature, SignError> {
+        self.calls.set(self.calls.get() + 1);
+        self.key.sign(context, message)
+    }
+}
+
+/// An offer with `inventory` as the only entries and `server` as the server
+/// host, carrying `carried` for it.
+fn offer_of(
+    fx: &Fixture,
+    keeper: &RoleKey,
+    server: &MachineRecord,
+    inventory: Vec<InventoryEntry>,
+    carried: &[&str],
+) -> GenesisOffer {
+    let mut roles = GenesisRoles {
+        server_host: Some(server.installation_id),
+        ..GenesisRoles::default()
+    };
+    assert_eq!(
+        roles.carry_named(server.installation_id, carried.iter().copied()),
+        [] as [&str; 0]
+    );
+    GenesisOffer {
+        deployment: fx.deployment,
+        keeper: keeper.delegation(Role::Keeper, 1),
+        inventory,
+        roles,
+    }
+}
+
+/// A server host whose own proven record already holds `secrets` is refused
+/// before the admin signs anything, with relay off and with relay carried
+/// (D537 Q3, #1134): the admin signer is never called. A clean record in the
+/// same offer shape is signed once, so the count is a real control.
+#[test]
+fn a_server_host_that_holds_secrets_is_refused_before_admin_signing() {
+    let fx = Fixture::new();
+    let keeper = RoleKey::generate().unwrap();
+    let admin = LocalAdminKey::generate(AccountId([7; 16])).unwrap();
+    let cases: [&[&str]; 2] = [&[], &["relay"]];
+    for carried in cases {
+        let (server, secret) = machine(vec![HostRole::Secrets.tag()]);
+        let offer = offer_of(
+            &fx,
+            &keeper,
+            &server,
+            vec![proven(&fx, &server, &secret)],
+            carried,
+        );
+        let signer = Counting::new(&admin);
+        assert_eq!(
+            sign_offer(offer, &signer, admin.record()).err(),
+            Some(RosterError::Refused(
+                "the server host's record holds the secrets role"
+            )),
+            "{carried:?}"
+        );
+        assert_eq!(signer.calls.get(), 0, "{carried:?}: signed before refusing");
+
+        let (clean, clean_secret) = machine(Vec::new());
+        let offer = offer_of(
+            &fx,
+            &keeper,
+            &clean,
+            vec![proven(&fx, &clean, &clean_secret)],
+            carried,
+        );
+        let signer = Counting::new(&admin);
+        assert!(sign_offer(offer, &signer, admin.record()).is_ok());
+        assert_eq!(signer.calls.get(), 1, "{carried:?}: the control signs once");
+    }
+}
+
+/// Two proven copies of the server host, one clean and one holding `secrets`,
+/// are a conflict in either order: the offer is refused as an unproven server
+/// host and the admin signer is never called. The tagged copy is not set aside
+/// first, which would let the clean copy through alone.
+#[test]
+fn a_tagged_and_a_clean_copy_of_the_server_host_conflict_without_signing() {
+    let fx = Fixture::new();
+    let keeper = RoleKey::generate().unwrap();
+    let admin = LocalAdminKey::generate(AccountId([7; 16])).unwrap();
+    let (clean, secret) = machine(Vec::new());
+    let tagged = MachineRecord {
+        tags: vec![HostRole::Secrets.tag()],
+        ..clean.clone()
+    };
+    for (first, second) in [(&clean, &tagged), (&tagged, &clean)] {
+        let inventory = vec![proven(&fx, first, &secret), proven(&fx, second, &secret)];
+        let offer = offer_of(&fx, &keeper, &clean, inventory, &[]);
+        let signer = Counting::new(&admin);
+        assert_eq!(
+            sign_offer(offer, &signer, admin.record()).err(),
+            Some(RosterError::Refused(
+                "the server host did not prove its key"
+            ))
+        );
+        assert_eq!(signer.calls.get(), 0);
+    }
+}
+
+/// The signed genesis gives the server host exactly `[relay]` with relay
+/// carried and `[]` without it, read from the admin-signed bytes the device
+/// sends, once countersigned and verified the way every peer verifies them.
+#[test]
+fn genesis_gives_the_server_host_no_secrets() {
+    let fx = Fixture::new();
+    let keeper = RoleKey::generate().unwrap();
+    let admin = LocalAdminKey::generate(AccountId([7; 16])).unwrap();
+    let cases: [(&[&str], Vec<infraternal_roster::TagId>); 2] =
+        [(&["relay"], vec![HostRole::Relay.tag()]), (&[], vec![])];
+    for (carried, expected) in cases {
+        let (server, secret) = machine(Vec::new());
+        let offer = offer_of(
+            &fx,
+            &keeper,
+            &server,
+            vec![proven(&fx, &server, &secret)],
+            carried,
+        );
+        let signed = sign_offer(offer, &admin, admin.record()).unwrap();
+        assert_eq!(signed.roles_left_out, [], "{carried:?}");
+        let countersigned = countersign_genesis(&signed.bytes, &keeper).unwrap();
+        let view = Verifier::from_genesis(&countersigned.genesis, &countersigned.pin)
+            .unwrap()
+            .view();
+        assert_eq!(
+            view.machine(&server.installation_id).unwrap().tags,
+            expected,
+            "{carried:?}"
+        );
+    }
 }
 
 /// An offer that names a `Device` entry as the server's host is refused (K1):
@@ -231,7 +402,7 @@ fn device_refuses_an_admin_record_of_another_key() {
     assert!(sign_offer(offer, &admin, other.record()).is_err());
 }
 
-/// The server's own host must be in genesis (K1: it is the default Secrets host). An offer whose
+/// The server's own host must be in genesis (K1: it carries the server's host record). An offer whose
 /// server host has no valid proof is refused on the device instead of signing a genesis without
 /// it, and so is an offer that names no server host at all.
 #[test]

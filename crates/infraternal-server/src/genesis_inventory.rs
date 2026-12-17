@@ -14,7 +14,8 @@
 //!   roster re-joins by link (`infraternal up --rejoin`), and remote hosts refuse
 //!   `roster.genesis_proof` on every remote link anyway;
 //! - gives the server host `relay` when this server runs its relay (not `--no-relay`), from the
-//!   server's own setting at sign-in. `secrets` comes from the roster crate itself (owner K1).
+//!   server's own setting at sign-in. Genesis never gives `secrets` (D537 Q3, #1134): vaults
+//!   are never stored on the relay or the server.
 //!   Nothing is read from the role records of a pre-roster deployment, and no remote host's
 //!   role goes into genesis (kayg, 2026-12-12: no backwards compatibility; hosts install fresh).
 //!
@@ -140,9 +141,9 @@ impl HostInventory {
     }
 }
 
-/// The role tags genesis gives the server host on top of the roster crate's own `secrets`
-/// (owner K1): `relay` when this server runs its relay. Read from the server's current setting,
-/// never from role records a pre-roster deployment kept.
+/// The role tags genesis gives the server host: `relay` when this server runs its relay, and
+/// nothing else (never `secrets`, #1134). Read from the server's current setting, never from
+/// role records a pre-roster deployment kept.
 fn server_host_roles(server_host: Option<InstallationId>, relay: bool) -> GenesisRoles {
     let mut roles = GenesisRoles {
         server_host,

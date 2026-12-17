@@ -102,7 +102,7 @@ pub(crate) struct Collected {
     /// The server host's record and possession proof, exactly as its infraternal agent signed
     /// them (join link §9 (b): no remote host).
     pub inventory: Vec<InventoryEntry>,
-    /// The role tags genesis gives the server host: `secrets` (K1) and today's roles (G6).
+    /// The role tags genesis gives the server host: today's roles (G6), never `secrets` (#1134).
     pub roles: GenesisRoles,
     /// Whether the server host's infraternal agent cleared its anchor and roster
     /// (`roster.genesis_reset`) when the collect asked for it.
@@ -334,8 +334,8 @@ impl Auth {
             tracing::warn!("Roster re-genesis waits: the server's host did not reset its roster");
             return Err(Error::RemoteUnavailable);
         }
-        // K1: the server host's own infraternal agent is the default Secrets host, so a genesis
-        // without it is refused here, loudly, and the setup's next attempt tries again. The
+        // K1: genesis needs the server host's own infraternal agent (its record carries the
+        // server's host and the relay role), so a genesis without it is refused here, loudly, and the setup's next attempt tries again. The
         // refusal has its own error (still a 503) so the owner page can say what it waits for.
         if collected.roles.server_host.is_none() {
             tracing::warn!(

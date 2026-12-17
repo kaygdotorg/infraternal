@@ -59,6 +59,10 @@ struct World {
     secret: infraternal_sig::SecretKey,
     /// The host-signed capability report that allowed its `relay` role, so
     /// a keeper replaying the chain sees the same evidence.
+    #[cfg_attr(
+        not(feature = "keeper"),
+        expect(dead_code, reason = "only the keeper-gated tests read the report")
+    )]
     role_report: Vec<u8>,
 }
 
