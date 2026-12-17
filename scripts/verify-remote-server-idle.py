@@ -57,6 +57,21 @@ def certificates(state, host):
     return openssl
 
 
+def ca_directory(state):
+    """Lay out the CA directory the way first-run setup leaves it and return its path.
+
+    The current generation lives in `active/`: the public issuer and the server's own leaf with
+    its key in one file. The server only reads it here; it never needs the CA key, which stays
+    in the fixture's state directory.
+    """
+    active = state / "ca" / "active"
+    active.mkdir(mode=0o700, parents=True)
+    (active / "issuer.pem").write_bytes((state / "issuer.pem").read_bytes())
+    (active / "remote-leaf.pem").write_bytes(
+        (state / "server.pem").read_bytes() + (state / "server.key").read_bytes())
+    return state / "ca"
+
+
 def seed(state, openssl, host, app_port, remote_port):
     """Register one fixture host and write its normal infraternal agent identity."""
     def der(name):
@@ -167,7 +182,8 @@ def observe(binary, seconds):
                                 "--data", str(state / "data"), "--public-origin",
                                 f"https://localhost:{app_port}", "--tls-cert", str(state / "server.pem"),
                                 "--tls-key", str(state / "server.key"), "--remote-listen",
-                                f"127.0.0.1:{remote_port}", "--remote-ca-dir", str(state)], env)
+                                f"127.0.0.1:{remote_port}", "--remote-ca-dir",
+                                str(ca_directory(state))], env)
         ready(server, lambda: (state / "data/setup-token.sock").exists())
         zero = sample(server, "remote enabled, zero hosts", seconds)
         agent_dir = seed(state, openssl, host, app_port, remote_port)

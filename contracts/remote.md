@@ -226,17 +226,20 @@ option, ordinary server startup retains its existing behavior. Service install
 preserves the remote options.
 
 `--remote-ca-dir <absolute-directory>` overrides the standard
-`$XDG_DATA_HOME/infraternal/ca/` (or `~/.local/share/infraternal/ca/`). Its
-retained public trust anchor is `issuer.pem`; this path is recorded on #34.
-The directory is owned by the running uid and 0700. Trust and TLS files are
+`$XDG_DATA_HOME/infraternal/ca/` (or `~/.local/share/infraternal/ca/`). The
+current CA generation lives in its `active/` directory: the public trust anchor
+`issuer.pem`, the server's own leaf and key `remote-leaf.pem`, and the
+administrators' wrapped copies. A directory with `issuer.pem` at its top and no
+`active/` is the retired single-issuer layout; startup refuses it and says to run
+`infraternal server init` again (D548, #1137). The directory is owned by the
+running uid and 0700. Trust and TLS files are
 owned regular files, 0600, at most 8192 bytes, opened without following a final
 symlink. Missing, unsafe or invalid trust fails startup without generating a CA.
 
-The current adapter supports standalone HTTPS with its server leaf/key supplied
-by `--tls-cert`/`--tls-key`. The leaf must chain to the retained issuer, match its
-key and authenticate the public-origin hostname/IP. That issuer pins both join
-HTTPS and remote mTLS. Reverse-proxy deployments and a separate public HTTPS
-trust chain require a later adapter; they currently fail closed.
+HTTPS is supplied by `--tls-cert`/`--tls-key`, whose key must match the
+certificate. Invitations pin that certificate for joining (`https_der`); a
+server without `--tls-cert` sits behind a proxy and its invitations use the
+system roots (`https_system_roots`). The `active` issuer pins remote mTLS.
 
 Normal cold startup loads public trust and the server leaf key only. Its CA
 signer remains locked; enrolled hosts can reconnect and retain sessions while

@@ -167,12 +167,24 @@ async fn shipping_auth_fixture() -> UnlockFixture {
     std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
     f
 }
+/// The shipping proof's owner, a CA directory in the current layout with that owner's
+/// wrapped CA copy, and the `--tls-cert` pair; returns the fixture and the CA root.
 async fn shipping_fixture() -> (UnlockFixture, X509) {
     let f = shipping_auth_fixture().await;
     let (identity, material) =
         crate::remote_runtime::tests::server_material_for_name("auth.example.test");
     let root = material.issuer().clone();
-    private_write(&f.root.join("issuer.pem"), &root.to_pem().unwrap());
+    // The current CA layout: the generation lives in `active`, with the server's own leaf and
+    // the administrators' wrapped copies beside its issuer.
+    let active = f.root.join("active");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&active)
+        .unwrap();
+    private_write(&active.join("issuer.pem"), &root.to_pem().unwrap());
+    let mut leaf = identity.certificate.to_pem().unwrap();
+    leaf.extend_from_slice(&identity.key.private_key_to_pem_pkcs8().unwrap());
+    private_write(&active.join("remote-leaf.pem"), &leaf);
     private_write(
         &f.root.join("server.pem"),
         &identity.certificate.to_pem().unwrap(),
@@ -182,7 +194,7 @@ async fn shipping_fixture() -> (UnlockFixture, X509) {
         &identity.key.private_key_to_pem_pkcs8().unwrap(),
     );
     let wrapped = WrappedCa::seal(&material, &f.auth.user, 1, &[3; 32], &[7; 32]).unwrap();
-    CaCopies::new(&f.root)
+    CaCopies::new(&active)
         .unwrap()
         .publish(&f.auth.user, 1, &wrapped)
         .unwrap();

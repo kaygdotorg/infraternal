@@ -33,14 +33,28 @@ fn write(path: &Path, bytes: &[u8]) {
         .unwrap();
     file.write_all(bytes).unwrap();
 }
-/// A private data folder with server identity material, its remote startup and a matching config.
+/// Write a retained CA generation the way first-run setup leaves it: `active/issuer.pem` and the
+/// server's own leaf with its key in `active/remote-leaf.pem`.
+fn write_active(directory: &Path, issuer: &X509, leaf: &Identity) {
+    let active = directory.join("active");
+    if !active.exists() {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&active)
+            .unwrap();
+    }
+    write(&active.join("issuer.pem"), &issuer.to_pem().unwrap());
+    let mut pem = leaf.certificate.to_pem().unwrap();
+    pem.extend_from_slice(&leaf.key.private_key_to_pem_pkcs8().unwrap());
+    write(&active.join("remote-leaf.pem"), &pem);
+}
+
+/// A private CA directory in the current layout, the `--tls-cert`/`--tls-key` pair beside it,
+/// its remote startup and a matching config.
 fn fixture() -> (Directory, RemoteStartup, ServerConfig) {
     let directory = Directory::new();
     let (identity, material) = crate::remote_runtime::tests::server_material();
-    write(
-        &directory.0.join("issuer.pem"),
-        &material.issuer().to_pem().unwrap(),
-    );
+    write_active(&directory.0, material.issuer(), &identity);
     write(
         &directory.0.join("server.pem"),
         &identity.certificate.to_pem().unwrap(),
@@ -70,6 +84,8 @@ fn fixture() -> (Directory, RemoteStartup, ServerConfig) {
     (directory, startup, config)
 }
 
+/// A cold start reads only public trust and the leaf: the CA key is never loaded or made,
+/// nothing is added to the CA directory, and a missing `active/issuer.pem` refuses startup.
 #[test]
 fn normal_cold_start_uses_public_trust_without_loading_or_generating_ca_key() {
     let (directory, startup, config) = fixture();
@@ -93,9 +109,36 @@ fn normal_cold_start_uses_public_trust_without_loading_or_generating_ca_key() {
             .load()
             .is_err()
     );
-    std::fs::remove_file(directory.0.join("issuer.pem")).unwrap();
+    std::fs::remove_file(directory.0.join("active/issuer.pem")).unwrap();
     assert!(startup.cold_start(&config).is_err());
-    assert!(!directory.0.join("issuer.pem").exists());
+    assert!(!directory.0.join("active/issuer.pem").exists());
+}
+
+/// A CA directory with `issuer.pem` at its top and no `active` generation is the retired
+/// single-issuer layout (D548): startup refuses it, names the layout and says to set up again,
+/// and never reads or rewrites it.
+#[test]
+fn the_retired_single_issuer_layout_is_refused_with_its_remedy() {
+    let (directory, startup, config) = fixture();
+    let (_, material) = crate::remote_runtime::tests::server_material();
+    std::fs::remove_dir_all(directory.0.join("active")).unwrap();
+    write(
+        &directory.0.join("issuer.pem"),
+        &material.issuer().to_pem().unwrap(),
+    );
+    let message = refusal(&startup, &config);
+    assert_eq!(
+        message,
+        "TLS configuration failed: the file `issuer.pem` in the CA directory belongs to a \
+         retired CA directory layout (no `active` CA); move the CA directory aside and run \
+         `infraternal server init` again"
+    );
+    assert!(!message.contains(directory.0.to_str().unwrap()));
+    assert!(!directory.0.join("active").exists());
+    assert_eq!(
+        std::fs::read(directory.0.join("issuer.pem")).unwrap(),
+        material.issuer().to_pem().unwrap()
+    );
 }
 
 /// A server without `--remote-listen` still starts its device side (Q15, #1053): its
@@ -152,42 +195,38 @@ fn the_advertised_endpoint_follows_the_configured_listener() {
     );
 }
 
-/// Startup refuses a foreign origin name, an unpinned proxy, a direct listener on port 0, and
-/// a mismatched key, certificate or issuer.
+/// Startup refuses a direct listener on port 0, a `--tls-key` that does not belong to
+/// `--tls-cert`, and a retained leaf that does not chain to the retained issuer; the matching
+/// issuer starts again.
 #[test]
-fn wrong_issuer_key_name_or_unpinned_https_refuses_startup() {
-    let (directory, mut startup, mut config) = fixture();
-    config.public_origin = "https://foreign.test:4701".into();
-    assert!(startup.cold_start(&config).is_err());
-    config.public_origin = "https://localhost:4701".into();
-    config.behind_proxy = true;
-    assert!(startup.cold_start(&config).is_err());
-    config.behind_proxy = false;
+fn wrong_port_key_or_leaf_issuer_refuses_startup() {
+    let (directory, mut startup, config) = fixture();
     startup.listen = Some("0.0.0.0:0".parse().unwrap());
     assert!(startup.cold_start(&config).is_err());
     startup.listen = Some("127.0.0.1:7443".parse().unwrap());
     let (other, material) = crate::remote_runtime::tests::server_material();
+    let good_key = std::fs::read(directory.0.join("server.key")).unwrap();
     write(
         &directory.0.join("server.key"),
         &other.key.private_key_to_pem_pkcs8().unwrap(),
     );
     assert!(startup.cold_start(&config).is_err());
-    write(
-        &directory.0.join("server.pem"),
-        &other.certificate.to_pem().unwrap(),
-    );
+    write(&directory.0.join("server.key"), &good_key);
+    assert!(startup.cold_start(&config).is_ok());
+    let mut pem = other.certificate.to_pem().unwrap();
+    pem.extend_from_slice(&other.key.private_key_to_pem_pkcs8().unwrap());
+    write(&directory.0.join("active/remote-leaf.pem"), &pem);
     assert!(startup.cold_start(&config).is_err());
-    write(
-        &directory.0.join("issuer.pem"),
-        &material.issuer().to_pem().unwrap(),
-    );
+    write_active(&directory.0, material.issuer(), &other);
     assert!(startup.cold_start(&config).is_ok());
 }
 
+/// The retained issuer is refused when it is shared, oversized, a symbolic link or a FIFO,
+/// and the CA directory is refused when others may enter it.
 #[test]
 fn symlink_shared_oversized_or_special_trust_files_fail_closed() {
     let (directory, startup, config) = fixture();
-    let issuer = directory.0.join("issuer.pem");
+    let issuer = directory.0.join("active/issuer.pem");
     std::fs::set_permissions(&issuer, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(startup.cold_start(&config).is_err());
     std::fs::set_permissions(&issuer, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -256,14 +295,6 @@ fn a_refused_startup_names_the_file_and_the_rule_without_its_path() {
     write(&key, &other.key.private_key_to_pem_pkcs8().unwrap());
     assert!(refusal(&startup, &config).contains("the --tls-cert and --tls-key files do not match"));
     write(&key, &good_key);
-
-    let mut foreign = config.clone();
-    foreign.public_origin = "https://foreign.test:4701".into();
-    let message = refusal(&startup, &foreign);
-    assert!(
-        message.contains("the --tls-cert file failed certificate verification (hostname mismatch)"),
-        "{message}"
-    );
 
     std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(

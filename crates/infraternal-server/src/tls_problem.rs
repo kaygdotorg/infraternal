@@ -25,7 +25,8 @@ pub enum TlsPart {
     CaDirectory,
     /// The `pending` marker of a CA directory that is not set up yet.
     PendingMarker,
-    /// The retained public issuer, `issuer.pem` in the CA directory.
+    /// `issuer.pem` at the top of the CA directory, which only the retired single-issuer
+    /// layout has; the current layout keeps it under `active`.
     Issuer,
     /// The current CA generation, `active` in the CA directory.
     ActiveCa,
@@ -84,8 +85,9 @@ pub enum TlsFault {
     NotPrivateKey,
     /// The private key does not belong to the certificate.
     KeyMismatch,
-    /// The issuer is not a self-signed certificate with the expected key algorithm.
-    NotIssuer,
+    /// The CA directory is in the retired single-issuer layout: `issuer.pem` at its top and no
+    /// `active` CA generation. It is refused, never read (D548); the CA is set up again.
+    RetiredLayout,
     /// The certificate failed verification against the retained issuer; holds
     /// OpenSSL's fixed reason text (for example a name mismatch or expiry).
     Rejected {
@@ -138,8 +140,10 @@ impl fmt::Display for TlsFault {
             Self::KeyMismatch => {
                 formatter.write_str("do not match: the key belongs to another certificate")
             }
-            Self::NotIssuer => formatter
-                .write_str("is not a self-signed issuer certificate with the expected key type"),
+            Self::RetiredLayout => formatter.write_str(
+                "belongs to a retired CA directory layout (no `active` CA); move the CA \
+                 directory aside and run `infraternal server init` again",
+            ),
             Self::Rejected { reason } => {
                 write!(formatter, "failed certificate verification ({reason})")
             }
