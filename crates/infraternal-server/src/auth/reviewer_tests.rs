@@ -246,7 +246,7 @@ async fn expired_finish_after_writer_wait(ceremony_expires: bool) {
     .await
     .unwrap();
     let mut lock = f.auth.pool.begin().await.unwrap();
-    sqlx::query("UPDATE users SET name=name")
+    sqlx::query("UPDATE users SET recovery_hash=recovery_hash")
         .execute(&mut *lock)
         .await
         .unwrap();

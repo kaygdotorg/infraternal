@@ -619,7 +619,8 @@ impl Auth {
                 .to_string(),
         };
         let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE users SET name=name WHERE id=?")
+        // A same-value write takes the database writer lock before the checks below.
+        sqlx::query("UPDATE users SET recovery_hash=recovery_hash WHERE id=?")
             .bind(&user)
             .execute(&mut *tx)
             .await?;

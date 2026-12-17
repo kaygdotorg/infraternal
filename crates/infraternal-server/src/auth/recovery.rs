@@ -288,14 +288,15 @@ impl Auth {
             pause.resume.notified().await;
         }
         let mut tx = self.pool.begin().await?;
-        // Argon2 runs off-thread without holding a database writer lock. Recheck the
-        // exact verified hash under that lock so a completed replacement cannot authorize the
-        // verifier it replaced.
-        let current: Option<String> =
-            sqlx::query_scalar("UPDATE users SET name=name WHERE id=? RETURNING recovery_hash")
-                .bind(user)
-                .fetch_optional(&mut *tx)
-                .await?;
+        // Argon2 runs off-thread without holding a database writer lock. The same-value write
+        // takes that lock; recheck the exact verified hash under it so a completed replacement
+        // cannot authorize the verifier it replaced.
+        let current: Option<String> = sqlx::query_scalar(
+            "UPDATE users SET recovery_hash=recovery_hash WHERE id=? RETURNING recovery_hash",
+        )
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?;
         if current.as_ref() != Some(&stored) {
             return Err(Error::Denied);
         }
@@ -353,7 +354,8 @@ impl Auth {
         let now = self.session_time(now);
         let session = self.session(token, now).await?;
         let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE users SET name=name WHERE id=?")
+        // A same-value write takes the database writer lock before the checks below.
+        sqlx::query("UPDATE users SET recovery_hash=recovery_hash WHERE id=?")
             .bind(&session.user_id)
             .execute(&mut *tx)
             .await?;
