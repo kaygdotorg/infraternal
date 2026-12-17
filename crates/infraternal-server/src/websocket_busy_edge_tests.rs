@@ -85,8 +85,12 @@ async fn expiry_crossing_a_stalled_read_refuses_both_deadline_callers() {
 /// neither outcome may poll the guarded write or retain a place after recovery.
 #[tokio::test(start_paused = true)]
 async fn revoked_probe_across_attempt_backoff_and_total_wait_edges() {
-    let _clock = FrozenSocketTime::new().await;
+    let clock = FrozenSocketTime::new().await;
     for stall_ms in [0, 24, 25, 26, 100, 300, 800, 925, 975, 1000, 1025, 1200] {
+        // Each pass is new real I/O: its own database, migrations and socket
+        // state. Renew the hang bound per pass, not once for all twelve (#1071).
+        clock.progress();
+        let pass_started = std::time::Instant::now();
         let (state, user) = fixture().await;
         let mut lease = probe_authority::Lease::new(&state, &user, TOKEN)
             .await
@@ -147,6 +151,12 @@ async fn revoked_probe_across_attempt_backoff_and_total_wait_edges() {
         // A full pool acquisition fences sqlx's asynchronous connection return.
         drop(state.pool.acquire().await.unwrap());
         assert_eq!(std::sync::Arc::strong_count(&state.authority), 1);
+        // Wall time per pass: the evidence that one pass stays far inside the
+        // 90-second hang bound even when twelve passes together do not (#1071).
+        println!(
+            "busy_edge stall_ms={stall_ms} pass_wall_ms={}",
+            pass_started.elapsed().as_millis()
+        );
     }
 }
 

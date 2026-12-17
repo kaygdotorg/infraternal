@@ -56,7 +56,16 @@ impl FrozenSocketTime {
 
     /// Renew only the hang bound after observed real I/O progress. Runtime
     /// deadlines stay stationary; each stalled operation still has 90 seconds.
-    pub(super) fn progress(&self) {
+    ///
+    /// The bound counts wall time since the last call, not per operation. A
+    /// test that builds a fresh fixture on each pass of a loop must call this
+    /// once per pass. Otherwise every pass adds to one 90-second budget, and a
+    /// loaded host can spend it on setup alone. When the watchdog then gives
+    /// up, automatic time advancement resumes. A sqlx acquisition waiting on
+    /// the SQLite worker thread (real I/O, which Tokio does not count as
+    /// busy) then jumps straight to its 30-second deadline and fails with
+    /// `PoolTimedOut` (#1071).
+    pub(crate) fn progress(&self) {
         self.release.send(ClockMessage::Progress).unwrap();
     }
 

@@ -357,8 +357,10 @@ async fn review3_pending_routes_and_idle_expiry_recovery() {
 /// A tab's completion and cleanup must leave the replacement cookie's pending row untouched.
 #[tokio::test(start_paused = true)]
 async fn review3_completion_and_cleanup_are_transaction_bound() {
-    let _clock = FrozenSocketTime::new().await;
+    let clock = FrozenSocketTime::new().await;
     for reverse in [false, true] {
+        // A fresh fixture per pass is new real I/O; renew the hang bound (#1071).
+        clock.progress();
         let mut f = fixture().await;
         let app = router(f.auth.clone());
         let mut logins = Vec::new();

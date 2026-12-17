@@ -1100,8 +1100,10 @@ mod review_account_scope;
 /// Recovery completion notice precedes signed out socket.
 #[tokio::test(start_paused = true)]
 async fn recovery_completion_notice_precedes_signed_out_socket() {
-    let _clock = FrozenSocketTime::new().await;
+    let clock = FrozenSocketTime::new().await;
     for subscribed in [false, true] {
+        // A fresh fixture per pass is new real I/O; renew the hang bound (#1071).
+        clock.progress();
         let (f, address, server) = socket_fixture().await;
         let now = crate::websocket::now_seconds().unwrap();
         let cookie = format!("__Host-infraternal={}", f.session);
