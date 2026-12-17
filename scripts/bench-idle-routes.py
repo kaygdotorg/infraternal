@@ -205,7 +205,7 @@ class Browser:
         reader, writer = await asyncio.open_connection('127.0.0.1', port)
         key = base64.b64encode(os.urandom(16)).decode()
         writer.write((f'GET /v1/ws HTTP/1.1\r\nHost: localhost\r\n'
-                      f'Origin: https://localhost\r\nCookie: __Host-infraternal={token}\r\n'
+                      f'Origin: https://localhost\r\nCookie: __Host-infraternal-session-0-1={token}\r\n'
                       f'Upgrade: websocket\r\nConnection: Upgrade\r\n'
                       f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
         await writer.drain()

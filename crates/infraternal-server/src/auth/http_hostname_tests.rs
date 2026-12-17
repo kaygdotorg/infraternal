@@ -14,6 +14,7 @@ use tower::ServiceExt;
 const ORIGIN: &str = "https://auth.example.test";
 const SESSION_SECONDS: i64 = 30 * 86_400;
 
+/// A signed-in session answer names the system hostname.
 #[tokio::test]
 async fn authenticated_session_response_includes_system_hostname() {
     let pool = SqlitePoolOptions::new()
@@ -55,7 +56,7 @@ async fn authenticated_session_response_includes_system_hostname() {
                 .method("POST")
                 .uri("/auth/session")
                 .header("Origin", ORIGIN)
-                .header("Cookie", format!("__Host-infraternal={token}"))
+                .header("Cookie", format!("__Host-infraternal-session-0-1={token}"))
                 .header("Content-Type", "application/json")
                 .body(Body::from("{}"))
                 .unwrap(),

@@ -48,6 +48,7 @@ async fn fixture() -> (Auth, SqlitePool) {
     (auth, pool)
 }
 
+/// Send one account summary request with an optional session `token` from `origin`.
 async fn request(
     auth: &Auth,
     token: Option<&str>,
@@ -62,7 +63,7 @@ async fn request(
     if let Some(token) = token {
         request = request.header(
             "Cookie",
-            format!("__Host-infraternal={}", session_token(token)),
+            format!("__Host-infraternal-session-0-1={}", session_token(token)),
         );
     }
     let response = router(auth.clone())

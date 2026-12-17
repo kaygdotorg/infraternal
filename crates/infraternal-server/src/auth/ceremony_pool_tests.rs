@@ -354,7 +354,7 @@ async fn a_persons_newest_approval_ceremony_survives_their_cap() {
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
     let code = sign_in_code(&f).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let mut starts = Vec::new();
     for _ in 0..6 {
         let (status, _, start) = call(

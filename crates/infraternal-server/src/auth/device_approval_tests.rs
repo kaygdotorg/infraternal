@@ -422,7 +422,7 @@ async fn the_http_routes_take_one_name_and_a_browser_session() {
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
     let waiting = phone(&f).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let send = |action: &'static str, origin: &'static str, cookie: String, body: Value| {
         let app = app.clone();
         async move {

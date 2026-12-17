@@ -89,11 +89,11 @@ async fn a_full_account_takes_over_its_own_longest_hidden_tab() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let other_cookie = format!("__Host-infraternal={other_session}");
+    let other_cookie = format!("__Host-infraternal-session-0-1={other_session}");
     let mut other = welcomed_viewer(address, &other_cookie).await;
     report_visibility(&mut other, true, 1).await;
 
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let mut tabs = Vec::new();
     for _ in 0..16 {
         tabs.push(welcomed_viewer(address, &cookie).await);

@@ -595,7 +595,7 @@ async fn every_people_action_requires_one_bound_browser_tap_on_the_bearer_route(
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, format!("Bearer {bearer}").parse().unwrap());
         headers.insert(SURFACE_HEADER, surface.label().parse().unwrap());
-        let cookie = format!("__Host-infraternal={}", f.session);
+        let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
         let (agent, _peer) = UnixStream::pair().unwrap();
         let app = super::super::http::runtime_router(
             f.auth.clone(),
@@ -924,7 +924,10 @@ async fn review_people_http_errors_have_stable_codes() {
                     .uri(format!("/auth/{action}"))
                     .header("origin", ORIGIN)
                     .header("content-type", "application/json")
-                    .header("cookie", format!("__Host-infraternal={}", f.session))
+                    .header(
+                        "cookie",
+                        format!("__Host-infraternal-session-0-1={}", f.session),
+                    )
                     .body(axum::body::Body::from(body.to_string()))
                     .unwrap(),
             )
@@ -1551,7 +1554,10 @@ async fn j1474_reserved_name_at_tap_start_has_a_typed_code() {
                     .uri("/auth/login-start")
                     .header("origin", ORIGIN)
                     .header("content-type", "application/json")
-                    .header("cookie", format!("__Host-infraternal={}", f.session))
+                    .header(
+                        "cookie",
+                        format!("__Host-infraternal-session-0-1={}", f.session),
+                    )
                     .body(axum::body::Body::from(body.to_string()))
                     .unwrap(),
             )
@@ -1608,9 +1614,10 @@ async fn people_cli_browser_approval_reports_taken_name() {
         ) {
             request.header("authorization", format!("Bearer {key}"))
         } else {
-            request
-                .header("origin", ORIGIN)
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+            request.header("origin", ORIGIN).header(
+                "cookie",
+                format!("__Host-infraternal-session-0-1={}", f.session),
+            )
         };
         router
             .clone()

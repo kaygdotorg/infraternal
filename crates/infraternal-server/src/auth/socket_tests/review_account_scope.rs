@@ -167,7 +167,7 @@ async fn account_deletion_retires_open_sockets_without_affecting_other_accounts(
     let (f, address, server) = socket_fixture().await;
     let (b, _) = another_account(&f).await;
     let other = f.auth.revocation_events(&b);
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -211,7 +211,7 @@ async fn account_deletion_retires_open_sockets_without_affecting_other_accounts(
 async fn lost_account_source(recovery: bool) -> (Vec<u16>, bool) {
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

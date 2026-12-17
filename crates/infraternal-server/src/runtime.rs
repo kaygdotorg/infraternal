@@ -4211,24 +4211,23 @@ mod device_code_admission_tests {
             .status()
     }
 
-    /// Send a browser auth POST from the given source, optionally with its selected session cookie.
+    /// A browser auth POST from `source`, with a session cookie for `token` if given.
     async fn browser_with_cookie(
         app: &Router,
         action: &str,
         source: &str,
         token: Option<&str>,
     ) -> Response {
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method("POST")
             .uri(format!("/auth/{action}"))
             .header("content-type", "application/json")
             .header("origin", "https://auth.example.test")
             .header("x-forwarded-for", source)
             .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 5000))));
-        let request = match token {
-            Some(token) => request.header(header::COOKIE, format!("__Host-infraternal={token}")),
-            None => request,
-        };
+        if let Some(token) = token {
+            request = request.header("cookie", format!("__Host-infraternal-session-0-1={token}"));
+        }
         app.clone()
             .oneshot(request.body(Body::from("{}")).unwrap())
             .await

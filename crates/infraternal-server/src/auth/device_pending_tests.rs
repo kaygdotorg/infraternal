@@ -222,7 +222,7 @@ async fn browser(
         .extension(ConnectInfo(SocketAddr::new(v4(77), 5000)))
         .extension(ClientAddress(v4(77)));
     if let Some(cookie) = cookie {
-        request = request.header("cookie", format!("__Host-infraternal={cookie}"));
+        request = request.header("cookie", format!("__Host-infraternal-session-0-1={cookie}"));
     }
     app.clone()
         .oneshot(

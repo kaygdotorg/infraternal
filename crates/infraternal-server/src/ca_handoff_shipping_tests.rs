@@ -126,6 +126,7 @@ impl Drop for Fixture {
     }
 }
 
+/// Send one HTTP request to `path` at `address`, with an optional session token.
 async fn http(
     address: std::net::SocketAddr,
     path: &str,
@@ -133,7 +134,7 @@ async fn http(
 ) -> Option<serde_json::Value> {
     let mut socket = tokio::net::TcpStream::connect(address).await.ok()?;
     let cookie = token.map_or_else(String::new, |token| {
-        format!("Cookie: __Host-infraternal={token}\r\n")
+        format!("Cookie: __Host-infraternal-session-0-1={token}\r\n")
     });
     let request = format!(
         "{} {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: https://localhost\r\n{cookie}Content-Length: 0\r\nConnection: close\r\n\r\n",
@@ -587,6 +588,7 @@ pub(crate) async fn wire_send(
 pub(crate) async fn wire_read(socket: &mut Browser) -> bytes::Bytes {
     socket.read().await
 }
+/// Open a signed-in browser socket with `token` from `origin`.
 pub(crate) async fn connect_browser(
     address: std::net::SocketAddr,
     token: &str,
@@ -601,7 +603,9 @@ pub(crate) async fn connect_browser(
         .insert("Origin", origin.parse().unwrap());
     request.headers_mut().insert(
         "Cookie",
-        format!("__Host-infraternal={token}").parse().unwrap(),
+        format!("__Host-infraternal-session-0-1={token}")
+            .parse()
+            .unwrap(),
     );
     let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     socket

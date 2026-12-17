@@ -197,7 +197,10 @@ async fn revoke_live_host(
                 .uri("/remote/revocations")
                 .header("host", "localhost:4701")
                 .header("origin", "https://localhost:4701")
-                .header("cookie", format!("__Host-infraternal={}", fixture.cookie))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={}", fixture.cookie),
+                )
                 .header("content-type", "application/json")
                 .body(http_body_util::Full::new(bytes::Bytes::from(
                     serde_json::to_vec(&serde_json::json!({"host_id":host})).unwrap(),

@@ -21,7 +21,7 @@ with sqlite3.connect(sys.argv[1]) as db:
 `, server.dataDir + "/infraternal.sqlite"], { stdio: ["pipe", "ignore", "ignore"] });
   const ended = once(child, "exit"); child.stdin.end(JSON.stringify({ user, digest }));
   expect((await ended)[0]).toBe(0);
-  await context.addCookies([{ name: "__Host-infraternal", value: token, url: server.origin, secure: true, httpOnly: true, sameSite: "Strict" }]);
+  await context.addCookies([{ name: "__Host-infraternal-session-0-1", value: token, url: server.origin, secure: true, httpOnly: true, sameSite: "Strict" }]);
   return user;
 }
 

@@ -230,7 +230,7 @@ async fn api_key_lifetime_settings_validate_and_apply_to_existing_keys() {
     let id = fixture_key_id(&f.auth, &hash(&key)).await;
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (status, _, body) =
         http_post_json_with_cookie(&app, "security-settings", json!({}), &cookie).await;
     assert_eq!(status, StatusCode::OK);
@@ -282,6 +282,7 @@ async fn api_key_lifetime_settings_validate_and_apply_to_existing_keys() {
     );
 }
 
+/// API key settings change only for a live owner session on a fresh same-origin request.
 #[tokio::test]
 async fn api_key_settings_require_live_owner_and_fresh_same_origin_mutation() {
     use axum::{
@@ -291,7 +292,7 @@ async fn api_key_settings_require_live_owner_and_fresh_same_origin_mutation() {
     let f = fixture().await;
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let update = json!({"api_key_lifetime_days":1});
     bind_tap(
         &f.auth,

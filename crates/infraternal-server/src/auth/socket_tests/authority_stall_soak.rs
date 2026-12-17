@@ -122,7 +122,7 @@ async fn soak_server(
 async fn open_terminal(f: &Fixture, address: SocketAddr, session: [u8; 16]) -> Browser {
     sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen) VALUES(?,?,unixepoch(),unixepoch())")
         .bind(session.as_slice()).bind(&f.user).execute(&f.auth.pool).await.unwrap();
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

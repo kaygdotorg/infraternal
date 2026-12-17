@@ -34,6 +34,7 @@ async fn http_fixture() -> (UnlockFixture, Router) {
     let router = crate::ca_http::router(f.auth.auth.clone(), authority, clock);
     (f, router)
 }
+/// Build one CA route request with an optional Origin and session cookie.
 fn ca_request(
     path: &str,
     origin: Option<&str>,
@@ -48,7 +49,10 @@ fn ca_request(
         request = request.header(header::ORIGIN, origin);
     }
     if let Some(cookie) = cookie {
-        request = request.header(header::COOKIE, format!("__Host-infraternal={cookie}"));
+        request = request.header(
+            header::COOKIE,
+            format!("__Host-infraternal-session-0-1={cookie}"),
+        );
     }
     request.body(Body::from(body)).unwrap()
 }
@@ -266,6 +270,7 @@ async fn independent_review_ca_headers_are_refused_before_reading_an_unfinished_
     assert_eq!(result.unwrap().unwrap().status(), StatusCode::FORBIDDEN);
 }
 
+/// CA body reads from separate requests share one eight-request admission limit.
 #[tokio::test]
 async fn independent_review_ca_body_reads_share_the_eight_request_admission_limit() {
     let (f, app) = http_fixture().await;
@@ -287,7 +292,7 @@ async fn independent_review_ca_body_reads_share_the_eight_request_admission_limi
             .header(header::ORIGIN, ORIGIN)
             .header(
                 header::COOKIE,
-                format!("__Host-infraternal={}", f.auth.session),
+                format!("__Host-infraternal-session-0-1={}", f.auth.session),
             )
             .header(header::CONTENT_TYPE, "application/json")
             .body(body)
@@ -370,7 +375,7 @@ async fn ca_finish_body_deadline_returns_its_admission_slot() {
         .header(header::ORIGIN, ORIGIN)
         .header(
             header::COOKIE,
-            format!("__Host-infraternal={}", f.auth.session),
+            format!("__Host-infraternal-session-0-1={}", f.auth.session),
         )
         .body(Body::from_stream(futures_util::stream::pending::<
             std::result::Result<bytes::Bytes, std::io::Error>,

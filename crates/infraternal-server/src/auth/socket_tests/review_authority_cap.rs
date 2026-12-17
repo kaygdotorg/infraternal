@@ -169,7 +169,7 @@ async fn retries_whose_select_waits_stay_within_the_authority_cap() {
     let f = fixture_with_bootstrap(auth, token).await;
     let (f, address, server) =
         socket_fixture_from_fixture(f, Some(Duration::from_millis(25))).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let mut socket = admitted_socket(address, &cookie, "select stall").await;
     // Wait until the pool has settled at eight idle connections; a connection
     // still opening would otherwise count as held by the retries below.
@@ -213,7 +213,7 @@ async fn every_socket_in_a_full_place_storm_fails_closed_without_a_reply() {
         socket_fixture_from_fixture(fixture().await, Some(Duration::from_millis(25))).await;
     // Admit the sixteen sockets one at a time. The storm under test is the
     // calls below, made while every place is stalled, not the handshakes.
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let mut browsers = Vec::with_capacity(16);
     for _ in 0..16 {
         browsers.push(admitted_socket(address, &cookie, "access check storm").await);

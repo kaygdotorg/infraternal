@@ -1712,6 +1712,7 @@ async fn component_off_retires_idle_sockets_and_refuses_new_admission() {
     serving.abort();
 }
 
+/// A session cookie split across Cookie fields still authenticates the bootstrap owner.
 #[tokio::test]
 async fn split_cookie_fields_preserve_bootstrap_owner_authority() {
     let (_, _, cookie, _, address, serving, _, api) = fixture(false).await;
@@ -1740,7 +1741,7 @@ async fn split_cookie_fields_preserve_bootstrap_owner_authority() {
     }
     for invalid in [
         cookie.parse().unwrap(),
-        "__Host-infraternal=short".parse().unwrap(),
+        "__Host-infraternal-session-0-1=short".parse().unwrap(),
         axum::http::HeaderValue::from_bytes(b"other=\xff").unwrap(),
     ] {
         for invalid_first in [false, true] {

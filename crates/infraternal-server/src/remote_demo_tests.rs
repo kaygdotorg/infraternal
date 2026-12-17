@@ -382,7 +382,7 @@ async fn invitation_with_mode(
         .uri("/remote/invitations")
         .header("host", format!("localhost:{}", address.port()))
         .header("origin", origin)
-        .header("cookie", format!("__Host-infraternal={cookie}"))
+        .header("cookie", format!("__Host-infraternal-session-0-1={cookie}"))
         .header("content-type", "application/json")
         .body(http_body_util::Full::new(bytes::Bytes::from(body)))
         .unwrap();
@@ -647,6 +647,7 @@ async fn fixture_at_with_options(
     }
 }
 
+/// Open a browser WebSocket over TLS trusting `root`, from `origin`, signed in with `cookie`.
 async fn browser(address: SocketAddr, root: &X509, origin: &str, cookie: &str) -> Browser {
     let websocket_url = format!("wss://localhost:{}/v1/ws", address.port());
     let mut request = websocket_url.into_client_request().unwrap();
@@ -655,7 +656,9 @@ async fn browser(address: SocketAddr, root: &X509, origin: &str, cookie: &str) -
         .insert("origin", origin.parse().unwrap());
     request.headers_mut().insert(
         "cookie",
-        format!("__Host-infraternal={cookie}").parse().unwrap(),
+        format!("__Host-infraternal-session-0-1={cookie}")
+            .parse()
+            .unwrap(),
     );
     let (mut browser, _) = tokio_tungstenite::client_async(request, tls(address, root).await)
         .await

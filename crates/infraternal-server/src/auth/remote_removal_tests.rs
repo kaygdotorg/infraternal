@@ -1034,7 +1034,10 @@ async fn forget_response(f: &Fixture, host: Uuid) -> axum::response::Response {
                 .uri("/remote/hosts/forget")
                 .header("origin", ORIGIN)
                 .header("content-type", "application/json")
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={}", f.session),
+                )
                 .body(axum::body::Body::from(json!({"host_id":host}).to_string()))
                 .unwrap(),
         )
@@ -1269,7 +1272,10 @@ async fn removal_start_status(f: &Fixture, host: Uuid) -> axum::http::StatusCode
                 .uri("/remote/hosts/remove/start")
                 .header("origin", ORIGIN)
                 .header("content-type", "application/json")
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={}", f.session),
+                )
                 .body(axum::body::Body::from(json!({"host_id":host}).to_string()))
                 .unwrap(),
         )
@@ -1293,7 +1299,10 @@ async fn owner_post_status(
                 .uri(path)
                 .header("origin", ORIGIN)
                 .header("content-type", "application/json")
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={}", f.session),
+                )
                 .body(axum::body::Body::from(payload.to_string()))
                 .unwrap(),
         )
@@ -1318,7 +1327,10 @@ async fn removal_json(
                 .uri(path)
                 .header("origin", ORIGIN)
                 .header("content-type", "application/json")
-                .header("cookie", format!("__Host-infraternal={session}"))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={session}"),
+                )
                 .body(axum::body::Body::from(payload.to_string()))
                 .unwrap(),
         )
@@ -2679,7 +2691,7 @@ async fn approved_host_removal_ends_native_console_session_and_socket() {
             .await
             .unwrap();
     });
-    let cookie = format!("__Host-infraternal={console}");
+    let cookie = format!("__Host-infraternal-session-0-1={console}");
     let (mut console_ws, _) = tokio_tungstenite::connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -3107,7 +3119,10 @@ async fn non_owner_gets_no_server_agent_reason() {
                 .uri("/remote/hosts/remove/start")
                 .header("origin", ORIGIN)
                 .header("content-type", "application/json")
-                .header("cookie", format!("__Host-infraternal={session}"))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={session}"),
+                )
                 .body(Body::from(
                     json!({"host_id": host, "uninstall": true}).to_string(),
                 ))

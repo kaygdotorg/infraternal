@@ -3,10 +3,11 @@ use super::*;
 
 const SECOND: i64 = 1_000_000_000;
 
+/// Run one recovery `action` at `now`, signed in or not, and return its answer.
 async fn attempt(f: &Fixture, action: &str, now: i64, signed_in: bool) -> Value {
     f.auth.set_test_http_time(now);
     let cookie = if signed_in {
-        format!("__Host-infraternal={}", f.session)
+        format!("__Host-infraternal-session-0-1={}", f.session)
     } else {
         String::new()
     };

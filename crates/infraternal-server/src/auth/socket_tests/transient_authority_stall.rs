@@ -14,7 +14,7 @@ async fn welcomed_with_short_reads(
 ) {
     let (f, address, server) =
         socket_fixture_from_fixture(fixture().await, Some(Duration::from_millis(25))).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

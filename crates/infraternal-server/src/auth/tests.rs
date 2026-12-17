@@ -692,7 +692,7 @@ async fn recovery_delay_cancel_and_replacement_revokes_every_capability() {
 async fn recovery_http_live_same_account_is_immediate() {
     let f = fixture_v2().await;
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (status, _, body) = http_post_json_with_cookie(
         &app,
         "recovery-start",
@@ -731,7 +731,7 @@ async fn recovery_http_other_expired_pending_and_missing_sessions_wait() {
                 .unwrap();
         }
         let app = router(f.auth.clone());
-        let cookie = format!("__Host-infraternal={}", f.session);
+        let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
         let (status, _, body) = http_post_json_with_optional_cookie(
             &app,
             "recovery-start",
@@ -1110,7 +1110,10 @@ async fn device_join_request_inspects_as_a_key_and_mode_bound_machine_join() {
                 .uri("/auth/device-inspect")
                 .header("content-type", "application/json")
                 .header("origin", ORIGIN)
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={}", f.session),
+                )
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&json!({"code": approval["user_code"]})).unwrap(),
                 ))
@@ -1171,7 +1174,10 @@ async fn device_join_approval_refuses_a_member_session() {
                 .uri("/auth/device-inspect")
                 .header("content-type", "application/json")
                 .header("origin", ORIGIN)
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={}", f.session),
+                )
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&json!({"code": approval["user_code"]})).unwrap(),
                 ))
@@ -1195,7 +1201,10 @@ async fn device_join_approval_refuses_a_member_session() {
                 .uri("/auth/device-inspect")
                 .header("content-type", "application/json")
                 .header("origin", ORIGIN)
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={}", f.session),
+                )
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&json!({"code": approval["user_code"]})).unwrap(),
                 ))
@@ -1211,7 +1220,10 @@ async fn device_join_approval_refuses_a_member_session() {
                 .uri("/auth/device-approve-start")
                 .header("content-type", "application/json")
                 .header("origin", ORIGIN)
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={}", f.session),
+                )
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&json!({"code": approval["user_code"]})).unwrap(),
                 ))
@@ -1265,7 +1277,10 @@ async fn device_join_code_allows_only_five_inspection_attempts() {
                     .uri("/auth/device-inspect")
                     .header("content-type", "application/json")
                     .header("origin", ORIGIN)
-                    .header("cookie", format!("__Host-infraternal={}", f.session))
+                    .header(
+                        "cookie",
+                        format!("__Host-infraternal-session-0-1={}", f.session),
+                    )
                     .body(axum::body::Body::from(
                         serde_json::to_vec(&json!({"code": approval["user_code"]})).unwrap(),
                     ))
@@ -1302,7 +1317,7 @@ async fn http_csrf_cookie_flags_body_limit_and_latency_evidence() {
             .clone()
             .oneshot(request(
                 "https://evil.example.test",
-                &format!("__Host-infraternal={}", f.session)
+                &format!("__Host-infraternal-session-0-1={}", f.session)
             ))
             .await
             .unwrap()
@@ -1391,7 +1406,10 @@ async fn http_csrf_cookie_flags_body_limit_and_latency_evidence() {
 
     // A response delayed from the older login may add its cookie back to the jar,
     // but the new login's higher sequence still selects the right device.
-    let combined = format!("__Host-infraternal={}; {current_cookie}", f.session);
+    let combined = format!(
+        "__Host-infraternal-session-0-1={}; {current_cookie}",
+        f.session
+    );
     let switched = axum::http::Request::builder()
         .method("POST")
         .uri("/auth/session")
@@ -2768,7 +2786,7 @@ async fn audit_logout_survives_admission_exhaustion() {
         .header(axum::http::header::ORIGIN, ORIGIN)
         .header(
             axum::http::header::COOKIE,
-            format!("__Host-infraternal={}", f.session),
+            format!("__Host-infraternal-session-0-1={}", f.session),
         )
         .body(axum::body::Body::from("{}"))
         .unwrap();
@@ -2895,7 +2913,7 @@ async fn assert_native_console_revocation(f: &Fixture, token: &str) {
     // Keep the browser refresh on the same clock as the direct passkey ceremony.
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (status, _, sessions) =
         http_post_json_with_cookie(&app, "native-sessions", json!({}), &cookie).await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -2915,7 +2933,7 @@ async fn assert_native_console_revocation(f: &Fixture, token: &str) {
     let intruder = random();
     sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'other','Browser',?,0,1)")
         .bind(hash(&intruder)).bind(NOW + 60).execute(&f.auth.pool).await.unwrap();
-    let other_cookie = format!("__Host-infraternal={intruder}");
+    let other_cookie = format!("__Host-infraternal-session-0-1={intruder}");
     let (status, _, others) =
         http_post_json_with_cookie(&app, "native-sessions", json!({}), &other_cookie).await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -2941,7 +2959,7 @@ async fn native_sign_in_security_invariants() {
     let mut f = fixture().await;
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
 
     // 1. native-revoke must refuse an ordinary browser session (native_console=0).
     let browser_seq: i64 =
@@ -3444,7 +3462,7 @@ async fn audit_recovery_session_expiring_during_verification_keeps_delay() {
     let pause = Arc::new(RecoveryPause::default());
     *f.auth.recovery_pause.lock().await = Some(pause.clone());
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let body = json!({"username":"owner","verifier":recovery_verifier(&f.words)});
     let request = tokio::spawn(async move {
         http_post_json_with_cookie(&app, "recovery-start", body, &cookie).await
@@ -3502,7 +3520,7 @@ async fn audit_recovery_pending_is_visible_to_signed_in_device() {
         .await
         .unwrap();
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (status, _, body) = http_post_json_with_cookie(&app, "session", json!({}), &cookie).await;
     assert_eq!(status, axum::http::StatusCode::OK);
     let disclosed = body

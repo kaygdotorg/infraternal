@@ -297,7 +297,10 @@ impl Call<'_> {
             request = request.header("Origin", origin);
         }
         if let Some(session) = self.session {
-            request = request.header("Cookie", format!("__Host-infraternal={}", token(session)));
+            request = request.header(
+                "Cookie",
+                format!("__Host-infraternal-session-0-1={}", token(session)),
+            );
         }
         if let Some(bearer) = self.bearer {
             request = request.header("Authorization", format!("Bearer {bearer}"));
@@ -899,7 +902,10 @@ async fn caps_per_user_and_total() {
                 .uri("/auth/anchor-start")
                 .header("Content-Type", "application/json")
                 .header("Origin", ORIGIN)
-                .header("Cookie", format!("__Host-infraternal={}", token("one-d")))
+                .header(
+                    "Cookie",
+                    format!("__Host-infraternal-session-0-1={}", token("one-d")),
+                )
                 .body(Body::from("{}"))
                 .unwrap(),
         )

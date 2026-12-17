@@ -554,7 +554,7 @@ impl Server {
             .insert("origin", ORIGIN.parse().expect("origin"));
         request.headers_mut().insert(
             "cookie",
-            format!("__Host-infraternal={session}")
+            format!("__Host-infraternal-session-0-1={session}")
                 .parse()
                 .expect("cookie"),
         );

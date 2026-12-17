@@ -38,7 +38,7 @@ async fn account_isolation_at_capacity(recovery: bool) {
         let mut devices = Vec::new();
         let count = if index == 0 { 16 } else { 4 };
         for _ in 0..count {
-            let cookie = format!("__Host-infraternal={session}");
+            let cookie = format!("__Host-infraternal-session-0-1={session}");
             let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
                 .await
                 .unwrap();

@@ -58,7 +58,7 @@ async fn request_from(
         .header("origin", origin)
         .extension(crate::runtime::ClientAddress(source));
     if let Some(cookie) = cookie {
-        builder = builder.header("cookie", format!("__Host-infraternal={cookie}"));
+        builder = builder.header("cookie", format!("__Host-infraternal-session-0-1={cookie}"));
     }
     app.clone()
         .oneshot(

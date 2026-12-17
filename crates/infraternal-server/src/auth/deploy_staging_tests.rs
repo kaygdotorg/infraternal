@@ -121,6 +121,7 @@ impl Drop for Unit {
     }
 }
 
+/// POST `body` to `path` on the staging listener at `address`, signed in with `cookie`.
 async fn post(address: SocketAddr, cookie: &str, path: &str, body: Value) -> Value {
     let socket = tokio::net::TcpStream::connect(address).await.unwrap();
     let (mut sender, connection) =
@@ -133,7 +134,10 @@ async fn post(address: SocketAddr, cookie: &str, path: &str, body: Value) -> Val
         .uri(path)
         .header(header::HOST, "localhost")
         .header(header::ORIGIN, ORIGIN)
-        .header(header::COOKIE, format!("__Host-infraternal={cookie}"))
+        .header(
+            header::COOKIE,
+            format!("__Host-infraternal-session-0-1={cookie}"),
+        )
         .header(header::CONTENT_TYPE, "application/json")
         .body(http_body_util::Full::new(bytes::Bytes::from(
             serde_json::to_vec(&body).unwrap(),

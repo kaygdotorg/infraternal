@@ -89,7 +89,7 @@ class Viewer:
         r, w = await asyncio.open_connection('127.0.0.1', port, ssl=ctx, server_hostname='localhost')
         key = base64.b64encode(os.urandom(16)).decode()
         w.write((f'GET /v1/ws HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: https://localhost:{port}\r\n'
-                 f'Cookie: __Host-infraternal={token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                 f'Cookie: __Host-infraternal-session-0-1={token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
                  f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
         await w.drain()
         resp = await r.readuntil(b'\r\n\r\n')

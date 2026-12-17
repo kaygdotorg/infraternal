@@ -70,7 +70,7 @@ async fn wait_inactive(pool: &sqlx::SqlitePool, connection_id: &[u8; 16]) {
 #[tokio::test]
 async fn expired_resume_is_welcomed_fresh_on_the_same_socket() {
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut first, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

@@ -1954,13 +1954,13 @@ impl AsyncWrite for WsByteStream {
     }
 }
 
-/// Unit tests for embedded-host refusal, fail-closed lease gating, update freeze, real `Auth::logout`
-/// live revocation, and account/session-bound relay admission (#580).
 /// The lease's device step after the server stopped relaying terminals (#893).
 #[cfg(all(test, feature = "remote", feature = "mesh"))]
 #[path = "browser_mesh_lease_tests.rs"]
 mod lease_tests;
 
+/// Unit tests for embedded-host refusal, fail-closed lease gating, update freeze, real `Auth::logout`
+/// live revocation, and account/session-bound relay admission (#580).
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2015,7 +2015,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let cookie = format!("__Host-infraternal={token}");
+        let cookie = format!("__Host-infraternal-session-0-1={token}");
         (auth, user_id, token, cookie)
     }
 

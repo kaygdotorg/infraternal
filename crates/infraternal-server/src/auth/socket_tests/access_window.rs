@@ -9,7 +9,7 @@ type Browser =
 
 /// Open the fixture's browser socket and finish the protocol greeting.
 async fn browser(f: &Fixture, address: SocketAddr) -> Browser {
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

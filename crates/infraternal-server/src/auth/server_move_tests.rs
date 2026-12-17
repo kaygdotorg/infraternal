@@ -444,7 +444,7 @@ async fn post(
                 .method("POST")
                 .uri(format!("/auth/{action}"))
                 .header("Origin", origin)
-                .header("Cookie", format!("__Host-infraternal={token}"))
+                .header("Cookie", format!("__Host-infraternal-session-0-1={token}"))
                 .header("Content-Type", "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -870,7 +870,7 @@ async fn a_member_is_refused_every_move_action_and_cannot_starve_the_owner() {
                     .method("POST")
                     .uri(format!("/auth/{action}"))
                     .header("Origin", ORIGIN)
-                    .header("Cookie", format!("__Host-infraternal={token}"))
+                    .header("Cookie", format!("__Host-infraternal-session-0-1={token}"))
                     .header("Content-Type", "application/json")
                     .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
                         source, 5000,
@@ -943,7 +943,7 @@ async fn the_starting_browser_keeps_its_cookie_for_the_handoff() {
                         .method("POST")
                         .uri(format!("/auth/{action}"))
                         .header("Origin", ORIGIN)
-                        .header("Cookie", format!("__Host-infraternal={token}"))
+                        .header("Cookie", format!("__Host-infraternal-session-0-1={token}"))
                         .header("Content-Type", "application/json")
                         .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
                             source, 5000,
@@ -1002,7 +1002,10 @@ async fn the_handoff_reply_sets_only_the_moved_cookie() {
                 .uri("/auth/move-handoff-redeem")
                 .header("Origin", NEW)
                 // A cookie for the new address that no longer names a live sign-in.
-                .header("Cookie", format!("__Host-infraternal={}", random()))
+                .header(
+                    "Cookie",
+                    format!("__Host-infraternal-session-0-1={}", random()),
+                )
                 .header("Content-Type", "application/json")
                 .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
                     source, 5000,

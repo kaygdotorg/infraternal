@@ -37,7 +37,7 @@ async fn workspace_fixture() -> (Fixture, std::path::PathBuf) {
 
 /// Complete the normal control-link admission with the registered login.
 async fn connect(address: SocketAddr, session: &str) -> (WorkspaceSocket, String) {
-    let cookie = format!("__Host-infraternal={session}");
+    let cookie = format!("__Host-infraternal-session-0-1={session}");
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

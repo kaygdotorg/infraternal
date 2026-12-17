@@ -87,7 +87,7 @@ async fn review_mesh_headroom_snapshot_does_not_close_shared_socket() {
         infraternal_protocol::MAX_FRAME_LEN,
         std::fs::read_to_string("/proc/loadavg").unwrap().trim()
     );
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

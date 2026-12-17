@@ -104,7 +104,7 @@ async fn mesh_snapshot_keystroke_latency_at_10000_nodes() {
         infraternal_protocol::MAX_FRAME_LEN,
         std::fs::read_to_string("/proc/loadavg").unwrap().trim()
     );
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) =
         tokio_tungstenite::connect_async_with_config(test_ws_request(address, &cookie), None, true)
             .await

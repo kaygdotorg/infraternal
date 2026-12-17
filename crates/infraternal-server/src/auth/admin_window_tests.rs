@@ -29,7 +29,7 @@ async fn shortening_the_admin_window_applies_to_an_existing_session() {
     let now = NOW + 600;
     f.auth.set_test_http_time(now);
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (_, _, body) =
         http_post_json_with_cookie(&app, "security-settings", json!({}), &cookie).await;
     assert_eq!(body["admin_window_minutes"], 60);
@@ -62,7 +62,7 @@ async fn shortening_the_admin_window_applies_to_an_existing_session() {
         now,
     )
     .await;
-    let editor_cookie = format!("__Host-infraternal={editor}");
+    let editor_cookie = format!("__Host-infraternal-session-0-1={editor}");
     assert_eq!(
         http_post_json_with_cookie(
             &app,
@@ -167,7 +167,7 @@ async fn every_fresh_session_route_answers_428_when_the_window_has_closed() {
         .await
         .unwrap();
     f.auth.set_test_http_time(NOW);
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let host = Uuid::new_v4();
     let remote = crate::remote_removal_http::router(
         f.auth.clone(),

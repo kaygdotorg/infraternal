@@ -16,7 +16,7 @@ async fn recovery_rotation_requires_session_and_replaces_legacy_envelope() {
         .await
         .unwrap();
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (status, _, state) = http_post_json_with_cookie(&app, "session", json!({}), &cookie).await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(state["recovery_words_need_replacing"], true);
@@ -112,7 +112,7 @@ async fn recovery_phrase_routes_are_removed_and_words_fail_closed() {
 async fn recovery_rotation_denies_pending_expired_and_stale_sessions() {
     let f = fixture().await;
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let words = bip39::Mnemonic::generate(bip39::WordCount::Words24)
         .unwrap()
         .to_string();
@@ -171,7 +171,7 @@ async fn reviewer_concurrent_signed_in_rotations_commit_once() {
         .await
         .unwrap();
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let words = bip39::Mnemonic::generate(bip39::WordCount::Words24)
         .unwrap()
         .to_string();
@@ -254,7 +254,7 @@ async fn recovery_rotation_cannot_follow_a_cookie_account_switch() {
     let token = random();
     sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,tap_action) VALUES (?,?,'other device',unixepoch()+60,unixepoch(),?)").bind(hash(&token)).bind(&other).bind(rotation_tap()).execute(&f.auth.pool).await.unwrap();
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={token}");
+    let cookie = format!("__Host-infraternal-session-0-1={token}");
     let words = bip39::Mnemonic::generate(bip39::WordCount::Words24)
         .unwrap()
         .to_string();

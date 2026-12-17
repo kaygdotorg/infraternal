@@ -26,7 +26,10 @@ async fn anchor_answer(
         request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
     }
     if let Some(cookie) = cookie {
-        request = request.header(header::COOKIE, format!("__Host-infraternal={cookie}"));
+        request = request.header(
+            header::COOKIE,
+            format!("__Host-infraternal-session-0-1={cookie}"),
+        );
     }
     let response = app
         .clone()

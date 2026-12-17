@@ -1378,7 +1378,7 @@ async fn people_refuses_to_revoke_last_ready_ca_copy_with_or_without_remote() {
             axum::http::Request::post("/auth/people-role")
                 .header("origin", ORIGIN)
                 .header("content-type", "application/json")
-                .header("cookie", format!("__Host-infraternal={owner}"))
+                .header("cookie", format!("__Host-infraternal-session-0-1={owner}"))
                 .body(axum::body::Body::from(
                     json!({"id":user,"role":"member"}).to_string(),
                 ))

@@ -136,7 +136,7 @@ def checksums(directory):
 
 def unlocked(config):
     request = urllib.request.Request(config["health"] + "/remote/ca/status", data=b"", headers={
-        "Origin": config["origin"], "Cookie": "__Host-infraternal=" + config["session"],
+        "Origin": config["origin"], "Cookie": "__Host-infraternal-session-0-1=" + config["session"],
         "User-Agent": "infraternal-deploy"})
     with local_http(request) as response:
         status = json.loads(response.read(4096))

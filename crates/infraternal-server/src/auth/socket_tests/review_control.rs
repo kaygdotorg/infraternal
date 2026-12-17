@@ -22,7 +22,7 @@ async fn review_pending_mesh_write_keeps_control_dispatch_available() {
     let (auth, token) = empty_with_pool(pool).await;
     let f = fixture_with_bootstrap(auth, token).await;
     let (f, address, server) = socket_fixture_from_fixture(f, Some(Duration::from_secs(2))).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -169,7 +169,7 @@ async fn pending_mesh_writers_preserve_authority_pool_capacity() {
     let (auth, token) = empty_with_pool(pool).await;
     let f = fixture_with_bootstrap(auth, token).await;
     let (f, address, server) = socket_fixture_from_fixture(f, Some(Duration::from_secs(2))).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let mut sockets = Vec::new();
     for _ in 0..8 {
         let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
