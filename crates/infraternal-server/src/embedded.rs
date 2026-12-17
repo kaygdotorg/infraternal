@@ -888,7 +888,7 @@ impl EmbeddedAgent {
     }
 
     /// Apply a passed enrollment's explicit login restore and require the host's durable receipt.
-    #[cfg(all(feature = "remote", any(feature = "mesh", feature = "ssh", test)))]
+    #[cfg(all(feature = "remote", any(feature = "mesh", test)))]
     pub(crate) async fn restore_login(&self, person: uuid::Uuid) -> Result<(), AgentError> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]

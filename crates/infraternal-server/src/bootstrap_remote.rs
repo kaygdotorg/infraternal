@@ -1202,40 +1202,13 @@ impl Backend for RemoteBackend {
     }
     fn completed<'a>(&'a self, authority: &'a Authority, host: Uuid) -> Operation<'a, ()> {
         Box::pin(async move {
-            // Only a confirmed new enrollment restores login access. Reconnect
-            // and terminal opens never clear a persisted revocation marker.
-            let actor = self.actor(authority, host).await?;
-            if let Ok(person) = Uuid::parse_str(&authority.owner) {
-                self.authorize(authority).await?;
-                restore_login_access(&actor, person).await?;
-                let account = if authority.api_key_hash().is_some() {
-                    crate::preferred_accounts::resolve_for_key(
-                        &self.issuer.store().0,
-                        &authority.owner,
-                        host,
-                    )
-                    .await
-                    .map_err(|_| unavailable())?
-                } else {
-                    crate::preferred_accounts::resolve(
-                        &self.issuer.store().0,
-                        &authority.owner,
-                        &crate::auth::hash(cookie(authority)?),
-                        Some(host),
-                    )
-                    .await
-                    .map_err(|_| unavailable())?
-                };
-                let grant = crate::login_access::grant(
-                    &self.issuer.store().0,
-                    &authority.owner,
-                    Some(host),
-                )
-                .await
-                .map_err(|_| unavailable())?;
-                confirm_preferred_login(&actor, person, account, grant).await?;
-                self.authorize(authority).await?;
-            }
+            // Completion needs the installed infraternal agent's authenticated route, and the
+            // person's authority still valid once it is found. It asks the device nothing about
+            // logins: the server neither prepares a login nor lifts a refusal on a device
+            // (signed opens, #1118). A device refuses both, and only the device decides who
+            // may log in there.
+            self.actor(authority, host).await?;
+            self.authorize(authority).await?;
             self.finish_completion(&authority.owner, authority.batch, host)
                 .await
         })
@@ -1320,33 +1293,12 @@ fn being_added() -> Failure {
     Failure::install("This host is already being added. Wait for its setup steps to finish.")
 }
 
+/// The setup failure when the installed infraternal agent never connected back in time.
 fn route_unavailable() -> Failure {
     Failure::install("The infraternal agent did not connect. Check the host's service and network.")
 }
 
-/// Confirms an enrolled host can open its selected login before add-host completes.
-async fn confirm_preferred_login(
-    actor: &EmbeddedAgent,
-    person: Uuid,
-    account: Option<String>,
-    grant: crate::embedded::LoginGrant,
-) -> Result<(), Failure> {
-    // The PTY probe alone bypasses preferred account/PAM admission. Reuse the
-    // exact preparation path used before real terminal opens, after restoration.
-    tokio::time::timeout(Duration::from_secs(10), actor.prepare_login(person, account, grant))
-        .await.map_err(|_| unavailable())?.map_err(|_| Failure::install(
-            "The host connected, but its preferred account login could not open. Check the host login path and try again."))
-}
-
-/// Restore the approved owner's login before declaring the SSH installation ready.
-async fn restore_login_access(actor: &EmbeddedAgent, person: Uuid) -> Result<(), Failure> {
-    actor.restore_login(person).await.map_err(|_| {
-        Failure::install(
-            "The host's login access could not be restored. Check its service and add the host again.",
-        )
-    })
-}
-
+/// The person's sign-in cookie this setup runs under, as text.
 fn cookie(authority: &Authority) -> Result<&str, Failure> {
     std::str::from_utf8(authority.session().ok_or_else(unavailable)?.expose())
         .map_err(|_| unavailable())

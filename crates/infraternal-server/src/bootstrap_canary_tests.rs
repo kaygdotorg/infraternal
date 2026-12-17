@@ -18,8 +18,6 @@ use tokio::{
 struct Replies {
     /// The `terminal.login.restore` reply; a restore without one fails the test.
     restoration: Option<&'static [u8]>,
-    /// Whether `terminal.login.prepare` succeeds; a preparation without one fails the test.
-    preparation: Option<bool>,
     /// The `terminal.readiness` reply; a readiness call without one fails the test.
     readiness: Option<&'static [u8]>,
 }
@@ -44,6 +42,10 @@ fn call_response(
         action_id, "terminal.open",
         "the server opens no terminal on a device"
     );
+    assert_ne!(
+        action_id, "terminal.login.prepare",
+        "the server prepares no login on a device (#1118)"
+    );
     match action_id {
         "terminal.login.restore" => {
             let input: serde_json::Value = serde_json::from_slice(input_json).unwrap();
@@ -52,16 +54,6 @@ fn call_response(
                 call_id,
                 ok: true,
                 json: replies.restoration.expect("unexpected restoration request"),
-            }
-        }
-        "terminal.login.prepare" => {
-            let input: serde_json::Value = serde_json::from_slice(input_json).unwrap();
-            assert_eq!(input["person"], Uuid::from_u128(0x88).to_string());
-            assert_eq!(input["account"], "deploy");
-            Frame::Result {
-                call_id,
-                ok: replies.preparation.expect("unexpected login preparation"),
-                json: br#"{"prepared":true}"#,
             }
         }
         "terminal.readiness" => Frame::Result {
@@ -152,7 +144,6 @@ fn readiness_device(
         peer,
         Replies {
             restoration: None,
-            preparation: None,
             readiness,
         },
         Some(sender),
@@ -326,35 +317,6 @@ fn readiness_outcome_accepts_only_the_two_shapes() {
     assert!(readiness_outcome(br"[true,null]").is_err());
 }
 
-/// Re-enrollment passes only on the exact `{"restored":true}` reply; any other shape fails closed.
-#[tokio::test]
-async fn reenrollment_requires_exact_restoration_acknowledgement() {
-    for (json, success) in [
-        (br#"{"restored":true}"#.as_slice(), true),
-        (br#"{"restored":false}"#.as_slice(), false),
-        (br"[true]".as_slice(), false),
-        (br#"{"restored":true,"extra":1}"#.as_slice(), false),
-        (br#"{"revoked":true}"#.as_slice(), false),
-    ] {
-        let (socket, peer) = UnixStream::pair().unwrap();
-        let task = tokio::spawn(device_peer(
-            peer,
-            Replies {
-                restoration: Some(json),
-                preparation: None,
-                readiness: None,
-            },
-            None,
-        ));
-        let actor = EmbeddedAgent::from_test_socket(socket);
-        let outcome = restore_login_access(&actor, Uuid::from_u128(0x88)).await;
-        assert_eq!(outcome.is_ok(), success);
-        drop(actor);
-        task.abort();
-        let _ = task.await;
-    }
-}
-
 /// Only the approved owner can spend a new enrollment's restore, and a second
 /// open after its acknowledgement must not ask the host to restore again.
 #[tokio::test]
@@ -381,7 +343,6 @@ async fn system_enrollment_restores_its_owner_once() {
         peer,
         Replies {
             restoration: Some(br#"{"restored":true}"#),
-            preparation: None,
             readiness: None,
         },
         None,
@@ -500,63 +461,4 @@ async fn system_enrollment_restore_refuses_removing_or_unconfirmed_cleanup_host(
             .is_err(),
         "pending host removal must refuse restore"
     );
-}
-
-/// Fail readiness if the selected login refuses preparation.
-#[tokio::test]
-async fn readiness_refuses_a_host_whose_preferred_login_path_fails() {
-    let (socket, peer) = UnixStream::pair().unwrap();
-    let task = tokio::spawn(device_peer(
-        peer,
-        Replies {
-            restoration: None,
-            preparation: Some(false),
-            readiness: None,
-        },
-        None,
-    ));
-    let actor = EmbeddedAgent::from_test_socket(socket);
-    assert!(
-        confirm_preferred_login(
-            &actor,
-            Uuid::from_u128(0x88),
-            Some("deploy".into()),
-            crate::embedded::LoginGrant::default(),
-        )
-        .await
-        .is_err()
-    );
-    drop(actor);
-    task.abort();
-    let _ = task.await;
-}
-
-/// Prepare readiness with the same person, named account and grant as a terminal.
-#[tokio::test]
-async fn readiness_prepares_the_same_person_and_preferred_account_as_terminals() {
-    let (socket, peer) = UnixStream::pair().unwrap();
-    let task = tokio::spawn(device_peer(
-        peer,
-        Replies {
-            restoration: None,
-            preparation: Some(true),
-            readiness: None,
-        },
-        None,
-    ));
-    let actor = EmbeddedAgent::from_test_socket(socket);
-    confirm_preferred_login(
-        &actor,
-        Uuid::from_u128(0x88),
-        Some("deploy".into()),
-        crate::embedded::LoginGrant {
-            accounts: ["deploy".to_owned()].into(),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    drop(actor);
-    task.abort();
-    let _ = task.await;
 }
