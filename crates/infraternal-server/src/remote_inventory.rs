@@ -417,7 +417,7 @@ mod tests {
     async fn admitted_hosts_are_account_scoped_offline_and_revocation_filtered() {
         let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
         sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,os) VALUES(?,'operator@worker','Debian GNU/Linux')").bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('other','Other',0,'fixture','other','Other')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('other',0,'fixture','other','Other')").execute(&pool).await.unwrap();
         let foreign = Uuid::from_u128(43);
         sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'other','rootless',1002,100)").bind(foreign.as_bytes().as_slice()).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO remote_certificates(fingerprint,host_id,issuer_fingerprint,public_key,not_before,not_after,execution_uid) VALUES(?1,?2,?3, ?4,100,604900,(SELECT execution_uid FROM remote_hosts WHERE id=?2))").bind([2u8;32].as_slice()).bind(foreign.as_bytes().as_slice()).bind([3u8;32].as_slice()).bind([4u8;32].as_slice()).execute(&pool).await.unwrap();

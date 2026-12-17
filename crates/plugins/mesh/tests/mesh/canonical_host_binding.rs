@@ -5,6 +5,7 @@ use infraternal_plugin_mesh::{
     api::{MeshApiError, MeshService},
     policy::model::PublicKey,
 };
+/// Enrollment binds a host only by the canonical spelling of its UUID.
 #[tokio::test]
 async fn enrollment_requires_canonical_host_uuid_spelling() {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -16,7 +17,7 @@ async fn enrollment_requires_canonical_host_uuid_spelling() {
         .run(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
     let host = uuid::Uuid::from_u128(42);
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)").bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());

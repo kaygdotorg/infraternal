@@ -40,7 +40,11 @@ async fn login_host_action(
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'person','person',1,'test')").bind(person.to_string()).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES (?,'person',1,'test')")
+        .bind(person.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE remote_hosts SET owner_id=? WHERE id=?")
         .bind(person.to_string())
         .bind(host.as_bytes().as_slice())
@@ -646,8 +650,11 @@ async fn pending_revocation_survives_database_reopen_before_acceptance() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'person','person',1,'test')")
-        .bind(person.to_string()).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES (?,'person',1,'test')")
+        .bind(person.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE remote_hosts SET owner_id=? WHERE id=?")
         .bind(person.to_string())
         .bind(host.as_bytes().as_slice())

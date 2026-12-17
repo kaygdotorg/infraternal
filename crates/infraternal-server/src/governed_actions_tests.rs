@@ -406,8 +406,7 @@ async fn seed(pool: &SqlitePool) {
         ("member", 0, 0),
         ("other", 0, 0),
     ] {
-        sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES(?,?,?,?,'fixture',?,?)")
-            .bind(id)
+        sqlx::query("INSERT INTO users(id,owner,admin,recovery_hash,username,display_name) VALUES(?,?,?,'fixture',?,?)")
             .bind(id)
             .bind(owner)
             .bind(admin)

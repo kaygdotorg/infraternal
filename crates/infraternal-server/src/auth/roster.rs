@@ -144,8 +144,8 @@ mod tests {
         .unwrap();
         auth.set_test_http_time(NOW);
         for (user, owner) in [("one", 1), ("two", 0)] {
-            sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,?,?,'unused',?,?)")
-                .bind(user).bind(user).bind(owner).bind(user).bind(user).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,?,'unused',?,?)")
+                .bind(user).bind(owner).bind(user).bind(user).execute(&pool).await.unwrap();
             sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh) VALUES (?,?,'browser',?,?)")
                 .bind(hash(&token(user))).bind(user).bind(NOW + 100).bind(NOW).execute(&pool).await.unwrap();
         }

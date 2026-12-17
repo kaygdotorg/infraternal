@@ -640,7 +640,7 @@ async fn a_revoked_persons_report_waits_in_the_owners_inbox() {
     store.set_auth(f.auth.clone());
     let mut events = f.auth.inbox_events(Some(&f.user));
     let other = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused','other','Other')")
         .bind(&other)
         .execute(&f.auth.pool)
         .await
@@ -694,7 +694,7 @@ async fn a_revoked_persons_report_waits_in_the_owners_inbox() {
     assert_eq!(shown["person_id"], json!(person));
     // J323 (84303): the owner sees who, not only an id.
     let expected: String = sqlx::query_scalar(
-        "SELECT COALESCE(NULLIF(display_name,''), NULLIF(name,''), username) FROM users WHERE id=?",
+        "SELECT COALESCE(NULLIF(display_name,''), username) FROM users WHERE id=?",
     )
     .bind(person.to_string())
     .fetch_one(&f.auth.pool)
@@ -1203,7 +1203,10 @@ async fn forget_rechecks_state_owner_and_admin_window() {
         let host = forget_fixture(&f, true).await;
         match rule {
             "other-owner" => {
-                sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES('other','other',0,'unused')").execute(&f.auth.pool).await.unwrap();
+                sqlx::query("INSERT INTO users(id,owner,recovery_hash) VALUES('other',0,'unused')")
+                    .execute(&f.auth.pool)
+                    .await
+                    .unwrap();
                 sqlx::query("UPDATE remote_hosts SET owner_id='other' WHERE id=?")
                     .bind(host.as_bytes().as_slice())
                     .execute(&f.auth.pool)
@@ -2253,7 +2256,7 @@ async fn removing_enrolled_device_ends_mesh_and_linked_console_sign_in() {
     .unwrap();
 
     // Another person's host or a malformed host_id cannot be linked.
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('other',0,'unused','other','Other')")
         .execute(&f.auth.pool).await.unwrap();
     let other_host = Uuid::new_v4();
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'other','device',NULL,1)")
@@ -2481,8 +2484,8 @@ async fn removing_account_ends_linked_console_sign_in() {
     let member = Uuid::new_v4();
     let member_id = member.to_string();
     sqlx::query(
-        "INSERT INTO users(id,name,owner,recovery_hash,username,display_name) \
-         VALUES(?,'Member',0,'unused','member','Member')",
+        "INSERT INTO users(id,owner,recovery_hash,username,display_name) \
+         VALUES(?,0,'unused','member','Member')",
     )
     .bind(&member_id)
     .execute(&f.auth.pool)
@@ -3081,7 +3084,7 @@ async fn non_owner_gets_no_server_agent_reason() {
     let f = fixture().await;
     let host = owned_host(&f).await;
     mark_server_agent(&f, host).await;
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('second','second',0,'unused','second','Second')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('second',0,'unused','second','Second')")
         .execute(&f.auth.pool)
         .await
         .unwrap();

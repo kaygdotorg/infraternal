@@ -56,7 +56,7 @@ async fn a_waiting_device_watch_follows_the_signed_in_accounts_role() {
     let now = crate::websocket::now_seconds().unwrap();
     let member = Uuid::new_v4().to_string();
     let token = random();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'member',0,'unused','member','Member')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused','member','Member')")
         .bind(&member).execute(&f.auth.pool).await.unwrap();
     let mut tx = f.auth.pool.begin().await.unwrap();
     insert_session(&mut tx, &token, &member, "member", now, None)

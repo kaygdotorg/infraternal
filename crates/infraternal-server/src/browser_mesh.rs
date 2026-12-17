@@ -1993,11 +1993,10 @@ mod tests {
         let now = unix_seconds().unwrap();
         let user_id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
-            "INSERT INTO users(id,name,owner,recovery_hash,username,display_name) \
-             VALUES (?,?,1,'fixture-recovery-verifier','owner','owner')",
+            "INSERT INTO users(id,owner,recovery_hash,username,display_name) \
+             VALUES (?,1,'fixture-recovery-verifier','owner','owner')",
         )
         .bind(&user_id)
-        .bind("owner")
         .execute(&pool)
         .await
         .unwrap();

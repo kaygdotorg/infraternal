@@ -25,7 +25,7 @@ async fn reenroll(fallback: bool) {
         .run(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')")
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)")
         .bind(uuid::Uuid::parse_str(HOST).unwrap().as_bytes().as_slice())

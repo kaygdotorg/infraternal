@@ -81,7 +81,7 @@ async fn a_revoke_reaches_the_inbox_through_a_live_server() {
         .execute(&fixture.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'owner',1,'unused',?,'Owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,1,'unused',?,'Owner')")
         .bind(owner.to_string())
         .bind(&account)
         .execute(&fixture.pool)

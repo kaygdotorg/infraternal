@@ -231,7 +231,7 @@ async fn only_a_signed_in_browser_reaches_the_routes() {
 async fn another_account_sees_no_request() {
     let b = browsers().await;
     let (_, record) = started(&b).await;
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('other',0,'unused','other','Other')")
         .execute(&b.f.auth.pool)
         .await
         .unwrap();

@@ -1213,10 +1213,12 @@ async fn bearer_key_review_binds_actor_and_target_and_revocation_closes_authorit
         .await
         .unwrap();
     let now = crate::runtime::unix_seconds().unwrap();
-    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES('other','other','other',0,'fixture')")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO users(id,username,owner,recovery_hash) VALUES('other','other',0,'fixture')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let reader = insert_key(
         &pool,
         "reader",

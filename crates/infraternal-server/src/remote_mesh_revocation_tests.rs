@@ -191,7 +191,7 @@ async fn committed_host_revocation_pushes_peer_withdrawal_without_polling() {
 async fn pending_person_removal_pushes_peer_withdrawal_before_the_receipt() {
     let (authority, pool, host) = crate::enrollment::authority::tests::enrolled().await;
     let person = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'person','person',0,'test')")
+    sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES (?,'person',0,'test')")
         .bind(person.to_string())
         .execute(&pool)
         .await

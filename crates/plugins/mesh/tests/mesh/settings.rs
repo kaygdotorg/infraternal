@@ -288,7 +288,7 @@ async fn fixture() -> (
         .await
         .unwrap();
     for (id, owner) in [("owner", 1), ("member", 0)] {
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,?,?,'fixture',?,?)").bind(id).bind(id).bind(owner).bind(id).bind(id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES(?,?,'fixture',?,?)").bind(id).bind(owner).bind(id).bind(id).execute(&pool).await.unwrap();
     }
     let now = 1_800_000_000_i64;
     sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES('fixture-authority','owner','fixture',?,?,1)").bind(now+1000).bind(now-3601).execute(&pool).await.unwrap();

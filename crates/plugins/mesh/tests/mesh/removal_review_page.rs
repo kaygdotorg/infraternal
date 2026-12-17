@@ -19,12 +19,15 @@ async fn fixture(builders: usize, caches: usize) -> sqlx::SqlitePool {
         .await
         .unwrap();
     sqlx::raw_sql(
-        "INSERT INTO users(id,name,owner,recovery_hash,username) VALUES('owner','owner',1,'fixture','owner');
+        "INSERT INTO users(id,owner,recovery_hash,username) VALUES('owner',1,'fixture','owner');
          INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked)
              VALUES('fixture','owner','test',unixepoch()+1000,unixepoch(),1);
          UPDATE mesh_dataplane SET default_policy='deny';
          INSERT INTO mesh_tags(name,created_at) VALUES('builders',0),('caches',0);",
-    ).execute(&pool).await.unwrap();
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query(
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
          INSERT INTO mesh_nodes(id,name,public_key,dataplane_host)

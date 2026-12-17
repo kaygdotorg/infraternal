@@ -1485,7 +1485,7 @@ async fn still_trusted(
 /// A second person with a live session at `now`, as (account, session).
 async fn member_with_session(f: &Fixture, now: i64) -> (String, String) {
     let member = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'member',0,'unused','member','Member')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused','member','Member')")
         .bind(&member)
         .execute(&f.auth.pool)
         .await
@@ -1747,7 +1747,7 @@ async fn move_start_wake_measurement() {
     let mut accounts = vec![(f.user.clone(), f.session.clone())];
     for index in 1..ACCOUNTS {
         let user = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'m',0,'unused',?,'M')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused',?,'M')")
             .bind(&user)
             .bind(format!("measure{index}"))
             .execute(&f.auth.pool)

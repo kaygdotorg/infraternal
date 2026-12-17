@@ -50,7 +50,7 @@ async fn logout_ends_all_referenced_sessions_before_delayed_responses_refresh_co
     let user = "logout-cookie-race";
     let older = "o".repeat(43);
     let newer = "n".repeat(43);
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'owner',1,'unused','owner','Owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,1,'unused','owner','Owner')")
         .bind(user)
         .execute(&pool)
         .await
@@ -131,7 +131,7 @@ async fn logout_revokes_every_presented_session_when_cookie_selection_is_ambiguo
     let user = "logout-ambiguous-cookies";
     let older = "a".repeat(43);
     let newer = "b".repeat(43);
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'owner',1,'unused','owner','Owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,1,'unused','owner','Owner')")
         .bind(user)
         .execute(&pool)
         .await
@@ -189,7 +189,7 @@ async fn logout_refuses_more_presented_sessions_than_the_cap_without_deleting_an
     auth.set_test_http_time(NOW);
 
     let user = "logout-cookie-cap";
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'owner',1,'unused','owner','Owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,1,'unused','owner','Owner')")
         .bind(user)
         .execute(&pool)
         .await
@@ -273,9 +273,8 @@ async fn logout_does_not_revoke_a_presented_session_for_another_user() {
     auth.set_test_http_time(NOW);
 
     for (user, owner, name) in [("current-user", 1, "Current"), ("other-user", 0, "Other")] {
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,?,?,'unused',?,?)")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,?,'unused',?,?)")
             .bind(user)
-            .bind(name)
             .bind(owner)
             .bind(user)
             .bind(name)
@@ -351,8 +350,7 @@ async fn ambiguous_logout_across_accounts_is_refused_without_deleting_either() {
     let first = "f".repeat(43);
     let second = "s".repeat(43);
     for (user, owner, token) in [("first-user", 1, &first), ("second-user", 0, &second)] {
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,?,?,'unused',?,?)")
-            .bind(user)
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,?,'unused',?,?)")
             .bind(user)
             .bind(owner)
             .bind(user)
@@ -406,8 +404,8 @@ async fn replayed_logout_does_not_revoke_a_presented_session_for_another_user() 
         .unwrap();
     auth.set_test_http_time(NOW);
     for (user, owner) in [("current-user", 1), ("other-user", 0)] {
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,?,?,'unused',?,?)")
-            .bind(user).bind(user).bind(owner).bind(user).bind(user).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,?,'unused',?,?)")
+            .bind(user).bind(owner).bind(user).bind(user).execute(&pool).await.unwrap();
     }
     let current = "c".repeat(43);
     let other = "o".repeat(43);

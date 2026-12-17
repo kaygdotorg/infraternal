@@ -394,7 +394,7 @@ async fn people_removal_only_revokes_the_target_account() {
 async fn people_only_admins_can_approve_devices() {
     let f = fixture().await;
     let person = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,'asha',0,'x','asha','Asha')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES(?,0,'x','asha','Asha')")
         .bind(&person).execute(&f.auth.pool).await.unwrap();
     assert!(
         !can_approve_devices(&f.auth.pool, &person, Some("device"))
@@ -972,8 +972,11 @@ fn review_removal(
 async fn review_owned_host(f: &Fixture, mode: &str, uid: Option<i64>) -> (String, Uuid) {
     let person = Uuid::new_v4().to_string();
     let host = Uuid::new_v4();
-    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES(?,'member','member',0,'test')")
-        .bind(&person).execute(&f.auth.pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES(?,'member',0,'test')")
+        .bind(&person)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,?,?,?,1)",
     )
@@ -1051,15 +1054,12 @@ async fn review_people_invalid_invite_precedes_seat_limit() {
     let live = f.auth.people_invite_start(token, None, NOW).await.unwrap();
     for i in 0..6 {
         let name = format!("member{i}");
-        sqlx::query(
-            "INSERT INTO users(id,name,owner,username,recovery_hash) VALUES(?,?,0,?,'test')",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(&name)
-        .bind(&name)
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO users(id,owner,username,recovery_hash) VALUES(?,0,?,'test')")
+            .bind(Uuid::new_v4().to_string())
+            .bind(&name)
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
     }
     assert!(matches!(
         enroll_member(&f.auth, &live).await,

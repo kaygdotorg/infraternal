@@ -20,9 +20,9 @@ async fn open(path: &std::path::Path) -> SqlitePool {
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     pool
 }
+/// Insert a person with one live session under the token hash `hash`.
 async fn person(pool: &SqlitePool, user: &str, hash: &str) {
-    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,?,?,0,'test')")
-        .bind(user)
+    sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES (?,?,0,'test')")
         .bind(user)
         .bind(user)
         .execute(pool)

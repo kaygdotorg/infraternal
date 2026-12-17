@@ -759,7 +759,7 @@ async fn recovery_http_other_expired_pending_and_missing_sessions_wait() {
     for mode in ["other", "expired", "pending", "missing"] {
         let f = fixture().await;
         if mode == "other" {
-            sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+            sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('other',0,'unused','other','Other')")
                 .execute(&f.auth.pool).await.unwrap();
             sqlx::query("UPDATE sessions SET user_id='other'")
                 .execute(&f.auth.pool)
@@ -1676,7 +1676,7 @@ async fn recovery_expiry_revocation_and_cross_user_isolation() {
             .is_err()
     );
     let other = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused','other','Other')")
         .bind(&other)
         .execute(&f.auth.pool)
         .await
@@ -2546,7 +2546,7 @@ async fn setup_identity_validation_and_uniqueness() {
     ));
 
     let other = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?, 'taken', 0, 'unused', 'taken', 'Taken')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?, 0, 'unused', 'taken', 'Taken')")
         .bind(other)
         .execute(&auth.pool)
         .await
@@ -2558,7 +2558,8 @@ async fn setup_identity_validation_and_uniqueness() {
     ));
 }
 
-/// The account identity migration adds persisted, unique usernames and display names.
+/// The schema keeps persisted, unique usernames and display names, and no longer has the
+/// retired free-form `name` column that predates them (#1137, D548).
 #[tokio::test]
 async fn account_identity_schema_has_unique_usernames_and_display_names() {
     let pool = SqlitePoolOptions::new()
@@ -2579,6 +2580,10 @@ async fn account_identity_schema_has_unique_usernames_and_display_names() {
         .collect();
     assert!(columns.iter().any(|column| column == "username"));
     assert!(columns.iter().any(|column| column == "display_name"));
+    assert!(
+        !columns.iter().any(|column| column == "name"),
+        "{columns:?}"
+    );
 
     let username_index: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_index_list('users') WHERE name='users_username_unique'",
@@ -2917,7 +2922,7 @@ async fn assert_native_console_revocation(f: &Fixture, token: &str) {
     .await
     .unwrap();
     assert_eq!(audit, [(f.user.clone(), id.to_owned(), "{}".into())]);
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('other',0,'unused','other','Other')")
         .execute(&f.auth.pool).await.unwrap();
     let intruder = random();
     sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'other','Browser',?,0,1)")
@@ -3659,7 +3664,7 @@ async fn recovery_unknown_identity_pays_the_same_database_and_verifier_work() {
     let auth = Auth::new(pool, "auth.example.test", ORIGIN).await.unwrap();
     let user = uuid::Uuid::new_v4().to_string();
     let stored = auth.kdf.recovery_hash_fixture(random()).await.unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name,recovery_version) VALUES (?,'owner',1,?,'owner','Owner',2)")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name,recovery_version) VALUES (?,1,?,'owner','Owner',2)")
         .bind(&user).bind(stored).execute(&auth.pool).await.unwrap();
     let wrong_secret = random();
     let mut attempts = Vec::new();

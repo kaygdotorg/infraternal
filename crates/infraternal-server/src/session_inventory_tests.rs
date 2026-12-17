@@ -2,6 +2,7 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// A migrated in-memory database with one account; returns the pool and its id.
 async fn database() -> (SqlitePool, String) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -16,7 +17,7 @@ async fn database() -> (SqlitePool, String) {
     .await
     .unwrap();
     let user = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES (?,'sessions','sessions','Sessions',1,'unused-test-hash')")
+    sqlx::query("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES (?,'sessions','Sessions',1,'unused-test-hash')")
         .bind(&user)
         .execute(&pool)
         .await
@@ -335,9 +336,8 @@ async fn inventory_reconciliation_at_200_sessions_and_50_accounts() {
     let mut users = vec![owner];
     for index in 1..50 {
         let id = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES(?,?,?, ?,0,'unused-test-hash')")
+        sqlx::query("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES(?,?, ?,0,'unused-test-hash')")
             .bind(&id)
-            .bind(format!("review-{index}"))
             .bind(format!("review-{index}"))
             .bind(format!("Review {index}"))
             .execute(&pool)

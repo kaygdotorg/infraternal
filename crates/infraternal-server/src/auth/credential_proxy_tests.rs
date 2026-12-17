@@ -172,8 +172,8 @@ async fn cross_account_proxy_changes_are_refused() {
     let f = fixture().await;
     let key = zeroize::Zeroizing::new(random());
     sqlx::query(
-        "INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name)
-         VALUES('other-account','Other',0,1,'fixture','other-account','Other')",
+        "INSERT INTO users(id,owner,admin,recovery_hash,username,display_name)
+         VALUES('other-account',0,1,'fixture','other-account','Other')",
     )
     .execute(&f.auth.pool)
     .await

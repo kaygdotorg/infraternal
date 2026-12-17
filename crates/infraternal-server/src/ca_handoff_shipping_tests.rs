@@ -168,6 +168,8 @@ async fn healthy(address: std::net::SocketAddr) {
     }
 }
 
+/// With the shipping binary, the CA handoff survives a restart, a reload, a rollback
+/// and a cold start while real terminal sessions stay attached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "explicit shipping-binary integration/benchmark; set INFRATERNAL_TEST_BINARY"]
 async fn shipping_restart_reload_rollback_and_cold_start() {
@@ -238,7 +240,7 @@ async fn shipping_restart_reload_rollback_and_cold_start() {
     // This fixture session tests status/terminal continuity; CA authorization is
     // separately exercised by the real passkey suite. Only its hash is persisted.
     let token = B64.encode(rand::random::<[u8; 32]>());
-    sqlx::query("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES('test-owner','Fixture','fixture','Fixture',1,'unused')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES('test-owner','fixture','Fixture',1,'unused')").execute(&pool).await.unwrap();
     sqlx::query(
         "INSERT INTO passkeys(id,user_id,credential) VALUES('fixture-key','test-owner','{}')",
     )
@@ -300,7 +302,7 @@ async fn shipping_restart_reload_rollback_and_cold_start() {
 
     let mut transaction = pool.begin().await.unwrap();
     for index in 0..49 {
-        sqlx::query("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES(?, 'Fixture', ?, 'Fixture',0,'unused')")
+        sqlx::query("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES(?, ?, 'Fixture',0,'unused')")
             .bind(format!("fixture-{index}")).bind(format!("fixture-{index}")).execute(&mut *transaction).await.unwrap();
     }
     for _ in 0..10000 {

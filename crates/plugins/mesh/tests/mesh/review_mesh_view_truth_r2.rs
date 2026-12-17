@@ -36,8 +36,9 @@ async fn pool() -> SqlitePool {
     pool
 }
 
+/// Insert the owner account.
 async fn seed_owner(pool: &SqlitePool) {
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(pool).await.unwrap();
 }
 
 async fn add_host(pool: &SqlitePool, host: &str, address: &str) {
@@ -53,7 +54,7 @@ async fn add_host(pool: &SqlitePool, host: &str, address: &str) {
 
 /// A non-owner Mesh manager (unscoped `mesh.manage_nodes`), the role a household member or a co-admin gets.
 async fn add_guest_manager(pool: &SqlitePool) {
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('guest','guest',0,'fixture','guest','Guest')").execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('guest',0,'fixture','guest','Guest')").execute(pool).await.unwrap();
     sqlx::query("INSERT INTO mesh_roles(name,created_at) VALUES('nodes',1)")
         .execute(pool)
         .await

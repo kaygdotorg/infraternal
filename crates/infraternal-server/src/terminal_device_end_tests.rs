@@ -18,12 +18,10 @@ async fn world() -> (SqlitePool, Uuid, Uuid) {
         .await
         .unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query(
-        "INSERT INTO users(id,name,username,owner,recovery_hash) VALUES ('p','p','p',1,'t')",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES ('p','p',1,'t')")
+        .execute(&pool)
+        .await
+        .unwrap();
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     for host in [a, b] {
         sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES (?,'p','rootful',0,unixepoch())")

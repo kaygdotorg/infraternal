@@ -23,7 +23,7 @@ async fn account_isolation_at_capacity(recovery: bool) {
     // One account uses its 16-socket cap; 60 others use four sockets each.
     for index in 1..61 {
         let user = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'test',0,'unused',?,'Test')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused',?,'Test')")
             .bind(&user).bind(format!("account-{index}")).execute(&f.auth.pool).await.unwrap();
         let session = random();
         let mut tx = f.auth.pool.begin().await.unwrap();

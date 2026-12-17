@@ -738,7 +738,7 @@ impl AccessReport {
 }
 
 /// The display name of `person` for the owner reading a report (J323,
-/// 84303): the display name, else the name, else the username, cleaned and
+/// 84303): the display name, else the username, cleaned and
 /// bounded like every other string shown; `None` for a person no longer on
 /// this server.
 pub(crate) async fn person_name(
@@ -746,7 +746,7 @@ pub(crate) async fn person_name(
     person: Uuid,
 ) -> Result<Option<String>, sqlx::Error> {
     let name: Option<String> = sqlx::query_scalar(
-        "SELECT COALESCE(NULLIF(display_name,''), NULLIF(name,''), username) FROM users WHERE id=?",
+        "SELECT COALESCE(NULLIF(display_name,''), username) FROM users WHERE id=?",
     )
     .bind(person.to_string())
     .fetch_optional(pool)

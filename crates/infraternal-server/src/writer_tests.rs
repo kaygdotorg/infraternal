@@ -23,7 +23,7 @@ async fn database() -> (SqlitePool, String, [u8; 16]) {
     .await
     .unwrap();
     let user = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES (?,'writer','writer','Writer',1,'unused-test-hash')")
+    sqlx::query("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES (?,'writer','Writer',1,'unused-test-hash')")
         .bind(&user).execute(&pool).await.unwrap();
     let session = [7; 16];
     sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,input_acked_u64) VALUES (?,?,0,0,?)")
@@ -104,7 +104,7 @@ async fn disk_database() -> (SqlitePool, String, [u8; 16], Auth, std::path::Path
         "an on-disk Auth owns a D379 pool"
     );
     let user = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES (?,'writer','writer','Writer',1,'unused-test-hash')")
+    sqlx::query("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES (?,'writer','Writer',1,'unused-test-hash')")
         .bind(&user).execute(&pool).await.unwrap();
     let session = [7; 16];
     sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,input_acked_u64) VALUES (?,?,0,0,?)")

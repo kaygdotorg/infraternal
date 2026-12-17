@@ -1474,7 +1474,7 @@ mod tests {
             .execute(&fixture.pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,'cleanup-owner',1,'test','cleanup-owner','Cleanup Owner')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES(?,1,'test','cleanup-owner','Cleanup Owner')")
             .bind(person.to_string()).execute(&fixture.pool).await.unwrap();
         sqlx::query("UPDATE remote_hosts SET owner_id=? WHERE id=?")
             .bind(person.to_string())

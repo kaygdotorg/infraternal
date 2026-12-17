@@ -1205,7 +1205,7 @@ impl Auth {
                 // joins, and approves only a device they are setting up.
                 if request.mode == "device" {
                     let account: String = sqlx::query_scalar(
-                        "SELECT COALESCE(NULLIF(display_name,''),name) FROM users WHERE id=?",
+                        "SELECT COALESCE(NULLIF(display_name,''),username) FROM users WHERE id=?",
                     )
                     .bind(&session.user_id)
                     .fetch_one(&mut *tx)

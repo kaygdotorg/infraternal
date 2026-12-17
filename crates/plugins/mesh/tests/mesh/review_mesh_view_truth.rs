@@ -23,6 +23,7 @@ use std::sync::{
 const A: &str = "00000000-0000-4000-8000-00000000000a";
 const B: &str = "00000000-0000-4000-8000-00000000000b";
 
+/// A Mesh service over a migrated database with the owner and `hosts` (id, address).
 async fn service(hosts: &[(&str, &str)]) -> MeshService {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -33,7 +34,7 @@ async fn service(hosts: &[(&str, &str)]) -> MeshService {
         .run(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
     for (host, address) in hosts {
         let id = uuid::Uuid::parse_str(host).unwrap();
         sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)").bind(id.as_bytes().as_slice()).execute(&pool).await.unwrap();

@@ -520,7 +520,7 @@ async fn fixture_at_with_options(
     let server_data = directory.0.join("server");
     let pool = open_database(&server_data).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'unused','owner','Owner')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('owner',1,'unused','owner','Owner')").execute(&pool).await.unwrap();
     let cookie = B64.encode(rand::random::<[u8; 32]>());
     let now = unix_seconds().unwrap();
     sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'owner','fixture',?,?,1)")
@@ -1052,7 +1052,7 @@ async fn foreign_owner_cannot_open(fixture: &Fixture, host: uuid::Uuid, origin: 
         .fetch_one(&fixture.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('viewer','viewer',0,'unused','viewer','Viewer')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('viewer',0,'unused','viewer','Viewer')")
         .execute(&fixture.pool).await.unwrap();
     let cookie = B64.encode(rand::random::<[u8; 32]>());
     let now = unix_seconds().unwrap();
@@ -1319,7 +1319,7 @@ async fn remote_cli_enrollment_and_browser_terminal_at(
         .execute(&fixture.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'owner',1,'unused',?,'Owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,1,'unused',?,'Owner')")
         .bind(&owner)
         .bind(account)
         .execute(&fixture.pool)

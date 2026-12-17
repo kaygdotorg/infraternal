@@ -12,6 +12,7 @@ const A: &str = "00000000-0000-4000-8000-00000000000a";
 const B: &str = "00000000-0000-4000-8000-00000000000b";
 const NOW: i64 = 1_800_000_000;
 
+/// A migrated in-memory database with the owner account.
 async fn pool() -> SqlitePool {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -22,7 +23,7 @@ async fn pool() -> SqlitePool {
         .run(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
     pool
 }
 
@@ -119,7 +120,7 @@ async fn a_manager_who_may_see_a_machine_reads_its_real_name() {
     let pool = pool().await;
     add_host(&pool, A, "root@10.69.69.5").await;
     add_host(&pool, B, "root@minipc01").await;
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('guest','guest',0,'fixture','guest','Guest')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('guest',0,'fixture','guest','Guest')").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO mesh_roles(name,created_at) VALUES('nodes',1)")
         .execute(&pool)
         .await

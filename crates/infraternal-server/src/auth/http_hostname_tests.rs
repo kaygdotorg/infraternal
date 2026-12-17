@@ -36,7 +36,7 @@ async fn authenticated_session_response_includes_system_hostname() {
     )
     .unwrap();
 
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'owner',1,'unused','owner','Owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,1,'unused','owner','Owner')")
         .bind(user_id)
         .execute(&pool)
         .await

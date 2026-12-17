@@ -266,7 +266,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sqlx::migrate!("../../infraternal-server/migrations")
         .run(&pool)
         .await?;
-    sqlx::query("INSERT OR IGNORE INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await?;
+    sqlx::query("INSERT OR IGNORE INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(&pool).await?;
     own_fixture_hosts(&pool).await?;
     let service = MeshService::new(pool.clone());
     if policy_only {

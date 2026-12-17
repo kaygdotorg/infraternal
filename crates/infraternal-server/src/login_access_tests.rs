@@ -26,10 +26,9 @@ async fn pool() -> SqlitePool {
     pool_with(&sqlx::migrate!("./migrations")).await
 }
 
-/// Insert a person with the same ID, name and username.
+/// Insert a person with the same ID and username.
 async fn person(pool: &SqlitePool, id: &str, owner: bool) {
-    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,?,?,?,'test')")
-        .bind(id)
+    sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES (?,?,?,'test')")
         .bind(id)
         .bind(id)
         .bind(i64::from(owner))

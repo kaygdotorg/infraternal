@@ -24,8 +24,8 @@ pub(crate) const SERVER_DEVICE: &str = "5e7e0000-0000-4000-8000-000000000001";
 /// Tests unwrap it: a fixture failure ends the test.
 pub(crate) async fn mark_device(pool: &sqlx::SqlitePool, host: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT OR IGNORE INTO users(id,name,owner,recovery_hash,username,display_name) \
-         SELECT 'owner','owner',1,'fixture','owner','Owner' \
+        "INSERT OR IGNORE INTO users(id,owner,recovery_hash,username,display_name) \
+         SELECT 'owner',1,'fixture','owner','Owner' \
          WHERE NOT EXISTS(SELECT 1 FROM users WHERE owner=1)",
     )
     .execute(pool)

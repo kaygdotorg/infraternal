@@ -330,7 +330,7 @@ async fn a_browser_endpoint_belongs_to_the_last_account_that_subscribed_it() {
     subscribe(&f, &phone, "phone").await;
     // Another account signs in on the same browser without signing out first.
     let other = random();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('other',0,'unused','other','Other')")
         .execute(&f.auth.pool)
         .await
         .unwrap();
@@ -549,7 +549,7 @@ async fn the_payload_holds_only_a_notice_word_and_a_tap_id() {
         json!({"open": "approval", "fragment": format!("action-approval={secret}")})
     );
     let other = random();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('other',0,'unused','other','Other')")
         .execute(&f.auth.pool)
         .await
         .unwrap();

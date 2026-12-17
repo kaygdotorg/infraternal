@@ -221,7 +221,7 @@ async fn direct_setup_recovers_durable_completion_by_exact_host_and_address() {
         .execute(&mut *change)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('next','next',1,'x','next','Next')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('next',1,'x','next','Next')")
         .execute(&mut *change).await.unwrap();
     let next_token = "fixture-direct-new-owner";
     sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,'next','j1592-cli','[\"hosts:write\"]',?,?,0)")
@@ -663,7 +663,7 @@ async fn a_non_owner_key_cannot_hold_a_bootstrap_socket() {
     let (auth, _, _, _, address, server, pool, api) = fixture(false).await;
     let token = "fixture-member-bootstrap-key-never-print";
     let now = now().unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('member','member',0,'x','member','Member')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('member',0,'x','member','Member')")
         .execute(&pool)
         .await
         .unwrap();

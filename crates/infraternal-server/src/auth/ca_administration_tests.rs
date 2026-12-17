@@ -289,6 +289,7 @@ fn unlock_rss_kib() -> u64 {
         })
         .unwrap()
 }
+/// Measure a real CA unlock with 1000 administrator records and their encrypted copies.
 #[tokio::test]
 #[ignore = "release real authority diagnostic at1000 memberships/copies; no concurrent own build/browser"]
 async fn actual_ca_unlock_cost_at_1000_administrator_records() {
@@ -299,7 +300,7 @@ async fn actual_ca_unlock_cost_at_1000_administrator_records() {
     let mut encrypted_bytes = 0usize;
     for index in 1..1000 {
         let id = format!("unlock-scale-{index}");
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,?,0,'public-fixture',?,?)").bind(&id).bind(&id).bind(&id).bind(&id).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES(?,0,'public-fixture',?,?)").bind(&id).bind(&id).bind(&id).execute(&mut *tx).await.unwrap();
         sqlx::query("INSERT INTO ca_administrators(user_id,generation,active) VALUES(?,1,1)")
             .bind(&id)
             .execute(&mut *tx)
@@ -603,6 +604,8 @@ async fn published_issuer_without_memory_projection_is_recovered_as_locked_trust
     assert_eq!(f.source.issuer().unwrap().to_der().unwrap(), issuer);
 }
 
+/// A role grant stays pending until accepted, and a revoke removes the old CA copy
+/// without giving back the authority it carried.
 #[tokio::test]
 async fn role_grant_is_pending_and_revoke_removes_old_copy_without_restoring_old_authority() {
     let mut f = bootstrap_fixture().await;
@@ -623,7 +626,7 @@ async fn role_grant_is_pending_and_revoke_removes_old_copy_without_restoring_old
         .await
         .unwrap();
     let pool = &f.auth.auth.pool;
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('role-recipient','Recipient',0,'public-fixture','recipient','Recipient')").execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('role-recipient',0,'public-fixture','recipient','Recipient')").execute(pool).await.unwrap();
     sqlx::query("INSERT INTO passkeys(id,user_id,credential) SELECT 'role-fixture-credential','role-recipient',credential FROM passkeys WHERE user_id=? LIMIT 1").bind(&f.auth.user).execute(pool).await.unwrap();
     for administrator in [true, false, true] {
         let change = crate::ca_administration::RoleChange {
@@ -721,8 +724,8 @@ async fn assert_people_ca_revocation(remove: bool) {
     );
     let id = Uuid::new_v4().to_string();
     let name = "recipient";
-    sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES(?,?,0,1,'fixture',?,?)")
-        .bind(&id).bind(name).bind(name).bind(name).execute(&auth.pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,admin,recovery_hash,username,display_name) VALUES(?,0,1,'fixture',?,?)")
+        .bind(&id).bind(name).bind(name).execute(&auth.pool).await.unwrap();
     sqlx::query("INSERT INTO ca_administrators(user_id,generation,active) VALUES(?,1,1)")
         .bind(&id)
         .execute(&auth.pool)
@@ -843,7 +846,7 @@ async fn registered_recipient(auth: &Auth) -> (String, String, Software) {
         .finish_passkey_registration(&proof, &state)
         .unwrap();
     let user = user.to_string();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,'Recipient',0,'public-fixture','recipient','Recipient')").bind(&user).execute(&auth.pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES(?,0,'public-fixture','recipient','Recipient')").bind(&user).execute(&auth.pool).await.unwrap();
     // Production binds the PRF input at registration; the recipient's own ceremonies read it.
     sqlx::query("INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES(?,?,?,?)")
         .bind(B64.encode(&software.id))
@@ -1438,7 +1441,7 @@ async fn people_j1479_pending_admin_is_not_a_spare_copy() {
         .unwrap();
     let owner_id = f.auth.user.clone();
     change_role(&mut f, &owner_id, false).await;
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name,admin) VALUES('pending-person','P',0,'x','pending','P',1)").execute(&auth.pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name,admin) VALUES('pending-person',0,'x','pending','P',1)").execute(&auth.pool).await.unwrap();
     sqlx::query("INSERT INTO ca_administrators(user_id,generation,active,copy_pending) VALUES('pending-person',1,1,1)").execute(&auth.pool).await.unwrap();
     bind_tap(
         &auth,

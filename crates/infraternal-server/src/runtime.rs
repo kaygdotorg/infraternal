@@ -2820,7 +2820,7 @@ mod tests {
             .expect("reopen real SQLite");
         let token = "fixture-probe-read-key-never-print";
         let now = super::unix_seconds().expect("current time");
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES('owner','owner',1,'x')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash) VALUES('owner',1,'x')")
             .execute(&pool)
             .await
             .expect("owner");
@@ -2886,7 +2886,7 @@ mod tests {
             .expect("reopen real SQLite");
         let token = "fixture-all-scope-key-never-print";
         let now = super::unix_seconds().expect("current time");
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES('owner','owner',1,'x')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash) VALUES('owner',1,'x')")
             .execute(&pool)
             .await
             .expect("owner");
@@ -2995,7 +2995,7 @@ mod tests {
             .expect("reopen real SQLite");
         let token = "fixture-move-confirm-key-never-print";
         let now = super::unix_seconds().expect("current time");
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES('owner','owner',1,'x')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash) VALUES('owner',1,'x')")
             .execute(&pool)
             .await
             .expect("owner");
@@ -3093,7 +3093,7 @@ mod tests {
         let person = uuid::Uuid::new_v4();
         let key = "fixture-logs-reader";
         let now = super::unix_seconds().unwrap();
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES(?,'owner',1,'x')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash) VALUES(?,1,'x')")
             .bind(person.to_string())
             .execute(&pool)
             .await
@@ -3276,7 +3276,7 @@ mod tests {
     #[cfg(feature = "remote")]
     async fn removal_fixture(pool: &sqlx::SqlitePool, tokens: &[&str]) -> uuid::Uuid {
         let now = super::unix_seconds().expect("current time");
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES('owner','owner',1,'x')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash) VALUES('owner',1,'x')")
             .execute(pool)
             .await
             .expect("owner");
@@ -3622,7 +3622,7 @@ mod tests {
             .expect("reopen real SQLite");
         let token = "fixture-read-count-key-never-print";
         let now = super::unix_seconds().expect("current time");
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES('owner','owner',1,'x')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash) VALUES('owner',1,'x')")
             .execute(&pool)
             .await
             .expect("owner");
@@ -3686,7 +3686,7 @@ mod tests {
             .expect("reopen real SQLite");
         let token = "fixture-inventory-key-never-print";
         let now = super::unix_seconds().expect("current time");
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES('owner','owner',1,'x')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash) VALUES('owner',1,'x')")
             .execute(&pool)
             .await
             .expect("owner");
@@ -3841,7 +3841,7 @@ mod tests {
         .await
         .expect("initialize auth and migrate owner fixture");
         sqlx::query(
-            "INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('test-owner','owner',1,'fixture-hash','owner','owner')",
+            "INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('test-owner',1,'fixture-hash','owner','owner')",
         )
         .execute(&pool)
         .await
@@ -4241,7 +4241,7 @@ mod device_code_admission_tests {
         let second = "B".repeat(43);
         let pending = "C".repeat(43);
         let expired = "D".repeat(43);
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'unused','owner','Owner')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('owner',1,'unused','owner','Owner')")
             .execute(auth.pool())
             .await
             .unwrap();
@@ -4306,7 +4306,7 @@ mod device_code_admission_tests {
         auth.set_test_http_time(now);
         let first = "A".repeat(43);
         let second = "B".repeat(43);
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'unused','owner','Owner')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('owner',1,'unused','owner','Owner')")
             .execute(auth.pool())
             .await
             .unwrap();
@@ -4453,7 +4453,7 @@ mod device_code_admission_tests {
         let now = 1_800_000_000_i64;
         auth.set_test_http_time(now);
         let session = "S".repeat(43);
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'unused','owner','Owner')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('owner',1,'unused','owner','Owner')")
             .execute(auth.pool())
             .await
             .unwrap();
@@ -4603,7 +4603,7 @@ mod device_code_admission_tests {
         let past_now = 1_000_000_000_i64;
         let expiry = past_now + 30 * 86_400;
         let token = "T".repeat(43);
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'unused','owner','Owner')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('owner',1,'unused','owner','Owner')")
             .execute(auth.pool())
             .await
             .unwrap();

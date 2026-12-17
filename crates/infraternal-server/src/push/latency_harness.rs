@@ -119,7 +119,7 @@ async fn latency_harness() {
         .unwrap();
     let push: Push = auth.push.clone();
     let now = crate::websocket::now_seconds().unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('u','u',1,'x','u','U')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('u',1,'x','u','U')")
         .execute(&pool)
         .await
         .unwrap();

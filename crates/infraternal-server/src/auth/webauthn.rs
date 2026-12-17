@@ -193,9 +193,8 @@ impl Auth {
                 }
                 // A plain account until the setup finishes: not owner, not admin, no owner
                 // defaults. The genesis finish promotes it (`setup::finish_setup_tx`).
-                sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name,recovery_version,recovery_wrap_version,joined_at) VALUES (?,?,0,?,?,?,?,?,?)")
+                sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name,recovery_version,recovery_wrap_version,joined_at) VALUES (?,0,?,?,?,?,?,?)")
                     .bind(&registration.user)
-                    .bind(&registration.display_name)
                     .bind(registration.recovery_hash.as_ref().ok_or(Error::Invalid)?)
                     .bind(&registration.username)
                     .bind(&registration.display_name)

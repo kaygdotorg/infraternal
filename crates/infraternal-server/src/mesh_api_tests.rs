@@ -56,15 +56,13 @@ impl Fixture {
         let _auth = Auth::new(pool.clone(), "localhost", "https://localhost")
             .await
             .unwrap();
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?, ?, 1, 'fixture', ?, 'Mesh owner')")
-            .bind(OWNER)
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?, 1, 'fixture', ?, 'Mesh owner')")
             .bind(OWNER)
             .bind(OWNER)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?, ?, 0, 'fixture', ?, 'Mesh member')")
-            .bind(MEMBER)
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?, 0, 'fixture', ?, 'Mesh member')")
             .bind(MEMBER)
             .bind(MEMBER)
             .execute(&pool)
@@ -1024,6 +1022,8 @@ fn measure_page_encoding_cpu(snapshot: &crate::mesh_api::MeshSnapshot) {
     );
 }
 
+/// Fill the Mesh inventory to benchmark scale (tags, nodes, memberships, grants and
+/// viewers) and return the viewer account ids.
 async fn seed_scale_inventory(fixture: &Fixture) -> Vec<String> {
     let mut tx = fixture.pool.begin().await.unwrap();
     for tag in 0..SCALE_TAG_COUNT {
@@ -1092,9 +1092,8 @@ async fn seed_scale_inventory(fixture: &Fixture) -> Vec<String> {
         .collect();
     for (index, viewer) in viewers.iter().enumerate() {
         sqlx::query(
-            "INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?, ?, 0, 'benchmark-fixture', ?, ?)",
+            "INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?, 0, 'benchmark-fixture', ?, ?)",
         )
-        .bind(viewer)
         .bind(viewer)
         .bind(viewer)
         .bind(format!("Mesh benchmark viewer {index}"))

@@ -45,7 +45,7 @@ async function addSession(server: RealServer, context: BrowserContext, user: str
 v=json.load(sys.stdin)
 with sqlite3.connect(sys.argv[1]) as db:
  if v['create_user']:
-  db.execute("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,?,0,'unused',?,?)",(v['user'],v['name'],v['username'],v['name']))
+  db.execute("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused',?,?)",(v['user'],v['username'],v['name']))
  db.execute("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,?,'review',?,?,1)",(v['digest'],v['user'],int(time.time())+3600,int(time.time())))
 `, `${server.dataDir}/infraternal.sqlite`], { stdio: ["pipe", "ignore", "ignore"] });
   const exited = once(child, "exit");

@@ -105,11 +105,11 @@ async fn initialize(
         .connect("sqlite::memory:")
         .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await?;
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(&pool).await?;
     let host = uuid::Uuid::from_u128(42);
     let retiring_owner = if person {
         let person = uuid::Uuid::from_u128(7).to_string();
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,'person',0,'fixture','person','Person')").bind(&person).execute(&pool).await?;
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES(?,0,'fixture','person','Person')").bind(&person).execute(&pool).await?;
         person
     } else {
         "owner".to_owned()

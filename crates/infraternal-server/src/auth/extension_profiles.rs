@@ -797,7 +797,7 @@ mod tests {
         let token = "s".repeat(43);
         let other = "t".repeat(43);
         let expiry = NOW + 30 * 86_400;
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('u','owner',1,'unused','owner','Owner')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('u',1,'unused','owner','Owner')")
             .execute(&pool).await.unwrap();
         for (value, seq) in [(&token, 1), (&other, 2)] {
             sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,login_sequence,unlocked) VALUES (?,'u','browser',?,?,?,1)")

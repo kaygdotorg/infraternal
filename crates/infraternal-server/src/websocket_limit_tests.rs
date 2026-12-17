@@ -83,8 +83,8 @@ async fn two_accounts() -> (SqlitePool, String, String) {
     let mut users = Vec::new();
     for name in ["a", "b"] {
         let user = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES (?,?,?,?,0,'unused-test-hash')")
-            .bind(&user).bind(name).bind(name).bind(name).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES (?,?,?,0,'unused-test-hash')")
+            .bind(&user).bind(name).bind(name).execute(&pool).await.unwrap();
         users.push(user);
     }
     let b = users.pop().unwrap();
@@ -144,8 +144,8 @@ async fn global_resume_cap_remains_the_backstop() {
     // Rows of many other accounts, inserted directly: each stays under its own cap.
     for other in 0..MAX_RESUME_ROWS / MAX_USER_RESUME_ROWS {
         let user = format!("other-{other}");
-        sqlx::query("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES (?,?,?,?,0,'unused-test-hash')")
-            .bind(&user).bind(&user).bind(&user).bind(&user).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES (?,?,?,0,'unused-test-hash')")
+            .bind(&user).bind(&user).bind(&user).execute(&pool).await.unwrap();
     }
     for index in 0..MAX_RESUME_ROWS {
         let user = format!("other-{}", index / MAX_USER_RESUME_ROWS);

@@ -16,7 +16,7 @@ async function secondAccount(server: RealServer, context: BrowserContext): Promi
   const child = spawn("python3", ["-c", `import json,sqlite3,sys,time
 v=json.load(sys.stdin)
 with sqlite3.connect(sys.argv[1]) as db:
- db.execute("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'Review peer',0,'unused','review_peer','Review peer')",(v['user'],))
+ db.execute("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused','review_peer','Review peer')",(v['user'],))
  db.execute("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,?,'review',?,?,1)",(v['digest'],v['user'],int(time.time())+3600,int(time.time())))
 `, server.dataDir + "/infraternal.sqlite"], { stdio: ["pipe", "ignore", "ignore"] });
   const ended = once(child, "exit"); child.stdin.end(JSON.stringify({ user, digest }));
