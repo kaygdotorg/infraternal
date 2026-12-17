@@ -1,4 +1,4 @@
-/** Performs passkey recovery and signed-in word replacement with browser-only wrapping [23,25,D113]. */
+/** Performs passkey recovery with browser-only wrapping [23,25,D113]. */
 import { mnemonicToEntropy } from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
 import { AuthError, recoveryAuth as auth, type AuthStart, type Wrap } from "./auth";
@@ -43,7 +43,7 @@ export async function startRecovery(username: string, words: string): Promise<Re
 export async function replacePasskey(token: string, words: string,
   showWords: (words: string, finish: () => Promise<void>) => Promise<void>,
 ): Promise<{ userId: string; displayName: string }> {
-  const start = await auth.post<AuthStart & { old_recovery_wrap: Wrap; old_recovery_wrap_version?: number }>("recovery-ready", { token });
+  const start = await auth.post<AuthStart & { old_recovery_wrap: Wrap }>("recovery-ready", { token });
   const userId = auth.canonicalUuid(start.user_id, "recovery user id");
   const oldEntropy = mnemonicToEntropy(words, wordlist);
   let nextEntropy: Uint8Array | undefined, dek: Uint8Array | undefined, prf: Uint8Array | undefined, input: Uint8Array | undefined;
@@ -51,7 +51,7 @@ export async function replacePasskey(token: string, words: string,
     const nextWords = await auth.generateRecoveryWords();
     if (oldEntropy.byteLength !== 32) throw new AuthError("Enter all 24 recovery words.");
     // Authenticate the old envelope before creating anything: replacement must retain the DEK.
-    dek = await auth.unwrapRecoveryDek(words, start.old_recovery_wrap, userId, start.old_recovery_wrap_version ?? 1);
+    dek = await auth.unwrapRecoveryDek(words, start.old_recovery_wrap, userId);
     if (dek.byteLength !== 32) throw new AuthError("Could not open your account. Try again.");
     const options = auth.creationOptions(start.options.publicKey);
     input = auth.prfInputFrom(options);
@@ -81,40 +81,4 @@ export async function replacePasskey(token: string, words: string,
   } finally {
     oldEntropy.fill(0); nextEntropy?.fill(0); dek?.fill(0); prf?.fill(0); input?.fill(0);
   }
-}
-
-/** Rotates a legacy recovery envelope from an unlocked device; no migration UI is implied.
- * The caller's passkey tap must be bound to `{ kind: "recovery.rotate" }` (D336) and made
- * less than two minutes before finish.
- * The caller owns the DEK and must acknowledge saving words before calling finish.
- * Copy the key for this operation so caller cleanup cannot race local wrapping.
- */
-export async function rotateRecoveryWords(userId: string, dataKey: Uint8Array,
-  showWords: (words: string, finish: () => Promise<void>) => Promise<void>,
-): Promise<void> {
-  auth.canonicalUuid(userId, "recovery user id");
-  if (dataKey.byteLength !== 32) throw new AuthError("Could not open your account. Try again.");
-  const dek = dataKey.slice();
-  try {
-    const words = await auth.generateRecoveryWords();
-    const derived = await auth.recoverySecrets(words);
-    let recoveryWrap: Wrap;
-    try { recoveryWrap = await auth.wrapDek(derived.wrap, dek, userId, "recovery"); }
-    finally { derived.wrap.fill(0); }
-    let finishing: Promise<void> | undefined;
-    let acknowledging = true;
-    try {
-      await showWords(words, () => {
-        if (!acknowledging) return Promise.reject(new AuthError("Recovery replacement was dismissed."));
-        // The shared cookie can change in another tab while the new words are shown.
-        // Pin the intended account separately from the ciphertext-only request body.
-        finishing ??= auth.post<void>("recovery-rotate", {
-          recovery_wrap: recoveryWrap, recovery_verifier: derived.verifier,
-        }, { "X-Infraternal-User": userId });
-        return finishing;
-      });
-    } finally { acknowledging = false; }
-    if (!finishing) throw new AuthError("Save the new recovery words before replacing them.");
-    await finishing;
-  } finally { dek.fill(0); }
 }

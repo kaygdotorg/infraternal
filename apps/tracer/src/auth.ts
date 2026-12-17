@@ -15,8 +15,6 @@ const bufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 
 export interface AuthStart {
   ceremony: string;
   user_id?: string;
-  recovery_words?: string | null;
-  recovery_version?: number;
   options: { publicKey: Record<string, unknown> };
 }
 
@@ -31,7 +29,6 @@ export interface AuthSession {
   device: string;
   fresh: number;
   passkey_provider?: string | null;
-  recovery_words_need_replacing?: boolean;
   recovery_pending?: { ready_at: number } | null;
   /**
    * Set while the server is moving to a new address and this person has no passkey for it yet (D478 M2). The page
@@ -798,7 +795,6 @@ async function registerNewAccount(
  */
 export type TapAction =
   | { kind: "passkey.add" }
-  | { kind: "recovery.rotate" }
   | { kind: "security.settings"; api_key_lifetime_days: number }
   | { kind: "security.admin-window"; admin_window_minutes: number }
   | { kind: "people.invite"; username: string; role: "admin" | "member" }
@@ -2103,12 +2099,9 @@ async function recoverySecrets(words: string): Promise<{ verifier: string; wrap:
   } finally { entropy.fill(0); authBytes?.fill(0); }
 }
 
-/** Stored metadata determines derivation; old envelopes are never silently relabeled. */
-async function unwrapRecoveryDek(words: string, wrap: Wrap, userId: string, version: number): Promise<Uint8Array> {
-  if (version !== 1 && version !== 2) throw new AuthError("This recovery key was made by a newer version of infraternal. Update this app and try again.");
-  const material = version === 1
-    ? await onDemand(() => import("./bip39.on-demand")).then(({ mnemonicToEntropy, wordlist }) => mnemonicToEntropy(words, wordlist))
-    : (await recoverySecrets(words)).wrap;
+/** Open a recovery wrap with the wrap key derived from the words (v2, the only format D548 keeps). */
+async function unwrapRecoveryDek(words: string, wrap: Wrap, userId: string): Promise<Uint8Array> {
+  const material = (await recoverySecrets(words)).wrap;
   try { return await unwrapDek(material, wrap, userId, "recovery"); }
   finally { material.fill(0); }
 }
