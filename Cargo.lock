@@ -2872,6 +2872,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
+ "infraternal-roster",
  "infraternal-sig",
  "rusqlite",
  "sha2",

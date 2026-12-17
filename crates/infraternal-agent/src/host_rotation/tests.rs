@@ -4,10 +4,12 @@ use std::{os::unix::fs::DirBuilderExt as _, path::PathBuf};
 
 use infraternal_plugin_mesh::peer_gate::PeerGate;
 use infraternal_roster::{
-    AccountId, Approver, GenesisBuilder, GenesisPin, HostPin, InstallMode, InstallationId,
-    LocalAdminKey, MachineKind, MachineRecord, Operation, Role, RoleKey,
+    AccountId, Approver, GenesisPin, HostPin, InstallMode, InstallationId, LocalAdminKey,
+    MachineKind, MachineRecord, Operation, RoleKey,
     keeper::{Keeper, KeeperError, TrustedClock},
+    prove_possession,
     roles::ROTATION_MIN_INTERVAL_SECS,
+    test_support::empty_genesis,
 };
 
 use super::*;
@@ -46,7 +48,9 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Admit this test host into a deployment with a real keeper.
+    /// Admit this test host into a deployment with a real keeper: an empty genesis, then the
+    /// keeper orders one admin-signed `AddMachine` change for the host (#1134 S0-a), and the
+    /// host admits that roster with the change as its suffix.
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("host-rotation-{}", Uuid::new_v4()));
         std::fs::DirBuilder::new()
@@ -72,13 +76,15 @@ impl Fixture {
             mesh_v6: None,
             tags: Vec::new(),
         };
-        let builder = GenesisBuilder::new(DeploymentId::random().unwrap())
-            .admin(admin.record())
-            .delegation(role.delegation(Role::Keeper, 1))
-            .machine(record.clone());
-        let genesis_pin = builder.pin().unwrap();
-        let genesis = builder.sign(&[&admin], &role).unwrap().to_bytes();
-        let keeper = Keeper::create(root.join("keeper"), &genesis, &genesis_pin, role).unwrap();
+        let deployment = DeploymentId::random().unwrap();
+        let (genesis, genesis_pin) = empty_genesis(deployment, &admin, &role).unwrap();
+        let mut keeper = Keeper::create(root.join("keeper"), &genesis, &genesis_pin, role).unwrap();
+        let add = Operation::AddMachine(record.clone());
+        let proof = prove_possession(&deployment, &add, &secret).unwrap();
+        let proposal = infraternal_roster::propose(&keeper.view(), add, &admin, Some(proof))
+            .unwrap()
+            .to_bytes();
+        let added = keeper.order(&proposal, &Clock(NOW)).unwrap();
         let pin = HostPin::admit(
             root.join("pin"),
             record.installation_id,
@@ -86,7 +92,7 @@ impl Fixture {
             &genesis_pin,
             0,
             &genesis,
-            &[],
+            &[&added.change],
         )
         .unwrap();
         Self {

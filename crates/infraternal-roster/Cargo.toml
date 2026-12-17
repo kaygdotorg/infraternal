@@ -14,11 +14,16 @@ default = ["keeper"]
 # The roster keeper with its own SQLite database, run by the server.
 keeper = ["dep:rusqlite"]
 # TEST ONLY, never in a shipped build (#801 U5). Builds the `roster_genesis_fixture` example,
-# which signs a genesis with throwaway admin and keeper keys so proofs and harnesses can give
-# their real hosts one roster. A build without debug assertions refuses to compile with it
+# which signs an empty genesis with throwaway admin and keeper keys and adds each real host by
+# one signed change (`test-support`), so proofs and harnesses can give their real hosts one
+# roster. A build without debug assertions refuses to compile with it
 # (`lib.rs`), verify checks no shipped feature graph enables it, and the static gate refuses
 # its marker (scripts/release/check-production-trust.py).
-test-only-roster-genesis = []
+test-only-roster-genesis = ["test-support"]
+# TEST ONLY, off by default (#1134 S0-a). The `test_support` module: an empty genesis followed by
+# one admin-signed `AddMachine` change per machine, and a raw state encoder for bad-input tests.
+# Dev-dependencies and the debug-only proof helpers above turn it on; no shipped crate does.
+test-support = []
 
 [dependencies]
 # The first-anchor pairing seal (contract first-anchor §6, #897): a fresh HKDF-SHA256 key per seal
@@ -47,6 +52,9 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# The crate's own integration tests, examples and benches use the `test-support` fixtures. No
+# default features, so `--no-default-features` test builds still leave the keeper out.
+infraternal-roster = { path = ".", version = "0.1.0", default-features = false, features = ["test-support"] }
 
 [[example]]
 name = "roster_genesis_fixture"

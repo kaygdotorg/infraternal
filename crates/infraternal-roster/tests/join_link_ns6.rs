@@ -17,10 +17,8 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::machine;
-use infraternal_roster::{
-    Checkpoint, DeploymentId, GenesisBuilder, LocalAdminKey, PinStore, Role, RoleKey, TagId,
-    Verifier,
-};
+use infraternal_roster::test_support::genesis_then_machines;
+use infraternal_roster::{Checkpoint, DeploymentId, LocalAdminKey, PinStore, RoleKey, TagId};
 
 /// Runs per measurement; the median is reported.
 const RUNS: usize = 31;
@@ -49,17 +47,21 @@ fn ns6_checkpoint_cost() {
     for hosts in [10, 100, 1_000] {
         let admin = LocalAdminKey::generate(common::FIXTURE_OWNER).unwrap();
         let keeper = RoleKey::generate().unwrap();
-        let mut builder = GenesisBuilder::new(DeploymentId::random().unwrap())
-            .admin(admin.record())
-            .delegation(keeper.delegation(Role::Keeper, 1));
-        for _ in 0..hosts {
-            // Two role tags per host, a realistic upper middle.
-            builder = builder.machine(machine(vec![TagId([1; 16]), TagId([2; 16])]).0);
-        }
-        let pin = builder.pin().unwrap();
-        let genesis = builder.sign(&[&admin], &keeper).unwrap().to_bytes();
-        let verifier = Verifier::from_genesis(&genesis, &pin).unwrap();
-        let state = verifier.view();
+        // Two role tags per host, a realistic upper middle. Each host enters by its own signed
+        // change after an empty genesis, as every host does (#1134 S0-a).
+        let machines: Vec<_> = (0..hosts)
+            .map(|_| machine(vec![TagId([1; 16]), TagId([2; 16])]))
+            .collect();
+        let chain = genesis_then_machines(
+            DeploymentId::random().unwrap(),
+            &admin,
+            &keeper,
+            machines
+                .iter()
+                .map(|(record, secret)| (record.clone(), secret)),
+        )
+        .unwrap();
+        let state = chain.state();
         let (bytes, checkpoint_pin) = Checkpoint::encode(&state);
 
         let encode = median(|| {

@@ -1,17 +1,18 @@
 //! Host roles: each capability check, the signed report, the apply loop driven only by the
 //! verified roster, and statements a reader must refuse (#801 U5 S4).
 //!
-//! The roster at generation 0 is a real admin-signed genesis, verified from its pin. Tag
-//! changes after it are later generations of the same view built by hand: the tag operation
-//! (15) is wired into the verifier by U5 lane (a), and this module only reads what the
-//! verifier hands it.
+//! The starting roster is real and verified from its pin: an admin-signed genesis that holds no
+//! machine, then one admin-signed change per host (#1134 S0-a). Tag changes after it are later
+//! generations of the same view built by hand: the tag operation (15) is wired into the
+//! verifier by U5 lane (a), and this module only reads what the verifier hands it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
 use infraternal_roster::host_statement::{Reason, RoleState, Statement};
 use infraternal_roster::{
-    AccountId, GenesisBuilder, InstallMode, LocalAdminKey, MachineKind, Role, RoleKey, Verifier,
+    AccountId, InstallMode, LocalAdminKey, MachineKind, RoleKey,
+    test_support::genesis_then_machines,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -43,7 +44,7 @@ fn record(host: InstallationId, key: &SecretKey, tags: &[HostRole]) -> MachineRe
     use sha2::Digest as _;
     let mut tags: Vec<TagId> = tags.iter().map(|role| role.tag()).collect();
     tags.sort_unstable();
-    // Distinct per key, so two hosts in one genesis never share a mesh key or address.
+    // Distinct per key, so two hosts in one roster never share a mesh key or address.
     let seed: [u8; 32] = sha2::Sha256::digest(key.public_key().to_bytes()).into();
     MachineRecord {
         installation_id: host,
@@ -73,7 +74,7 @@ impl Roster {
     /// Move to the next generation with `record` as this host's record.
     fn next(&self, record: Option<MachineRecord>) {
         let mut own = self.0.lock().unwrap();
-        let current = own.clone().expect("a genesis first");
+        let current = own.clone().expect("a verified roster first");
         let generation = current.generation + 1;
         *own = Some(OwnRoster {
             deployment: current.deployment,
@@ -84,7 +85,7 @@ impl Roster {
     }
 }
 
-/// One host in a verified genesis, with its key and its roles object.
+/// One host in a verified roster, with its key and its roles object.
 struct Host {
     id: InstallationId,
     key: Arc<SecretKey>,
@@ -94,8 +95,9 @@ struct Host {
     calls: Arc<Mutex<Vec<(HostRole, bool)>>>,
 }
 
-/// A genesis signed by one admin and the keeper, holding this host with `tags` and a second
-/// host (`other_tags`), verified from its pin.
+/// A verified roster with this host carrying `tags` and a second host carrying `other_tags`:
+/// a genesis signed by one admin and the keeper with no machine, then one admin-signed
+/// `AddMachine` change for this host and one for the other, verified from the genesis pin.
 fn genesis(
     host: InstallationId,
     key: &SecretKey,
@@ -106,23 +108,19 @@ fn genesis(
     let admin = LocalAdminKey::generate(OWNER).unwrap();
     let keeper = RoleKey::generate().unwrap();
     let other_key = SecretKey::generate().unwrap();
-    let builder = GenesisBuilder::new(deployment)
-        .admin(admin.record())
-        .delegation(keeper.delegation(Role::Keeper, 1))
-        .machine(record(host, key, tags))
-        .machine(record(
-            InstallationId::random().unwrap(),
-            &other_key,
-            other_tags,
-        ));
-    let pin = builder.pin().unwrap();
-    let signed = builder.sign(&[&admin], &keeper).unwrap();
-    let verifier = Verifier::from_genesis(&signed.to_bytes(), &pin).unwrap();
-    OwnRoster::from_state(&verifier.view(), &host)
+    let other = record(InstallationId::random().unwrap(), &other_key, other_tags);
+    let chain = genesis_then_machines(
+        deployment,
+        &admin,
+        &keeper,
+        [(record(host, key, tags), key), (other, &other_key)],
+    )
+    .unwrap();
+    OwnRoster::from_state(&chain.state(), &host)
 }
 
 impl Host {
-    /// A host whose genesis record carries `tags`, with handles for `built_in` and `facts`.
+    /// A host whose roster record carries `tags`, with handles for `built_in` and `facts`.
     fn new(tags: &[HostRole], built_in: &[HostRole], facts: HostFacts) -> Self {
         Self::with_other(tags, &[], built_in, facts)
     }
@@ -384,7 +382,7 @@ fn probe_reads_storage() {
 // ---------------------------------------------------------------------------------------------
 
 /// The report covers every role, ascending, signed at the verified generation, and verifies
-/// with the key the verified genesis pins for this host.
+/// with the key the verified roster holds for this host.
 #[test]
 fn report_is_signed_at_the_verified_generation() {
     let facts = HostFacts {
@@ -1302,7 +1300,7 @@ fn start_then_restart(path: &str) -> Option<String> {
 
 /// In a child run only: make this process an installed host the way the infraternal agent
 /// service does at start. The identity home is the parent's data folder, and the installed roles
-/// follow a verified genesis whose record for this host carries `genesis_tags`, with `facts`.
+/// follow a verified roster whose record for this host carries `genesis_tags`, with `facts`.
 /// No role handle is attached here; the real registry build attaches them. Returns the host
 /// with the data and state folders.
 ///

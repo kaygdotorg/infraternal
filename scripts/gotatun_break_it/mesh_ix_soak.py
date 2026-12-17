@@ -416,8 +416,8 @@ def main() -> None:
         coordinator = CoordinatorFixture(
             str(arguments.coordinator), int(os.environ.get("H2H_IX_EXTRA_MEMBERS", "0"))
         )
-        # Each host starts once to make its WireGuard key, one genesis lists both, and the real
-        # start loads that roster from disk, so the pair admits each other (#801 U5).
+        # Each host starts once to make its WireGuard key, one roster adds both by signed changes
+        # after an empty genesis, and the real start loads that roster from disk, so the pair admits each other (#801 U5).
         binary, scratch = str(arguments.binary), str(arguments.scratch)
         homes = {"left": first_start(binary, scratch), "right": first_start(binary, scratch, arguments.pid_b)}
         HostFixtures(arguments.roster_host_fixture, arguments.roster_genesis_fixture).anchor(homes)

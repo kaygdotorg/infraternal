@@ -3,16 +3,25 @@
 //! Run in release: `cargo run --release -p infraternal-roster --example roster_bench`.
 //! Optional arguments: machine counts, e.g. `10 100 1000 10000`.
 //!
-//! For each size it builds a real signed genesis (real composite keys for
-//! every machine) and reports p50 / p99 of:
+//! For each size it builds a real signed roster the way every roster grows
+//! (#1134): a genesis with only the admin and the keeper, then one ordered
+//! `AddMachine` change per machine, each with real composite keys and its own
+//! possession proof. It reports p50 / p99 of:
 //!
-//! - **genesis verify**: decode, invariants, index build, digest pin and
-//!   every admin and keeper signature;
-//! - **checkpoint load**: digest check plus decode, the restart path;
+//! - **genesis verify** (the `genesis_verify` columns): the whole signed path
+//!   to the large state, as a host admitted with the full suffix takes it:
+//!   verify the genesis against its pin, then verify and apply every one of
+//!   the `N` changes (admin, keeper and possession signatures, invariants,
+//!   index updates). Fewer repetitions than the other rows, since one run
+//!   costs `3 * N` signature checks. Before #1134 this row timed a genesis
+//!   that held all `N` machines; a generation zero no longer holds any;
+//! - **checkpoint load**: digest check plus decode of the `N`-machine
+//!   checkpoint, the restart and checkpoint-admission path;
 //! - **checkpoint encode**: encoding plus the state digest, paid once per
 //!   compaction;
 //! - **add**: verify and apply one ordered add (admin, keeper and
-//!   possession signatures) on the pinned head;
+//!   possession signatures) on the pinned head, a verifier loaded from that
+//!   checkpoint;
 //! - **replace / tags / rotate**: verify and apply one ordered change of
 //!   operation 14 (admin recovery of a host's keys), 15 (admin sets a
 //!   host's tags, a role tag with its report every other time) and 16 (the
@@ -30,12 +39,12 @@
 //! (#951). `--replay 16384` fills the roster to
 //! `MAX_MACHINES`.
 //!
-//! Memory is the growth of `Private_Clean + Private_Dirty` in
-//! `/proc/self/smaps_rollup` while one verified state is held, measured in a
-//! child process that only reads the genesis file and verifies it, so no
-//! freed allocation can be reused and hide the growth (Linux only; the
-//! input bytes are excluded). Timings are in-process: no network, no disk
-//! sync.
+//! `snapshot_bytes` is the size of the `N`-machine checkpoint. Memory is the
+//! growth of `Private_Clean + Private_Dirty` in `/proc/self/smaps_rollup`
+//! while one verified state is held, measured in a child process that only
+//! reads the checkpoint file and loads it against its pin, so no freed
+//! allocation can be reused and hide the growth (Linux only; the input bytes
+//! are excluded). Timings are in-process: no network, no disk sync.
 
 #![allow(clippy::unwrap_used, clippy::cast_precision_loss)]
 
@@ -43,10 +52,11 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use infraternal_roster::object::contexts;
+use infraternal_roster::test_support::genesis_then_machines;
 use infraternal_roster::{
     AccountId, Checkpoint, CompositeKey, DeploymentId, GenesisBuilder, HostKeyRotation, HostRole,
     InstallMode, InstallationId, LocalAdminKey, MachineKeyReplacement, MachineKind, MachineRecord,
-    Operation, Role, RoleKey, SetHostTags, TagId, Verifier, propose, propose_rotation,
+    Operation, Pin, Role, RoleKey, SetHostTags, TagId, Verifier, propose, propose_rotation,
     prove_possession,
 };
 
@@ -166,40 +176,51 @@ fn run(roster_size: usize) {
     let deployment = DeploymentId::random().unwrap();
     let admin = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
     let keeper = RoleKey::generate().unwrap();
-    let mut builder = GenesisBuilder::new(deployment)
-        .admin(admin.record())
-        .delegation(keeper.delegation(Role::Keeper, 1));
-    let mut ids = Vec::with_capacity(roster_size);
-    for _ in 0..roster_size {
-        let (record, _) = machine();
-        ids.push((record.installation_id, record.identity_key.clone()));
-        builder = builder.machine(record);
-    }
-    let pin = builder.pin().unwrap();
-    let genesis = builder.sign(&[&admin], &keeper).unwrap().to_bytes();
+    let machines: Vec<_> = (0..roster_size).map(|_| machine()).collect();
+    let ids: Vec<_> = machines
+        .iter()
+        .map(|(record, _)| (record.installation_id, record.identity_key.clone()))
+        .collect();
+    let chain = genesis_then_machines(
+        deployment,
+        &admin,
+        &keeper,
+        machines
+            .iter()
+            .map(|(record, secret)| (record.clone(), secret)),
+    )
+    .unwrap();
+    drop(machines);
+    let suffix = chain.change_slices();
 
-    let held = memory_of(&genesis, &pin);
-    let verifier = Verifier::from_genesis(&genesis, &pin).unwrap();
+    let (checkpoint, cpin) = chain.verifier.checkpoint();
+    let held = memory_of(&checkpoint, &cpin);
 
     let reps = if roster_size >= 10_000 { 51 } else { 501 };
-    let verify = time_ms(reps, || {
-        black_box(Verifier::from_genesis(&genesis, &pin).unwrap());
+    // One run checks 3 signatures per machine, so this row repeats far less.
+    let replays = if roster_size >= 1_000 { 11 } else { 101 };
+    let verify = time_ms(replays, || {
+        let mut verifier = Verifier::from_genesis(&chain.genesis, &chain.pin).unwrap();
+        for change in &suffix {
+            verifier.offer(change).unwrap();
+        }
+        black_box(verifier);
     });
 
-    let (checkpoint, cpin) = verifier.checkpoint();
     let load = time_ms(reps, || {
         black_box(Verifier::from_checkpoint(&checkpoint, &cpin).unwrap());
     });
-    let view = verifier.view();
+    let view = chain.state();
     let encode = time_ms(reps.min(101), || {
         black_box(Checkpoint::encode(&view));
     });
+    drop(view);
 
     // Prepare a chain of ordered adds on one verifier, then time applying
-    // them on a fresh verifier from the same genesis.
+    // them on a fresh verifier loaded from the same checkpoint.
     let adds = 1_001;
-    let mut builder_side = Verifier::from_genesis(&genesis, &pin).unwrap();
-    let mut chain = Vec::with_capacity(adds);
+    let mut builder_side = Verifier::from_checkpoint(&checkpoint, &cpin).unwrap();
+    let mut add_chain = Vec::with_capacity(adds);
     for _ in 0..adds {
         let (record, secret) = machine();
         let op = Operation::AddMachine(record);
@@ -209,13 +230,13 @@ fn run(roster_size: usize) {
         delta.keeper_sig = Some(keeper.sign(contexts::ORDER, &digest.0).unwrap());
         let bytes = delta.to_bytes();
         builder_side.offer(&bytes).unwrap();
-        chain.push(bytes);
+        add_chain.push(bytes);
     }
-    let add_bytes = chain[0].len();
-    let mut applying = Verifier::from_genesis(&genesis, &pin).unwrap();
+    let add_bytes = add_chain[0].len();
+    let mut applying = Verifier::from_checkpoint(&checkpoint, &cpin).unwrap();
     // Readers hold no view, so apply never copies the state.
     let mut add_samples = Vec::with_capacity(adds);
-    for change in &chain {
+    for change in &add_chain {
         let start = Instant::now();
         applying.offer(change).unwrap();
         add_samples.push(start.elapsed().as_secs_f64() * 1e6);
@@ -336,7 +357,7 @@ fn run(roster_size: usize) {
 
     println!(
         "{roster_size},{},{:.3},{:.3},{:.3},{:.3},{:.3},{add_bytes},{:.1},{:.1},{},{:.1},{:.1},{},{:.1},{:.1},{},{:.1},{:.1},{lookup_ns:.1},{baseline_ns:.1},{:.1},{held}",
-        genesis.len(),
+        checkpoint.len(),
         verify.0,
         verify.1,
         load.0,
@@ -395,15 +416,15 @@ fn percentiles(samples: &mut [f64]) -> (f64, f64) {
     (at(50), at(99))
 }
 
-/// Run this binary as a child that verifies `genesis` and reports the
-/// private memory growth in KiB.
-fn memory_of(genesis: &[u8], pin: &infraternal_roster::GenesisPin) -> u64 {
+/// Run this binary as a child that loads `checkpoint` against `pin` and
+/// reports the private memory growth in KiB.
+fn memory_of(checkpoint: &[u8], pin: &Pin) -> u64 {
     let dir = tempfile_dir();
-    let path = dir.join("genesis.bin");
-    let mut bytes = Vec::with_capacity(96 + genesis.len());
-    bytes.extend_from_slice(&pin.deployment.0);
-    bytes.extend_from_slice(&pin.digest.0);
-    bytes.extend_from_slice(genesis);
+    let path = dir.join("checkpoint.bin");
+    let pin = pin.to_bytes();
+    let mut bytes = Vec::with_capacity(pin.len() + checkpoint.len());
+    bytes.extend_from_slice(&pin);
+    bytes.extend_from_slice(checkpoint);
     std::fs::write(&path, bytes).unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("--memory")
@@ -426,15 +447,12 @@ fn tempfile_dir() -> std::path::PathBuf {
     dir
 }
 
-/// Child side of [`memory_of`]: read the file, sample, verify, sample.
+/// Child side of [`memory_of`]: read the file, sample, load, sample.
 fn memory_child(path: &str) {
     let bytes = std::fs::read(path).unwrap();
-    let pin = infraternal_roster::GenesisPin {
-        deployment: DeploymentId(bytes[..32].try_into().unwrap()),
-        digest: infraternal_roster::Digest(bytes[32..96].try_into().unwrap()),
-    };
+    let pin = Pin::from_bytes(&bytes[..Pin::BYTES]).unwrap();
     let before = private_kib();
-    let verifier = Verifier::from_genesis(&bytes[96..], &pin).unwrap();
+    let verifier = Verifier::from_checkpoint(&bytes[Pin::BYTES..], &pin).unwrap();
     let after = private_kib();
     black_box(&verifier);
     println!("{}", after.saturating_sub(before));

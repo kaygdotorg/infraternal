@@ -165,13 +165,16 @@ class BinaryNode:
 
 
 class HostFixtures:
-    """The two test genesis helpers (#801 U5): `roster_host_fixture` and `roster_genesis_fixture`.
+    """The two test roster helpers (#801 U5, #1134): `roster_host_fixture` and `roster_genesis_fixture`.
 
     A host admits a mesh peer only when its own roster lists that peer, and serves a role only
     while that roster tags it (D491). These two debug-only examples (feature
-    `test-only-roster-genesis`) give real hosts one shared roster: each stopped host signs its
-    record, one genesis lists them all, and each host keeps it, so its next normal start loads
-    it from disk. Nothing goes over the infraternal agent's inherited socket.
+    `test-only-roster-genesis`) give real hosts one shared roster the way every roster grows:
+    each stopped host signs its record with the role tags it is to hold, the genesis holds only
+    throwaway admin and keeper keys, one admin-signed `AddMachine` change adds each host (its
+    own possession proof covers the whole record), and each host verifies and keeps the genesis
+    with every change, so its next normal start loads it from disk. Nothing goes over the
+    infraternal agent's inherited socket.
     """
 
     def __init__(self, host_fixture, genesis_fixture):
@@ -193,16 +196,19 @@ class HostFixtures:
 
         `homes` maps a name to `((identity, installation), mesh_state)` of a host whose
         infraternal agent is stopped and has made its `WireGuard` key (`mesh.up` ran once).
-        `roles` maps a name to the role names its genesis entry gets. `stand_ins` are 32-byte
-        `WireGuard` keys of peers that are not real processes; each gets a throwaway record.
+        `roles` maps a name to the role names its record carries: the host signs them into its
+        own record, and its `AddMachine` change adds it with them. `stand_ins` are 32-byte
+        `WireGuard` keys of peers that are not real processes; each gets a throwaway record and
+        its own change.
         """
         roles = roles or {}
         deployment = base64.b64encode(os.urandom(32)).decode()
         owner = base64.b64encode(os.urandom(16)).decode()
         lines = [deployment, owner]
         for name, home in homes.items():
-            record, proof = self.host_step("record", home, f"{deployment}\n{owner}\n").split()
-            lines += [record, proof, ",".join(roles.get(name, ()))]
+            named = ",".join(roles.get(name, ()))
+            record, proof = self.host_step("record", home, f"{deployment}\n{owner}\n{named}\n").split()
+            lines += [record, proof, named]
         lines += ["wireguard " + base64.b64encode(key).decode() for key in stand_ins]
         signed = subprocess.run([self.genesis_fixture], input="\n".join(lines) + "\n", capture_output=True,
                                 text=True, timeout=600, check=False)

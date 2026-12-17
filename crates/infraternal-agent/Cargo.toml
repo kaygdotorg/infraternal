@@ -106,8 +106,9 @@ workspace = true
 
 [dev-dependencies]
 infraternal-test-support.workspace = true
-# Rotation fixtures order real proposals. Shipping agents only verify the roster.
-infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", default-features = false, features = ["keeper"] }
+# Rotation fixtures order real proposals. Shipping agents only verify the roster. Fixtures add
+# each host by a signed change after an empty genesis (`test-support`, #1134 S0-a).
+infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", default-features = false, features = ["keeper", "test-support"] }
 # Names the link tests make up, so they can say which address family answers late.
 infraternal-plugin-api = { workspace = true, features = ["test-resolver", "direct-lane"] }
 # Frozen extension vectors remain covered without adding them to shipping terminals.

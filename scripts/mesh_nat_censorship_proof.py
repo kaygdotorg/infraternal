@@ -66,11 +66,15 @@ its own verified roster tags it `relay` (D491), so the relay node starts with an
 is first asked to serve without a roster (and must be refused), and stops.
 
 Every model anchors its nodes (#801 U5): a node with no roster admits no mesh peer. Each node
-starts once with an identity folder to make its keys and stops; the test genesis helpers
+starts once with an identity folder to make its keys and stops; the test roster helpers
 (`--roster-host-fixture` and `--roster-genesis-fixture`, both built with the debug-only
-`test-only-roster-genesis` feature) put every node in one genesis, with the relay node tagged
-`relay`, and keep it in each node's folders; the real starts then load it from disk, on the
-infraternal agent's normal start path. To enable TCP 443 too,
+`test-only-roster-genesis` feature) sign a genesis that holds no node and add each node by one
+admin-signed `AddMachine` change whose possession proof the node signed over its whole record,
+the relay node's record carrying its `relay` tag (#1134). Each node verifies and keeps the
+genesis with every change in its folders; the real starts then load it from disk, on the
+infraternal agent's normal start path. The relay node's tag comes from that signed change
+alone: an `AddMachine` carries no capability report, and nothing here claims one authorized
+the tag. To enable TCP 443 too,
 build the CLI with `mesh-transport-proof` and pass the server's
 `mesh_relay_https_fixture` example as `--relay-https-fixture`. The example serves
 the app's HTTPS route on the fixture core with no route to the host network.
@@ -1146,8 +1150,9 @@ def anchored_homes(binary, scratch, topology, sides, fixtures) -> dict:
     """Start each side once, put all of them in one fresh roster, and return their homes.
 
     A node admits only the mesh peers its own roster lists (D491, #801 U5). Each side starts
-    once to make its keys and stops (`first_start`); the test genesis helpers list every side
-    in one genesis and keep it in each side's folders; the caller's real start of each side
+    once to make its keys and stops (`first_start`); the test roster helpers add every side to
+    one roster (an empty genesis, then one signed change per side, #1134) and keep it in each
+    side's folders; the caller's real start of each side
     (`BinaryNode(..., state_path=state, identity=identity)`) loads it from disk.
     """
     from mesh_agent_fixture import first_start
@@ -2185,9 +2190,10 @@ def run_relay_profile(
             "name": RELAY_NAME, "port": RELAY_PORT, "leaf": leaf["cert"] + leaf["key"],
             "roots": [certificates["ca"]], "websocket": bool(relay_https_fixture)}}
         # Every node admits only peers its own roster lists, and S serves only with a relay tag
-        # there (D491, #801 U5). Each node starts once to make its keys and stops; one genesis
-        # lists all three with their `WireGuard` keys and tags S `relay`; each keeps it, and the
-        # real starts below load it from disk.
+        # there (D491, #801 U5). Each node starts once to make its keys and stops. The genesis
+        # holds no node; one admin-signed `AddMachine` change per node adds all three with their
+        # `WireGuard` keys, S's record signed with its `relay` tag (#1134). Each node keeps the
+        # genesis and every change, and the real starts below load it from disk.
         unanchored = BinaryNode(binary, scratch, topology.node_pid["S"], identity=True)
         try:
             if direct_case != "stalled-relay":
@@ -2890,11 +2896,12 @@ def main() -> None:
     parser.add_argument("--relay-fixture", help="absolute path of the relay_fixture example (--model relay)")
     parser.add_argument("--roster-genesis-fixture",
                         help="absolute path of the infraternal-roster roster_genesis_fixture example "
-                             "(feature test-only-roster-genesis): one genesis lists every node, and "
-                             "tags the relay node `relay` (--model relay)")
+                             "(feature test-only-roster-genesis): an empty genesis, then one signed "
+                             "change adding each node, the relay node tagged `relay` (--model relay)")
     parser.add_argument("--roster-host-fixture",
                         help="absolute path of the infraternal-agent roster_host_fixture example "
-                             "(feature test-only-roster-genesis): anchors each stopped node in that genesis")
+                             "(feature test-only-roster-genesis): signs each stopped node's record and "
+                             "anchors it in that roster")
     parser.add_argument("--relay-https-fixture", help="absolute path of mesh_relay_https_fixture (optional TCP 443)")
     parser.add_argument("--block-quic-relay", action="store_true", help="drop UDP to the fixture relay port only")
     parser.add_argument("--quic-cuts", type=int, default=0, help="repeat the live symmetric-NAT QUIC cut")

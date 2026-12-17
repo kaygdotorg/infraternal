@@ -6,8 +6,9 @@
 //!
 //! A verifier hands readers a shared view of its state. When it applies a
 //! change while a reader still holds one, it copies the whole state first.
-//! This program measures exactly that copy: it builds a real signed genesis
-//! with `N` machines, verifies it, and makes `Arc::new(state.clone())`
+//! This program measures exactly that copy: it builds a real signed roster
+//! with `N` machines (an empty genesis, then one signed `AddMachine` change
+//! per machine, #1134), verifies it, and makes `Arc::new(state.clone())`
 //! copies. The machine records are shared between copies, so the number is
 //! the maps and indexes a copy repeats, plus the state struct itself.
 //!
@@ -15,7 +16,7 @@
 //! program reads `Private_Clean + Private_Dirty` from
 //! `/proc/self/smaps_rollup` (Linux only) instead. It holds 1,000 copies
 //! first, which uses up memory the allocator could reuse from building the
-//! genesis. It then keeps adding copies until its private memory has grown by
+//! roster. It then keeps adding copies until its private memory has grown by
 //! at least 256 MiB, and reports that growth divided by the copies added.
 //! The allocator grows its heap in steps of a few MiB, so a small batch reads
 //! as a whole number of steps; past 256 MiB one step is under 2% of the
@@ -27,9 +28,9 @@
 //! address indexes hold one entry per address. Each case runs in a fresh
 //! child process, so no case reuses memory another one freed. The output is
 //! one CSV row per case, with the copies held and the growth measured so the
-//! resolution shows. The program uses only interfaces that predate those
-//! indexes, so the same file builds on an older revision for a
-//! before-and-after comparison.
+//! resolution shows. It builds the roster with the `test_support` chain
+//! helper (#1134), so a before-and-after comparison against a revision older
+//! than that helper needs this file's earlier version there.
 
 #![allow(clippy::unwrap_used)]
 
@@ -37,13 +38,14 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use infraternal_roster::test_support::genesis_then_machines;
 use infraternal_roster::{
-    AccountId, CompositeKey, DeploymentId, GenesisBuilder, InstallMode, InstallationId,
-    LocalAdminKey, MachineKind, MachineRecord, Role, RoleKey, RosterState, Verifier,
+    AccountId, CompositeKey, DeploymentId, InstallMode, InstallationId, LocalAdminKey, MachineKind,
+    MachineRecord, RoleKey, RosterState,
 };
 
 /// Copies held before measuring, so memory left free by building the
-/// genesis is used up first.
+/// roster is used up first.
 const WARM_UP: usize = 1_000;
 
 /// Copies added between two readings of private memory.
@@ -104,16 +106,17 @@ fn copy_bytes(machines: usize, with_v6: bool) -> (usize, usize, u64) {
     let deployment = DeploymentId::random().unwrap();
     let admin = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
     let keeper = RoleKey::generate().unwrap();
-    let mut builder = GenesisBuilder::new(deployment)
-        .admin(admin.record())
-        .delegation(keeper.delegation(Role::Keeper, 1));
-    for _ in 0..machines {
-        builder = builder.machine(machine(with_v6));
-    }
-    let pin = builder.pin().unwrap();
-    let genesis = builder.sign(&[&admin], &keeper).unwrap().to_bytes();
-    let verifier = Verifier::from_genesis(&genesis, &pin).unwrap();
-    let view = verifier.view();
+    let records: Vec<_> = (0..machines).map(|_| machine(with_v6)).collect();
+    let chain = genesis_then_machines(
+        deployment,
+        &admin,
+        &keeper,
+        records
+            .iter()
+            .map(|(record, secret)| (record.clone(), secret)),
+    )
+    .unwrap();
+    let view = chain.state();
 
     let mut copies: Vec<Arc<RosterState>> = Vec::new();
     for _ in 0..WARM_UP {
@@ -150,8 +153,8 @@ fn private_kib() -> u64 {
         .sum()
 }
 
-/// A fresh host record with its own mesh addresses.
-fn machine(with_v6: bool) -> MachineRecord {
+/// A fresh host record with its own mesh addresses, and its identity secret.
+fn machine(with_v6: bool) -> (MachineRecord, infraternal_sig::SecretKey) {
     /// The next unused address number: a live address is held by one
     /// machine only.
     static NEXT: AtomicU32 = AtomicU32::new(1);
@@ -163,7 +166,7 @@ fn machine(with_v6: bool) -> MachineRecord {
     let mut v6 = [0u8; 16];
     v6[..2].copy_from_slice(&[0xfd, 0x7a]);
     v6[12..].copy_from_slice(&n.to_be_bytes());
-    MachineRecord {
+    let record = MachineRecord {
         installation_id: InstallationId::random().unwrap(),
         owner: AccountId::random().unwrap(),
         identity_key: CompositeKey::from_public(secret.public_key()),
@@ -174,5 +177,6 @@ fn machine(with_v6: bool) -> MachineRecord {
         mesh_v4: Some([100, 64 | (b & 0x3f), c, d]),
         mesh_v6: with_v6.then_some(v6),
         tags: Vec::new(),
-    }
+    };
+    (record, secret)
 }
