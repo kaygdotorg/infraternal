@@ -1162,7 +1162,7 @@ async fn open_database(data_dir: &std::path::Path) -> Result<SqlitePool, ServerE
     protect_database(&database).map_err(|_| ServerError::InvalidConfiguration)?;
     // Tests only: switch a fresh file to WAL without fsync, outside the acquire bound (#963).
     #[cfg(test)]
-    crate::test_sqlite::fresh_wal_without_sync(&database)
+    infraternal_test_support::sqlite::fresh_wal_without_sync(&database)
         .await
         .map_err(ServerError::Storage)?;
     let options = SqliteConnectOptions::new()

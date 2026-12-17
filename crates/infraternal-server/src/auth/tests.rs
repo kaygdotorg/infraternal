@@ -3851,23 +3851,19 @@ async fn disk_pool(label: &str) -> (SqlitePool, PathBuf) {
     let dir = std::env::temp_dir().join(format!("infraternal-{label}-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("infraternal.sqlite");
-    // WAL without fsync before the pool's acquire bound applies (#963, see `test_sqlite`).
-    crate::test_sqlite::fresh_wal_without_sync(&path)
-        .await
-        .unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .test_before_acquire(false)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true)
-                .foreign_keys(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new()
+            .max_connections(8)
+            .test_before_acquire(false),
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal),
+    )
+    .await
+    .unwrap();
     (pool, path)
 }
 

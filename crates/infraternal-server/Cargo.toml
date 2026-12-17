@@ -110,7 +110,7 @@ infraternal-link = { workspace = true, optional = true }
 sha2.workspace = true
 
 [dev-dependencies]
-infraternal-test-support.workspace = true
+infraternal-test-support = { workspace = true, features = ["sqlite"] }
 # Throwaway composite release keys for release fixtures (#823).
 infraternal-sig = { workspace = true, features = ["test-support"] }
 # The owner-run D379 checker snapshots live WAL data with SQLite's backup API.

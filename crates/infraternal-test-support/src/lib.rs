@@ -3,6 +3,9 @@
 /// A test stand-in browser and coordinator for the real-binary terminal oracles (#893).
 #[cfg(feature = "fd-browser-peer")]
 pub mod fd_browser_peer;
+/// On-disk SQLite pools for tests, switched to WAL without fsync before they open (#963).
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 
 use std::{
     fs::{self, DirBuilder},

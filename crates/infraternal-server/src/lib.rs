@@ -317,9 +317,6 @@ mod remote_removal_http;
 
 #[cfg(test)]
 mod release_build_tests;
-/// On-disk SQLite setup for tests: fresh files go to WAL without fsync (#963).
-#[cfg(test)]
-pub(crate) mod test_sqlite;
 /// Only reviewed routes accept an upgraded connection (#893, D422 as amended).
 #[cfg(test)]
 mod websocket_upgrade_census_tests;

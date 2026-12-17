@@ -18,6 +18,9 @@ fd-browser-peer = [
     "dep:tokio",
     "dep:uuid",
 ]
+# On-disk SQLite test pools that switch to WAL before the pool opens (`sqlite`, #963).
+# Only dev-dependencies turn it on; it is never part of a shipped build.
+sqlite = ["dep:sqlx"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
@@ -25,6 +28,7 @@ infraternal-browser-peer = { workspace = true, optional = true }
 infraternal-protocol = { workspace = true, optional = true }
 nix = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
