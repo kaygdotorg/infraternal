@@ -325,6 +325,7 @@ impl Registry {
                     network_changes.as_ref(),
                     #[cfg(all(feature = "mesh", target_os = "linux"))]
                     Some(wake_sender),
+                    crate::plugins::relay_only(),
                 )
             }))
         });

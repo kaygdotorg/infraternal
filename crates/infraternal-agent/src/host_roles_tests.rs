@@ -1267,3 +1267,228 @@ fn tag_assigned_while_offline_is_checked_on_return() {
     );
     assert!(!restarted.roles.in_force(HostRole::Secrets));
 }
+
+// ---------------------------------------------------------------------------------------------
+// The server's relay-only child and the real registry (#1134)
+// ---------------------------------------------------------------------------------------------
+
+/// The variable carrying the parent run's data folder into its child runs.
+#[cfg(feature = "secrets")]
+const DATA_ENV: &str = "INFRATERNAL_TEST_DATA";
+
+/// The variable carrying the parent run's state folder into its child runs.
+#[cfg(feature = "secrets")]
+const STATE_ENV: &str = "INFRATERNAL_TEST_STATE";
+
+/// In the parent run: run the test at `path` once for a first start and once for a restart, each
+/// in a child process of its own on the same fresh data and state folders, and return `None`.
+/// In a child run: return the phase name. See [`crate::own_process`].
+#[cfg(feature = "secrets")]
+fn start_then_restart(path: &str) -> Option<String> {
+    if let Some(phase) = crate::own_process::child_phase() {
+        return Some(phase);
+    }
+    let data = SecretsState::new();
+    let state = SecretsState::new();
+    for phase in ["first start", "restart"] {
+        crate::own_process::run_alone(
+            path,
+            phase,
+            &[(DATA_ENV, data.0.as_path()), (STATE_ENV, state.0.as_path())],
+        );
+    }
+    None
+}
+
+/// In a child run only: make this process an installed host the way the infraternal agent
+/// service does at start. The identity home is the parent's data folder, and the installed roles
+/// follow a verified genesis whose record for this host carries `genesis_tags`, with `facts`.
+/// No role handle is attached here; the real registry build attaches them. Returns the host
+/// with the data and state folders.
+///
+/// The identity home and the installed roles are set once per process, so only child runs call
+/// this.
+#[cfg(feature = "secrets")]
+fn installed_host(
+    genesis_tags: &[HostRole],
+    facts: HostFacts,
+) -> (Host, std::path::PathBuf, std::path::PathBuf) {
+    let folder = |name: &str| std::path::PathBuf::from(std::env::var_os(name).expect(name));
+    let (data, state) = (folder(DATA_ENV), folder(STATE_ENV));
+    assert!(crate::node_identity::set_identity_home(
+        crate::node_identity::IdentityHome {
+            data: data.clone(),
+            installation: uuid::Uuid::new_v4(),
+        }
+    ));
+    let host = Host::new(genesis_tags, &[], facts);
+    assert!(install(Arc::clone(&host.roles)));
+    (host, data, state)
+}
+
+/// Grant `secrets` to `host` at generation one, alone, and return what the host signed for it.
+///
+/// A later grant, never generation zero and never beside `relay`, so the grant stays one a
+/// device's own verifier accepts once generation zero carries no Secrets tag and the two tags
+/// exclude each other (#1134).
+#[cfg(feature = "secrets")]
+fn grant_secrets_later(host: &Host) -> Vec<Arc<[u8]>> {
+    host.roster
+        .next(Some(record(host.id, &host.key, &[HostRole::Secrets])));
+    host.roles.roster_changed().unwrap()
+}
+
+/// Reads `role_enabled` from `secrets.role.status`.
+#[cfg(feature = "secrets")]
+fn role_enabled(registry: &mut infraternal_plugin_api::PluginRegistry) -> bool {
+    let reply = registry.call("secrets.role.status", b"{}").unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+    reply["role_enabled"].as_bool().unwrap()
+}
+
+/// The child as the server starts it, on the installed path: signed roles are installed with an
+/// identity home, as on any installed host, and the relay-only flag is set the way
+/// `agent --relay-only` sets it. The agent's own registry build (`plugins::registry_at`, which
+/// reads the flag) then hosts no Secrets (#1134, D537 Q3), on the first start and again after a
+/// restart on the same folders:
+///
+/// - there is no Secrets plugin at all: a status call or a vault create is an unknown action;
+/// - neither the persistent `<data>/secrets` nor `<state>/secrets` is made;
+/// - a later signed grant of `secrets` meets no Secrets handle, so the host signs
+///   `refused(not-built-in)` for it, a separate answer from the unknown action, and the role is
+///   never in force for the vault plugin's role source.
+///
+/// [`an_installed_host_hosts_secrets_through_the_real_registry_across_a_restart`] is the
+/// control: the same build without the flag does host Secrets there.
+#[cfg(feature = "secrets")]
+#[test]
+fn the_relay_only_child_hosts_no_secrets_through_the_installed_path() {
+    use infraternal_plugin_api::PluginError;
+    use infraternal_plugin_secrets::{
+        create_admission::VAULT_OWNER_CREATE_ACTION, node_state::SECRETS_DIR,
+    };
+
+    let Some(phase) = start_then_restart(
+        "host_roles::tests::the_relay_only_child_hosts_no_secrets_through_the_installed_path",
+    ) else {
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let relay_child = HostFacts {
+        system_install: false,
+        low_ports: false,
+        relay_socket: true,
+        ..capable(BTreeSet::new())
+    };
+    let (host, data, state) = installed_host(&[HostRole::Relay], relay_child);
+    crate::plugins::set_relay_only();
+    let mut registry =
+        crate::plugins::registry_at(crate::plugins::ExecutionMode::Embedded, Some(&state), None)
+            .unwrap();
+
+    for action in ["secrets.role.status", VAULT_OWNER_CREATE_ACTION] {
+        assert_eq!(
+            registry.call(action, b"{}"),
+            Err(PluginError::UnknownAction),
+            "{phase}: {action}"
+        );
+    }
+    for root in [&data, &state] {
+        assert!(
+            !root.join(SECRETS_DIR).exists(),
+            "{phase}: the relay-only child made {}",
+            root.join(SECRETS_DIR).display()
+        );
+    }
+
+    let signed = grant_secrets_later(&host);
+    assert_eq!(
+        state_in(&host, &signed, HostRole::Secrets),
+        RoleState::Refused(Reason::NotBuiltIn),
+        "{phase}"
+    );
+    assert!(!host.roles.in_force(HostRole::Secrets), "{phase}");
+    assert!(
+        !SignedRoles(Arc::clone(&host.roles)).holds_secrets_role(),
+        "{phase}"
+    );
+    assert_eq!(
+        registry.call("secrets.role.status", b"{}"),
+        Err(PluginError::UnknownAction),
+        "{phase}: still no plugin after the grant"
+    );
+}
+
+/// An installed host that is not the relay-only child hosts Secrets through the agent's own
+/// registry build, on persistent storage, across a restart (#801 U5, #830). The first start makes
+/// `<data>/secrets` with its authority key and nothing under the state folder; the role is off
+/// until a signed grant, which the host answers `applied` and the plugin then serves. The
+/// restart, a new process on the same folders, keeps the same authority key and serves again
+/// after the grant.
+///
+/// This is the control for
+/// [`the_relay_only_child_hosts_no_secrets_through_the_installed_path`], and the real-registry
+/// form of [`hosted_secrets_survive_restart`], which registers the plugin by hand.
+#[cfg(feature = "secrets")]
+#[test]
+fn an_installed_host_hosts_secrets_through_the_real_registry_across_a_restart() {
+    use infraternal_plugin_secrets::node_state::{AUTHORITY_FILE, SECRETS_DIR};
+
+    let Some(phase) = start_then_restart(
+        "host_roles::tests::an_installed_host_hosts_secrets_through_the_real_registry_across_a_restart",
+    ) else {
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let (host, data, state) = installed_host(&[], capable(BTreeSet::new()));
+    let key = data.join(SECRETS_DIR).join(AUTHORITY_FILE);
+    let key_before = if phase == "restart" {
+        Some(std::fs::read(&key).expect("the first start's authority key"))
+    } else {
+        assert!(!key.exists(), "{phase}: a key before the first start");
+        None
+    };
+    let mut registry =
+        crate::plugins::registry_at(crate::plugins::ExecutionMode::Remote, Some(&state), None)
+            .unwrap();
+
+    assert!(
+        !role_enabled(&mut registry),
+        "{phase}: off before the grant"
+    );
+    assert!(key.is_file(), "{phase}: the key is in <data>/secrets");
+    if let Some(before) = key_before {
+        assert_eq!(
+            std::fs::read(&key).unwrap(),
+            before,
+            "the restart kept the key"
+        );
+    }
+    assert!(
+        !state.join(SECRETS_DIR).exists(),
+        "{phase}: nothing in the state folder"
+    );
+
+    let signed = grant_secrets_later(&host);
+    assert_eq!(
+        state_in(&host, &signed, HostRole::Secrets),
+        RoleState::Applied,
+        "{phase}"
+    );
+    assert!(
+        SignedRoles(Arc::clone(&host.roles)).holds_secrets_role(),
+        "{phase}"
+    );
+    assert!(
+        role_enabled(&mut registry),
+        "{phase}: serving after the grant"
+    );
+}
