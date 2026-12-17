@@ -377,6 +377,13 @@ class Binary:
         self.link = LatencyDuplex(test_peer, agent_peer, config)
         self.link.start()
         env = dict(os.environ, ZDOTDIR=str(Path('crates/infraternal/tests/profile').resolve()))
+        # A new shell gets nearly the hang guard, not the coordinator's 8 s answer bound: the
+        # stand-in browser has no coordinator to beat, and on a loaded build host a cold first
+        # shell took longer than 8 s, so the open was refused resource_unavailable before the
+        # oracle tested anything (#961, #880). 10 s under HANG, so a shell that never comes is
+        # still answered, with the agent's logged stage (#1096), before this socket times out.
+        # Read only by test-only-fd-browser-peers builds.
+        env.setdefault('INFRATERNAL_TEST_OPEN_BOUND_MS', str((HANG - 10) * 1000))
         weight = self.cpu_weight
         if weight is not None:
             launcher = shutil.which('systemd-run')

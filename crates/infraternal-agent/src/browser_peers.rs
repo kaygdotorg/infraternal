@@ -59,6 +59,7 @@
 
 use crate::daemon_writer::Message;
 use crate::node_identity::{IdentityHome, identity};
+use crate::node_terminals::{OpenProgress, OpenStage};
 use crate::{channel::Channel, daemon::Viewer, reply_arbiter::DirectViewer, transport::Receive};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use infraternal_browser_peer::{
@@ -114,6 +115,54 @@ pub const MAX_PQ_IN_FLIGHT: usize = 2;
 /// first and leaves a shell it does not know about. The open keeps running past it and its
 /// shell is then ended ([`Peers::next_message`]).
 const OPEN_BOUND: Duration = Duration::from_secs(8);
+
+/// The bound [`Peers::spawn_open`] gives one open: [`OPEN_BOUND`] in every shipped build.
+///
+/// A build without the `test-only-fd-browser-peers` feature has this `const fn` and reads no
+/// environment at all; the assertion below pins it to 8 s. The feature is for debug test builds
+/// only: `lib.rs` refuses to compile it without debug assertions, and the "test-only features
+/// absent" gate row checks that no shipped feature set turns it on.
+#[cfg(not(feature = "test-only-fd-browser-peers"))]
+const fn open_bound() -> Duration {
+    OPEN_BOUND
+}
+#[cfg(not(feature = "test-only-fd-browser-peers"))]
+const _: () = assert!(open_bound().as_secs() == 8 && open_bound().subsec_nanos() == 0);
+
+/// The bound one open gets in a `test-only-fd-browser-peers` build: [`OPEN_BOUND`] unless
+/// `INFRATERNAL_TEST_OPEN_BOUND_MS` names a valid one (see [`test_open_bound`]).
+///
+/// Those builds serve the stand-in browser oracles, which have no coordinator whose 10 s bound
+/// the answer must beat. On a loaded build host a cold first shell (scope, exec, shim, login
+/// shell) took longer than 8 s, so an oracle's very first open was refused before it tested
+/// anything (#961, #880). The oracles still check every refusal they mean to provoke; only the
+/// wait for a slow shell gets longer. Same seam as the manager probe budget (#355).
+#[cfg(feature = "test-only-fd-browser-peers")]
+fn open_bound() -> Duration {
+    test_open_bound(
+        std::env::var("INFRATERNAL_TEST_OPEN_BOUND_MS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The longest open bound a test build takes from the environment (#961).
+#[cfg(any(test, feature = "test-only-fd-browser-peers"))]
+const TEST_OPEN_BOUND_MAX: Duration = Duration::from_secs(600);
+
+/// Read a test build's open bound from `value`, in milliseconds.
+///
+/// Anything that is not a whole number from 1 to [`TEST_OPEN_BOUND_MAX`] (absent, empty,
+/// negative, garbage, zero or too large) gives [`OPEN_BOUND`], never an unbounded or
+/// zero wait.
+#[cfg(any(test, feature = "test-only-fd-browser-peers"))]
+fn test_open_bound(value: Option<&str>) -> Duration {
+    value
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .filter(|bound| !bound.is_zero() && *bound <= TEST_OPEN_BOUND_MAX)
+        .unwrap_or(OPEN_BOUND)
+}
 /// Time a link has for its post-quantum hello after it opened.
 const HELLO_TIME: Duration = Duration::from_secs(10);
 /// Terminal frames queued between the terminal relay and the tunnel, per link.
@@ -266,6 +315,9 @@ pub(crate) struct Host {
     /// Tests read which sessions had their shell ended after a cancelled open.
     #[cfg(test)]
     pub(crate) ended: std::sync::Mutex<Vec<Uuid>>,
+    /// Tests read the lines [`log_refused_open`] wrote, in order.
+    #[cfg(test)]
+    pub(crate) logged: std::sync::Mutex<Vec<String>>,
     /// Where the durable identity key lives. `None` means this process has no installation to
     /// bind a key to (the embedded agent, the SSH session bridge, or any other process that did
     /// not call [`crate::node_identity::set_identity_home`]); browser links are then refused rather than keyed by a
@@ -319,6 +371,8 @@ impl Host {
             opener,
             #[cfg(test)]
             ended: std::sync::Mutex::default(),
+            #[cfg(test)]
+            logged: std::sync::Mutex::default(),
         }
     }
 
@@ -472,20 +526,40 @@ struct PendingOpen {
     /// The coordinator ended the session, or this device answered the call at
     /// [`OPEN_BOUND`]: the shell the open makes is ended at once and no link is made.
     cancelled: bool,
+    /// How far the open has got, shared with its task, so a refusal settled here can say where
+    /// it stopped (#1096).
+    progress: Arc<OpenProgress>,
+    /// When the call arrived.
+    started: tokio::time::Instant,
+    /// The bound this open was given ([`open_bound`]).
+    bound: Duration,
+    /// The stage the open had reached, and how long it had run, when `terminal.end` cancelled
+    /// it ([`Peers::cancel_open`]); `None` if it was not cancelled that way.
+    ended_at: Option<(OpenStage, Duration)>,
 }
 
 /// What one task of [`Peers`]'s open set reports.
 enum OpenStep {
     /// A shell open finished, with the prepared link (boxed, as in [`Begin::Shell`]) or the
     /// reason it was refused, and, for a shell that opened, its shim as read back from its
-    /// rendezvous (`None` when that read failed).
+    /// rendezvous or why that failed (`None` when no read-back was tried).
     Done {
         session: Uuid,
         opened: Result<Box<Prepared>, BrowserPeerRefusal>,
-        observed: Option<crate::sessions::Session>,
+        observed: Option<Result<crate::sessions::Session, ReadBackMiss>>,
     },
     /// A cancelled open's shell was ended (or there was none to end).
     Ended,
+}
+
+/// Why a new shell could not be read back. [`Peers::finish`] logs it only when the open is
+/// answered for that reason: an open the coordinator already ended logs that cause instead,
+/// so each refusal gets one line naming its cause (#1096).
+enum ReadBackMiss {
+    /// The read failed, with its kind (it names no path or account).
+    Failed(io::ErrorKind),
+    /// The open's bound passed while the shell was being read back.
+    PastBound,
 }
 
 /// The browser links of one leg-B connection. Dropping it ends every link.
@@ -630,13 +704,26 @@ impl Peers {
     /// cancelled, but nothing is dropped mid-spawn: the task keeps running, and when it
     /// finishes, [`Peers::finish`] ends the shell it made. A launch that never binds its socket
     /// is bounded by the launch's own deadline, whose drop kills and reaps it.
+    ///
+    /// Every `resource_unavailable` an open gets is logged once, where it is answered
+    /// ([`Peers::next_message`] at the bound, [`Peers::finish`] otherwise), with its one cause
+    /// and the [`OpenStage`] the open had reached, so a slow host reads apart from a failing
+    /// one (#1096, #562). The task itself logs nothing: only the answering side knows whether
+    /// the coordinator ended the session first, which then is the cause.
     fn spawn_open(&mut self, call: u32, prepared: Box<Prepared>) {
         let session = prepared.grant.session;
+        let started = tokio::time::Instant::now();
+        let bound = open_bound();
+        let progress = Arc::new(OpenProgress::new());
         self.pending_opens.insert(
             session,
             PendingOpen {
                 call: Some(call),
                 cancelled: false,
+                progress: Arc::clone(&progress),
+                started,
+                bound,
+                ended_at: None,
             },
         );
         let host = Arc::clone(&self.host);
@@ -645,8 +732,8 @@ impl Peers {
         let task = self.opens.spawn(async move {
             // One deadline for the open and its read-back, so the answer still leaves within
             // `OPEN_BOUND`, ahead of the coordinator's own bound.
-            let deadline = tokio::time::Instant::now() + OPEN_BOUND;
-            let open = open_shell(host, prepared);
+            let deadline = started + bound;
+            let open = open_shell(host, prepared, &progress);
             tokio::pin!(open);
             let finished = tokio::select! {
                 opened = &mut open => Some(opened),
@@ -657,15 +744,22 @@ impl Peers {
                 // bound, so the loop can list it in the census before the answer (see
                 // `Peers::opened`). A shell that cannot be read back is not answered as
                 // opened: [`Peers::finish`] ends it, because a shell the census never lists
-                // would have its row closed as gone while it still ran.
+                // would have its row closed as gone while it still ran. A miss goes back with
+                // its cause, which `Peers::finish` logs if it is why the open is refused.
                 let observed = if opened.is_ok() {
-                    tokio::time::timeout_at(
-                        deadline,
-                        crate::sessions::observe(rendezvous, session.into_bytes()),
+                    progress.reach(OpenStage::ReadBack);
+                    Some(
+                        match tokio::time::timeout_at(
+                            deadline,
+                            crate::sessions::observe(rendezvous, session.into_bytes()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(observed)) => Ok(observed),
+                            Ok(Err(error)) => Err(ReadBackMiss::Failed(error.kind())),
+                            Err(_) => Err(ReadBackMiss::PastBound),
+                        },
                     )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
                 } else {
                     None
                 };
@@ -692,6 +786,8 @@ impl Peers {
     pub(crate) fn cancel_open(&mut self, session: Uuid) -> bool {
         if let Some(pending) = self.pending_opens.get_mut(&session) {
             pending.cancelled = true;
+            // Where the open was when it was ended, for the line its answer logs (#1096).
+            pending.ended_at = Some((pending.progress.stage().0, pending.started.elapsed()));
             true
         } else {
             false
@@ -712,6 +808,13 @@ impl Peers {
                         && let Some(call) = pending.call.take()
                     {
                         pending.cancelled = true;
+                        // Answered here, so logged here: the bound, unless the coordinator had
+                        // already ended the session, which is then the cause (#1096).
+                        let why = pending.ended_at.map_or_else(
+                            || past_bound(&pending.progress, pending.started, pending.bound),
+                            |(stage, after)| ended_while_opening(stage, after),
+                        );
+                        log_refused_open(&self.host, &why);
                         return Some(Message::Result(
                             0,
                             call,
@@ -738,7 +841,7 @@ impl Peers {
         &mut self,
         joined: Result<(tokio::task::Id, OpenStep), tokio::task::JoinError>,
     ) -> Option<Message> {
-        let (session, opened, observed) = match joined {
+        let (session, opened, observed, failed) = match joined {
             Ok((
                 id,
                 OpenStep::Done {
@@ -748,29 +851,63 @@ impl Peers {
                 },
             )) => {
                 self.open_tasks.remove(&id);
-                (session, opened, observed)
+                (session, opened, observed, None)
             }
             Ok((_, OpenStep::Ended)) => return None,
-            // A task that failed may have started a shell before it did: end it to be sure.
+            // A task that failed may have started a shell before it did: it is ended below,
+            // whatever else the open's state says.
             Err(error) => (
                 self.open_tasks.remove(&error.id())?,
                 Err(BrowserPeerRefusal::ResourceUnavailable),
                 None,
+                Some(if error.is_panic() {
+                    "panicked"
+                } else {
+                    "was stopped"
+                }),
             ),
         };
         let pending = self.pending_opens.remove(&session)?;
+        // Every refusal answered here is logged here, once, with its one cause: a failed task,
+        // then an open `terminal.end` cancelled, then (below) a shell that could not be read
+        // back. An open already answered at the bound was logged then (#562, #1096).
+        if pending.call.is_some() {
+            if let Some(how) = failed {
+                log_refused_open(
+                    &self.host,
+                    &format!(
+                        "the open task {how} at {} after {} ms",
+                        pending.progress.stage().0.name(),
+                        pending.started.elapsed().as_millis()
+                    ),
+                );
+            } else if let Some((stage, after)) = pending.ended_at {
+                log_refused_open(&self.host, &ended_while_opening(stage, after));
+            }
+        }
         let refused = |call: u32, refusal: BrowserPeerRefusal| {
             Message::Result(0, call, false, refusal.json())
         };
         match opened {
             Ok(prepared) if !pending.cancelled => match (pending.call, observed) {
-                (Some(call), Some(observed)) => {
+                (Some(call), Some(Ok(observed))) => {
                     self.opened.push(observed);
                     Some(Message::Result(0, call, true, self.link(*prepared)))
                 }
                 // The shell started but could not be read back in time: the census could not
                 // list it, so it is ended and the open refused as a busy device's would be.
-                (Some(call), None) => {
+                (Some(call), missed) => {
+                    // Otherwise the bound passed while reading back (no read-back at all
+                    // cannot reach here: only the bound skips it, and that takes the call).
+                    let why = if let Some(Err(ReadBackMiss::Failed(kind))) = missed {
+                        format!(
+                            "the new shell could not be read back ({kind:?}) after {} ms",
+                            pending.started.elapsed().as_millis()
+                        )
+                    } else {
+                        past_bound(&pending.progress, pending.started, pending.bound)
+                    };
+                    log_refused_open(&self.host, &why);
                     self.end_shell(session);
                     Some(refused(call, BrowserPeerRefusal::ResourceUnavailable))
                 }
@@ -780,7 +917,14 @@ impl Peers {
                     None
                 }
             },
-            Err(refusal) if !pending.cancelled => pending.call.map(|call| refused(call, refusal)),
+            Err(refusal) if !pending.cancelled => {
+                // A panicked or stopped task never reported whether its shell started, so a
+                // shell it may have made is ended rather than left running untracked.
+                if failed.is_some() {
+                    self.end_shell(session);
+                }
+                pending.call.map(|call| refused(call, refusal))
+            }
             _ => {
                 self.end_shell(session);
                 pending
@@ -906,19 +1050,63 @@ impl Peers {
     }
 }
 
+/// Log why a browser open is answered `resource_unavailable` when nothing else logged it: the
+/// answer alone reads the same as a busy device, so the reason goes in the log (#562, #1096).
+/// `why` names only this device's own steps and times, never an account, a path or a command.
+/// Unit tests also keep the line on [`Host`].
+fn log_refused_open(host: &Host, why: &str) {
+    infraternal_plugin_api::log_line!(
+        "Browser terminal open refused as resource_unavailable: {why}"
+    );
+    #[cfg(test)]
+    host.logged
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(why.to_owned());
+    #[cfg(not(test))]
+    let _ = host;
+}
+
+/// Why an open `terminal.end` cancelled was refused: the stage it had reached and how long it
+/// had run when the coordinator ended the session.
+fn ended_while_opening(stage: OpenStage, after: Duration) -> String {
+    format!(
+        "the session was ended while its shell opened, at {} after {} ms",
+        stage.name(),
+        after.as_millis()
+    )
+}
+
+/// Why an open that `bound` cut short, started at `started`, was refused: the stage it had
+/// reached on `progress`, how long it had been there and how long the open took in all.
+fn past_bound(progress: &OpenProgress, started: tokio::time::Instant, bound: Duration) -> String {
+    let (stage, since) = progress.stage();
+    format!(
+        "not ready within {} ms, stopped at {} for {} ms ({} ms in all)",
+        bound.as_millis(),
+        stage.name(),
+        since.elapsed().as_millis(),
+        started.elapsed().as_millis()
+    )
+}
+
 /// Open the shell `prepared`'s grant names, under this device's checks (component admission,
 /// the account exists and the rules allow it, an ended shell never reopens), and hand the
-/// prepared link back for [`Peers::finish`].
+/// prepared link back for [`Peers::finish`]. Each [`OpenStage`] it reaches is marked on
+/// `progress`.
 fn open_shell(
     host: Arc<Host>,
     prepared: Box<Prepared>,
-) -> impl Future<Output = Result<Box<Prepared>, BrowserPeerRefusal>> + Send {
+    progress: &OpenProgress,
+) -> impl Future<Output = Result<Box<Prepared>, BrowserPeerRefusal>> + Send + '_ {
     // Copied out first so the future holds no borrow of `prepared` across an await.
     let (person, session) = (prepared.grant.person, prepared.grant.session);
     let (account, login) = (prepared.grant.account.clone(), prepared.grant.login.clone());
     async move {
         #[cfg(test)]
         if let Some(opener) = host.opener.clone() {
+            // The stand-in opener takes the place of starting the shell.
+            progress.reach(OpenStage::Spawn);
             opener(session)
                 .await
                 .map_err(|error| BrowserPeerRefusal::of_error(&error))?;
@@ -926,7 +1114,7 @@ fn open_shell(
         }
         let (cols, rows) = DEFAULT_SIZE;
         host.terminals
-            .open_for_browser(person, session, account, login, cols, rows)
+            .open_for_browser(person, session, account, login, cols, rows, progress)
             .await
             .map_err(|error| BrowserPeerRefusal::of_error(&error))?;
         Ok(prepared)
