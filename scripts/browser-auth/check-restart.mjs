@@ -98,7 +98,7 @@ try {
   ui.stderr.resume();
   const [code] = await once(ui, 'close');
   check(code === 0 && result.includes('tracer + Rust auth: PASS'), 'production browser owner enrollment failed');
-  check((await post('setup-start', { token: next.token, name: 'spent capability' })).status === 401, 'completed setup capability was reusable');
+  check((await post('setup-start', { token: next.token, username: 'spent_capability' })).status === 401, 'completed setup capability was reusable');
   check((await post('status', {})).value.setup_required === false, 'completed setup still required');
   await crash();
   await start();

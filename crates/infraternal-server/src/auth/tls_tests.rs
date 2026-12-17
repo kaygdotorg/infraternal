@@ -204,7 +204,7 @@ async fn registration_session(behind_proxy: bool) {
     let (status, headers, start) = client
         .post(
             "setup-start",
-            json!({"token":setup,"name":"owner"}),
+            json!({"token":setup,"username":"owner"}),
             &[],
             None,
         )
@@ -221,7 +221,7 @@ async fn registration_session(behind_proxy: bool) {
     let (status, shared_headers, _) = client
         .post(
             "setup-start",
-            json!({"token":setup,"name":"owner"}),
+            json!({"token":setup,"username":"owner"}),
             &["unrelated=value", &ceremony],
             None,
         )

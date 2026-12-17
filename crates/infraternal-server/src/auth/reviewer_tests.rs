@@ -23,7 +23,10 @@ async fn disk_fixture() -> (Fixture, PathBuf) {
         .unwrap();
     let auth = Auth::new(pool, "auth.example.test", ORIGIN).await.unwrap();
     let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
-    let start = auth.setup_start(&token, "owner", NOW).await.unwrap();
+    let start = auth
+        .setup_start_with_identity(&token, "owner", Some("owner"), NOW)
+        .await
+        .unwrap();
     let user = str_field(&start, "user_id").to_owned();
     let words = bip39::Mnemonic::generate(bip39::WordCount::Words24)
         .unwrap()

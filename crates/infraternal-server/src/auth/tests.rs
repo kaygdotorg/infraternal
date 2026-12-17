@@ -1767,7 +1767,7 @@ async fn register_pending_over_http(app: &axum::Router, setup_token: &str) -> (S
     let (status, start_headers, start) = http_post_json(
         app,
         "setup-start",
-        json!({"token":setup_token,"name":"owner"}),
+        json!({"token":setup_token,"username":"owner"}),
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -3568,9 +3568,13 @@ impl Auth {
         start["recovery_words"] = json!(words);
         start
     }
+    /// Start setup with `name` as username and display name, then enroll 24 recovery words.
     async fn legacy_setup(&self, token: &str, name: &str, now: i64) -> Result<Value> {
         Ok(self
-            .legacy_enrollment(self.setup_start(token, name, now).await?)
+            .legacy_enrollment(
+                self.setup_start_with_identity(token, name, Some(name), now)
+                    .await?,
+            )
             .await)
     }
     async fn legacy_ready(&self, token: &str, now: i64) -> Result<Value> {

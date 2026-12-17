@@ -79,13 +79,13 @@ try {
         } catch {
           check(mode === 'nonresident' || mode === 'no-uv', 'unexpected registration failure');
           // Failed ceremonies never consume the setup authority or create an owner.
-          check((await post('setup-start', { token, name: 'retry' })).status === 200, 'failed create consumed setup');
+          check((await post('setup-start', { token, username: 'retry' })).status === 200, 'failed create consumed setup');
           return mode + ': browser refused registration; owner not created';
         }
         const extension = credential.getClientExtensionResults();
         if (mode === 'unsupported-prf') {
           check(extension.prf?.enabled !== true, 'unsupported PRF accepted');
-          check((await post('setup-start', { token, name: 'retry' })).status === 200, 'unsupported PRF created owner');
+          check((await post('setup-start', { token, username: 'retry' })).status === 200, 'unsupported PRF created owner');
           return 'unsupported-prf: abort before finish; owner not created';
         }
         check(mode === 'supported', 'required residence/UV bypassed');

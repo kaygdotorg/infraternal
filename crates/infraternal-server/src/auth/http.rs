@@ -145,12 +145,12 @@ fn router_with_state(state: HttpState) -> Router {
 }
 
 // One typed body per action; unknown fields (including PRF/DEK plaintext) fail closed.
+/// The body of `setup-start`: the setup token, the owner's username and an optional display name.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Setup {
     token: String,
-    name: Option<String>,
-    username: Option<String>,
+    username: String,
     display_name: Option<String>,
 }
 /// The body of `login-start`: whose passkey to ask for, and what the tap is for.
@@ -2058,17 +2058,11 @@ async fn login_start(
     }
 }
 
-/// Accept the legacy label form or the additive username/display-name form.
+/// Start the owner's enrollment from the setup token, the username and an optional display name.
 async fn setup_start(auth: &Auth, value: Value, now: i64) -> super::Result<Value> {
     let b: Setup = body(value)?;
-    match (b.name, b.username, b.display_name) {
-        (Some(name), None, None) => auth.setup_start(&b.token, &name, now).await,
-        (None, Some(username), display_name) => {
-            auth.setup_start_with_identity(&b.token, &username, display_name.as_deref(), now)
-                .await
-        }
-        _ => Err(Error::Invalid),
-    }
+    auth.setup_start_with_identity(&b.token, &b.username, b.display_name.as_deref(), now)
+        .await
 }
 
 /// Read current approval and issue the same exact-key receipt for either redeem path.
