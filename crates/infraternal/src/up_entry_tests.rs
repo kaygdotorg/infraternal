@@ -2014,7 +2014,7 @@ fn a_program_another_account_can_change_is_not_run_as_root() {
     assert_eq!(
         step,
         format!(
-            "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n  {}",
+            "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n\n  {}\n",
             commands.join(" &&\n  ")
         )
     );
@@ -2109,6 +2109,35 @@ fn a_program_in_the_persons_own_folder_is_run() {
         super::trusted_image(&at, &program, person),
         Err(Failure::Refused(JoinRefusalReason::LocalExecutable))
     );
+}
+
+/// `server init` names a program in its closing `up` command only when `up` run by that
+/// account would take it: the same walk as [`super::trusted_image`], asked ahead of time
+/// (#1123). A program a third account's folders hold, or one under a group-writable home,
+/// gets no name.
+#[cfg(feature = "plugin-server")]
+#[test]
+fn server_init_names_only_a_program_up_takes() {
+    let running = fs::read_link("/proc/self/exe").unwrap();
+    let machine = Substitute::new_in(running.parent().unwrap(), false);
+    let home = machine.0.join("home/person");
+    folders(&home);
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let program = home.join("infraternal");
+    fs::hard_link(&running, &program).unwrap();
+    let mode = fs::metadata(&program).unwrap().permissions().mode() & 0o7777;
+    fs::set_permissions(&program, fs::Permissions::from_mode(mode & !0o022)).unwrap();
+    super::TEST_EXECUTABLE.set(Some(program.clone()));
+    // Root stands in as an account that owns nothing here, as in the test above.
+    let person = nix::unistd::geteuid().as_raw();
+    let mut at = machine_at(&machine.0, false);
+    at.owner = person.wrapping_add(1);
+    TEST_MACHINE.set(Some(at));
+    assert_eq!(super::program_for(person), Some(program.clone()));
+    assert_eq!(super::program_for(person.wrapping_add(2)), None);
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(super::program_for(person), None);
+    super::TEST_EXECUTABLE.set(None);
 }
 
 /// The root helper first checks that it is the very program `up` was
@@ -3262,6 +3291,24 @@ fn server_init_and_up_keep_the_servers_published_command() {
     );
     assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
     assert!(base.join("server").is_dir());
+}
+
+/// The refusal of a program another account can change prints, exactly: why, the sentence
+/// that leads in, a blank line, the fresh-copy commands, and a blank line before whatever
+/// `up` prints next (the `✗` result), so the commands stand alone and copy cleanly (#1122).
+#[test]
+fn the_untrusted_program_refusal_sets_its_commands_apart() {
+    let printed = super::untrusted_program(std::path::Path::new("/home/person/infraternal"));
+    let mut expected = String::from(
+        "infraternal up: /home/person/infraternal can be changed by an account other than root or yours, so up won't ask for administrator access to run it. Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n\n",
+    );
+    for command in super::FRESH_COPY_COMMANDS {
+        expected.push_str(&["  ", command, " &&\n"].concat());
+    }
+    expected.push_str(&["  ", super::fresh_copy_run(false), "\n"].concat());
+    // Printed with `eprintln!`, the text's own last line break plus that one's leave exactly
+    // one blank line under the commands.
+    assert_eq!(printed, expected);
 }
 
 /// Every printed recovery command downloads over HTTPS only: each `curl` line in the

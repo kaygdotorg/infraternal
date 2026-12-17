@@ -445,10 +445,11 @@ fn root_help_lists_server_init() {
     );
 }
 
+/// A per-user dry run's unit file keeps its own lines in the plan, never reflowed into prose.
 #[test]
 fn a_dry_run_plan_keeps_its_line_breaks() {
     let home = home("dry-run");
-    let output = cli(&home, &["server", "init", "--dry-run"]);
+    let output = cli(&home, &["server", "init", "--user", "--dry-run"]);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(
         !text

@@ -179,6 +179,10 @@ pub struct Unit {
     /// state folders are unknown to this account. A Mac's root-mode plist is
     /// root's alone (0600); the service is still reported, with this noted (#799).
     details_need_root: bool,
+    /// The absolute program a server unit's `ExecStart` names, when nothing is there any
+    /// more: the unit can't start it (#1123). A per-user install runs the program where
+    /// `server init` found it, so moving or deleting that file leaves the service without one.
+    missing_program: Option<PathBuf>,
 }
 
 /// Every location the probe reads; tests substitute a temporary tree.
@@ -843,6 +847,7 @@ fn read_unit(scope: Scope, dir: &Path, name: &str, require_infraternal: bool) ->
             masked: true,
             query_error: None,
             details_need_root: false,
+            missing_program: None,
         });
     }
     let words = effective_exec_words(dir, name)?;
@@ -867,7 +872,31 @@ fn read_unit(scope: Scope, dir: &Path, name: &str, require_infraternal: bool) ->
         masked: false,
         query_error: None,
         details_need_root: false,
+        missing_program: (kind == Kind::Server && program_is_gone(program))
+            .then(|| program.to_owned()),
     })
+}
+
+/// Whether nothing the service manager could run is at `program`: an absolute path that
+/// doesn't exist, or a link that leads nowhere. Any other error (a folder this account can't
+/// read) is not proof, so it reads as there.
+fn program_is_gone(program: &Path) -> bool {
+    program.is_absolute()
+        && fs::metadata(program).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The fix [`NodeStatus::headline`] names for a server unit whose program is gone (#1123):
+/// put it back, or run `server init` again from the copy to use, which writes that program
+/// into the unit. The path is escaped like the status row's.
+fn missing_program_step(scope: Scope, program: &Path) -> String {
+    let init = match scope {
+        Scope::System => "sudo <path to infraternal> server init --system",
+        Scope::User => "<path to infraternal> server init --user",
+    };
+    format!(
+        "The server service starts {}, which is missing. Move the program back there, or run {init} again with the options you used, from the copy it should run.",
+        program.display().to_string().escape_debug()
+    )
 }
 
 /// The installer records the resolved executable, which may have a versioned name.
@@ -1001,6 +1030,11 @@ fn component(id: &str, role: Role, units: &[(Unit, Activity)], roots: &Roots) ->
                 }
                 _ => {}
             }
+        }
+        if let Some(program) = &unit.missing_program {
+            detail.push_str("; its program ");
+            detail.extend(program.display().to_string().escape_debug());
+            detail.push_str(" is missing");
         }
         if unit.masked {
             detail.push_str("; service is masked");
@@ -1629,6 +1663,15 @@ impl NodeStatus {
 
     /// Recover retained server configuration only when runtime evidence needs it.
     fn server_recovery_step(&self) -> Option<String> {
+        if let Some((unit, program)) = self.units.iter().find_map(|(unit, _)| {
+            unit.missing_program
+                .as_deref()
+                .map(|program| (unit, program))
+        }) {
+            // Whatever the manager says now, a restart can't start a program that is gone,
+            // so the fix comes first even while the old process still runs (#1123).
+            return Some(missing_program_step(unit.scope, program));
+        }
         if let Some((unit, _)) = self.units.iter().find(|(unit, state)| {
             unit.kind == Kind::Server
                 && unit.masked

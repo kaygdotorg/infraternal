@@ -57,8 +57,12 @@ mod move_to_system;
     all(feature = "plugin-agent", target_os = "linux")
 ))]
 mod output;
-/// The HTTPS-only download words every command `up` prints starts with (#1080).
-#[cfg(all(machine_up, any(target_os = "linux", target_os = "macos")))]
+/// The HTTPS-only download words every command `up` and `server init` print start with
+/// (#1080, #1123).
+#[cfg(any(
+    all(machine_up, any(target_os = "linux", target_os = "macos")),
+    feature = "plugin-server"
+))]
 mod printed_curl;
 /// Whether `up` runs in a terminal the infraternal agent relays, also under sudo's scrubbed
 /// environment (#801 L1, #901 review r5 P1-1). Link mode asks it on Linux and on a Mac
@@ -86,6 +90,9 @@ mod server_control;
 /// Validation and prompting for `server init --public-origin` (#1053, Q12).
 #[cfg(feature = "plugin-server")]
 mod server_init_origin;
+/// What `server init` says about the system and the per-user server (#1123).
+#[cfg(feature = "plugin-server")]
+mod server_init_scope;
 /// Detects the login shell and builds safe PATH setup lines for Mac installs.
 #[cfg(any(target_os = "macos", test))]
 mod shell_path;
@@ -1881,7 +1888,7 @@ fn run_server(matches: &ArgMatches, json_output: bool) -> ExitCode {
                 "The server is not configured yet.",
                 json!({"listen": "127.0.0.1:7443", "public_origin": "https://localhost:7443"}),
             )
-            .with_next_step("infraternal server init"),
+            .with_next_step("infraternal server init --system"),
             json_output,
             Exit::Usage,
         );
@@ -2232,11 +2239,37 @@ fn run_server_init(matches: &ArgMatches, json_output: bool) -> ExitCode {
             json_output,
         );
     }
+    // Neither scope given: refuse before anything changes, root too, and name both kinds
+    // of server (#1123, owner ruling via orch 2026-12-16). Which program root may run decides
+    // the command printed: this one, or the release the installer puts in /opt/infraternal.
+    let root_only = || {
+        install::service_program()
+            .ok()
+            .filter(|program| install::check_root_service_program(program, 0).is_ok())
+    };
+    if !matches.get_flag("system") && !matches.get_flag("user") {
+        let steps = server_init_scope::no_scope(root_only().as_deref());
+        let result = CommandResult::new(
+            "server init",
+            CommandState::Failed,
+            server_init_scope::NO_SCOPE_HEADLINE,
+            failure_data("server init"),
+        );
+        let result = if json_output {
+            result.with_details(steps)
+        } else {
+            result.with_body(steps)
+        };
+        return emit(result, json_output, Exit::Usage);
+    }
     let scope = if matches.get_flag("system") {
         install_paths::Scope::System
     } else {
         install_paths::Scope::User
     };
+    if scope == install_paths::Scope::User && !json_output {
+        eprintln!("{}", server_init_scope::user_note(root_only().as_deref()));
+    }
     let environment = install_paths::Environment::detect();
     let name = matches
         .get_one::<String>("name")
@@ -2422,6 +2455,7 @@ fn run_server_init(matches: &ArgMatches, json_output: bool) -> ExitCode {
         yes,
         dry_run,
         args.listen,
+        args.public_origin.as_deref(),
         &match &relocation {
             Some(relocation) => format!(
                 "{} (moved from {})",
@@ -2618,12 +2652,14 @@ fn relocation_json(
 /// Ask before creating the service on a terminal; `--yes` and `--dry-run` skip it.
 ///
 /// `data_dir` is the text shown for the data folder, which names the old
-/// folder too when init is about to move it.
+/// folder too when init is about to move it. `origin` is the server's web address as init
+/// will use it, so an address typed as a bare name shows with the `https://` it gained (#1122).
 #[cfg(feature = "plugin-server")]
 fn confirm_server_setup(
     yes: bool,
     dry_run: bool,
     listen: SocketAddr,
+    origin: Option<&str>,
     data_dir: &str,
     scope: &str,
 ) -> Result<(), String> {
@@ -2634,7 +2670,7 @@ fn confirm_server_setup(
         return Err("pass --yes in non-interactive mode, or use --dry-run first".to_owned());
     }
     let options = cli::output::RenderOptions::detect(io::stdout().is_terminal());
-    let description = format!("Listen on  {listen}\nData       {data_dir}");
+    let description = server_setup_rows(listen, origin, data_dir);
     let panel = infraternal_plugin_api::present::panel(
         &description,
         0,
@@ -2664,6 +2700,16 @@ fn confirm_server_setup(
     }
 }
 
+/// The rows of [`confirm_server_setup`]'s table: the web address when there is one, then
+/// where the server listens and keeps its data, labels padded to one column.
+#[cfg(feature = "plugin-server")]
+fn server_setup_rows(listen: SocketAddr, origin: Option<&str>, data_dir: &str) -> String {
+    let address = origin.map_or_else(String::new, |origin| format!("Address    {origin}\n"));
+    format!("{address}Listen on  {listen}\nData       {data_dir}")
+}
+
+/// The hidden legacy `server install`: it creates nothing and points at `server init
+/// --system --dry-run`, the scope a server devices use needs (#1123).
 #[cfg(feature = "plugin-server")]
 fn run_server_install_compat(_matches: &ArgMatches, json_output: bool) -> ExitCode {
     let result = CommandResult::new(
@@ -2672,7 +2718,7 @@ fn run_server_install_compat(_matches: &ArgMatches, json_output: bool) -> ExitCo
         "The legacy server install path is disabled and did not create a service.",
         json!({"service": "", "enabled": false, "dry_run": false}),
     )
-    .with_next_step("infraternal server init --dry-run");
+    .with_next_step("infraternal server init --system --dry-run");
     emit(result, json_output, Exit::Usage)
 }
 
@@ -2739,8 +2785,11 @@ fn install_server(
                 },
                 data,
             )
-            .with_next_step(if install_args.dry_run {
-                "infraternal server init --yes"
+            // A dry run's next step keeps its scope: init without one refuses (#1123).
+            .with_next_step(if install_args.dry_run && install_args.system {
+                "infraternal server init --system --yes"
+            } else if install_args.dry_run {
+                "infraternal server init --user --yes"
             } else {
                 "infraternal status"
             });
@@ -2764,7 +2813,7 @@ fn install_server(
             #[cfg(all(machine_up, target_os = "linux"))]
             if let Some(device) = device {
                 let state = device.set_up();
-                println!("\n{}", state.text(device.origin.as_deref()));
+                println!("\n{}", device.text(state));
             }
             ExitCode::SUCCESS
         }
@@ -2787,6 +2836,10 @@ struct ServerDevice {
     /// The server's canonical origin, when the operator gave a usable one; the device
     /// module prints it in a command only as `up` would (`command_address`).
     origin: Option<String>,
+    /// A per-user server's closing `up` command names this program, one shell word, when
+    /// `up` run by this account would take it (#1123); `None` for `--system`, which runs
+    /// `up` itself.
+    program: Option<String>,
 }
 
 #[cfg(all(feature = "plugin-server", machine_up, target_os = "linux"))]
@@ -2798,10 +2851,26 @@ impl ServerDevice {
         let origin = public_origin
             .as_deref()
             .and_then(|origin| up::server_device::device_origin(Some(origin)).ok());
+        let program = (!install_args.system)
+            .then(|| up::program_for(nix::unistd::getuid().as_raw()))
+            .flatten()
+            .and_then(|program| server_init_scope::plain_word(&program).map(str::to_owned));
         Self {
             system: install_args.system,
             public_origin,
             origin,
+            program,
+        }
+    }
+
+    /// The line `server init` ends with for `state`; a per-user server's names
+    /// [`Self::program`] when there is one.
+    fn text(&self, state: up::server_device::State) -> String {
+        use up::server_device::{Skip, State, per_user_text};
+        if state == State::Skipped(Skip::PerUser) {
+            per_user_text(self.origin.as_deref(), self.program.as_deref())
+        } else {
+            state.text(self.origin.as_deref())
         }
     }
 
@@ -3872,6 +3941,27 @@ mod adopt_skip_tests {
         assert_eq!(
             super::WEB_FILES_COMMAND,
             infraternal_server::web_files::COMMAND
+        );
+    }
+}
+
+#[cfg(all(test, feature = "plugin-server"))]
+mod server_setup_rows_tests {
+    //! The table `server init` shows before it asks to start the service (#1122).
+
+    use super::server_setup_rows;
+
+    /// The address shows first, as init will use it; without one the table has two rows.
+    #[test]
+    fn the_table_shows_the_address_init_uses() {
+        let listen = std::net::SocketAddr::from(([127, 0, 0, 1], 7443));
+        assert_eq!(
+            server_setup_rows(listen, Some("https://ssh.home.example.org"), "/data"),
+            "Address    https://ssh.home.example.org\nListen on  127.0.0.1:7443\nData       /data"
+        );
+        assert_eq!(
+            server_setup_rows(listen, None, "/data"),
+            "Listen on  127.0.0.1:7443\nData       /data"
         );
     }
 }

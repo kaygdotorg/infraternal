@@ -77,6 +77,20 @@ changes cannot shorten that window. Historical restart counts on a stable
 process do not change its Running state. Repeated starts without a comparable
 monotonic timestamp remain Unknown. Queries use raw properties available to
 older systemd clients, without requiring a timestamp-format option.
+A server service whose `ExecStart` program is missing (for example after the
+downloaded program was moved) says so in its row, with the path, and the first
+next step says how to fix it: move the program back, or run `server init`
+again in the same scope from the copy it should run (#1123).
+
+Before `infraternal up` asks for anything, it checks the server's address with
+one `/healthz` request. When no ready infraternal server answers, the line above
+the result says what the request reached: a name that didn't resolve, a refused
+connection (nothing on the port), no answer, a certificate for another name, an
+untrusted or expired certificate, something that isn't TLS, a connection closed
+during the handshake, TLS with no complete HTTP answer, or another web
+service's HTTP answer with its status code. When this device can't set up its
+own TLS check, it says the problem is local and that the server wasn't
+contacted (#1123). The result, its exit code and its JSON stay the same.
 
 Without a server credential, `status` reads local state. With `--server` or one
 unambiguous stored server credential, it reads that server's status instead.
@@ -99,7 +113,24 @@ unknown command (D299). It appears again when it works.
 Only `infraternal server init` creates a persistent server service. It prints
 the installation plan with `--dry-run`. Applying setup asks for confirmation
 on a terminal; non-interactive use must pass `--yes`. The top-level help also
-lists `server init` as the first server-setup command. The legacy
+lists `server init` as the first server-setup command.
+
+`server init` needs `--system` or `--user` (#1123). With neither, it changes
+nothing, for root too, and says what each makes. `--system` (with `sudo`) makes
+the server devices use: it runs under its own account, answers on port 443
+with your certificate, and sets the server's computer up as a device. `--user`
+makes a per-user test server, which has no certificate, doesn't answer on port
+443 and doesn't set the computer up as a device; init says so before it asks to
+start it. Both print the `sudo ... server init --system` command from
+[Install the server](user/10-start/10-install.md#run-server-init). When the
+running program is in a folder an account other than root can change, root
+won't run it as a service, so they first print the installer command that puts
+the release in `/opt/infraternal`. A per-user server ends with the `up` command
+that adds the computer as a device: run without `sudo`, since `up` run as root
+refuses a program in your home folder. It names the running program only when
+`up` would accept it, by the same check `up` makes.
+
+The legacy
 `infraternal server install` path remains hidden from help and only prints
 migration guidance; it does not create or change a service.
 
@@ -238,7 +269,10 @@ the address people open in their browser and that devices join. With it,
 `server init --system` ends by setting up the server's own computer as a
 device: it shows that computer's join link on the terminal and waits for you to
 approve it in the browser. On an interactive terminal with no `--public-origin`, `server init` prompts for
-the address and re-asks on a bad answer; `--json`, `--dry-run`, and `--yes`
+the address and re-asks on a bad answer. A bare domain name, such as
+`ssh.home.example.org`, is taken as `https://ssh.home.example.org`: the prompt
+says so, and the confirmation table shows the address init uses; `http://`, an
+IP address, a port without `https://` and a path are refused. `--json`, `--dry-run`, and `--yes`
 never prompt. In a non-interactive run (or with `--yes`) without
 `--public-origin`, the server still installs, the server's own computer is left
 out, and `server init` ends with "This computer was not set up as a device: the

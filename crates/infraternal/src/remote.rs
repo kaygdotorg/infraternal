@@ -830,7 +830,8 @@ pub(crate) enum ClientFailure {
     Connect(io::ErrorKind),
     SocketOption(io::ErrorKind),
     TlsConfiguration,
-    TlsHandshake,
+    /// The TLS handshake failed; what it ran into, for `up` to say what answered (#1123).
+    TlsHandshake(public_https::HandshakeProblem),
     HttpHandshake,
     Request,
     ResponseBody,
@@ -943,7 +944,7 @@ async fn send_json(
         .map_err(|error| ClientFailure::SocketOption(error.kind()))?;
     let stream = connect_public_https(&tls, name, socket)
         .await
-        .map_err(|_| ClientFailure::TlsHandshake)?;
+        .map_err(|error| ClientFailure::TlsHandshake(public_https::handshake_problem(&error)))?;
 
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
@@ -1183,7 +1184,7 @@ fn client_failure_to_io(failure: ClientFailure) -> io::Error {
         ClientFailure::Dns(message, kind) => Failure::Dns(message).error(kind),
         ClientFailure::Connect(kind) => Failure::Connect.error(kind),
         ClientFailure::SocketOption(kind) => io::Error::from(kind),
-        ClientFailure::TlsHandshake => Failure::Tls.error(io::ErrorKind::PermissionDenied),
+        ClientFailure::TlsHandshake(_) => Failure::Tls.error(io::ErrorKind::PermissionDenied),
         ClientFailure::TlsConfiguration
         | ClientFailure::HttpHandshake
         | ClientFailure::Request

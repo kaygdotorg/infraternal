@@ -28,6 +28,15 @@ mod macos;
 #[path = "up_macos_user.rs"]
 pub(crate) mod macos_user;
 
+/// Whether `up` may ask sudo to run its own program (#901, #1123).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "up_image.rs"]
+mod image;
+#[cfg(all(feature = "plugin-server", target_os = "linux"))]
+pub(crate) use image::program_for;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use image::trusted_image;
+
 /// Route termination signals through enrollment cancellation and transaction cleanup.
 #[path = "up_termination.rs"]
 mod termination;
@@ -1945,6 +1954,11 @@ async fn start_approval(server: &Url, body: &[u8]) -> Result<DeviceApproval, Fai
     Ok(approval)
 }
 
+/// What [`check_server`] reached when no ready infraternal server answered (#1123).
+#[path = "up_reached.rs"]
+mod reached;
+use reached::Reached;
+
 /// The longest `/healthz` reply [`check_server`] reads.
 const HEALTH_BYTES: usize = 1024;
 
@@ -1955,24 +1969,31 @@ const HEALTH_BYTES: usize = 1024;
 /// only then learn that the address was wrong, which ended in a rollback. Now one bounded
 /// `/healthz` request over the join's own TLS path decides it up front: a network failure or
 /// timeout is [`Failure::Unreachable`], a certificate that cannot be trusted is
-/// [`Failure::Certificate`], and any other answer is judged by [`health_answer`]. The
-/// macOS app's address check uses the same request.
+/// [`Failure::Certificate`], and any other answer is judged by [`health_answer`]. On a
+/// failure it first prints what it reached ([`Reached::describe`]). The macOS app's address
+/// check uses the same request.
 async fn check_server(server: &Url) -> Result<(), Failure> {
     #[cfg(all(test, target_os = "linux"))]
     if let Some(answer) = TEST_SERVER_CHECK.get() {
         return answer;
     }
-    let reply = match tokio::time::timeout(
+    let reached = match tokio::time::timeout(
         REQUEST_TIMEOUT,
         crate::remote::get_health(server, HEALTH_BYTES),
     )
     .await
     {
-        Ok(Ok(reply)) => reply,
-        Ok(Err(crate::remote::ClientFailure::TlsHandshake)) => return Err(Failure::Certificate),
-        Ok(Err(_)) | Err(_) => return Err(Failure::Unreachable),
+        Ok(Ok(reply)) => match health_answer(reply.status, &reply.body) {
+            Err(Failure::NotInfraternal) => Reached::Answer(reply.status),
+            answer => return answer,
+        },
+        Ok(Err(failure)) => Reached::of_client(failure),
+        Err(_) => Reached::NoAnswer,
     };
-    health_answer(reply.status, &reply.body)
+    // What answered goes on the line above the result, so the person knows what to fix:
+    // nothing on the port, another name's certificate, plain HTTP, another site (#1123).
+    eprintln!("infraternal up: {}", reached.describe(server));
+    Err(reached.failure())
 }
 
 /// Judge a `/healthz` reply: `200 {"status":"ok"}` is a ready infraternal server.
@@ -2538,7 +2559,7 @@ fn fresh_copy_step() -> String {
     let mut commands = fresh.to_vec();
     commands.push(fresh_copy_run(false));
     format!(
-        "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n{}",
+        "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one says what to run:\n\n{}\n",
         chained(&commands)
     )
 }
@@ -2647,7 +2668,7 @@ fn installed_start_over_steps(address: &str) -> String {
 #[cfg(target_os = "macos")]
 fn fresh_copy_step() -> String {
     format!(
-        "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one runs up for you:\n{}",
+        "Get a fresh copy, which the installer checks, in a new folder only you can open. These commands stop at the first one that fails, and the last one runs up for you:\n\n{}\n",
         macos::manual::chained(&macos::manual::REINSTALL_COMMANDS)
     )
 }
@@ -2666,83 +2687,14 @@ fn shown_path(path: &Path) -> String {
     }
 }
 
-/// Refuse to ask sudo to run `executable` as root unless only root or `person` (the account
-/// running `up`, which asks sudo) can change it or any folder on the way to it (#901).
-/// The walk starts at the machine's root and goes down one held folder at a
-/// time ([`pinned::walk_owned`], never following a link), so no folder can be swapped between
-/// two checks; every folder and the program must be root's or the person's and not writable
-/// by group or others, and the program a regular file. Last, the file must be the one this
-/// process runs (same device and inode); the helper checks that again from its side, as a
-/// consistency check only.
-///
-/// sudo finds the file again by its path when it runs it. Only root or the person could
-/// change it in between, and that is no new power: anything running as the person can
-/// already change what their `sudo` runs (their shell, its startup files, their `PATH`). So a
-/// program in the person's own folders, where the install script puts it, is run. One that
-/// any other account could change is refused, with [`fresh_copy_step`] as the way out.
-///
-/// # Errors
-/// [`JoinRefusalReason::LocalExecutable`], with the path and the way out printed.
-fn trusted_image(machine: &Machine, executable: &Path, person: u32) -> Result<(), Failure> {
-    // A Mac's install has no scratch root: its paths are the system's.
-    #[cfg(target_os = "linux")]
-    let machine_root = machine.root.as_path();
-    #[cfg(target_os = "macos")]
-    let machine_root = Path::new("/");
-    let refuse = || {
-        eprintln!(
-            "infraternal up: {} can be changed by an account other than root or yours, so up won't ask for administrator access to run it. {}",
-            shown_path(executable),
-            fresh_copy_step()
-        );
-        Failure::Refused(JoinRefusalReason::LocalExecutable)
-    };
-    let relative = executable
-        .strip_prefix(machine_root)
-        .map_err(|_| refuse())?;
-    let (Some(name), Some(folders)) = (
-        relative.file_name().and_then(std::ffi::OsStr::to_str),
-        relative.parent().and_then(Path::to_str),
-    ) else {
-        return Err(refuse());
-    };
-    let owners = [machine.owner, person];
-    let root = pinned::open_root_owned(machine_root, &owners).map_err(|_| refuse())?;
-    let folder = if folders.is_empty() {
-        root
-    } else {
-        pinned::walk_owned(&root, folders, &owners)
-            .ok()
-            .flatten()
-            .ok_or_else(refuse)?
-    };
-    let program = pinned::stat_at(&folder, name)
-        .ok()
-        .flatten()
-        .ok_or_else(refuse)?;
-    if !pinned::is(&program, nix::libc::S_IFREG)
-        || !owners.contains(&program.st_uid)
-        || program.st_mode & 0o022 != 0
-    {
-        return Err(refuse());
-    }
-    // The file checked must be the one this process runs, whose device and inode go to the
-    // helper in `image_frame`; otherwise the path was changed since `up` started.
-    #[cfg(all(test, target_os = "linux"))]
-    let substituted = TEST_EXECUTABLE.with_borrow(Option::is_some);
-    #[cfg(not(all(test, target_os = "linux")))]
-    let substituted = false;
-    if !substituted {
-        let running = running_image().map_err(|_| refuse())?;
-        if (running.dev(), running.ino()) != pinned::identity(&program) {
-            eprintln!(
-                "infraternal up: {} changed since infraternal up started. Nothing was changed. Run infraternal up again.",
-                executable.display()
-            );
-            return Err(Failure::Refused(JoinRefusalReason::LocalExecutable));
-        }
-    }
-    Ok(())
+/// What `up` prints when [`trusted_image`] refuses `executable`: why, then the way out
+/// ([`fresh_copy_step`]), whose commands stand between blank lines so they copy cleanly (#1122).
+fn untrusted_program(executable: &Path) -> String {
+    format!(
+        "infraternal up: {} can be changed by an account other than root or yours, so up won't ask for administrator access to run it. {}",
+        shown_path(executable),
+        fresh_copy_step()
+    )
 }
 
 /// The first bytes of every private input `up` gives its root helper: [`IMAGE_FRAME`] and the

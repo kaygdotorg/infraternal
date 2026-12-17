@@ -1031,6 +1031,28 @@ fn json_carries_state_codes_only() {
     );
 }
 
+/// A per-user `server init` ends with the `up` command that will work (#1123): the program
+/// it names is one `up` accepts, run without sudo, since `up` as root refuses a program in
+/// the person's home; with no such program it names `infraternal up`, which says how to get
+/// one.
+#[test]
+fn a_per_user_server_names_an_up_command_that_works() {
+    assert_eq!(
+        super::per_user_text(
+            Some("https://example.org"),
+            Some("/home/person/infraternal")
+        ),
+        "To open terminals on this computer, run /home/person/infraternal up https://example.org in a terminal here, without sudo: it asks for administrator access itself."
+    );
+    let fallback = "To open terminals on this computer, run infraternal up https://example.org in a terminal here, without sudo: it checks its own program before it asks for administrator access, and says how to get a fresh copy if it can't use this one.";
+    assert_eq!(
+        super::per_user_text(Some("https://example.org"), None),
+        fallback
+    );
+    assert_eq!(Skip::PerUser.text(Some("https://example.org")), fallback);
+    assert!(!fallback.contains("sudo infraternal"));
+}
+
 /// Every line a person reads says "device" or "computer", never host or machine, has no
 /// middle dot, and each skip names its own `up <address>` path (TASTE, D469).
 #[test]

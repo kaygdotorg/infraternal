@@ -134,6 +134,13 @@ impl Fixture {
         }
     }
 
+    /// A program file in the fixture for an `ExecStart` to name: a unit whose program is
+    /// missing reports that (#1123), and most tests are about something else.
+    fn program(&self) -> String {
+        self.write("bin/infraternal", "");
+        self.root.join("bin/infraternal").display().to_string()
+    }
+
     fn write(&self, relative: &str, text: &str) {
         let path = self.root.join(relative);
         fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
@@ -276,9 +283,10 @@ fn production_server(fixture: &Fixture) {
         "etc/infraternal-server.service",
         "[Unit]\nDescription=infraternal server\n[Service]\nExecStart=/usr/local/bin/infraternal server --listen 127.0.0.1:1 --data /old\n",
     );
+    let program = fixture.program();
     fixture.write(
         "etc/infraternal-server.service.d/remote-listen.conf",
-        "[Service]\nExecStart=\nExecStart=/usr/local/bin/infraternal server --data /var/lib/infraternal --remote-listen 10.0.0.1:7443\n",
+        &format!("[Service]\nExecStart=\nExecStart={program} server --data /var/lib/infraternal --remote-listen 10.0.0.1:7443\n"),
     );
     fixture.write("var-lib/infraternal.sqlite", "");
     fixture.write("run/mesh-public.json", MESH);
@@ -623,6 +631,8 @@ fn real_user_crash_loop_is_not_running() {
     );
 }
 
+/// Each role in each scope reports the state its manager's properties give, and its
+/// headline's first step looks at the right manager.
 #[test]
 fn manager_properties_report_each_role_and_scope_truthfully() {
     use super::Observation;
@@ -663,9 +673,10 @@ fn manager_properties_report_each_role_and_scope_truthfully() {
                     "user"
                 };
                 let name = format!("infraternal-{role}.service");
+                let program = fixture.program();
                 fixture.write(
                     &format!("{directory}/{name}"),
-                    &format!("[Service]\nExecStart=/usr/bin/infraternal {role}\n"),
+                    &format!("[Service]\nExecStart={program} {role}\n"),
                 );
                 let activity = Observation::read(properties).activity(None, 101_000_000);
                 let status = probe(&fixture.roots(), &IDS.map(str::to_owned), &|s, n| {
@@ -772,6 +783,7 @@ fn a_restarting_role_does_not_describe_a_stopped_or_failed_role_as_restarting() 
     );
 }
 
+/// A restart's age is read only from monotonic start times that can be compared.
 #[test]
 fn restart_age_uses_only_comparable_monotonic_microseconds() {
     let observation = super::Observation::read(
@@ -787,6 +799,64 @@ fn restart_age_uses_only_comparable_monotonic_microseconds() {
         super::Observation::read("ActiveState=active\nNRestarts=3\n").activity(None, 110_000_000),
         Activity::Unknown
     );
+}
+
+/// A server unit whose program was moved away is reported with the path and the fix,
+/// first among the next steps, in either scope and whatever the manager says (#1123). The
+/// program's own path, once it is back, clears both.
+#[test]
+fn a_server_unit_whose_program_is_gone_says_so_with_the_fix() {
+    for (directory, init) in [
+        ("user", "<path to infraternal> server init --user"),
+        ("etc", "sudo <path to infraternal> server init --system"),
+    ] {
+        for activity in [Activity::Active, Activity::Failed] {
+            let fixture = Fixture::new();
+            let program = fixture.root.join("home/infraternal");
+            fixture.write(
+                &format!("{directory}/infraternal-server.service"),
+                &format!(
+                    "[Service]\nExecStart=\"{}\" \"server\" \"--data\" \"/srv/data\"\n",
+                    program.display()
+                ),
+            );
+            let status = probe(&fixture.roots(), &IDS.map(str::to_owned), &|_, _| activity);
+            let detail = state(&status, "server").1;
+            assert!(
+                detail.ends_with(&format!("; its program {} is missing", program.display())),
+                "{detail}"
+            );
+            let (_, _, next) = status.headline();
+            assert_eq!(
+                next[0],
+                format!(
+                    "The server service starts {}, which is missing. Move the program back there, or run {init} again with the options you used, from the copy it should run.",
+                    program.display()
+                )
+            );
+            fixture.write("home/infraternal", "");
+            let status = probe(&fixture.roots(), &IDS.map(str::to_owned), &|_, _| activity);
+            assert!(!state(&status, "server").1.contains("missing"));
+            assert!(
+                !status
+                    .headline()
+                    .2
+                    .iter()
+                    .any(|step| step.contains("missing"))
+            );
+        }
+    }
+}
+
+/// A missing program is reported only when the path is surely empty: a relative name, or a
+/// path under a folder this account can't search, is not proof (#1123).
+#[test]
+fn only_a_surely_missing_program_is_reported() {
+    assert!(super::program_is_gone(Path::new(
+        "/nonexistent-l1123/infraternal"
+    )));
+    assert!(!super::program_is_gone(Path::new("infraternal")));
+    assert!(!super::program_is_gone(Path::new("/")));
 }
 
 /// Checks that retained data gets an honest headline and a repair step.

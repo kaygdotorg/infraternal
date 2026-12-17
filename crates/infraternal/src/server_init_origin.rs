@@ -103,9 +103,34 @@ fn has_authority_at_sign(input: &str) -> bool {
     authority.contains('@')
 }
 
+/// `input` with `https://` in front when it is a bare name: no scheme, and only letters,
+/// digits, `-` and `.` (#1122). Only https is accepted, so a bare name has one meaning and
+/// the person need not type the scheme. Anything else (a scheme, a port, a path, user info)
+/// comes back unchanged, so [`validate`] refuses `http://`, `name:port` and `name/path` the way
+/// it always has; a bare IPv4 address is refused before this is asked.
+fn with_https(input: &str) -> std::borrow::Cow<'_, str> {
+    let bare = !input.is_empty()
+        && input
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.');
+    if bare {
+        std::borrow::Cow::Owned(format!("https://{input}"))
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    }
+}
+
+/// Whether `input`, as typed, is a bare name that [`validate`] gives `https://` (#1122), so
+/// the prompt shows the address it made.
+fn is_bare_name(input: &str) -> bool {
+    let trimmed = input.trim();
+    matches!(with_https(trimmed), std::borrow::Cow::Owned(_))
+}
+
 /// Validate and canonicalize a `--public-origin` value for `server init` (#1053, Q12).
 ///
-/// Accepts any domain name (public or private, except `localhost` and `*.localhost`) over
+/// A bare domain name such as `ssh.home.example.org` is taken as `https://` plus that name
+/// (#1122). Accepts any domain name (public or private, except `localhost` and `*.localhost`) over
 /// `https://` with an optional non-zero port, using
 /// [`infraternal_roster::join_link::canonical_origin`] and
 /// [`infraternal_roster::join_link::is_canonical_origin`] as one source of truth. Refuses IPv4
@@ -131,7 +156,7 @@ pub(crate) fn validate(input: &str) -> Result<String, String> {
     if looks_like_ip_literal(trimmed) {
         return Err(IP_ADDRESS_REASON.to_owned());
     }
-    let canonical = infraternal_roster::join_link::canonical_origin(trimmed).map_err(|error| {
+    let canonical = infraternal_roster::join_link::canonical_origin(&with_https(trimmed)).map_err(|error| {
         match error {
             infraternal_roster::join_link::LinkError::Origin("scheme is not https") => {
                 "The address must start with https://.".to_owned()
@@ -179,7 +204,8 @@ pub(crate) fn validate(input: &str) -> Result<String, String> {
 /// When `existing` is `Some`, validates and canonicalizes it without prompting. When `existing`
 /// is `None` and `interactive` is `true`, renders the question through
 /// [`infraternal_plugin_api::present::question`] and re-asks after any invalid answer with
-/// [`infraternal_plugin_api::present::status_line`]. When `existing` is `None` and `interactive`
+/// [`infraternal_plugin_api::present::status_line`]. A bare name gets a line saying which
+/// `https://` address it became (#1122). When `existing` is `None` and `interactive`
 /// is `false`, returns `Ok(None)` so `server init` keeps its non-interactive behavior.
 ///
 /// # Errors
@@ -220,7 +246,23 @@ pub(crate) fn resolve(
             return Err(ResolveError::Cancelled);
         }
         match validate(&line) {
-            Ok(canonical) => return Ok(Some(canonical)),
+            Ok(canonical) => {
+                if is_bare_name(&line) {
+                    let used = status_line(
+                        Glyph::Done,
+                        Tone::Good,
+                        &format!("Using {canonical}."),
+                        style.unicode,
+                        style.color,
+                    );
+                    writeln!(writer, "{used}").map_err(|_| {
+                        ResolveError::Io(
+                            "the server address prompt could not be displayed".to_owned(),
+                        )
+                    })?;
+                }
+                return Ok(Some(canonical));
+            }
             Err(problem) => {
                 let refusal = status_line(
                     Glyph::Failed,
@@ -323,6 +365,46 @@ mod tests {
         assert_eq!(
             validate("https://ssh.home.example.org:443").unwrap(),
             "https://ssh.home.example.org"
+        );
+    }
+
+    /// A bare domain name is taken as https plus that name (#1122), canonicalized like any
+    /// other answer; a bare IP address or `localhost` keeps its own refusal.
+    #[test]
+    fn a_bare_domain_name_becomes_https() {
+        assert_eq!(
+            validate("ssh.home.example.org").unwrap(),
+            "https://ssh.home.example.org"
+        );
+        assert_eq!(
+            validate("  Infra.Example.ORG\n").unwrap(),
+            "https://infra.example.org"
+        );
+        assert_eq!(validate("box.internal").unwrap(), "https://box.internal");
+        assert_eq!(validate("192.0.2.1").unwrap_err(), IP_ADDRESS_REASON);
+        assert_eq!(validate("localhost").unwrap_err(), LOCALHOST_REASON);
+        assert_eq!(validate("app.localhost").unwrap_err(), LOCALHOST_REASON);
+    }
+
+    /// Only a bare name gains a scheme: http, a port, a path, a query and user info without
+    /// `https://` are refused as before (Q12, #1122).
+    #[test]
+    fn a_bare_name_with_more_than_a_name_is_refused() {
+        for input in [
+            "http://ssh.home.example.org",
+            "ssh.home.example.org:8443",
+            "ssh.home.example.org/app",
+            "ssh.home.example.org?next=/",
+            "user@ssh.home.example.org",
+            "ftp://ssh.home.example.org",
+            "foo_bar.example",
+            "a..b.example",
+        ] {
+            assert!(validate(input).is_err(), "expected refusal for {input:?}");
+        }
+        assert_eq!(
+            validate("http://ssh.home.example.org").unwrap_err(),
+            "The address must start with https://."
         );
     }
 
@@ -457,6 +539,27 @@ mod tests {
             output.contains("Server web address? (for example https://ssh.home.example.org) "),
             "expected prompt in output: {output:?}"
         );
+    }
+
+    /// At the prompt a bare name is accepted and the address it became is shown, exactly;
+    /// an answer typed with `https://` shows no such line (#1122).
+    #[test]
+    fn interactive_bare_name_shows_the_address_it_became() {
+        let mut reader = Cursor::new(b"ssh.home.example.org\n".as_slice());
+        let mut writer = Vec::new();
+        let origin = resolve(None, true, plain_style(), &mut reader, &mut writer).unwrap();
+        assert_eq!(origin.as_deref(), Some("https://ssh.home.example.org"));
+        let output = String::from_utf8(writer).unwrap();
+        assert_eq!(
+            output,
+            "Server web address? (for example https://ssh.home.example.org) Using https://ssh.home.example.org.\n"
+        );
+
+        let mut reader = Cursor::new(b"https://ssh.home.example.org\n".as_slice());
+        let mut writer = Vec::new();
+        resolve(None, true, plain_style(), &mut reader, &mut writer).unwrap();
+        let output = String::from_utf8(writer).unwrap();
+        assert!(!output.contains("Using "), "{output:?}");
     }
 
     /// An interactive run refuses an IP address with the passkey reason and re-asks until valid.

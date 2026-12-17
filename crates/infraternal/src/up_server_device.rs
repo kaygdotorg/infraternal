@@ -73,9 +73,7 @@ impl Skip {
     pub(crate) fn text(self, origin: Option<&str>) -> String {
         let address = command_word(origin);
         match self {
-            Self::PerUser => format!(
-                "To open terminals on this computer, run sudo infraternal up {address} in a terminal here."
-            ),
+            Self::PerUser => per_user_text(origin, None),
             Self::NoOrigin => format!(
                 "This computer was not set up as a device: the server has no public address. Once it has one, run sudo infraternal up {address} in a terminal here.\nPass --public-origin <https-address> to infraternal server init to set it up automatically."
             ),
@@ -92,6 +90,27 @@ impl Skip {
                 "This computer was not set up as a device: the infraternal program here can be changed by an account other than root, so setup won't run it as root. Run infraternal up {address} in a terminal here, without sudo: it checks its own program before it asks for administrator access, and says how to get a fresh copy if it can't use this one."
             ),
         }
+    }
+}
+
+/// The line a per-user `server init` ends with (#1123): the `up` command that adds this
+/// computer as a device, naming a program `up` accepts.
+///
+/// `program` is this program's path as one shell word, when `up` started from it by this
+/// account would take it (`up::program_for`): `up` run as the person checks its own program,
+/// then asks sudo itself. Run with sudo, the person is root and a program in their home is
+/// refused, which is why the line says "without sudo". `None` when `up` would refuse this
+/// program or its path needs quoting: the line names `infraternal up` without sudo, which
+/// says how to get a copy it can use.
+pub(crate) fn per_user_text(origin: Option<&str>, program: Option<&str>) -> String {
+    let address = command_word(origin);
+    match program {
+        Some(program) => format!(
+            "To open terminals on this computer, run {program} up {address} in a terminal here, without sudo: it asks for administrator access itself."
+        ),
+        None => format!(
+            "To open terminals on this computer, run infraternal up {address} in a terminal here, without sudo: it checks its own program before it asks for administrator access, and says how to get a fresh copy if it can't use this one."
+        ),
     }
 }
 
