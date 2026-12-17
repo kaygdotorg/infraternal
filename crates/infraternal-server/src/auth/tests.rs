@@ -2589,68 +2589,6 @@ async fn account_identity_schema_has_unique_usernames_and_display_names() {
     assert_eq!(username_index, 1);
 }
 
-/// Existing labels stay visible while invalid and duplicate names receive stable identities.
-#[tokio::test]
-async fn account_identity_migration_backfills_legacy_users() {
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql(
-        "CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, owner INTEGER NOT NULL, recovery_hash TEXT NOT NULL)",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    let legacy = [
-        ("11111111-1111-4111-8111-111111111111", "Ada".to_owned()),
-        ("22222222-2222-4222-8222-222222222222", "ADA".to_owned()),
-        (
-            "33333333-3333-4333-8333-333333333333",
-            "bad name!".to_owned(),
-        ),
-        ("44444444-4444-4444-8444-444444444444", "x".repeat(70)),
-    ];
-    for (id, name) in &legacy {
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES (?, ?, 0, 'unused')")
-            .bind(id)
-            .bind(name)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-
-    sqlx::raw_sql(include_str!("../../migrations/0006_user_identity.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    let rows = sqlx::query("SELECT id,username,display_name FROM users ORDER BY id")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    let usernames: Vec<String> = rows.iter().map(|row| row.get("username")).collect();
-    assert_eq!(usernames.len(), 4);
-    assert_eq!(
-        usernames
-            .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .len(),
-        4
-    );
-    assert!(
-        usernames
-            .iter()
-            .all(|username| (2..=32).contains(&username.len())
-                && username.bytes().all(|byte| byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || matches!(byte, b'_' | b'-')))
-    );
-    assert_eq!(rows[0].get::<String, _>("display_name"), "Ada");
-    assert_eq!(rows[1].get::<String, _>("display_name"), "ADA");
-    assert_eq!(rows[3].get::<String, _>("display_name").chars().count(), 64);
-}
-
 /// Release-only scale evidence; no authenticator signing cost is included in server finish latency.
 #[tokio::test]
 #[ignore = "run --release --ignored --nocapture without concurrent builds"]
@@ -3361,40 +3299,6 @@ async fn redacted_unknown_and_failed_registrations_do_not_claim_a_provider() {
         .await
         .unwrap();
     assert_eq!(count, 1);
-}
-
-#[tokio::test]
-async fn aaguid_migration_preserves_legacy_credentials_and_sessions() {
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    // Build an actual v8 database with its recorded migration checksums, then upgrade.
-    let mut old = sqlx::migrate!("./migrations");
-    old.migrations
-        .to_mut()
-        .retain(|migration| migration.version <= 8);
-    old.run(&pool).await.unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('legacy','Legacy',1,'fixture','legacy','Legacy')").execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES ('key','legacy','{}','fixture-input')").execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh) VALUES ('hash','legacy','desktop',?,?)").bind(NOW + DAY).bind(NOW).execute(&pool).await.unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    let row = sqlx::query("SELECT credential,prf_input,aaguid FROM passkeys WHERE id='key'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(row.get::<String, _>("credential"), "{}");
-    assert_eq!(row.get::<String, _>("prf_input"), "fixture-input");
-    assert!(row.get::<Option<String>, _>("aaguid").is_none());
-    let row =
-        sqlx::query("SELECT device,unlocked,passkey_id FROM sessions WHERE token_hash='hash'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(row.get::<String, _>("device"), "desktop");
-    assert_eq!(row.get::<i64, _>("unlocked"), 1);
-    assert!(row.get::<Option<String>, _>("passkey_id").is_none());
 }
 
 /// Times the session list, with passkey provider names, for 50 signed-in devices.

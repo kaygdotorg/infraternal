@@ -852,7 +852,8 @@ impl Auth {
 }
 
 /// Mark the owned key dead and add its Activity receipt inside the caller's writer transaction.
-#[cfg(any(test, feature = "remote"))]
+/// Only the remote join keeper revokes this way, so the function exists only with `remote`.
+#[cfg(feature = "remote")]
 pub(super) async fn tombstone(
     tx: &mut Transaction<'_, Sqlite>,
     actor: &KeyActor,
