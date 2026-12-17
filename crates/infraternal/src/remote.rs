@@ -351,7 +351,7 @@ async fn join_with_key_inner(
     let invitation: JoinInvitation = serde_json::from_slice(input)
         .map_err(|_| join_refused(JoinRefusalReason::InvitationMismatch))?;
     let (public_origin, server_name) = invitation_origin(&invitation)?;
-    if !invitation.public_origin.is_empty() && join_origin(url)? != public_origin {
+    if join_origin(url)? != public_origin {
         return Err(join_refused(JoinRefusalReason::InvitationMismatch));
     }
     let uid = nix::unistd::Uid::effective().as_raw();
@@ -615,7 +615,9 @@ fn retire_pending_key(data: &Path) -> io::Result<()> {
     }
 }
 
-fn https_origin(value: &str) -> io::Result<(url::Url, String)> {
+/// The canonical form of a bare `https://host[:port]` origin; anything else
+/// (another scheme, credentials, a path, query or fragment) is refused.
+fn https_origin(value: &str) -> io::Result<String> {
     let parsed = url::Url::parse(value).map_err(|_| refused())?;
     if parsed.scheme() != "https"
         || parsed.host_str().is_none()
@@ -627,26 +629,23 @@ fn https_origin(value: &str) -> io::Result<(url::Url, String)> {
     {
         return Err(refused());
     }
-    Ok((parsed.clone(), parsed.origin().ascii_serialization()))
+    Ok(parsed.origin().ascii_serialization())
 }
 
-/// Use the app origin for HTTPS and preserve the invitation's D168 identity name.
+/// The invitation's canonical public origin and the name its server leaf is
+/// verified against. An invitation without a public origin predates origin
+/// enrollment; nothing issues one (D548), so it is refused like any other
+/// invitation this host cannot use, never read as `https://<server name>`
+/// (#1137).
 fn invitation_origin(invitation: &JoinInvitation) -> io::Result<(String, String)> {
-    let legacy = invitation.public_origin.is_empty();
-    let value = if legacy {
-        format!("https://{}", invitation.server_name)
-    } else {
-        invitation.public_origin.clone()
-    };
-    let (origin, canonical) = https_origin(&value)?;
-    let server_name = if legacy {
-        origin.host_str().ok_or_else(refused)?.to_owned()
-    } else if invitation.server_name.is_empty() {
+    if invitation.public_origin.is_empty() {
+        return Err(join_refused(JoinRefusalReason::InvitationMismatch));
+    }
+    let canonical = https_origin(&invitation.public_origin)?;
+    if invitation.server_name.is_empty() {
         return Err(refused());
-    } else {
-        invitation.server_name.clone()
-    };
-    Ok((canonical, server_name))
+    }
+    Ok((canonical, invitation.server_name.clone()))
 }
 
 /// Enrollment and the steady-state link must name the same public app origin.
@@ -1298,8 +1297,8 @@ pub(crate) fn local_enrolled_host(data: &Path, uid: u32) -> io::Result<uuid::Uui
 ///
 /// The origin is in the join link's canonical form (`join_link::canonical_origin`: no default
 /// port, no trailing DNS dot), the one form `up` and `server init` both compare in (#901).
-/// A legacy identity without a public origin is read as `https://<server name>`,
-/// the way the service's own migration reads it. `up` and `server init` both decide "this device
+/// An identity without a public origin is refused, never read as `https://<server name>`:
+/// nothing stores one (D548, #1137). `up` and `server init` both decide "this device
 /// already joined this server" from this one reader, never from the install alone.
 ///
 /// # Errors
@@ -1311,9 +1310,7 @@ pub(crate) fn local_enrolled_origin(data: &Path) -> io::Result<Option<String>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let value = identity
-        .public_origin
-        .unwrap_or_else(|| format!("https://{}", identity.server_name));
+    let value = identity.public_origin.ok_or_else(refused)?;
     infraternal_roster::join_link::canonical_origin(&value)
         .map(Some)
         .map_err(|_| refused())

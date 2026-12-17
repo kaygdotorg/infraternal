@@ -647,17 +647,12 @@ async fn post_pinned(
     result
 }
 
-/// The invitation's canonical public origin and its D168 server name.
-///
-/// A legacy invitation has no public origin: its server name is the origin's
-/// host and the server name at once. Otherwise both must be present.
+/// The invitation's canonical public origin and the name its server leaf is
+/// verified against. Both must be present: an invitation without a public
+/// origin predates origin enrollment and is refused, never read as
+/// `https://<server name>` (#1137).
 fn invitation_origin(invitation: &JoinInvitation) -> Result<(String, String), JoinError> {
-    if invitation.public_origin.is_empty() {
-        let origin = format!("https://{}", invitation.server_name);
-        let (host, _) = origin_host_port(&origin)?;
-        return Ok((canonical_origin(&origin)?, host));
-    }
-    if invitation.server_name.is_empty() {
+    if invitation.public_origin.is_empty() || invitation.server_name.is_empty() {
         return Err(JoinError::Invitation);
     }
     Ok((
@@ -746,6 +741,24 @@ mod tests {
         neither.https_der = None;
         assert_eq!(
             PreparedJoin::new(neither, device()).err(),
+            Some(JoinError::Invitation)
+        );
+    }
+
+    /// An invitation without a public origin is refused, never read as
+    /// `https://<server name>` (#1137); so is one without a server name.
+    #[test]
+    fn an_invitation_without_a_public_origin_is_refused() {
+        let mut none = invitation("https://example.test", Mode::Device);
+        none.public_origin = String::new();
+        assert_eq!(
+            PreparedJoin::new(none, device()).err(),
+            Some(JoinError::Invitation)
+        );
+        let mut nameless = invitation("https://example.test", Mode::Device);
+        nameless.server_name = String::new();
+        assert_eq!(
+            PreparedJoin::new(nameless, device()).err(),
             Some(JoinError::Invitation)
         );
     }

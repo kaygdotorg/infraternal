@@ -1280,7 +1280,7 @@ fn macos_installs_report_scope_service_and_their_own_tunnel() {
         write_enrollment(
             &fixture,
             &format!("{base}/agent"),
-            r#"{"server_name":"mesh.example","key_der":"private-fixture"}"#,
+            r#"{"server_name":"mesh.example","public_origin":"https://mesh.example","key_der":"private-fixture"}"#,
         );
         let state_directory = format!("{base}/state");
         fixture.write(&format!("{state_directory}/mesh-public.json"), r#"{"enabled":true,"config":{"addresses":{"ipv4":"192.0.2.3","ipv6":"2001:db8::3"},"peers":{"4":{}}},"interface":"utun7"}"#);
@@ -1420,6 +1420,31 @@ fn enrollment_rejects_credentials_and_symlinks() {
     fs::rename(data.join("identity.json"), data.join("old-identity.json")).unwrap();
     std::os::unix::fs::symlink("old-identity.json", data.join("identity.json")).unwrap();
     assert!(super::enrollment::server(&data, Scope::User).is_err());
+}
+
+/// An enrollment without a public origin supplies no server: its server name
+/// is never read as `https://<server name>` (#1137).
+#[test]
+fn enrollment_without_a_public_origin_supplies_no_server() {
+    let fixture = Fixture::new();
+    write_enrollment(
+        &fixture,
+        "agent",
+        r#"{"server_name":"mesh.example","key_der":"private-fixture"}"#,
+    );
+    let data = fixture.root.join("agent");
+    assert_eq!(super::enrollment::server(&data, Scope::User).unwrap(), None);
+    let fixture = Fixture::new();
+    write_enrollment(
+        &fixture,
+        "agent",
+        r#"{"server_name":"mesh.example","public_origin":"https://Mesh.Example:443","key_der":"private-fixture"}"#,
+    );
+    let data = fixture.root.join("agent");
+    assert_eq!(
+        super::enrollment::server(&data, Scope::User).unwrap(),
+        Some("https://mesh.example".to_owned())
+    );
 }
 
 /// A copy-pasted start command keeps a path with spaces or quotes as one shell word (#802).
