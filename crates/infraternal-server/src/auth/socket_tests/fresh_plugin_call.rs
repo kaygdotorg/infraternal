@@ -30,18 +30,6 @@ async fn forwarded_call(peer: &mut UnixStream, receive: &mut BytesMut) -> (u32, 
         let wire = read_leg_b_frame(peer, receive).await.unwrap();
         match decode_muxed_frame(&wire).unwrap().frame {
             Frame::Call {
-                call_id,
-                action_id: "terminal.login.prepare",
-                ..
-            } => {
-                let refused = Frame::Result {
-                    call_id,
-                    ok: false,
-                    json: b"{}",
-                };
-                leg_b_send(peer, 0, &refused).await;
-            }
-            Frame::Call {
                 call_id, action_id, ..
             } => return (call_id, action_id.to_owned()),
             Frame::Ping { nonce, sent_us } => {

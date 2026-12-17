@@ -11,22 +11,6 @@ async fn publication_call(peer: &mut UnixStream, receive: &mut BytesMut) -> Byte
                 action_id: "proxy.unpublish",
                 ..
             } => return wire,
-            Frame::Call {
-                call_id,
-                action_id: "terminal.login.prepare",
-                ..
-            } => {
-                leg_b_send(
-                    peer,
-                    0,
-                    &Frame::Result {
-                        call_id,
-                        ok: false,
-                        json: b"{}",
-                    },
-                )
-                .await;
-            }
             Frame::Ping { nonce, sent_us } => {
                 leg_b_send(peer, 0, &Frame::Pong { nonce, sent_us }).await;
             }
@@ -236,22 +220,6 @@ async fn publication_writer_contention_does_not_stall_terminal_echo() {
                     action_id: "terminal.echo",
                     ..
                 } => return call_id,
-                Frame::Call {
-                    call_id,
-                    action_id: "terminal.login.prepare",
-                    ..
-                } => {
-                    leg_b_send(
-                        &mut peer,
-                        0,
-                        &Frame::Result {
-                            call_id,
-                            ok: false,
-                            json: b"{}",
-                        },
-                    )
-                    .await;
-                }
                 Frame::Ping { nonce, sent_us } => {
                     leg_b_send(&mut peer, 0, &Frame::Pong { nonce, sent_us }).await;
                 }

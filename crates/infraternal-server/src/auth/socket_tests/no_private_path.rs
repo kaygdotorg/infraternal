@@ -73,31 +73,19 @@ where
 
 /// Fail unless, for 300 ms, the server sends the infraternal agent only link upkeep: an
 /// allow-list, so a new kind of request fails here instead of slipping through. Upkeep is
-/// heartbeats and at most one `terminal.login.prepare` for `person`, the socket's own
-/// account, which every authenticated socket sends once. That grant reads no terminal and
-/// starts no shell; it is what lets the private path start one under that account. Any
-/// other call, and any terminal, input, screen or browser-peer frame, fails the test.
-async fn assert_no_agent_call(agent: &mut UnixStream, receive: &mut BytesMut, person: &str) {
-    let mut prepares = 0;
+/// heartbeats and the greeting. Any call, a login preparation included (#1118: a socket no
+/// longer prepares its account's login on the device), and any terminal, input, screen or
+/// browser-peer frame, fails the test.
+async fn assert_no_agent_call(agent: &mut UnixStream, receive: &mut BytesMut) {
     while let Ok(Some(wire)) =
         tokio::time::timeout(Duration::from_millis(300), read_leg_b_frame(agent, receive)).await
     {
         let decoded = decode_muxed_frame(&wire).unwrap();
-        let upkeep = match &decoded.frame {
-            Frame::Ping { .. } | Frame::Pong { .. } | Frame::Hello { .. } => true,
-            Frame::Call {
-                action_id: "terminal.login.prepare",
-                input_json,
-                ..
-            } => {
-                prepares += 1;
-                let input: Value = serde_json::from_slice(input_json).unwrap();
-                prepares == 1 && input["person"] == person
-            }
-            _ => false,
-        };
         assert!(
-            upkeep,
+            matches!(
+                decoded.frame,
+                Frame::Ping { .. } | Frame::Pong { .. } | Frame::Hello { .. }
+            ),
             "the server sent the infraternal agent {:?}",
             decoded.frame
         );
@@ -158,7 +146,7 @@ async fn terminal_opens_and_startup_are_refused_before_any_row_or_agent_call() {
         assert_eq!(body["reason"], "no_private_path", "{action_id}");
     }
     assert_eq!(session_rows(&f.auth.pool).await, 0);
-    assert_no_agent_call(&mut agent, &mut receive, &f.user).await;
+    assert_no_agent_call(&mut agent, &mut receive).await;
     server.abort();
 }
 
@@ -238,7 +226,7 @@ async fn attach_input_and_screen_openings_end_their_stream_with_4409() {
     assert!(!ok);
     assert_eq!(body["reason"], "no_private_path");
     assert_eq!(session_rows(&f.auth.pool).await, 0);
-    assert_no_agent_call(&mut agent, &mut receive, &f.user).await;
+    assert_no_agent_call(&mut agent, &mut receive).await;
     server.abort();
 }
 

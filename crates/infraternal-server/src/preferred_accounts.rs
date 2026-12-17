@@ -61,7 +61,7 @@ async fn authorize_host(
 fn host_key(host: Option<uuid::Uuid>) -> Vec<u8> {
     host.map_or_else(Vec::new, |host| host.as_bytes().to_vec())
 }
-/// Resolve the account selection for login preparation and terminal opens.
+/// Resolve the account selection for terminal opens.
 ///
 /// A remote user-mode host resolves its enrolled execution UID in its own
 /// account database. System-mode and embedded hosts keep the per-host choice,

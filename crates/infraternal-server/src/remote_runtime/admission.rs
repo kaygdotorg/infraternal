@@ -1,4 +1,8 @@
 //! Keep terminal opens and upgrades mutually safe without holding a lock across network calls.
+//!
+//! Opens are admitted only where a browser terminal opens over the mesh (`session_permit`), so the
+//! open side is compiled with `mesh` (or tests); the promotion side that blocks opens is compiled
+//! with `ssh` (or tests), where root upgrades run.
 
 use super::RemoteHosts;
 use std::sync::{
@@ -25,6 +29,7 @@ pub(super) struct TerminalAdmission {
 /// Only [`AdmissionRefused::Upgrading`] tells the person the host is being upgraded (D393), so it
 /// must come from the promotion guard's own bit and nothing else: a broken admission map would
 /// otherwise make every host look "being upgraded" for good.
+#[cfg(any(feature = "mesh", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmissionRefused {
     /// A root upgrade (D376) holds this host's admission closed. It reopens by itself when the
@@ -35,6 +40,7 @@ pub(crate) enum AdmissionRefused {
 }
 
 /// Keeps a remote terminal open inside its admission window until its row is persisted.
+#[cfg(any(feature = "mesh", test))]
 pub(crate) struct TerminalOpenGuard {
     /// Its count keeps a promotion from passing the final session census.
     admission: Arc<TerminalAdmission>,
@@ -58,6 +64,7 @@ impl TerminalAdmission {
     /// The refusal names its cause: the promotion bit is `Upgrading`, a full counter is
     /// `Unavailable`. Both are read from the same atomic word the open would claim, so the reason
     /// is exact at the moment of refusal.
+    #[cfg(any(feature = "mesh", test))]
     fn admit(self: &Arc<Self>) -> Result<TerminalOpenGuard, AdmissionRefused> {
         let mut current = self.state.load(AtomicOrdering::Acquire);
         loop {
@@ -118,6 +125,7 @@ impl TerminalAdmission {
     }
 }
 
+#[cfg(any(feature = "mesh", test))]
 impl Drop for TerminalOpenGuard {
     /// Release this open and wake a promotion when it was the final in-flight one.
     fn drop(&mut self) {
@@ -162,6 +170,7 @@ impl RemoteHosts {
     /// The error says why (see [`AdmissionRefused`]); a poisoned admission map is `Unavailable`,
     /// never `Upgrading`. Callers check that the person owns the host first, so the upgrade state
     /// is only ever told to the host's owner.
+    #[cfg(any(feature = "mesh", test))]
     pub(crate) fn admit_terminal_open(
         &self,
         id: Uuid,

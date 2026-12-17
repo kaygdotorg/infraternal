@@ -63,30 +63,9 @@ async fn pending_host_facts_read_keeps_control_ping_responsive() {
         },
     )
     .await;
-    let call = loop {
-        let wire = read_leg_b_frame(&mut peer, &mut receive).await.unwrap();
-        if let Frame::Call {
-            action_id: "terminal.login.prepare",
-            call_id,
-            ..
-        } = decode_muxed_frame(&wire).unwrap().frame
-        {
-            // Opportunistic login work shares this real one-connection pool.
-            // Completing its fixture reply does not complete the facts request.
-            leg_b_send(
-                &mut peer,
-                0,
-                &Frame::Result {
-                    call_id,
-                    ok: true,
-                    json: br#"{"prepared":true}"#,
-                },
-            )
-            .await;
-            continue;
-        }
-        break wire;
-    };
+    // The first frame the agent receives after the greeting is the facts call: a socket
+    // sends no login preparation (#1118).
+    let call = read_leg_b_frame(&mut peer, &mut receive).await.unwrap();
     assert!(matches!(
         decode_muxed_frame(&call).unwrap().frame,
         Frame::Call {
