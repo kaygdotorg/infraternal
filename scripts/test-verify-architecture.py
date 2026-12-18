@@ -737,6 +737,35 @@ def test_row_pool():
         assert "test a::own_group_no_session ... ok" in result.stdout, result.stdout
     print("test row: each binary leads its own process group, never a session PASS")
 
+    # Each binary gets a bounded number of test threads, because several share the host and
+    # one thread per CPU in each starved the server suite's SQLite opens (#1156). A count the
+    # caller set reaches the binary unchanged.
+    for caller, expected in ((None, None), ("3", "3")):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            binaries = root / "target/debug"
+            binaries.mkdir(parents=True)
+            (binaries / "a-threads").write_text('#!/bin/sh\necho "test a::threads=${RUST_TEST_THREADS:-unset} ... ok"\n')
+            (binaries / "a-threads").chmod(0o700)
+            env = with_fake_cargo(root, dict(os.environ, CARGO_TARGET_DIR=str(root / "target"), VERIFY_TEST_JOBS="1"))
+            env.pop("RUST_TEST_THREADS", None)
+            if caller is not None:
+                env["RUST_TEST_THREADS"] = caller
+            result = subprocess.run(
+                ["bash", "-c", 'source "$1"; rust_test_workspace',
+                 "verify-test-threads", str(ROOT / "scripts/verify.d/rust.sh")],
+                cwd=ROOT, capture_output=True, text=True, env=env,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+            seen = [line for line in result.stdout.splitlines() if line.startswith("test a::threads=")]
+            assert len(seen) == 1, result.stdout
+            value = seen[0].split("=", 1)[1].split()[0]
+            if expected is None:
+                assert value.isdigit() and 1 <= int(value) <= 4, result.stdout
+            else:
+                assert value == expected, result.stdout
+    print("test row: each binary runs at most 4 test threads unless the caller set a count PASS")
+
     # Several selections (the shim feature sets) build first, then run as one pool (#798).
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)

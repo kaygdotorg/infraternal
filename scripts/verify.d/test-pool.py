@@ -44,6 +44,9 @@ Invariants:
   stopped and its partial output is printed, so the hang report can still name
   the tests that never finished. The signal handler only marks the stop and
   kills groups; reaping and printing stay in the main loop (see `Pool.stop`).
+- Each binary runs at most MAX_TEST_THREADS test threads unless its recorded
+  environment already sets `RUST_TEST_THREADS` (#1156): several binaries share
+  the host, so one thread per CPU in each of them oversubscribes it.
 """
 
 from __future__ import annotations
@@ -130,6 +133,39 @@ def save_times(target: str, times: dict[str, float]) -> None:
 def default_jobs() -> int:
     """Half the cores, at least 2 and at most 8: the binaries mostly wait, but share a busy host."""
     return max(2, min(8, (os.cpu_count() or 4) // 2))
+
+
+# The most test threads one binary may run when nobody chose a count (#1156).
+MAX_TEST_THREADS = 4
+
+
+def default_test_threads() -> int:
+    """Test threads for each binary: the CPUs this process may use, at most MAX_TEST_THREADS.
+
+    Without a bound, libtest runs one thread per CPU in every binary, and the pool runs several
+    binaries at once, so a 6-CPU runner had up to 18 test threads. The server library suite opens
+    a fresh WAL SQLite file in most of its ~2100 tests; with 6 threads beside two other binaries
+    on a loaded runner (load 20 to 128, a 14G memory cap) the first open of a pool waited past
+    SQLx's 30 s acquire timeout, and 11 tests failed with `PoolTimedOut` (#1156, dev run 74351).
+    The same suite with 4 threads passed 2094 of 2094, twice, on the same runner, at 10.4G
+    instead of 15.0G. A binary that is given fewer CPUs keeps the smaller count.
+    """
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    return max(1, min(MAX_TEST_THREADS, cpus))
+
+
+def bound_test_threads(entries: list[dict], threads: int) -> None:
+    """Give each recorded binary `threads` test threads, unless its environment already names a count.
+
+    Cargo passes the caller's environment through, so a `RUST_TEST_THREADS` set by a person or a
+    runner reaches the recorded entry and wins; an explicit `--test-threads` argument wins over
+    both inside libtest.
+    """
+    for entry in entries:
+        entry["env"].setdefault("RUST_TEST_THREADS", str(threads))
 
 
 class Pool:
@@ -271,6 +307,9 @@ def run(directory: str) -> int:
         # Cargo recorded nothing: the build or the selection is wrong, never a pass.
         print("test pool: Cargo recorded no test binaries", file=sys.stderr)
         return 1
+    threads = default_test_threads()
+    bound_test_threads(entries, threads)
+    print(f"test pool: {threads} test threads per binary unless RUST_TEST_THREADS is set", flush=True)
     with tempfile.TemporaryDirectory(prefix="pool.") as scratch:
         pool = Pool(entries, jobs, Path(scratch))
         code = pool.run()
