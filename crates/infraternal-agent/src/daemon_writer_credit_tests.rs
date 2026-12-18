@@ -418,6 +418,14 @@ async fn wait_for_link_close(fixture: &mut Fixture) {
     .expect("the relay did not detach its shim link");
 }
 
+/// Read the fake shim's side of the link until the relay closes it. Only bytes nobody waits for
+/// are discarded, so call it where the relay owes the shim nothing more.
+async fn link_closed(fixture: &mut Fixture) {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = [0_u8; 4096];
+    while matches!(fixture.peer.read(&mut bytes).await, Ok(read) if read != 0) {}
+}
+
 /// Accept the relay's replacement shim link, answer its handshake, and return the cursor its
 /// recovery replay asks for.
 async fn recovery_cursor(fixture: &mut Fixture) -> u64 {
@@ -716,13 +724,45 @@ async fn a_failed_link_during_a_key_repaint_delivers_the_output_its_ack_passed()
 /// reports for the session, as on every other way a pending repaint ends (#477, J813).
 #[tokio::test]
 async fn a_relay_error_during_a_key_repaint_delivers_the_output_its_ack_passed() {
+    relay_error_during_a_key_repaint(false).await;
+}
+
+/// The same relay error as above, on a test thread that a loaded build host holds for longer
+/// than the relay's starvation timer between the key's capture request and the stray reply.
+/// Before the clock was frozen that stall let the timer win: the relay abandoned the repaint
+/// and waited on a relink the fake shim never answers, so the saved exit missed the wire
+/// (#1150).
+#[tokio::test]
+async fn a_relay_error_during_a_key_repaint_holds_its_order_on_a_stalled_test_thread() {
+    relay_error_during_a_key_repaint(true).await;
+}
+
+/// End the relay on an unrequested shim `InputState` while a key's repaint is outstanding, with
+/// a saved exit beside the socket, and check the client gets every charged byte and then the
+/// exit. With `stall`, the test thread blocks for longer than [`relay::STARVATION`] first.
+///
+/// The relay arms its 250 ms starvation timer when the key arrives. If that timer fires before
+/// the relay reads the stray reply, the relay takes the starvation path instead (release, then
+/// relink into a listener nobody answers) and never reaches the error this test is about. On a
+/// loaded host the gap can exceed 250 ms of real time (#1150), so the clock is frozen once the
+/// window is spent: the timer can then fire only when every task is idle, and the stray reply
+/// keeps the relay busy until it fails.
+async fn relay_error_during_a_key_repaint(stall: bool) {
     let mut fixture = start().await;
     spend_the_window_behind_a_held_socket(&mut fixture).await;
+    // The ordering point for the starvation timer (#1150): see above.
+    tokio::time::pause();
     type_a_key(&mut fixture).await;
     infraternal_shim::ended::record(&fixture.path, 0, WINDOW_END).unwrap();
-    sessions::send(&mut fixture.peer, &Shim::InputState(1, 1))
-        .await
-        .unwrap();
+    if stall {
+        // Block the runtime thread on purpose, which is what a loaded host does.
+        // sleep: stands in for a loaded host holding the test thread past the starvation timer.
+        std::thread::sleep(relay::STARVATION + Duration::from_millis(50));
+        // Give the relay its turn before the reply lands, so a live clock would let it act on
+        // the expired timer first. With the frozen clock this only lets 50 ms pass when idle.
+        let _ = tokio::time::timeout(Duration::from_millis(50), link_closed(&mut fixture)).await;
+    }
+    let sent = sessions::send(&mut fixture.peer, &Shim::InputState(1, 1)).await;
     // sleep: nothing observable marks the relay failing behind the held socket.
     tokio::time::sleep(Duration::from_millis(100)).await;
     fixture.socket.open();
@@ -741,6 +781,10 @@ async fn a_relay_error_during_a_key_repaint_delivers_the_output_its_ack_passed()
     assert!(
         exit > last_output,
         "the saved exit follows the session's last output: {wire:?}"
+    );
+    assert!(
+        sent.is_ok(),
+        "the relay still reads its shim link when the stray reply arrives: {sent:?}"
     );
 }
 
