@@ -379,7 +379,8 @@ test("a bad signature or sum, or an untrusted pointer, is refused with nothing i
       release.stop();
     }
   });
-});
+  // Many whole installs, each with fresh ssh-keygen signing: about 4 s on an idle device, so bun's 5 s default flakes on a busy one (#1154).
+}, 30_000);
 
 test("only a missing folder or a release folder is installed into; anything else is refused before any write (#1055)", async () => {
   await scratch(async (dir) => {
@@ -468,7 +469,8 @@ test("only a missing folder or a release folder is installed into; anything else
       release.stop();
     }
   });
-});
+  // Many whole installs, each with fresh ssh-keygen signing: about 4 s on an idle device, so bun's 5 s default flakes on a busy one (#1154).
+}, 30_000);
 
 test("an install switches the whole folder under a lock, and survives being stopped between steps (#1055, P7)", async () => {
   await scratch(async (dir) => {
@@ -882,7 +884,8 @@ test("only staging this installer made is cleared; other folders with a similar 
       release.stop();
     }
   });
-});
+  // Many whole installs, each with fresh ssh-keygen signing: about 4 s on an idle device, so bun's 5 s default flakes on a busy one (#1154).
+}, 30_000);
 
 test("root trusts nothing the person's run downloaded, and checks its own downloads (#1055)", async () => {
   await scratch(async (dir) => {
