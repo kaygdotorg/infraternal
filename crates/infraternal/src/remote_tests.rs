@@ -113,7 +113,7 @@ async fn restart_refuses_a_mismatched_enrolled_key_before_connecting() {
         execution_uid: nix::unistd::Uid::effective().as_raw(),
         endpoint: None,
         server_name: "localhost".into(),
-        public_origin: Some("https://localhost:1".into()),
+        public_origin: "https://localhost:1".into(),
         https_der: Some(B64.encode(enrolled.to_der().unwrap())),
         https_system_roots: false,
         ca_der: B64.encode(enrolled.to_der().unwrap()),
@@ -161,7 +161,7 @@ async fn an_enrollment_without_a_direct_address_leaves_the_hello_plain() {
         execution_uid: nix::unistd::Uid::effective().as_raw(),
         endpoint: None,
         server_name: "localhost".into(),
-        public_origin: Some("https://localhost:1".into()),
+        public_origin: "https://localhost:1".into(),
         https_der: Some(B64.encode(enrolled.to_der().unwrap())),
         https_system_roots: false,
         ca_der: B64.encode(enrolled.to_der().unwrap()),
@@ -327,19 +327,19 @@ async fn an_invitation_without_a_public_origin_is_refused_before_dialing() {
 }
 
 /// The enrolled-origin reader returns the stored public origin in canonical
-/// form, and refuses an identity without one instead of reading it as
-/// `https://<server name>` (#1137).
+/// form, and an identity file without one does not load, so it is never read
+/// as `https://<server name>` (#1137, D548).
 #[cfg(all(machine_up, target_os = "linux"))]
 #[test]
 fn the_enrolled_origin_of_an_identity_without_one_is_refused() {
     let directory = Directory::new();
     let data = directory.0.join("data");
-    let mut stored = StoredIdentity {
+    let stored = StoredIdentity {
         host_id: uuid::Uuid::new_v4(),
         execution_uid: nix::unistd::Uid::effective().as_raw(),
         endpoint: None,
         server_name: "server.example.test".into(),
-        public_origin: Some("https://Server.Example.Test:443".into()),
+        public_origin: "https://Server.Example.Test:443".into(),
         https_der: None,
         https_system_roots: true,
         ca_der: String::new(),
@@ -353,9 +353,16 @@ fn the_enrolled_origin_of_an_identity_without_one_is_refused() {
         local_enrolled_origin(&data).unwrap().as_deref(),
         Some("https://server.example.test")
     );
-    stored.public_origin = None;
+    let mut without = serde_json::to_value(&stored).unwrap();
+    assert!(
+        without
+            .as_object_mut()
+            .unwrap()
+            .remove("public_origin")
+            .is_some()
+    );
     let other = directory.0.join("other");
-    publish(&other, &serde_json::to_vec(&stored).unwrap()).unwrap();
+    publish(&other, &serde_json::to_vec(&without).unwrap()).unwrap();
     assert!(local_enrolled_origin(&other).is_err());
 }
 
@@ -370,7 +377,7 @@ fn a_stored_identity_naming_no_https_trust_is_refused() {
         execution_uid: nix::unistd::Uid::effective().as_raw(),
         endpoint: None,
         server_name: "localhost".into(),
-        public_origin: Some("https://localhost".into()),
+        public_origin: "https://localhost".into(),
         https_der: Some(der.clone()),
         https_system_roots: false,
         ca_der: der.clone(),
@@ -407,7 +414,7 @@ fn renewal_publication_replaces_only_certificate_and_preserves_private_metadata(
         ca_der: "public issuer fixture".into(),
         endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
-        public_origin: None,
+        public_origin: "https://localhost".into(),
         https_der: Some("public issuer fixture".into()),
         https_system_roots: false,
         execution_uid: nix::unistd::Uid::effective().as_raw(),
@@ -689,7 +696,7 @@ fn bootstrap_identity(uid: u32) -> StoredIdentity {
         execution_uid: uid,
         endpoint: None,
         server_name: "localhost".into(),
-        public_origin: Some("https://localhost".into()),
+        public_origin: "https://localhost".into(),
         https_der: Some(String::new()),
         https_system_roots: false,
         ca_der: String::new(),
@@ -1610,7 +1617,7 @@ async fn join_re_enrolls_the_same_hosts_identity_and_refuses_another_host() {
         execution_uid: uid,
         endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
-        public_origin: None,
+        public_origin: "https://localhost".into(),
         https_der: Some(B64.encode(ca.to_der().unwrap())),
         https_system_roots: false,
         ca_der: B64.encode(ca.to_der().unwrap()),
@@ -1689,7 +1696,7 @@ fn candidate_identity_buffers_are_zeroizing_without_an_intermediate_json_vec() {
         execution_uid: nix::unistd::Uid::effective().as_raw(),
         endpoint: None,
         server_name: "localhost".into(),
-        public_origin: None,
+        public_origin: "https://localhost".into(),
         https_der: Some("public issuer".into()),
         https_system_roots: false,
         ca_der: "public issuer".into(),
@@ -1753,7 +1760,7 @@ async fn join_refuses_the_same_host_id_from_another_server() {
         execution_uid: uid,
         endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
-        public_origin: None,
+        public_origin: "https://localhost".into(),
         https_der: Some(B64.encode(ca.to_der().unwrap())),
         https_system_roots: false,
         ca_der: B64.encode(ca.to_der().unwrap()),
@@ -1808,7 +1815,7 @@ async fn join_re_enrolls_for_a_moved_server_but_not_a_renamed_one() {
         execution_uid: uid,
         endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
-        public_origin: None,
+        public_origin: "https://localhost".into(),
         https_der: Some(B64.encode(ca.to_der().unwrap())),
         https_system_roots: false,
         ca_der: B64.encode(ca.to_der().unwrap()),
@@ -1869,7 +1876,7 @@ fn replace_aborts_when_the_identity_changed_since_it_was_read() {
         execution_uid: nix::unistd::Uid::effective().as_raw(),
         endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
-        public_origin: None,
+        public_origin: "https://localhost".into(),
         https_der: Some(B64.encode(ca.to_der().unwrap())),
         https_system_roots: false,
         ca_der: B64.encode(ca.to_der().unwrap()),
@@ -2017,7 +2024,7 @@ async fn a_failed_join_asks_the_server_to_drop_its_record() {
         let (origin, https, served, stop) = one_request_server(&key);
         let der = B64.encode(https.to_der().unwrap());
         let mut stored = bootstrap_identity(nix::unistd::Uid::effective().as_raw());
-        stored.public_origin = Some(origin);
+        stored.public_origin = origin;
         stored.https_der = Some(der.clone());
         stored.ca_der = der.clone();
         stored.certificate_der = der;

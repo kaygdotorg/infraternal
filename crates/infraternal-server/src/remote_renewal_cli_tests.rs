@@ -22,7 +22,7 @@ fn process_rss_kib(pid: u32) -> u64 {
         .unwrap()
 }
 /// Write the identity file the started CLI loads: the enrolled host, its certificate and key,
-/// and the HTTPS trust its fixture server needs (#1137).
+/// the server's public origin and its HTTPS trust, which every identity names (#1137).
 fn seed_cli_identity(
     directory: &Directory,
     fixture: &Fixture,
@@ -38,7 +38,8 @@ fn seed_cli_identity(
     let bytes = serde_json::to_vec(&serde_json::json!({
         "host_id":host, "execution_uid":nix::unistd::Uid::effective().as_raw(),
         "endpoint":fixture.listeners.as_ref().unwrap().local_addr().unwrap(),
-        "server_name":"localhost", "ca_der":B64.encode(fixture.root.to_der().unwrap()),
+        "server_name":"localhost", "public_origin":"https://localhost:4701",
+        "ca_der":B64.encode(fixture.root.to_der().unwrap()),
         // The fixture's HTTPS leaf chains to its issuer; the identity pins it explicitly.
         "https_der":B64.encode(fixture.root.to_der().unwrap()),
         "certificate_der":B64.encode(identity.certificate.to_der().unwrap()),
