@@ -19,7 +19,6 @@ const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const ROOTFUL_EXECUTABLE_MODE: u32 = 0o550;
 const ROOTLESS_EXECUTABLE_MODE: u32 = 0o500;
-const LEGACY_ROOTFUL_EXECUTABLE_MODE: u32 = 0o500;
 const MAX_ARCHIVE_ENTRIES: usize = 256;
 const MAX_LICENSE_BYTES: u64 = 1024 * 1024;
 const MAX_CHANGELOG_BYTES: u64 = 4 * 1024 * 1024;
@@ -608,6 +607,9 @@ fn validate_traefik_changelog<R: Read>(entry: tar::Entry<'_, R>) -> io::Result<(
     Ok(())
 }
 
+/// Check an installed component before it is reused: private folders, the one signed executable
+/// with the manifest's size and hash, and exactly the owner, group and mode the installer writes.
+/// Nothing is repaired; any difference is an error.
 fn validate_installed(directory: &Path, verified: &VerifiedComponentManifest) -> io::Result<()> {
     validate_directory(directory, PRIVATE_DIRECTORY_MODE)?;
     let bin = directory.join("bin");
@@ -626,26 +628,13 @@ fn validate_installed(directory: &Path, verified: &VerifiedComponentManifest) ->
             "existing component installation is inconsistent",
         ));
     }
+    // The owner, group and mode must be exactly what this installer writes. A rootful install
+    // with another mode is refused, never repaired: an earlier build wrote 0500 owned by root's
+    // group, but nothing has been deployed (D548, #1137).
     if validate_executable_metadata(&metadata).is_err() {
-        if !identity::rootful()
-            || metadata.uid() != nix::unistd::Uid::effective().as_raw()
-            || metadata.gid() != nix::unistd::Gid::effective().as_raw()
-            || metadata.mode() & 0o7777 != LEGACY_ROOTFUL_EXECUTABLE_MODE
-            || !metadata.file_type().is_file()
-            || metadata.nlink() != 1
-        {
-            return Err(permission_error(
-                "installed proxy executable has unsafe owner or mode",
-            ));
-        }
-        nix::unistd::fchown(
-            &file,
-            Some(nix::unistd::Uid::effective()),
-            Some(nix::unistd::Gid::from_raw(identity::child_group()?)),
-        )?;
-        file.set_permissions(fs::Permissions::from_mode(ROOTFUL_EXECUTABLE_MODE))?;
-        file.sync_all()?;
-        validate_executable_metadata(&file.metadata()?)?;
+        return Err(permission_error(
+            "installed proxy executable has unsafe owner or mode",
+        ));
     }
     let path_metadata = fs::symlink_metadata(&executable)?;
     if path_metadata.dev() != metadata.dev() || path_metadata.ino() != metadata.ino() {
