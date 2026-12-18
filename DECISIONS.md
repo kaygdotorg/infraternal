@@ -9098,3 +9098,53 @@ access (#341 B19).
      something goes through one approval flow, built together with U13
      (signed login rules). The tap and the client that signs follow D527's
      amendment of this date. Needs a plan and a strict review before code.
+
+555. **The built-in edge: our own small edge owns 443, certificates come
+     over port 443, and a program already on 443 is the user's to
+     configure (owner, 2026-12-16 ~23:28 to 23:32 IST, #1124; makes D537's
+     edge concrete, follows D316, D407 and D477):** asked the edge
+     questions E1 to E3, kayg answered as quoted below.
+     - **E1: "agreed".** Our own small edge, built into the infraternal
+       binary, owns TCP and UDP 443. It routes by name (SNI) without
+       decrypting (D477) and hands the connection to the local service.
+       Traefik, the publish role (D316, D407), sits behind it for published
+       names. kayg's question with this answer was "how would our traefik
+       would share 443/udp and 443/tcp with edge?"; with the edge in front,
+       Traefik no longer binds 443.
+     - **E2: "agreed".** Certificates come from ACME with TLS-ALPN-01 on
+       443. kayg first asked "how would tls-alpn-01 work differently from
+       http01 or dns01?" and agreed after the explanation. The server holds
+       the account and certificate keys, and the edge routes `acme-tls/1`
+       to it. The person's own certificate (`--tls-cert`) stays as the
+       fallback, for a server behind CGNAT and for names that exist only at
+       home.
+     - **E3: "yes we should absolutely support reverse proxies"** and, on
+       what init does when another program holds 443, "this, ask the user
+       to configure that instead". When another program holds 443, init
+       stops, names that program, and prints the config for it. It never
+       edits another program's setup.
+     - **Rejected.** For E1: Traefik in front of everything (216 MB
+       executable, about 110 MB resident, cannot pass UDP 443 to the relay,
+       and would hold the key), and leaving 443 to the person's own proxy.
+       For E2, for now: DNS-01 with a stored provider token, and waiting
+       for dns-persist-01.
+     - **Later answers (owner, 2026-12-17 ~11:10 IST).** E4, which ACME
+       library: kayg first asked "do we already use instant-acme or what?",
+       then answered (a) instant-acme with "agreed". P1, running behind a
+       reverse proxy that ends TLS: (a) support it fully, "agreed this
+       should be the default"; how that mode works is in D537's amendment
+       of 2026-12-17 (Q2, Q4, Q5).
+     - Research: `research-edge-1124.md` and
+       `research-tls-terminating-proxy-1124.md` (orch/reviews).
+
+556. **One `uninstall` command with a scope (owner, 2026-12-16 ~23:20 IST,
+     #1126; follows D548):** asked how uninstall should look, kayg said
+     "infraternal uninstall --all or infraternal uninstall --server or
+     infraternal uninstall --agent sounds better? right?". Orch recorded it
+     as agreed.
+     - There is one `infraternal uninstall` command with `--agent`,
+       `--server` and `--all`.
+     - With no scope it changes nothing and lists what is installed.
+     - `infraternal server uninstall` goes away. There is no old spelling
+       kept (D548).
+     - Work starts after #1064 lands.
