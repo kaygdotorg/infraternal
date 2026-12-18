@@ -1325,6 +1325,11 @@ async fn open_database(data_dir: &std::path::Path) -> Result<SqlitePool, ServerE
     let database = std::path::absolute(data_dir.join("infraternal.sqlite"))
         .map_err(|_| ServerError::InvalidConfiguration)?;
     protect_database(&database).map_err(|_| ServerError::InvalidConfiguration)?;
+    // Tests only: switch a fresh file to WAL without fsync, outside the acquire bound (#963).
+    #[cfg(test)]
+    crate::test_sqlite::fresh_wal_without_sync(&database)
+        .await
+        .map_err(ServerError::Storage)?;
     let options = SqliteConnectOptions::new()
         .filename(database)
         .create_if_missing(true)
