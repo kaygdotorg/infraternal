@@ -1211,6 +1211,22 @@ async fn a_retirement_answer_ends_the_link_loop() {
     );
 }
 
+/// Waits, under one generous deadline, until the server has counted the first
+/// signed recovery request for `host`. Tests that measure pacing or "only
+/// once" start their window here, so a slow runner that delays the loop's
+/// first request (outer HTTPS, WebSocket and inner TLS setup, the clock
+/// monitor's samples) cannot make the window count zero.
+async fn wait_for_first_recovery_request(server: &Server, host: Uuid) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while signed_attempts(server, host) == 0 {
+            // sleep: poll the server's recovery counter while the loop dials.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the link loop's first recovery request reaches the server");
+}
+
 /// A device whose expired leaf cannot recover yet (the CA is locked, so every
 /// recovery is denied) keeps its link loop running and keeps asking, paced
 /// by the loop's backoff (200 ms, doubling): a handful of requests in a few
@@ -1221,12 +1237,13 @@ async fn a_denied_recovery_keeps_the_loop_running_at_backoff_pace() {
     let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
     let server = recovering.serve(&leaf).await;
     let client = recovering.client(&server);
-    // sleep: let the loop retry for a fixed window.
+    wait_for_first_recovery_request(&server, recovering.host).await;
+    // sleep: the pacing window starts at the loop's first counted request.
     tokio::time::sleep(Duration::from_secs(6)).await;
     let attempts = signed_attempts(&server, recovering.host);
     assert!(
         (2..=8).contains(&attempts),
-        "{attempts} denied recovery requests in 6 s"
+        "{attempts} denied recovery requests in the 6 s after the first"
     );
     assert!(!client.task.is_finished(), "the link loop keeps running");
     assert!(!server.hosts.online(recovering.host).await);
@@ -1257,7 +1274,9 @@ async fn a_refused_leaf_in_its_last_day_recovers_once() {
     let leaf = crate::server_leaf::issue(&recovering.material, "localhost", None, now()).unwrap();
     let server = recovering.serve(&leaf).await;
     let client = recovering.client(&server);
-    // sleep: let the refused link fail and retry several times.
+    wait_for_first_recovery_request(&server, recovering.host).await;
+    // sleep: the "only once" window starts at the first counted request, so
+    // the link fails and retries several times inside it.
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(
         signed_attempts(&server, recovering.host),
