@@ -335,10 +335,10 @@ async fn review3_pending_routes_and_idle_expiry_recovery() {
     read_welcome(&mut socket).await;
     let request = f
         .auth
-        .recovery_start(&f.user, f.words.clone(), NOW)
+        .recovery_start(&f.user, recovery_verifier(&f.words), NOW)
         .await
         .unwrap();
-    let replacement = f.auth.legacy_ready(&request, NOW + DAY).await.unwrap();
+    let replacement = f.auth.ready_with_words(&request, NOW + DAY).await.unwrap();
     let second = Software::new();
     finish_replacement(&f, &replacement, &second, NOW + DAY).await;
     let start = Instant::now();

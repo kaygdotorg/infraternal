@@ -113,8 +113,12 @@ async fn simultaneous_recovery_a_and_logout_b_preserve_both_scopes() {
     let mut a = Lease::new(&state, &f.user, &f.session).await.unwrap();
     let mut b_lease = Lease::new(&state, &b, &token_b).await.unwrap();
     let (recovery, logout) = tokio::join!(
-        f.auth
-            .recovery_start_with_session(&f.user, f.words.clone(), Some(&f.session), NOW),
+        f.auth.recovery_start_with_session(
+            &f.user,
+            recovery_verifier(&f.words),
+            Some(&f.session),
+            NOW
+        ),
         f.auth.logout(&token_b)
     );
     let (token, ready) = recovery.unwrap();
@@ -126,7 +130,7 @@ async fn simultaneous_recovery_a_and_logout_b_preserve_both_scopes() {
     assert!(logout_b.has_changed().unwrap());
     assert!(!logout_c.has_changed().unwrap());
     refuses(&mut b_lease, &state, &b, &token_b).await;
-    let start = f.auth.legacy_ready(&token, ready).await.unwrap();
+    let start = f.auth.ready_with_words(&token, ready).await.unwrap();
     finish_replacement(&f, &start, &Software::new(), ready).await;
     assert!(logout_a.has_changed().unwrap());
     assert!(!logout_c.has_changed().unwrap());

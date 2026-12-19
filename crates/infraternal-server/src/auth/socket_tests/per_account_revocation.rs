@@ -111,7 +111,12 @@ async fn account_isolation_at_capacity(recovery: bool) {
         let recovery_now = crate::websocket::now_seconds().unwrap();
         let (token, ready) = f
             .auth
-            .recovery_start_with_session(&f.user, f.words.clone(), Some(&f.session), recovery_now)
+            .recovery_start_with_session(
+                &f.user,
+                recovery_verifier(&f.words),
+                Some(&f.session),
+                recovery_now,
+            )
             .await
             .unwrap();
         assert!(ready < recovery_now + DAY);
@@ -123,7 +128,7 @@ async fn account_isolation_at_capacity(recovery: bool) {
                 Frame::Event { sub_id: 45, .. }
             ));
         }
-        let start = f.auth.legacy_ready(&token, ready).await.unwrap();
+        let start = f.auth.ready_with_words(&token, ready).await.unwrap();
         let second = Software::new();
         let _replacement = finish_replacement(&f, &start, &second, ready).await;
     } else {

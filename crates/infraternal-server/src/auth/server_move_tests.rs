@@ -1190,7 +1190,12 @@ async fn an_old_address_session_waives_no_recovery_wait() {
     start_move(&f, NOW).await;
     let (_, ready) = f
         .auth
-        .recovery_start_with_session(&f.user, f.words.clone(), Some(&f.session), NOW + 1)
+        .recovery_start_with_session(
+            &f.user,
+            recovery_verifier(&f.words),
+            Some(&f.session),
+            NOW + 1,
+        )
         .await
         .unwrap();
     assert!(ready >= NOW + 1 + DAY, "the full wait applies: {ready}");
@@ -1287,7 +1292,7 @@ async fn parent_fixture() -> (Fixture, SqlitePool) {
         .unwrap();
     *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
     let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
-    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    let start = auth.setup_with_words(&token, "owner", NOW).await.unwrap();
     assert_eq!(start["options"]["publicKey"]["rp"]["id"], "example.test");
     let user = str_field(&start, "user_id").to_owned();
     let words = str_field(&start, "recovery_words").to_owned();
@@ -1295,11 +1300,17 @@ async fn parent_fixture() -> (Fixture, SqlitePool) {
     software.rp_id = "example.test";
     let dek = rand::random::<[u8; 32]>();
     let session = auth
-        .registration_finish(
+        .registration_finish_with_verifier(
             str_field(&start, "ceremony"),
             software.registration(&start, ORIGIN, true),
             browser_wrap(&software.prf(&start), &dek, &user, "passkey"),
-            Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
+            Some(browser_wrap(
+                &recovery_material(&words, "wrap"),
+                &dek,
+                &user,
+                "recovery",
+            )),
+            Some(recovery_verifier(&words)),
             NOW,
         )
         .await

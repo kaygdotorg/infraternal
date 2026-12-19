@@ -82,11 +82,11 @@ async fn recovery_completion_publishes_on_the_revocation_channel() {
     let f = fixture().await;
     let (token, ready) = f
         .auth
-        .recovery_start_with_session(&f.user, f.words.clone(), Some(&f.session), NOW)
+        .recovery_start_with_session(&f.user, recovery_verifier(&f.words), Some(&f.session), NOW)
         .await
         .unwrap();
     let events = f.auth.revocation_events(&f.user);
-    let start = f.auth.legacy_ready(&token, ready).await.unwrap();
+    let start = f.auth.ready_with_words(&token, ready).await.unwrap();
     assert!(!events.has_changed().unwrap());
     finish_replacement(&f, &start, &Software::new(), ready).await;
     assert!(events.has_changed().unwrap());

@@ -99,30 +99,6 @@ impl KdfBudget {
         hash_with_permit(words, permit).await
     }
 
-    /// Check a legacy 24-word phrase against its stored hash (test fixtures for old accounts only).
-    #[cfg(test)]
-    pub(super) async fn verify_recovery(&self, words: String, stored: String) -> Result<()> {
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Throttled)?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let mnemonic = bip39::Mnemonic::parse_in(bip39::Language::English, &words)
-                .map_err(|_| Error::Denied)?;
-            if mnemonic.word_count() != 24 {
-                return Err(Error::Denied);
-            }
-            let hash = PasswordHash::new(&stored).map_err(|_| Error::Denied)?;
-            Argon2::default()
-                .verify_password(mnemonic.to_string().as_bytes(), &hash)
-                .map_err(|_| Error::Denied)
-        })
-        .await
-        .map_err(|_| Error::Denied)?
-    }
-
     /// Verify the domain-separated browser authentication secret, never a mnemonic or wrap key.
     pub(super) async fn verify_secret(&self, secret: String, stored: String) -> Result<()> {
         valid_secret(&secret)?;

@@ -177,9 +177,9 @@ fn delay(ready: i64, elapsed: i64) -> i64 {
     estimate(ready, elapsed, 0).max(0)
 }
 
+/// The recovery material a recovery start brings: the browser's verifier, the one format
+/// (v2) the server accepts. A later commit of this slice replaces it with the bare string.
 pub(super) enum RecoveryCredential {
-    #[cfg(test)]
-    Legacy(String),
     Verifier(String),
 }
 
@@ -232,11 +232,12 @@ impl Auth {
         self.recovery_clock.shutdown_checkpointing().await
     }
 
-    /// Start a 24-hour delayed recovery; repeat requests do not reset or accelerate it.
+    /// Start a 24-hour delayed recovery with the browser's recovery verifier (tests only).
+    /// A repeat request keeps the first deadline and replaces the capability, as over HTTP.
     #[cfg(test)]
-    pub async fn recovery_start(&self, user: &str, words: String, now: i64) -> Result<String> {
+    pub async fn recovery_start(&self, user: &str, verifier: String, now: i64) -> Result<String> {
         Ok(self
-            .recovery_start_with_session(user, words, None, now)
+            .recovery_start_with_session(user, verifier, None, now)
             .await?
             .0)
     }
@@ -247,14 +248,14 @@ impl Auth {
     pub async fn recovery_start_with_session(
         &self,
         user: &str,
-        words: String,
+        verifier: String,
         session: Option<&str>,
         now: i64,
     ) -> Result<(String, i64)> {
         let (token, ready, _) = self
             .recovery_start_clock(
                 user,
-                RecoveryCredential::Legacy(words),
+                RecoveryCredential::Verifier(verifier),
                 session,
                 || Ok(now),
                 false,
@@ -268,13 +269,13 @@ impl Auth {
     pub async fn recovery_resume(
         &self,
         user: &str,
-        words: String,
+        verifier: String,
         now: i64,
     ) -> Result<(String, i64)> {
         let (token, ready, _) = self
             .recovery_start_clock(
                 user,
-                RecoveryCredential::Legacy(words),
+                RecoveryCredential::Verifier(verifier),
                 None,
                 || Ok(now),
                 true,
@@ -554,13 +555,6 @@ async fn verify_credential(
         "SELECT candidate.id IS NOT NULL,COALESCE(candidate.recovery_hash,owner.recovery_hash),COALESCE(candidate.recovery_version,owner.recovery_version) FROM users AS owner LEFT JOIN users AS candidate ON candidate.id=? AND candidate.removed_at IS NULL WHERE owner.owner=1",
     ).bind(user).fetch_optional(&auth.pool).await?.ok_or(Error::Denied)?;
     match credential {
-        #[cfg(test)]
-        RecoveryCredential::Legacy(words) => {
-            auth.kdf.verify_recovery(words, stored.clone()).await?;
-            if version != 1 {
-                return Err(Error::Denied);
-            }
-        }
         RecoveryCredential::Verifier(secret) => {
             auth.kdf.verify_secret(secret, stored.clone()).await?;
             if version != 2 {

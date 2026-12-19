@@ -563,7 +563,7 @@ async fn recovery_subscription_updates_every_signed_in_socket() {
     let mut other = devices.pop().unwrap();
     let (_, ready) = f
         .auth
-        .recovery_resume(&f.user, f.words.clone(), now)
+        .recovery_resume(&f.user, recovery_verifier(&f.words), now)
         .await
         .unwrap();
     assert!(ready >= now + DAY);
@@ -1051,13 +1051,18 @@ async fn recovery_completion_notice_precedes_signed_out_socket() {
         }
         let (token, now) = f
             .auth
-            .recovery_start_with_session(&f.user, f.words.clone(), Some(&f.session), now)
+            .recovery_start_with_session(
+                &f.user,
+                recovery_verifier(&f.words),
+                Some(&f.session),
+                now,
+            )
             .await
             .unwrap();
         if subscribed {
             read_client_frame(&mut socket).await;
         }
-        let start = f.auth.legacy_ready(&token, now).await.unwrap();
+        let start = f.auth.ready_with_words(&token, now).await.unwrap();
         finish_replacement(&f, &start, &Software::new(), now).await;
         let close = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
