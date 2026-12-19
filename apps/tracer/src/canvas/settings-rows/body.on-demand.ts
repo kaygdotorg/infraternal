@@ -112,7 +112,8 @@ export function renderGroup(
       void backing.read().then((v) => {
         if (gone) return;
         if (v === undefined) { row.dispose(); mine.delete(def.id); if (footer) footer.hidden = footer.childElementCount === 0; if (!list.children.length) list.remove(); note("Only the owner can change this."); }
-        else row.set(v);
+        // `load`, not `set`: an answer that lands after the person typed or saved must not put the old value back (#1152).
+        else row.load(v);
       }, () => {
         if (gone) return;
         row.dispose();

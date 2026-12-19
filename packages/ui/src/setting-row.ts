@@ -86,6 +86,12 @@ export interface SettingRow {
   value(): SettingValue;
   /** Puts a value that came from the store on screen (not a save): a row is drawn before a server has answered. */
   set(value: SettingValue): void;
+  /**
+   * Puts the first stored value on screen when the store answers a row that was drawn with its default. An answer that comes
+   * after the person typed in the field or saved a value is dropped, so a slow store never wipes what they just did.
+   * Returns whether the value was shown.
+   */
+  load(value: SettingValue): boolean;
   /** Quiet highlight that fades: how ⌘K shows which row it jumped to. */
   found(): void;
   /** Lets a switch row's control change again, or stops it (see `SettingRowOptions.disabled`). Other kinds ignore it. */
@@ -208,7 +214,10 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     refuse(undefined);
     paintReset();
   };
+  /** True once the person has typed in the field or a value was saved: a late `load` must not overwrite their work. */
+  let touched = false;
   const save = (value: SettingValue): void => {
+    touched = true;
     const before = saved;
     saved = value;
     show();
@@ -245,7 +254,7 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
       save(parsed.value);
     };
     // Typing shows a refusal as soon as the text cannot be a valid value, without saving; a valid draft clears it.
-    const onInput = (): void => { const parsed = parseValue(spec, field.value, saved); refuse(parsed.ok ? undefined : parsed.message); };
+    const onInput = (): void => { touched = true; const parsed = parseValue(spec, field.value, saved); refuse(parsed.ok ? undefined : parsed.message); };
     const onKey = (event: KeyboardEvent): void => {
       if (event.key === "Enter") { event.preventDefault(); commit(); }
       else if (event.key === "Escape" && (field.value !== formatValue(spec, saved) || root.hasAttribute("data-invalid"))) { event.stopPropagation(); show(); }
@@ -302,6 +311,12 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     ...(note?.childElementCount ? { note } : {}),
     value: () => saved,
     set(value) { saved = value; show(); },
+    load(value) {
+      if (touched) return false;
+      saved = value;
+      show();
+      return true;
+    },
     found,
     setDisabled(disabled) { if (switchBox) switchBox.disabled = disabled; },
     dispose() {
