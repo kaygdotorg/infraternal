@@ -3817,6 +3817,10 @@ mod people_tests;
 /// Push notifications: subscriptions, kinds, payload and retries (#770).
 #[path = "push_tests.rs"]
 mod push_tests;
+/// The removed add-device and root upgrade surfaces answer like ones that never existed (#1140, #1141).
+#[cfg(feature = "remote")]
+#[path = "../removed_surfaces_tests.rs"]
+pub(crate) mod removed_surfaces;
 
 #[path = "device_pending_tests.rs"]
 mod device_pending;

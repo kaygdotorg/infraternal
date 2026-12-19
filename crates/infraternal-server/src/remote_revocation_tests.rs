@@ -108,6 +108,52 @@ async fn retired_install_gets_a_final_tcp_reply() {
     assert!(hosts.actor(host).await.is_none());
 }
 
+/// A reconnect while a removal holds its cut, before the tombstone commits, is refused
+/// although the ledger still admits the certificate (#1140 preserved behaviour). Both
+/// transports of the device (a QUIC and a WebSocket link share one epoch) end with the
+/// one cut. The control: the same certificate is admitted before the cut and again once
+/// the tombstone releases it, so only the cut refused the reconnect.
+#[tokio::test]
+async fn reconnect_during_removal_is_refused() {
+    use crate::remote_guard::AuthorityGuard;
+    let (_, node, root, _) = identities();
+    let (store, _pool, host, fingerprint) = admitted_store(&node, &root).await;
+    let quic = AuthorityGuard::admit(store.clone(), fingerprint)
+        .await
+        .unwrap();
+    let websocket = AuthorityGuard::admit(store.clone(), fingerprint)
+        .await
+        .unwrap();
+    assert!(quic.permits() && websocket.permits());
+    let cut = store.1.cut(host).unwrap();
+    for transport in [&quic, &websocket] {
+        assert!(!transport.permits());
+        tokio::time::timeout(Duration::from_secs(5), transport.cancelled())
+            .await
+            .expect("the removal's cut ends every transport of the device");
+    }
+    drop((quic, websocket));
+    let reconnect = |store: EnrollmentStore| async move {
+        AuthorityGuard::admit(store, fingerprint)
+            .await
+            .err()
+            .map(|error| error.kind())
+    };
+    assert_eq!(
+        reconnect(store.clone()).await,
+        Some(std::io::ErrorKind::PermissionDenied),
+        "a reconnect during the removal was admitted"
+    );
+    drop(cut);
+    assert_eq!(
+        reconnect(store.clone()).await,
+        Some(std::io::ErrorKind::PermissionDenied),
+        "the cut ended with its holder instead of with the tombstone"
+    );
+    store.1.tombstoned(host);
+    assert_eq!(reconnect(store).await, None);
+}
+
 async fn admitted_tcp() -> (
     EnrollmentStore,
     sqlx::SqlitePool,

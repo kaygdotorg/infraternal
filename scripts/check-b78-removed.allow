@@ -36,3 +36,30 @@ apps/tracer/test/removed-entries.spec.ts	negative test: the tracer walks the rem
 apps/tracer/test/removed-entries.spec.ts	negative test: the tracer walks the removed entries and sees zero requests to these routes	 * discovery, credential, host-key, direct and the setup and provisioning sockets), and the three `host-promote` calls were the
 apps/tracer/test/removed-entries.spec.ts	negative test: the tracer walks the removed entries and sees zero requests to these routes	  return pathname.startsWith("/v1/bootstrap/")
 apps/tracer/test/removed-entries.spec.ts	negative test: the tracer walks the removed entries and sees zero requests to these routes	    || ["/auth/host-promote-start", "/auth/host-promote-finish", "/auth/host-promote-status"].includes(pathname);
+apps/tracer/real/removed-entries-census.spec.ts	negative test #1140: the tracer census counts requests to the removed add-device routes	const BOOTSTRAP = "/v1/bootstrap";
+apps/tracer/real/removed-entries-census.spec.ts	negative test #1141: the tracer census counts requests to the removed upgrade relay routes	const PRIVILEGE = "/remote/hosts/privilege";
+apps/tracer/real/removed-entries-census.spec.ts	negative test #1141: the tracer census counts requests to the removed upgrade approval routes	const PROMOTE = ["/auth/host-promote-start", "/auth/host-promote-finish", "/auth/host-promote-status"] as const;
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.start",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.start-fresh",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.retry",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.confirm-host-key",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.replay",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.setup-watch",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.setup-retry",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "remote.host.promote",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.probe",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.key",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.elevate",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.pump",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.end",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.take_over",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.abandon",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	        "/v1/bootstrap/ssh-key",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	        "/v1/bootstrap/ws",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	        "/v1/bootstrap/setup/ws",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	        "/v1/bootstrap/direct/ws",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    for path in ["/v1/bootstrap/ws", "/v1/bootstrap/setup/ws"] {
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    for path in ["/v1/bootstrap/ws", "/v1/bootstrap/direct/ws"] {
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	        ("/auth/host-promote-start", json!({"host_id": host})),
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	            "/auth/host-promote-finish",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	        ("/auth/host-promote-status", json!({"token": random()})),

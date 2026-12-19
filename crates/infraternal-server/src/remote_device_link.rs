@@ -238,6 +238,56 @@ mod lease_tests {
         drop(second);
         assert!(!links.holds(device));
     }
+
+    /// The device limit is its own (#1140 preserved behaviour): with
+    /// [`MAX_DEVICE_LINKS`] devices held, each with its device epoch registered as
+    /// `watch_admitted` does, the next device is refused a link and an epoch, exactly
+    /// one past the limit. A host still registers its epoch then, uncut, and takes no
+    /// device place; a held device may still replace its own link. Freeing one place
+    /// admits the refused device: the limit, not that device, refused it.
+    #[test]
+    fn device_limit_is_separate() {
+        let links = DeviceLinks::default();
+        let revocations = crate::remote_guard::Revocations::default();
+        let cap = u128::try_from(MAX_DEVICE_LINKS).unwrap();
+        let mut held: Vec<_> = (1..=cap)
+            .map(|n| {
+                let device = Uuid::from_u128(n);
+                let epoch = revocations.register(device, DEVICE_EPOCH_UID).unwrap();
+                let lease = links
+                    .register(device, |_| {})
+                    .expect("a device below the limit holds a link");
+                (lease, epoch)
+            })
+            .collect();
+        assert_eq!(links.len(), MAX_DEVICE_LINKS);
+        let next = Uuid::from_u128(cap + 1);
+        assert!(
+            links.register(next, |_| {}).is_none(),
+            "a device past the limit was given a link"
+        );
+        assert_eq!(
+            revocations
+                .register(next, DEVICE_EPOCH_UID)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        let host = Uuid::from_u128(cap + 2);
+        let epoch = revocations
+            .register(host, 1000)
+            .expect("a host registers while the device limit is reached");
+        assert!(!*epoch.cut_receiver().borrow());
+        assert!(!links.holds(host));
+        let replacement = links
+            .register(Uuid::from_u128(1), |_| {})
+            .expect("a held device replaces its own link at the limit");
+        assert_eq!(links.len(), MAX_DEVICE_LINKS);
+        drop(held.pop());
+        assert!(links.register(next, |_| {}).is_some());
+        assert!(revocations.register(next, DEVICE_EPOCH_UID).is_ok());
+        drop(replacement);
+    }
 }
 
 /// Unix seconds now.

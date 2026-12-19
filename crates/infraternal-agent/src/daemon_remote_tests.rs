@@ -346,6 +346,10 @@ async fn reattach_dispatch_serves_while_another_runtime_holds_the_lifetime_lock(
     drop(held);
 }
 
+/// The process, file and unit recorders the retired-action test cuts into windows (plan §5.2).
+#[path = "effect_recorders_tests.rs"]
+mod effect_recorders;
+
 /// The seven `privilege.*` control actions the server's root upgrade used to send (#1141).
 /// Each body is one the removed handlers accepted, so a refusal cannot come from a malformed
 /// request; the call IDs are distinct so each reply is matched to its own request.
@@ -498,21 +502,28 @@ enum Dispatch {
     RegistryLess,
 }
 
-/// The server's root upgrade is gone (#1141): its seven `privilege.*` actions reach the same
-/// path as an action that never existed, in both dispatch configurations, and change nothing
-/// in the state folder. Each reply is decoded and matched to its own call ID.
-///
-/// Positive controls run on the same connection after the zero-effect window: with plugins, the
-/// registered read action `host.facts.read` answers `ok` with this agent's mode and account;
-/// registry-less, the nonce Ping/Pong and `windows.reply`, which its own arm answers before the
-/// refusal arm with `ok = false` and the body `{}`.
-///
-/// This is the protocol half of plan §5.2. The process, file and unit recorders (proc
-/// connector, fanotify, both service managers) need the privileged integration harness.
-#[cfg(feature = "plugin-host-facts")]
-#[tokio::test]
-async fn the_seven_privilege_actions_are_refused_with_no_effect() {
-    for dispatch in [Dispatch::Plugins, Dispatch::RegistryLess] {
+/// One authenticated connection to a dispatcher in one configuration, greeted, as both
+/// retired-action tests use it.
+struct Leg {
+    /// Which dispatcher serves the connection.
+    dispatch: Dispatch,
+    /// Its state folder, removed when the leg drops.
+    state: State,
+    /// The execution account, this test's own.
+    uid: u32,
+    /// The dispatcher's task.
+    daemon: tokio::task::JoinHandle<io::Result<()>>,
+    /// The server's end of the connection.
+    control: remote_tls::TcpTls,
+    /// Frames written to the dispatcher.
+    tx: Transmit,
+    /// Frames read from the dispatcher.
+    rx: Receive,
+}
+
+impl Leg {
+    /// Start the dispatcher in `dispatch` on a fresh state folder and check its greeting.
+    async fn start(dispatch: Dispatch) -> Self {
         let state = State::new();
         let uid = nix::unistd::Uid::effective().as_raw();
         let (host, control) = channels().await;
@@ -534,12 +545,26 @@ async fn the_seven_privilege_actions_are_refused_with_no_effect() {
             matches!(greeting.frame, Frame::Hello { version: 1, .. }),
             "{dispatch:?}"
         );
+        Self {
+            dispatch,
+            state,
+            uid,
+            daemon,
+            control,
+            tx,
+            rx,
+        }
+    }
 
-        // Window 1: the dispatcher is up and has dispatched everything before the barrier.
-        barrier(&mut tx, &mut rx, &control, 1).await;
-        let before = snapshot(&state.0);
+    /// A Ping/Pong barrier on this connection.
+    async fn barrier(&mut self, nonce: u64) {
+        barrier(&mut self.tx, &mut self.rx, &self.control, nonce).await;
+    }
 
-        // Window 2: the seven retired actions and the never-registered control, one at a time.
+    /// The seven retired actions and the never-registered control, one at a time, each refused
+    /// on its own call ID with this configuration's exact refusal body.
+    async fn refuse_all(&mut self) {
+        let dispatch = self.dispatch;
         let expected_refusal: &[u8] = match dispatch {
             // `PluginError::UnknownAction`'s control JSON.
             Dispatch::Plugins => br#"{"error":"plugin action rejected"}"#,
@@ -560,9 +585,9 @@ async fn the_seven_privilege_actions_are_refused_with_no_effect() {
             );
             assert!(body.len() <= infraternal_plugin_api::channel::MAX_CONTROL_JSON);
             let reply = call(
-                &mut tx,
-                &mut rx,
-                &control,
+                &mut self.tx,
+                &mut self.rx,
+                &self.control,
                 call_id,
                 action_id,
                 body.as_bytes(),
@@ -579,13 +604,15 @@ async fn the_seven_privilege_actions_are_refused_with_no_effect() {
                 "{dispatch:?} {action_id}"
             );
         }
+    }
 
-        // Window 3: everything sent above has been dispatched; nothing changed on disk.
-        barrier(&mut tx, &mut rx, &control, 2).await;
-        assert_eq!(snapshot(&state.0), before, "{dispatch:?}");
-
-        // Window 4: positive controls on the same connection.
-        match dispatch {
+    /// Positive controls on the same connection: with plugins, the registered read action
+    /// `host.facts.read` answers `ok` with this agent's mode and account; registry-less,
+    /// `windows.reply`, which its own arm answers before the refusal arm with `ok = false` and
+    /// the body `{}`, then a nonce Ping/Pong.
+    async fn protocol_controls(&mut self) {
+        let (tx, rx, control) = (&mut self.tx, &mut self.rx, &self.control);
+        match self.dispatch {
             Dispatch::Plugins => {
                 let ControlReply::Result {
                     stream: 0,
@@ -593,9 +620,9 @@ async fn the_seven_privilege_actions_are_refused_with_no_effect() {
                     ok: true,
                     json,
                 } = call(
-                    &mut tx,
-                    &mut rx,
-                    &control,
+                    tx,
+                    rx,
+                    control,
                     201,
                     "host.facts.read",
                     br#"{"includeLive":false}"#,
@@ -606,11 +633,11 @@ async fn the_seven_privilege_actions_are_refused_with_no_effect() {
                 };
                 let facts: serde_json::Value = serde_json::from_slice(&json).unwrap();
                 assert_eq!(facts["mode"], "remote");
-                assert_eq!(facts["executionUid"], uid);
+                assert_eq!(facts["executionUid"], self.uid);
             }
             Dispatch::RegistryLess => {
                 assert_eq!(
-                    call(&mut tx, &mut rx, &control, 201, "windows.reply", b"{}").await,
+                    call(tx, rx, control, 201, "windows.reply", b"{}").await,
                     ControlReply::Result {
                         stream: 0,
                         call_id: 201,
@@ -618,13 +645,105 @@ async fn the_seven_privilege_actions_are_refused_with_no_effect() {
                         json: b"{}".to_vec(),
                     }
                 );
-                barrier(&mut tx, &mut rx, &control, 3).await;
+                barrier(tx, rx, control, 3).await;
                 // The reattach never bound plugin control.
-                assert!(!state.0.join("plugins.sock").exists());
+                assert!(!self.state.0.join("plugins.sock").exists());
             }
         }
-        control.retire();
-        daemon.abort();
-        let _ = daemon.await;
+    }
+}
+
+/// The server's root upgrade is gone (#1141): its seven `privilege.*` actions reach the same
+/// path as an action that never existed, in both dispatch configurations, and change nothing
+/// in the state folder. Each reply is decoded and matched to its own call ID, and the
+/// positive controls ([`Leg::protocol_controls`]) run on the same connection afterwards.
+/// `the_seven_privilege_actions_are_refused_with_no_effect` adds the effect recorders as root.
+#[cfg(feature = "plugin-host-facts")]
+#[tokio::test]
+async fn the_seven_privilege_actions_are_refused() {
+    for dispatch in [Dispatch::Plugins, Dispatch::RegistryLess] {
+        let mut leg = Leg::start(dispatch).await;
+        // Window 1: the dispatcher is up and has dispatched everything before the barrier.
+        leg.barrier(1).await;
+        let before = snapshot(&leg.state.0);
+        // Window 2: the retired actions, refused.
+        leg.refuse_all().await;
+        // Window 3: everything sent above has been dispatched; nothing changed on disk.
+        leg.barrier(2).await;
+        assert_eq!(snapshot(&leg.state.0), before, "{dispatch:?}");
+        // Window 4: positive controls on the same connection.
+        leg.protocol_controls().await;
+        leg.control.retire();
+        leg.daemon.abort();
+        let _ = leg.daemon.await;
+    }
+}
+
+/// The same refusals as root, with no effect recorded (plan §5.2): no process in this test's
+/// tree, no watched file, no `infraternal*` unit event (`effect_recorders`).
+///
+/// Four windows per configuration: (1) recorders armed, the infraternal agent greeted, a
+/// Ping/Pong barrier, and its start-up processes finished; (2) the refusals; (3) a barrier,
+/// then markers: nothing recorded and the state folder byte-equal. Then the protocol controls
+/// on the same connection, a clean shutdown (connection closed, dispatcher ended, every
+/// process in the tree exited), and again no process or unit event. (4) Detection controls for
+/// each recorder through the same filters.
+#[cfg(feature = "plugin-host-facts")]
+// The recorders block a worker while they wait; the dispatcher runs on the other one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run as root in the initial namespaces: proc connector, fanotify filesystem marks, both service managers"]
+async fn the_seven_privilege_actions_are_refused_with_no_effect() {
+    assert!(
+        nix::unistd::Uid::effective().is_root(),
+        "the effect recorders need root"
+    );
+    let mut effects = effect_recorders::Recorders::arm();
+    for dispatch in [Dispatch::Plugins, Dispatch::RegistryLess] {
+        let began = effects.mark();
+        let mut leg = Leg::start(dispatch).await;
+        // Window 1: its service manager probe and any other start-up process have exited.
+        leg.barrier(1).await;
+        effects.settle(&began, true);
+        effects.watch_tree(&leg.state.0);
+        let before = snapshot(&leg.state.0);
+        let start = effects.mark();
+        // Window 2.
+        leg.refuse_all().await;
+        // Window 3: nothing was recorded and nothing changed on disk.
+        leg.barrier(2).await;
+        let end = effects.mark();
+        assert_eq!(
+            effects.between(&start, &end),
+            effect_recorders::Effects::default(),
+            "{dispatch:?}"
+        );
+        assert_eq!(snapshot(&leg.state.0), before, "{dispatch:?}");
+        leg.protocol_controls().await;
+        // Clean shutdown: closing the connection ends the dispatcher, then every process it
+        // started has exited. Its plugin listener removes its own socket here, so only processes
+        // and units are compared.
+        let Leg {
+            state,
+            daemon,
+            control,
+            ..
+        } = leg;
+        drop(control);
+        let _ = tokio::time::timeout(REPLY_DEADLINE, daemon)
+            .await
+            .expect("the dispatcher ended once its connection closed")
+            .unwrap();
+        effects.settle(&began, false);
+        let closed = effects.mark();
+        assert_eq!(
+            effect_recorders::Effects {
+                files: Vec::new(),
+                ..effects.between(&end, &closed)
+            },
+            effect_recorders::Effects::default(),
+            "{dispatch:?}"
+        );
+        // Window 4: each recorder sees the effects it must catch.
+        effects.controls(&state.0);
     }
 }

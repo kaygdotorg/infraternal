@@ -11,6 +11,17 @@ set -euo pipefail
 : "${CARGO_TARGET_DIR:?set the target directory of this run}"
 
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# Which real spec runs in the namespace. Each spec installs the device into this run's own
+# private root, so two specs never share a run: call the script once per spec. The census of the
+# removed add-device and upgrade entries (#1140, #1141) needs the same real `up` join.
+export UP_E2E_SPEC="${UP_E2E_SPEC:-real/up-approval.spec.ts}"
+case "$UP_E2E_SPEC" in
+real/up-approval.spec.ts | real/removed-entries-census.spec.ts) ;;
+*)
+    printf 'UP_E2E_SPEC must be real/up-approval.spec.ts or real/removed-entries-census.spec.ts\n' >&2
+    exit 1
+    ;;
+esac
 # The approval page and its passkey ceremony (J134 P3-2) live in this
 # checkout since J82's page was folded in, so the dist must be built from it.
 if [[ "$(realpath "$TRACER_DIST")" != "$(realpath "$repo_dir/apps/tracer/dist")" ]]; then
@@ -175,7 +186,7 @@ mount --bind "$control/root/etc/systemd/system" /etc/systemd/system
 mount --bind "$control/root/etc/ssl/certs" /etc/ssl/certs
 printf 'namespace_network app_listener=tcp443 blocked_agent_port=tcp_udp7443\n'
 cd "$repo_dir/apps/tracer"
-bun x playwright test -c playwright.real.config.ts real/up-approval.spec.ts
+bun x playwright test -c playwright.real.config.ts "$UP_E2E_SPEC"
 if [[ "$nonroot_check" != 1 ]]; then
     printf 'nonroot_cli=skipped (unprivileged run)\n'
     exit 0

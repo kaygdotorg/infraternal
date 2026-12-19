@@ -811,6 +811,36 @@ mod cut_tests {
         drop(cut);
     }
 
+    /// Forget cuts the cleanup lane at once, then waits for a cleanup write already
+    /// admitted on it to leave the transport before it may commit (#1140 preserved
+    /// behaviour). The held read lock is the write permit a cleanup frame holds while
+    /// it goes out (`AuthorityGuard::write_permit`); releasing it is the control that
+    /// the drain was the only thing Forget waited for.
+    #[tokio::test]
+    async fn forget_while_cleanup_is_writing_waits_for_the_drain() {
+        use futures_util::FutureExt;
+        let revocations = Revocations::default();
+        let host = Uuid::new_v4();
+        let cleanup = revocations.register_cleanup(host).unwrap();
+        let writing = cleanup.writes.clone().read_owned().await;
+        let mut forget = std::pin::pin!(revocations.quiesce_forget(host));
+        assert!(
+            (&mut forget).now_or_never().is_none(),
+            "Forget passed its drain while a cleanup write was out"
+        );
+        assert!(
+            *cleanup.changed.borrow(),
+            "Forget cut the cleanup lane before waiting for its writes"
+        );
+        drop(writing);
+        let (cut, drained) = tokio::time::timeout(Duration::from_secs(5), forget)
+            .await
+            .expect("Forget finished its drain once the cleanup write let go")
+            .unwrap();
+        // The host's root epoch, pinned by Forget, and the cleanup lane.
+        assert_eq!((cut.0.len(), drained.len()), (2, 2));
+    }
+
     /// Device links fill their own list: at its cap new devices wait, but a
     /// host (a reconnect after a restart) still registers, and a host's
     /// removal still cuts its device signal (#580).

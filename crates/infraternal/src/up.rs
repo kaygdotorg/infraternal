@@ -2052,6 +2052,20 @@ async fn wait_for_approval(
     }
 }
 
+/// Tests only: a stand-in server for [`post_json`]. It gets each request's path, body and
+/// `Prefer` value, in the order `up` sends them, and gives back the answer.
+#[cfg(test)]
+type TestExchange =
+    Box<dyn FnMut(&'static str, &[u8], Option<&str>) -> crate::remote::ClientResponse>;
+
+#[cfg(test)]
+thread_local! {
+    /// The stand-in server [`post_json`] asks on this thread instead of the network, so a
+    /// test drives `up`'s own requests and its handling of the answers without TLS (#1140).
+    static TEST_EXCHANGE: std::cell::RefCell<Option<TestExchange>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Apply the caller's timeout to the shared, bounded JSON transport.
 async fn post_json(
     server: &Url,
@@ -2060,6 +2074,14 @@ async fn post_json(
     preference: Option<&str>,
     timeout: Duration,
 ) -> Result<crate::remote::ClientResponse, Failure> {
+    #[cfg(test)]
+    if let Some(response) = TEST_EXCHANGE.with_borrow_mut(|exchange| {
+        exchange
+            .as_mut()
+            .map(|answer| answer(path, body, preference))
+    }) {
+        return Ok(response);
+    }
     let mut request_started = false;
     match tokio::time::timeout(
         timeout,
@@ -3181,6 +3203,11 @@ mod entry_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "up_data_folder_tests.rs"]
 mod data_folder_tests;
+
+/// The approval redeem `up` sends on Linux and on a Mac, with no retirement step (#1140, #1141).
+#[cfg(test)]
+#[path = "up_invitation_tests.rs"]
+mod invitation_tests;
 
 /// Local enrollment, privilege, and transactional installation regressions.
 #[cfg(all(test, target_os = "linux"))]

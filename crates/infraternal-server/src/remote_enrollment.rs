@@ -407,6 +407,84 @@ mod tests {
         assert_eq!(count(pool).await, before);
     }
 
+    /// Whether `host`'s invitation (a host holds at most one) has been spent.
+    async fn invitation_spent(pool: &sqlx::SqlitePool, host: Uuid) -> bool {
+        sqlx::query_scalar("SELECT consumed_at IS NOT NULL FROM remote_join_tokens WHERE host_id=?")
+            .bind(host.as_bytes().as_slice())
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A wrong key spends the invitation it was sent with, for a host's Ed25519
+    /// identity and for a device's P-256 one (#1140 preserved behaviour). Each
+    /// invitation is unspent before the join (the control that the row read is the
+    /// one the join spends), the refusal names the key mismatch, and no certificate
+    /// is recorded.
+    #[tokio::test]
+    async fn enrollment_mismatch_is_consumed() {
+        let now = 1_800_000_000;
+        let certificates = |pool: sqlx::SqlitePool, host: Uuid| async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM remote_certificates WHERE host_id=?")
+                .bind(host.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+
+        let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+        let token = issue_bound_key(&store, host, &PKey::generate_ed25519().unwrap(), now).await;
+        let service =
+            RemoteEnrollment::new(Arc::new(crate::ca::tests::source(true)), store.clone());
+        let before = certificates(pool.clone(), host).await;
+        assert!(!invitation_spent(&pool, host).await);
+        let refused = service
+            .join(host, Mode::Rootless, token.secret(), &csr(), now)
+            .await;
+        assert_eq!(
+            refused.err().and_then(|error| error.reason()),
+            Some(JoinRefusalReason::KeyMismatch)
+        );
+        assert!(
+            invitation_spent(&pool, host).await,
+            "a wrong key left the host invitation unspent"
+        );
+        assert_eq!(certificates(pool, host).await, before);
+
+        let (store, pool, device) = crate::enrollment::authority::tests::device_host().await;
+        let secret = crate::enrollment::authority::tests::device_receipt(
+            &store,
+            &pool,
+            device,
+            DEVICE,
+            &p256_digest(&p256_key()),
+            now,
+        )
+        .await
+        .unwrap();
+        let service =
+            RemoteEnrollment::new(Arc::new(crate::ca::tests::source(true)), store.clone());
+        assert!(!invitation_spent(&pool, device).await);
+        let refused = service
+            .join(
+                device,
+                Mode::Device,
+                &secret,
+                &p256_csr_for(&p256_key()),
+                now,
+            )
+            .await;
+        assert_eq!(
+            refused.err().and_then(|error| error.reason()),
+            Some(JoinRefusalReason::KeyMismatch)
+        );
+        assert!(
+            invitation_spent(&pool, device).await,
+            "a wrong key left the device invitation unspent"
+        );
+        assert_eq!(certificates(pool, device).await, 0);
+    }
+
     #[tokio::test]
     async fn replayed_matching_csr_is_refused() {
         let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;

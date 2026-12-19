@@ -665,6 +665,11 @@ mod attach_bound;
 #[path = "remote_revocation_tests.rs"]
 pub(crate) mod revocation;
 
+/// A device's live link replaced across transports keeps one registration (#1140).
+#[cfg(test)]
+#[path = "preserved_admission_tests.rs"]
+mod preserved_admission;
+
 #[path = "remote_review_tests.rs"]
 mod independent_review;
 

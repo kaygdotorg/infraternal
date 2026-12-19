@@ -1546,6 +1546,83 @@ async fn join_has_no_retirement_header() {
     );
 }
 
+/// Row 9 of plan §5.2 (#1141): a join token made the way the removed root upgrade made one for
+/// the root install that replaced a user service (32 random bytes in base64url, for a rootful,
+/// uid-0 join of an enrolled rootless device, with the key that install staged) is now just an
+/// invitation that does not exist: 403, an empty body and the `invitation_invalid` reason
+/// header, and no row of any table changes. Control, after that copy: an ordinary invitation
+/// on the same router redeems.
+#[tokio::test]
+async fn a_join_token_shaped_like_the_root_upgrades_is_an_invalid_invitation() {
+    let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+    let auth = Auth::new(
+        pool.clone(),
+        "auth.example.test",
+        "https://auth.example.test",
+    )
+    .await
+    .unwrap();
+    let token = session(&pool).await;
+    let material = crate::ca::tests::test_material();
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+        material.issuer().clone(),
+    ));
+    let endpoint = EnrollmentEndpoint {
+        ca_der: material.issuer().to_der().unwrap(),
+        endpoint: Some("127.0.0.1:4443".parse().unwrap()),
+        server_name: "localhost".into(),
+    };
+    let app = router(auth, pool.clone(), source.clone(), endpoint);
+    // Unlocked first, so a locked CA cannot be the reason for the refusal.
+    source.unlock_from(&Administrator(material)).unwrap();
+    let staged = PKey::generate_ed25519().unwrap();
+    let shaped = json!({
+        "host_id": host,
+        "mode": "rootful",
+        "token": B64.encode(rand::random::<[u8; 32]>()),
+        "csr_der": B64.encode(csr(&staged)),
+    });
+    let before = crate::auth::tests::removed_surfaces::table_rows(&pool).await;
+    let refused = request(&app, "/remote/join", shaped, None, "").await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        refused
+            .headers()
+            .get(JOIN_REASON_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some(JoinRefusalReason::InvitationInvalid.as_str())
+    );
+    let body = refused.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"");
+    assert_eq!(
+        crate::auth::tests::removed_surfaces::table_rows(&pool).await,
+        before,
+        "the refused join changed the database"
+    );
+
+    let joining = Uuid::new_v4();
+    let approved = PKey::generate_ed25519().unwrap();
+    let invitation = issue_bound_machine_invitation(&app, &token, joining, &approved).await;
+    assert_eq!(
+        request(
+            &app,
+            "/remote/join",
+            json!({
+                "host_id": joining,
+                "mode": "rootful",
+                "token": invitation.token,
+                "csr_der": B64.encode(csr(&approved)),
+            }),
+            None,
+            "",
+        )
+        .await
+        .status(),
+        StatusCode::OK,
+        "an ordinary invitation redeems on the same router"
+    );
+}
+
 /// A browser-approved Linux user service can use its issued certificate on
 /// the HTTPS host link and reach the same online state the browser lists.
 #[tokio::test]
