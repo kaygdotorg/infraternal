@@ -9326,3 +9326,26 @@ access (#341 B19).
      - **Rejected:** (W) a witness for every change after the first one
        (changes wait while no witness answers, a stale witness can still
        miss a removal, and losing the last witness forces a fresh setup).
+
+559. **The signed device list names every device; DNS hides the ones
+     a device cannot reach (owner, 2026-12-19, U13-V2 (a); approved by kayg
+     2026-12-19; extends D327; replaces the 2026-12-18 U13-V (b) goal):**
+     three designs that hid whether a device exists went RED in strict
+     review (`reviews/u13-visibility-r{1,2,3}-review.md`). Asked whether (a)
+     is "basically the initial design, where the signed device list would
+     contain the device names of every device, and then the DNS could
+     optionally basically say that there's no such device", and whether to
+     keep names in the signed list, kayg said "agreed".
+     - The signed device list holds every device of the deployment,
+       including its name. Every device checks every change itself (D558,
+       no witness).
+     - A device's DNS answers only for devices it may reach (same person,
+       or a verified signed rule). For any other name it answers "no such
+       device" (D327).
+     - The mesh config does not send a device the details of pairs it is
+       blocked from. Screens never show other people's devices.
+     - Accepted: device software holds every name in the list, so a
+       compromised device can read them. Names are not secrets the way
+       keys are.
+     - **Rejected:** hiding that a device exists, with one trusted checker
+       (b) or with no trusted party (c); both add a lot of machinery.
