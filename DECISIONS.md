@@ -93,6 +93,21 @@ access (#341 B19).
        deletion plan and a strict review.
      - **Rejected:** dropping the link before the proof; deciding a failing
        case without the owner.
+   - *Amended (owner, 2026-12-18, #1143, B10 Q1 to Q3; approved by kayg
+     2026-12-19):* how the proof is
+     run and what counts as a pass.
+     - **Q1 (a), "agreed".** One script runs the proof: the device-to-server
+       model is added to the existing NAT and censorship script, with one
+       shared list of blocked networks.
+     - **Q2, failover must not get slower.** Asked how much slower failover
+       may get, kayg said "why should it get any slower?". Without raw TCP,
+       the WebSocket fallback takes raw TCP's old slot (it starts 100 ms
+       after QUIC, not 200 ms). The pass bar is failover p50 no worse than
+       today's raw TCP fallback, within measured noise. If the extra TLS
+       and upgrade step makes it measurably slower, raw TCP stays and the
+       numbers go back to kayg.
+     - **Q3 (a).** Networks with an MTU of 576 and networks that drop
+       QUIC-shaped traffic are among the cases that must pass.
 12. **Wire format.** A custom binary protocol. Keep it only while it fits the
     product and benchmarks faster than protobuf, flatbuffers and Cap'n Proto.
     The parser is fuzzed.
@@ -6689,12 +6704,33 @@ access (#341 B19).
      - The server reads the root-owned, read-only web files itself. The
        separate web-file service, its OS account and its unit are
        removed, and the server no longer passes every file through a
-       second process.
+       second process. How it reads them is settled by the amendment of
+       2026-12-18 below.
      - The protection that matters stays: the server's account cannot
        write those files.
      - Needs a plan and a strict review before code. No compatibility with
        the two-process layout (D548).
      - **Rejected:** keeping a second process only to read files.
+   - *Amended (owner, 2026-12-18 ~11:20 IST, #1144, B9 Q1 (c); approved
+     by kayg 2026-12-19):* the
+     server answers from memory. Asked where the mapping from a web address
+     to a file happens, kayg answered option (c) with "agreed".
+     - The server loads the checked app files into memory once, when it
+       starts, and answers every request from memory. A request never
+       touches the disk, so a bug in mapping an address to a file has no
+       file to escape to (the database and the TLS key stay out of reach).
+     - Measured on perf01 and a fresh test VM with a real release build:
+       the whole app in memory is 13.6 MB (9.6 plain, 1.8 brotli, 2.2
+       gzip), about what the separate web service cost (12 to 14 MB). A
+       small page takes 0.09 ms against 0.13 ms; a full first load of 395
+       files takes 17 ms typical and 71 ms slowest, against 19 ms and
+       128 ms. Server start to first answer is unchanged at 230 ms.
+     - This is how D538's "holds in memory" is built; D538 otherwise
+       stands.
+     - **Rejected:** (a) keeping the separate web service (safest against
+       a mapping bug, but keeps the extra process and account); (b)
+       reading files from disk per request (a mapping bug could read the
+       database or the TLS key).
 
 437. **A device proves its ID with its enrolment key (owner, 2026-12-03,
      #580; extends D427 and applies D434):** when a client binds a Console
@@ -8757,6 +8793,8 @@ access (#341 B19).
      self-hosted server that sits behind the person's own HTTPS proxy. The
      full text of this amendment is still open with kayg; only these three
      answers are recorded here.
+     - *Superseded on 2026-12-19 by the owner (#1124):* replaced by the
+       amendment of 2026-12-17 and 2026-12-18 below.
      - **Q2 (a): both modes are permanent.** kayg said "So it should be
        both, in the sense that the server could end its own HTTPS as well as
        it could trust a reverse proxy that's basically configured by the
@@ -8775,6 +8813,76 @@ access (#341 B19).
        networks.
      - **Rejected:** trust by address; a proof that always needs two outside
        networks.
+   - *Amended (owner, 2026-12-17 and 2026-12-18, #1124; approved by kayg
+     2026-12-19):* a self-hosted
+     server's web app may sit behind the person's own HTTPS proxies. On
+     2026-12-17 kayg said "So it should be both, in the sense that the
+     server could end its own HTTPS as well as it could trust a reverse
+     proxy that's basically configured by the admin on the node where the
+     server runs." (Q2 (a)), "i feel like this is a simple solution, can't
+     we just tell the infraternal server which proxies to trust?" (Q4) and
+     "agreed" (Q5 (a)). On 2026-12-18 kayg asked of the first text "how can
+     we simplify?", agreed to one way in, the proxy's own certificate
+     ("agreed"), asked "why one trusted proxy? can we not have multiple?",
+     agreed to several side by side, each with its own certificate and no
+     chains ("agreed"), and approved this text with Q-TEXT (a) ("agreed").
+     - **Modes.** Behind the person's proxies and direct (D555) are both
+       permanent. Behind-proxy mode is the one exception to "port 443 is
+       the edge's ... every service ends its own TLS" above: the person's
+       proxy ends the outer HTTPS for a self-hosted server. Hosted
+       instances keep D477. D291 holds: no extra port is opened for joins.
+     - **What a proxy controls.** All outer HTTPS, including device
+       connections carried over HTTPS. It can read and change those
+       requests and the app files as delivered. Inner protocols (device
+       mutual TLS #559, WireGuard) keep their content from it. Extension
+       verification of the signed app (D491 Q2) detects changed app code
+       only when the browser uses the verifying extension.
+     - **How the server knows a proxy.** Only by that proxy's own
+       certificate from this server's private CA, proven in every TLS
+       handshake. Only keys in the server's root-owned list reach the app.
+       Trust never comes from an IP address, an OS account on its own, or
+       an HTTP header, and there is no plain TCP backend. Several proxies
+       may be listed, each with its own key. For a proxy on the same
+       computer, its key file can be owned by that proxy's OS account; for
+       a proxy elsewhere, the key file is root-owned and the person copies
+       it there.
+     - **Adding, removing and reset.** A proxy is trusted as soon as it is
+       added: its normal requests reach the app before its test, after a
+       failed or skipped test, and until it is removed. Adding a proxy,
+       removing one, or changing settings restarts the server once, so
+       existing proxies drop briefly. After that one restart, the server
+       stays up while the person sets up the proxy and runs its test.
+       After a successful removal, no connection admitted under that key
+       remains, and the key is refused. A reset replaces the server's
+       private CA and removes every proxy; each one stays disconnected
+       until it is added again with a new key.
+     - **The proxy's own settings are printed, never written (Q-WATCH (a),
+       "agreed").** `server proxy add` prints the settings file for the
+       proxy; the person checks it and installs it. infraternal never
+       writes into another program's folders, the same rule D555 E3 sets
+       for `init`.
+     - **The visitor's address.** One proxy per request, no chains. The
+       server takes the last X-Forwarded-For value. With the printed
+       settings, a CDN in front means the CDN's address is used. Addresses
+       shown to people are labelled as reported.
+     - **The self-test.** After adding, one test request is sent through
+       the proxy, unless the person skips it with `--no-wait`. It passes
+       only if the request arrives on that proxy's key with a final address
+       that isn't one of the fake addresses the test sent. A failed or
+       skipped test is reported, and the proxy stays trusted until removed.
+       The test cannot catch proxy settings that trust forwarded addresses
+       from other networks, route changes made later, or a proxy that
+       always sends the same fixed address. A proxy set up to pass a
+       visitor's own X-Forwarded-For through unchanged lets that visitor
+       choose the address the server sees.
+     - **What turns on behind-proxy mode (Q5 (a)).** The proof runs from the
+       server's own two addresses, or from two outside networks.
+     - **Rejected.** Trust by address; recognizing a same-computer proxy by
+       its OS account alone (the 2026-12-17 Q4 text); plain TCP; a Unix
+       socket channel; chains; exactly one trusted proxy; (b) requiring a
+       passed test before a new proxy is trusted; writing the proxy's
+       settings into its watched folder; a proof that always needs two
+       outside networks.
 
 538. **The server serves the app files itself, only from the signed bundle
      it holds in memory (owner, 2026-12-13, #930; amends D436's separate
@@ -9092,6 +9200,21 @@ access (#341 B19).
        rendering without a new foundational library, or a measured choice
        for the owner.
      - **Rejected:** a second, terminal-only setup path.
+   - *Amended (owner, 2026-12-18 17:26 IST, #1145, U13 first trust; approved
+     by kayg 2026-12-19):* setup
+     ends in the browser. Shown the whole first-run flow, kayg said of the
+     step where the person can use the product right after browser setup
+     "i really think the setup should end here? the rest of the setup
+     needs to be simplified?", and on "setup ends in the browser, and adding
+     your first device is the key check", "agreded".
+     - Browser setup is the end of setup. Nothing else is required before
+       the person can use the product.
+     - The first device the person adds from the app or the CLI is the
+       check of the account's first trusted key (U13). It is not a separate
+       setup step.
+     - How the check works is part of the U13 first-trust design
+       (`reviews/u13-first-trust-memo.md`) and is not decided here.
+     - **Rejected:** more setup steps after the browser.
 
 554. **One approval flow for every passkey tap (owner, 2026-12-17, #1137, B12):**
      asked, kayg answered "agreed". Every passkey tap that approves
@@ -9148,3 +9271,122 @@ access (#341 B19).
      - `infraternal server uninstall` goes away. There is no old spelling
        kept (D548).
      - Work starts after #1064 lands.
+
+557. **Proxy certificates come from rcgen on AWS-LC; no new OpenSSL
+     code in the product (owner, 2026-12-18 20:55 and 21:11 IST, #1124,
+     Q-TLS and Q-ISSUE (b); approved by kayg 2026-12-19; applies D434,
+     follows D537's amendment of 2026-12-17 and 2026-12-18):** asked to keep
+     OpenSSL for the proxy listener, kayg said "didn't we plan on removing
+     OpenSSL and keeping only AWS-LC-RS?". Asked how the server should make
+     the proxy certificates, kayg chose (b) rcgen: "add it as long as rcgen
+     is mature and stable and updated to cover coming up cves".
+     - The proxy listener (mutual TLS, D537) runs on rustls with the AWS-LC
+       provider, like the rest of the product's TLS (D434).
+     - The server's private CA and each proxy's certificate are made with
+       rcgen 0.14 using its `aws_lc_rs` backend. Certificates are checked
+       with rustls.
+     - No new OpenSSL code goes into product code. Test fixtures may still
+       use OpenSSL. OpenSSL code that already ships (for example D86's
+       passkey checks) is not changed by this decision.
+     - **The condition.** rcgen stays only while it is mature, stable and
+       kept up to date for new security advisories. Checked on 2026-12-18:
+       rcgen 0.14.12 (released 2026-12-07), maintained by the rustls team,
+       no security advisories, and covered by CI's advisory check. If rcgen
+       stops being maintained or an advisory against it goes unfixed, the
+       choice comes back to kayg.
+     - **Rejected:** keeping OpenSSL for the listener; (a) making the
+       certificates with OpenSSL; writing our own certificate code.
+
+558. **The signed device list needs no witness (owner, 2026-12-18
+     23:07 IST, U13-W = S; approved by kayg 2026-12-19; follows D491 Q3 and
+     D552; replaces U13 question 1):** asked whether every change to the
+     signed device list needs a witness, after asking "what's a server
+     operator and are we going to have the tailscale lock approach where we
+     have two signing keys or what? didn't we want a simpler and more secure
+     approach than them?" (21:11 IST) and "wasn't a signed device list our
+     initital design as well?" (23:00 IST), kayg answered "S".
+     - Before signing a change, the person's app or CLI asks the person's
+       other devices for their latest list for a short time, then signs.
+       There is no witness step, no limited first phase, and no waiting
+       because a home device is off.
+     - What holds either way: the server cannot add a device or a key,
+       cannot grant access, and cannot roll a device back, and one honest
+       app never splits the person's list. A terminal is opened only on a
+       device confirmed as the person's for login rules and restores.
+     - **Accepted costs.** If the server cuts the signing device off from
+       every up-to-date device, it can get a change signed that conflicts
+       with one made elsewhere (for example by a spare), and the person
+       might never find out. Even with honest signers, the server can stall
+       signing for as long as it wants by handing over a newer signed
+       change while hiding the one before it. It can already hold back
+       changes under either option.
+     - Reviewed text: `reviews/u13-simple-option-r5.md` (R-U13S5 GREEN).
+       U13 questions 2 to 6 (spares, terminals on a server-run device,
+       warnings, the add-device code, script joins) are still open.
+     - **Rejected:** (W) a witness for every change after the first one
+       (changes wait while no witness answers, a stale witness can still
+       miss a removal, and losing the last witness forces a fresh setup).
+
+559. **The signed device list names every device; DNS hides the ones
+     a device cannot reach (owner, 2026-12-19, U13-V2 (a); approved by kayg
+     2026-12-19; extends D327; replaces the 2026-12-18 U13-V (b) goal):**
+     three designs that hid whether a device exists went RED in strict
+     review (`reviews/u13-visibility-r{1,2,3}-review.md`). Asked whether (a)
+     is "basically the initial design, where the signed device list would
+     contain the device names of every device, and then the DNS could
+     optionally basically say that there's no such device", and whether to
+     keep names in the signed list, kayg said "agreed".
+     - The signed device list holds every device of the deployment,
+       including its name. Every device checks every change itself (D558,
+       no witness).
+     - A device's DNS answers only for devices it may reach (same person,
+       or a verified signed rule). For any other name it answers "no such
+       device" (D327).
+     - The mesh config does not send a device the details of pairs it is
+       blocked from. Screens never show other people's devices.
+     - Accepted: device software holds every name in the list, so a
+       compromised device can read them. Names are not secrets the way
+       keys are.
+     - **Rejected:** hiding that a device exists, with one trusted checker
+       (b) or with no trusted party (c); both add a lot of machinery.
+
+560. **No browser terminals until signed login rules exist; an empty
+     account is refused (owner, 2026-12-17 14:04 IST, #1118, #895, O1 (a),
+     O2, O3 (a); approved by kayg 2026-12-19; follows D491 Q3, D552 records
+     O6):** asked the signed-opens questions, kayg answered:
+     - **O1 (a), "agreed".** Browser terminals are refused on every route,
+       kind and device until signed login rules (U13) are designed and
+       built and a client signs (Path B). Shells on the device itself, and
+       SSH with the person's own keys to an independent sshd, keep working.
+     - **O2, "that's fine there is no server running anyways".** kayg
+       accepts what the cut switches off until its successor lands: mesh
+       SSH until U14; remote root work and setup until U15; publishing and
+       mesh changes only from the device's CLI until U13; login revoke
+       returns a receipt but no access report; queued output can still
+       leave after a revoke; a roster removal survives a restart only once
+       the device has synced its marker.
+     - **O3 (a), "ofc, i feel like this could also come from emil's
+       break-ui https://github.com/emilkowalski/skills".** An empty OS
+       account name for a new terminal is refused. The person names the
+       account, and the name is signed. Nothing ever falls back to the
+       infraternal agent's own effective account. This replaces the earlier
+       plan amendment that let an empty name mean "the person's own
+       ordinary account", which had no trusted basis.
+     - Plan: `reviews/signed-opens-plan-r9b.md` (R-SOPEN9 GREEN).
+     - **Rejected:** (O1 b) keeping today's server-trusted browser
+       terminals until U13; (O3 b) keeping the empty-name fallback.
+
+561. **Our own edge and the managed Traefik each get a GUI (owner,
+     2026-12-18 20:55 and 21:11 IST, #1153, Q-GUI; approved by kayg
+     2026-12-19; follows D316, D407 and D555; direction only):** answering
+     Q-WATCH, kayg said "as for our OWN traefik, we should have a full GUI
+     to configure/manage traefik", and then "did you forget our traefik
+     sidecar? we should have a GUI for both our own edge and our managed
+     traefik".
+     - The product gets a full GUI to configure and manage both the
+       built-in edge (D555) and the Traefik it manages for publishing
+       (D316, D407).
+     - This does not change D537's rule that a person's own proxy, one that
+       infraternal does not manage, gets its settings printed and is never
+       edited (D537, amendment of 2026-12-17 and 2026-12-18).
+     - Needs a design grill, a plan and a strict review before code.
