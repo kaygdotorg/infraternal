@@ -87,9 +87,10 @@ export interface SettingRow {
   /** Puts a value that came from the store on screen (not a save): a row is drawn before a server has answered. */
   set(value: SettingValue): void;
   /**
-   * Puts the first stored value on screen when the store answers a row that was drawn with its default. An answer that comes
-   * after the person typed in the field or saved a value is dropped, so a slow store never wipes what they just did.
-   * Returns whether the value was shown.
+   * Takes the first stored value when the store answers a row that was drawn with its default. A slow store never wipes
+   * what the person did: after they saved a value the answer is dropped, and while they have an unsaved draft in the
+   * field the answer becomes the saved value without repainting the field, so Escape then shows the real stored value.
+   * Returns whether the stored value was taken.
    */
   load(value: SettingValue): boolean;
   /** Quiet highlight that fades: how ⌘K shows which row it jumped to. */
@@ -214,10 +215,12 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     refuse(undefined);
     paintReset();
   };
-  /** True once the person has typed in the field or a value was saved: a late `load` must not overwrite their work. */
-  let touched = false;
+  /** True once the person saved a value (typed and committed, picked, switched or reset): a late `load` must not undo it. */
+  let savedByPerson = false;
+  /** True while the field holds text the person typed that is not the saved value, or a refused value. */
+  let drafting = (): boolean => false;
   const save = (value: SettingValue): void => {
-    touched = true;
+    savedByPerson = true;
     const before = saved;
     saved = value;
     show();
@@ -248,13 +251,14 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     control.prepend(input);
     const field = input;
     paintControl = (value) => { field.value = formatValue(spec, value); };
+    drafting = () => field.value !== formatValue(spec, saved) || root.hasAttribute("data-invalid");
     const commit = (): void => {
       const parsed = parseValue(spec, field.value, saved);
       if (!parsed.ok) { refuse(parsed.message); return; }
       save(parsed.value);
     };
     // Typing shows a refusal as soon as the text cannot be a valid value, without saving; a valid draft clears it.
-    const onInput = (): void => { touched = true; const parsed = parseValue(spec, field.value, saved); refuse(parsed.ok ? undefined : parsed.message); };
+    const onInput = (): void => { const parsed = parseValue(spec, field.value, saved); refuse(parsed.ok ? undefined : parsed.message); };
     const onKey = (event: KeyboardEvent): void => {
       if (event.key === "Enter") { event.preventDefault(); commit(); }
       else if (event.key === "Escape" && (field.value !== formatValue(spec, saved) || root.hasAttribute("data-invalid"))) { event.stopPropagation(); show(); }
@@ -312,9 +316,12 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     value: () => saved,
     set(value) { saved = value; show(); },
     load(value) {
-      if (touched) return false;
+      if (savedByPerson) return false;
+      if (!drafting()) { saved = value; show(); return true; }
+      // Keep the person's draft on screen; only the saved value, its explanation and the reset button follow the store.
       saved = value;
-      show();
+      if (options.explainFor) explain.textContent = options.explainFor(saved);
+      paintReset();
       return true;
     },
     found,
