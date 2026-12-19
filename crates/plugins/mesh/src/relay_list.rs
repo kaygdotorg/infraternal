@@ -141,11 +141,6 @@ fn read_saved(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 pub(crate) struct Pushed {
     /// The list the node accepted last.
     sent: Option<RelayList>,
-    /// The node refused the action (an older node): stop until the worker reads the node's
-    /// identity again.
-    unsupported: bool,
-    /// This node accepted a QUIC-only list after refusing the extended format.
-    legacy: bool,
     /// Only a waiting DNS confirmation arms another relay delivery.
     pub(crate) dns_retry: Option<tokio::time::Instant>,
 }
@@ -283,8 +278,8 @@ pub(crate) fn serve_source() -> Option<&'static ServeSource> {
 /// The server's node gets the relay role (with the revoked hosts read from the store's
 /// removal tombstones) and no relays; when it answers with a bound port, that relay is
 /// published to every other worker through `service`. Every other node gets the published
-/// relays. A node that refuses the action is not asked again until [`Pushed::reset`]; the
-/// server's own node is never written off.
+/// relays. A list the node did not accept (a refusal, a timeout or a lost channel) is sent again
+/// on the worker's next wake-up.
 #[cfg(feature = "server")]
 pub(crate) async fn push(
     store: &crate::store::Store,
@@ -292,7 +287,7 @@ pub(crate) async fn push(
     channel: &dyn infraternal_plugin_api::node_channel::NodeChannel,
     pushed: &mut Pushed,
 ) {
-    if pushed.unsupported || pushed.dns_retry.is_some() {
+    if pushed.dns_retry.is_some() {
         return;
     }
     let mut list = if channel.is_relay_host() {
@@ -316,14 +311,7 @@ pub(crate) async fn push(
         }
     } else {
         RelayList {
-            relays: service
-                .server_relay()
-                .into_iter()
-                .map(|mut relay| {
-                    relay.websocket &= !pushed.legacy;
-                    relay
-                })
-                .collect(),
+            relays: service.server_relay().into_iter().collect(),
             serve: None,
         }
     };
@@ -333,72 +321,47 @@ pub(crate) async fn push(
     let Some(input) = action_input(&mut list) else {
         return;
     };
-    let mut result = channel.call(ACTION, input).await;
-    if !channel.is_relay_host()
-        && list.relays.iter().any(|relay| relay.websocket)
-        && result
-            .as_ref()
-            .is_err_and(|error| *error == infraternal_plugin_api::node_channel::CALL_REFUSED)
-    {
-        // Slice-1 nodes reject unknown fields. Retry their original format on the
-        // same link and remember the choice until this node next identifies itself.
-        for relay in &mut list.relays {
-            relay.websocket = false;
-        }
-        let Some(input) = action_input(&mut list) else {
+    // A refusal, a timeout or a lost channel leaves `sent` as it was, so the next wake-up sends
+    // the list again.
+    if let Ok(reply) = channel.call(ACTION, input).await {
+        let Ok(reply) = serde_json::from_slice::<RelaysReply>(&reply) else {
             return;
         };
-        result = channel.call(ACTION, input).await;
-        pushed.legacy = result.is_ok();
-    }
-    match result {
-        Ok(reply) => {
-            let Ok(reply) = serde_json::from_slice::<RelaysReply>(&reply) else {
-                return;
-            };
-            if reply.dns_pending {
-                pushed.dns_retry =
-                    Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
-                return;
-            }
-            if !reply.accepted {
-                return;
-            }
-            if let Some(serve) = &list.serve {
-                if reply.serving.is_none() {
-                    // The relay is on by default (D416, 2026-12-09); nodes get no relay until
-                    // the operator frees the port or picks another. The cause comes from the
-                    // node: its own log goes to the infraternal agent, not this journal.
-                    // A missing or mismatched socket unit (D436, #892) is fixed by
-                    // reinstalling, not by another port, so the fix comes with the cause.
-                    let cause = reply
-                        .bind_refused
-                        .map_or("the relay did not start", BindRefused::reason);
-                    let fix = reply.bind_refused.unwrap_or(BindRefused::Other).fix();
-                    tracing::error!(
-                        port = serve.port,
-                        bind_refused = ?reply.bind_refused,
-                        "relay: the relay on this server's host is not running: UDP {} could \
-                         not be bound ({cause}); other nodes get no relay. To fix it, {fix}",
-                        serve.port
-                    );
-                }
-                service.set_server_relay(reply.serving.map(|port| RelayEntry {
-                    name: serve.name.clone(),
-                    port,
-                    addresses: Vec::new(),
-                    websocket: reply.websocket,
-                }));
-            }
-            pushed.sent = Some(list);
+        if reply.dns_pending {
+            pushed.dns_retry =
+                Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+            return;
         }
-        // Only a node that answered with a refusal does not take the list; a timeout or a
-        // lost channel is tried again on the next wake-up. The server's own node runs this
-        // same binary, so it is never written off.
-        Err(error) if error == infraternal_plugin_api::node_channel::CALL_REFUSED => {
-            pushed.unsupported = !channel.is_relay_host();
+        if !reply.accepted {
+            return;
         }
-        Err(_) => {}
+        if let Some(serve) = &list.serve {
+            if reply.serving.is_none() {
+                // The relay is on by default (D416, 2026-12-09); nodes get no relay until
+                // the operator frees the port or picks another. The cause comes from the
+                // node: its own log goes to the infraternal agent, not this journal.
+                // A missing or mismatched socket unit (D436, #892) is fixed by
+                // reinstalling, not by another port, so the fix comes with the cause.
+                let cause = reply
+                    .bind_refused
+                    .map_or("the relay did not start", BindRefused::reason);
+                let fix = reply.bind_refused.unwrap_or(BindRefused::Other).fix();
+                tracing::error!(
+                    port = serve.port,
+                    bind_refused = ?reply.bind_refused,
+                    "relay: the relay on this server's host is not running: UDP {} could \
+                     not be bound ({cause}); other nodes get no relay. To fix it, {fix}",
+                    serve.port
+                );
+            }
+            service.set_server_relay(reply.serving.map(|port| RelayEntry {
+                name: serve.name.clone(),
+                port,
+                addresses: Vec::new(),
+                websocket: reply.websocket,
+            }));
+        }
+        pushed.sent = Some(list);
     }
 }
 
@@ -760,8 +723,6 @@ mod push_tests {
         server: bool,
         reply: Result<&'static str, &'static str>,
         sent: Mutex<Vec<serde_json::Value>>,
-        /// Simulate a slice-1 node that refuses the optional WebSocket field.
-        legacy: bool,
         changes: tokio::sync::watch::Sender<()>,
     }
 
@@ -772,7 +733,6 @@ mod push_tests {
                 server,
                 reply,
                 sent: Mutex::new(Vec::new()),
-                legacy: false,
                 changes: tokio::sync::watch::Sender::new(()),
             }
         }
@@ -798,18 +758,14 @@ mod push_tests {
         fn call(&self, action: &str, input: Vec<u8>) -> PluginOperation<'_, Vec<u8>> {
             assert_eq!(action, ACTION);
             let body: serde_json::Value = serde_json::from_slice(&input).unwrap();
-            let refuses = self.legacy && body["relays"][0].get("websocket").is_some();
             self.sent.lock().unwrap().push(body);
-            let reply = if refuses {
-                Err(infraternal_plugin_api::node_channel::CALL_REFUSED)
-            } else {
-                self.reply.map(|reply| reply.as_bytes().to_vec())
-            };
+            let reply = self.reply.map(|reply| reply.as_bytes().to_vec());
             Box::pin(async move { reply })
         }
     }
 
-    /// The server node gets the role with the revoked hosts, others get its relay, and refusals stop retries.
+    /// The server node gets the role with the revoked hosts, others get its relay, and a list a node
+    /// refused is sent again on the next wake-up.
     #[tokio::test]
     async fn the_server_node_serves_and_every_other_node_lists_its_relay() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -872,23 +828,21 @@ mod push_tests {
             vec![serde_json::json!({"relays":[{"name":"relay.example.org","port":3478}]})]
         );
 
-        // An older node refuses the action: it is not asked again until it reconnects.
-        let older = Recorder::new(
+        // A refusal is not remembered: every wake-up sends the list until the node takes it.
+        let refusing = Recorder::new(
             false,
             Err(infraternal_plugin_api::node_channel::CALL_REFUSED),
         );
         let mut pushed = Pushed::default();
-        push(&store, &service, &older, &mut pushed).await;
-        push(&store, &service, &older, &mut pushed).await;
-        assert_eq!(older.sent().len(), 1);
-        pushed.reset();
-        push(&store, &service, &older, &mut pushed).await;
-        assert_eq!(older.sent().len(), 2);
+        push(&store, &service, &refusing, &mut pushed).await;
+        push(&store, &service, &refusing, &mut pushed).await;
+        assert_eq!(refusing.sent().len(), 2);
     }
 
-    /// Older nodes keep a QUIC path when they refuse a list with transport metadata.
+    /// A node gets the relay's WebSocket entrance in the one list it is sent, and an unchanged
+    /// list is not sent again.
     #[tokio::test]
-    async fn a_legacy_node_gets_the_original_list_after_refusing_websocket_metadata() {
+    async fn a_node_gets_the_websocket_entrance_in_its_one_list() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .connect("sqlite::memory:")
             .await
@@ -900,18 +854,14 @@ mod push_tests {
             addresses: Vec::new(),
             websocket: true,
         }));
-        let node = Recorder {
-            legacy: true,
-            ..Recorder::new(false, Ok(r#"{"accepted":true}"#))
-        };
+        let node = Recorder::new(false, Ok(r#"{"accepted":true}"#));
         let mut pushed = Pushed::default();
         push(&service.dataplane(), &service, &node, &mut pushed).await;
         push(&service.dataplane(), &service, &node, &mut pushed).await;
         let sent = node.sent();
-        assert_eq!(sent.len(), 2);
+        assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["relays"][0]["websocket"], true);
-        assert!(sent[1]["relays"][0].get("websocket").is_none());
-        assert_eq!(sent[1]["relays"][0]["port"], 443);
+        assert_eq!(sent[0]["relays"][0]["port"], 443);
     }
 
     /// A serve source with no leaf yet, for the cell tests.

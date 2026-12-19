@@ -1838,9 +1838,8 @@ mod tests {
                     return Ok(br#"{"accepted":true}"#.to_vec());
                 }
                 if action == crate::relay_list::ACTION {
-                    // This modelled node predates relay lists (D402): it refuses the action,
-                    // and the worker stops asking until it reads the identity again.
-                    return Err(infraternal_plugin_api::node_channel::CALL_REFUSED);
+                    // A current node takes the relay list (D402); these tests do not read it.
+                    return Ok(br#"{"accepted":true}"#.to_vec());
                 }
                 #[cfg(feature = "credential-proxy")]
                 if action == infraternal_plugin_secrets::proxy_policy::ASSIGNMENT_ACTION {
