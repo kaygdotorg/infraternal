@@ -136,8 +136,10 @@ struct Client {
     #[serde(default)]
     prefix: Option<u8>,
     /// The account this machine was added with (J181 M3): the only local
-    /// account that acts as the person. The server knows it by uid
-    /// (rootless) or by name (the add-host login account).
+    /// account that acts as the person. The server sends it only for a
+    /// rootless device, by uid. A rootful device gets no person identity
+    /// (#1141): there is no name form, so no account name is ever mapped
+    /// onto a local account here.
     #[serde(default)]
     added_with: Option<AddedWith>,
     /// The mesh peers mapped by name in the client file.
@@ -145,12 +147,13 @@ struct Client {
     hosts: Vec<crate::mesh_client_config::MeshHost>,
 }
 
-/// How the server identifies the account the machine was added with.
+/// How the server identifies the account the machine was added with: by
+/// uid only. Any other form fails to decode, so the push is refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 enum AddedWith {
+    /// The rootless execution account's uid.
     Uid(u32),
-    Name(String),
 }
 
 /// Fixed paths. Each directory on the way must be owned by root and closed
@@ -191,7 +194,6 @@ struct Shared {
     identity: std::sync::RwLock<Option<Arc<PersonKey>>>,
     /// The only local uid that may ask the key socket.
     allowed: std::sync::RwLock<Option<u32>>,
-    accounts: AccountLookup,
     /// Bumped to end every open mesh SSH connection (off, or leaving the mesh).
     brake: watch::Sender<u64>,
 }
@@ -304,7 +306,6 @@ impl MeshSshNode {
                 pending: std::sync::Mutex::new(None),
                 identity: std::sync::RwLock::new(None),
                 allowed: std::sync::RwLock::new(None),
-                accounts,
                 brake: watch::Sender::new(0),
             }),
             mesh: watch::Sender::new(None),
@@ -476,19 +477,17 @@ impl MeshSshNode {
                 .map_err(|_| PluginError::Rejected)?;
             return Ok(br#"{"accepted":true}"#.to_vec());
         };
-        let allowed = match input.added_with {
-            Some(AddedWith::Uid(uid)) => Some(uid),
-            Some(AddedWith::Name(name)) => (self.shared.accounts)(&name),
-            None => None,
-        }
-        .filter(|uid| {
-            crate::mesh_keys::may_ask(
-                *uid,
-                Some(*uid),
-                infraternal_plugin_api::login_access::OrdinaryUids::host(),
-            )
-        })
-        .ok_or(PluginError::Rejected)?;
+        let allowed = input
+            .added_with
+            .map(|AddedWith::Uid(uid)| uid)
+            .filter(|uid| {
+                crate::mesh_keys::may_ask(
+                    *uid,
+                    Some(*uid),
+                    infraternal_plugin_api::login_access::OrdinaryUids::host(),
+                )
+            })
+            .ok_or(PluginError::Rejected)?;
         let (Some(certificate), Some(ca), Some(suffix), Some(network), Some(prefix)) = (
             input.certificate,
             input.ca,

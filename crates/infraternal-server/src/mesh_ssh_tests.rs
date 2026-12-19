@@ -50,6 +50,8 @@ struct RestartableNode {
     host_key_requests: std::sync::atomic::AtomicUsize,
     configurations: tokio::sync::Mutex<Vec<serde_json::Value>>,
     configured: tokio::sync::Notify,
+    /// Every action the worker called, in order, with its decoded input.
+    calls: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
     changes: tokio::sync::watch::Sender<()>,
     restarts: tokio::sync::watch::Sender<()>,
 }
@@ -63,6 +65,7 @@ impl RestartableNode {
             host_key_requests: std::sync::atomic::AtomicUsize::new(0),
             configurations: tokio::sync::Mutex::new(Vec::new()),
             configured: tokio::sync::Notify::new(),
+            calls: std::sync::Mutex::new(Vec::new()),
             changes: tokio::sync::watch::Sender::new(()),
             restarts: tokio::sync::watch::Sender::new(()),
         }
@@ -110,8 +113,18 @@ impl infraternal_plugin_api::node_channel::NodeChannel for RestartableNode {
         input: Vec<u8>,
     ) -> infraternal_plugin_api::PluginOperation<'_, Vec<u8>> {
         let action = action.to_owned();
+        self.calls.lock().unwrap().push((
+            action.clone(),
+            serde_json::from_slice(&input).unwrap_or(serde_json::Value::Null),
+        ));
         Box::pin(async move {
             match action.as_str() {
+                "mesh-ssh-node.person_key" => {
+                    let key = host_key_fixture(41)
+                        .to_openssh()
+                        .map_err(|_| "encode key failed")?;
+                    serde_json::to_vec(&json!({ "public_key": key })).map_err(|_| "encode failed")
+                }
                 "mesh-ssh-node.host_key" => {
                     self.host_key_requests
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -466,6 +479,84 @@ async fn only_the_account_used_to_add_the_machine_acts_as_the_person() {
     );
     assert_eq!(plugin.added_with(Some(rootful)).await, None);
     assert_eq!(plugin.added_with(None).await, None);
+}
+
+/// Connect `host` as a mesh node with mesh SSH on, and return the actions the
+/// worker called up to its first configuration.
+async fn first_push(plugin: &MeshSshPlugin, host: uuid::Uuid, key: u8) -> Vec<(String, Value)> {
+    let host = host.to_string();
+    plugin
+        .store
+        .attach_named(
+            &host,
+            infraternal_plugin_mesh::policy::model::PublicKey([key; 32]),
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mesh_ssh_hosts(host, enabled) VALUES (?, 1)")
+        .bind(&host)
+        .execute(&plugin.pool)
+        .await
+        .unwrap();
+    let node = Arc::new(RestartableNode::new(host, host_key_fixture(key)));
+    let task = tokio::spawn(plugin.node_connected(node.clone()).unwrap());
+    node.wait_configurations(1).await;
+    let calls = node.calls.lock().unwrap().clone();
+    task.abort();
+    calls
+}
+
+/// #1141: a rootful device (joined with `up --system`) gets no person
+/// identity. With mesh SSH on, its push asks for no person key and turns the
+/// client side off; no account is guessed. Control: a rootless device on the
+/// same server gets a person key and its uid.
+#[tokio::test]
+async fn a_rootful_device_gets_no_person_identity() {
+    let plugin = fixture_with_ca(Arc::new(crate::ca::tests::source(true))).await;
+    mark_server_device(&plugin.pool).await;
+    plugin
+        .store
+        .attach_named(
+            SERVER_DEVICE,
+            infraternal_plugin_mesh::policy::model::PublicKey([8; 32]),
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let rootful = remote(&plugin, "rootful", 0).await;
+    let rootless = remote(&plugin, "rootless", 1002).await;
+
+    let calls = first_push(&plugin, rootful, 51).await;
+    let actions: Vec<&str> = calls.iter().map(|(action, _)| action.as_str()).collect();
+    assert!(
+        !actions.contains(&"mesh-ssh-node.person_key"),
+        "a rootful device was asked for a person key: {actions:?}"
+    );
+    let clients: Vec<&Value> = calls
+        .iter()
+        .filter(|(action, _)| action == "mesh-ssh-node.client")
+        .map(|(_, input)| input)
+        .collect();
+    assert_eq!(clients, [&json!({ "person": null })]);
+
+    let calls = first_push(&plugin, rootless, 52).await;
+    let actions: Vec<&str> = calls.iter().map(|(action, _)| action.as_str()).collect();
+    assert!(
+        actions.contains(&"mesh-ssh-node.person_key"),
+        "control: the rootless device got no person key: {actions:?}"
+    );
+    let client = calls
+        .iter()
+        .find(|(action, _)| action == "mesh-ssh-node.client")
+        .map(|(_, input)| input)
+        .expect("control: the rootless device got no client push");
+    assert_eq!(client["person"], "kayg");
+    assert_eq!(client["added_with"], json!({ "uid": 1002 }));
 }
 
 /// Every issued certificate is recorded for audit.

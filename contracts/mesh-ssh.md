@@ -199,10 +199,11 @@ against.
 
 Decisions in slice 1:
 
-- **Who acts as the person (D235 Q2a, D344).** Only the local account the
-  machine was added with: the rootless execution account, or the user of a
-  rootful machine's add-host address (narrowed by D347). Other accounts and
-  root get no person identity.
+- **Who acts as the person (D235 Q2a, D344).** Only the rootless execution
+  account of a rootless device. A rootful device has no person identity: the
+  server sends no account for it and the node accepts an account only by uid,
+  never by name. Which account, if any, may act as the person on a rootful
+  device is open on #1141. Other accounts and root get no person identity.
 - **The server's own host never acts as a person (owner, #221).** The server
   is not a place to work from: infraternal is heading towards an untrusted
   server, with the canvas running entirely on the client.

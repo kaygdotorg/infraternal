@@ -480,3 +480,63 @@ fn a_key_socket_connection_loses_the_identity_when_its_account_is_no_longer_allo
     *node.shared.allowed.write().unwrap() = Some(1500);
     assert!(identity().is_some());
 }
+
+/// Records whether the node ever looked up a local account by name.
+static NAME_LOOKED_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An account lookup that would map every name onto uid 1500, and records
+/// that it was asked.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "it stands in for an `AccountLookup`, whose answer is an `Option`"
+)]
+fn any_name_is_1500(_: &str) -> Option<u32> {
+    NAME_LOOKED_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+    Some(1500)
+}
+
+/// #1141: a rootful device has no person identity, so the client push names
+/// its account only by uid. A push naming an account (the form the removed
+/// add-host path sent) does not decode: the node refuses it, maps no name
+/// onto a local account, and installs nothing. Control: the same input with
+/// a uid decodes.
+#[test]
+fn a_client_push_naming_an_account_is_refused_and_installs_nothing() {
+    use infraternal_plugin_api::mesh_ssh_files::{CONFIG_PATH, KNOWN_HOSTS_PATH};
+    // `json!` has no repeat-array syntax, so the CA key is built first; it serializes as an
+    // array of 32 numbers, the shape `Client` decodes.
+    let ca = [7u8; 32];
+    let input = |added_with: serde_json::Value| {
+        json!({
+            "person": "0b5c8a64-7d1f-4c43-9d0e-0c6a8a5b7f10",
+            "certificate": "ssh-ed25519-cert-v01@openssh.com AAAA",
+            "ca": ca,
+            "suffix": "internal",
+            "network": "10.254.0.0",
+            "prefix": 16,
+            "added_with": added_with,
+            "hosts": [],
+        })
+    };
+    // Control: the uid form is the wire shape the server sends.
+    assert!(serde_json::from_value::<Client>(input(json!({"uid": 1500}))).is_ok());
+    assert!(serde_json::from_value::<Client>(input(json!({"name": "kayg"}))).is_err());
+
+    let root = directory(0o755);
+    let at = |path: &str| root.join(path.trim_start_matches('/'));
+    let mut node = MeshSshNode::new(std::env::temp_dir(), any_name_is_1500)
+        .unwrap()
+        .with_files_root(root.clone());
+    let named = serde_json::to_vec(&input(json!({"name": "kayg"}))).unwrap();
+    assert!(matches!(
+        node.call("mesh-ssh-node.client", &named),
+        Err(PluginError::Rejected)
+    ));
+    assert!(!NAME_LOOKED_UP.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(node.shared.allowed.read().unwrap().is_none());
+    assert!(node.shared.identity.read().unwrap().is_none());
+    assert!(node.socket.is_none());
+    assert!(!at(CONFIG_PATH).exists());
+    assert!(!at(KNOWN_HOSTS_PATH).exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
