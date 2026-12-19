@@ -363,7 +363,8 @@ test("a Linux --join refuses a bad signature, sum, payload or composite signatur
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-});
+  // Many whole installs, each with fresh ssh-keygen signing: about 4 s on an idle device, so bun's 5 s default flakes on a busy one (#1154).
+}, 30_000);
 
 test("a Linux --join removes its private folder when up fails (#1055)", async () => {
   const script = await readFile(INSTALL_SCRIPT, "utf8");
