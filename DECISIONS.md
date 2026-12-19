@@ -2036,6 +2036,22 @@ access (#341 B19).
          duplicate dependencies, `panic=abort`) is still open and goes to
          kayg where a lever is a foundational choice.
          Relaxed on 2026-12-17: see D551 (cut as much as possible, one file).
+       - *Amended (owner, 2026-12-19, #1125): release builds use
+         `panic = "abort"`.* Asked "turn on panic=abort? It saves 6.65 MiB
+         on the server and 2.63 MiB on a device; the cost is any crash stops
+         the whole program", kayg said "Yes, turn on now, but fix the
+         underlying issues later because we want to a release fast." This
+         settles the open `panic=abort` lever above and replaces the root
+         `Cargo.toml` choice to keep `panic = "unwind"` (made under D5 so
+         that tokio isolates a panicking session task). What is accepted: a
+         panic in one task, thread or session now stops the whole process
+         (server or device), and the service manager restarts it. The code
+         that relied on catching a panic (`catch_unwind` in the database
+         pool, the shim host reactor, the revocation worker and the agent
+         link runner; `JoinError::is_panic` reports) stops catching it in
+         release builds. Restoring per-task isolation, or removing the
+         panics themselves, is deferred to a later issue. Test and bench
+         builds keep unwinding.
      - **Image limits (I3):** up to 4096 px on a side and 4 megapixels per
        image, about 32 MB of images kept per terminal with the oldest
        dropped first; a larger image shows a "too large, open original"
