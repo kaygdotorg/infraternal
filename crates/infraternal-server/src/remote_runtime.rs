@@ -2126,6 +2126,10 @@ where
 /// inherited socket, which needs its genesis before the roster can list it, and for tests.
 /// Every other host goes through [`sync_host_roster`]. `call` sends one `roster.sync` input and
 /// returns the reply, or `None` when the host did not answer. Returns how many calls were made.
+///
+/// Compiled where its callers are: the embedded host's sync, which runs on Linux only, and
+/// tests (#1166).
+#[cfg(any(target_os = "linux", test))]
 pub(crate) async fn sync_roster_steps<F, Fut>(feed: &crate::auth::RosterFeed, call: F) -> usize
 where
     F: FnMut(Vec<u8>) -> Fut,
@@ -2140,9 +2144,13 @@ where
 /// What one catch-up exchange with a host came to ([`sync_roster_position`]).
 #[derive(Debug, Default)]
 pub(crate) struct Exchange {
-    /// How many `roster.sync` calls were made.
+    /// How many `roster.sync` calls were made. Read by [`sync_roster_steps`] and tests, so it
+    /// is compiled where they are (#1166).
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) calls: usize,
-    /// The host's last reply when it had nothing more to ask for (no `after`).
+    /// The host's last reply when it had nothing more to ask for (no `after`). Read by the
+    /// embedded host's sync and by rotation, both Linux only, and by tests (#1166).
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) reply: Option<serde_json::Value>,
     /// The exchange was cut by [`ROSTER_SYNC_STEPS`] or [`ROSTER_CATCH_UP`] (a host call that
     /// would not fit, or a keeper read that ran past it) before the host had nothing more to
@@ -2191,6 +2199,10 @@ impl Exchange {
 /// still fits in [`ROSTER_CATCH_UP`], so the exchange bound never drops a call the host is
 /// still working on: that left the host busy, its next call refused, and the refusal read as a
 /// stall. Callers hold the host's turn ([`crate::auth::RosterFeed::host_turn`]).
+///
+/// Its callers (the embedded host's sync and rotation) run on Linux only, so it is compiled
+/// there and for tests (#1166).
+#[cfg(any(target_os = "linux", test))]
 pub(crate) async fn sync_roster_position<F, Fut>(
     feed: &crate::auth::RosterFeed,
     head: infraternal_roster::HeadTuple,
@@ -2230,13 +2242,19 @@ where
     // The newest `after` the host asked for in this exchange: how far it says it has got.
     let mut asked: Option<u64> = None;
     let mut calls = 0;
-    let ended = |calls, cut, sent, asked| Exchange {
-        calls,
-        cut,
-        from: floor,
-        sent,
-        asked,
-        ..Exchange::default()
+    let ended = |calls: usize, cut, sent, asked| {
+        // The count is reported only where it is read ([`Exchange::calls`]).
+        #[cfg(not(any(target_os = "linux", test)))]
+        let _ = calls;
+        Exchange {
+            #[cfg(any(target_os = "linux", test))]
+            calls,
+            cut,
+            from: floor,
+            sent,
+            asked,
+            ..Exchange::default()
+        }
     };
     loop {
         if calls == ROSTER_SYNC_STEPS || tokio::time::Instant::now() + ROSTER_SYNC_CALL > deadline {
@@ -2280,7 +2298,9 @@ where
         };
         let Some(after) = reply.get("after").and_then(serde_json::Value::as_u64) else {
             return Exchange {
+                #[cfg(any(target_os = "linux", test))]
                 calls,
+                #[cfg(any(target_os = "linux", test))]
                 reply: Some(reply),
                 from: floor,
                 sent,
