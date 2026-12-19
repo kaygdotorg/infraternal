@@ -547,7 +547,7 @@ rust_apple_check_env() {
 # native check there. It runs every check after a failure, so one log shows all.
 rust_check_macos_compile() {
     local failed=0
-    local default_check_started
+    local default_check_started default_check_log
     local release_macos_host_cargo_args release_macos_helper_cargo_args
     if [[ "$(uname -s)" != Linux ]]; then
         printf 'SKIP macOS compile: Linux cross-check only; use scripts/macos-build-check on a Mac\n'
@@ -566,9 +566,26 @@ rust_check_macos_compile() {
     "${clippy[@]}" --package infraternal-plugin-vnc --lib --tests -- -D warnings || failed=1
     # Cargo defaults are a supported Mac build too. Keep this arm64 check here
     # because the shipping feature sets above do not compile that combination.
+    # Warnings in our own crates fail it like the clippy steps above (#1166):
+    # before this, four dead items in that combination printed warnings on
+    # every run and nobody saw them. Short messages put each diagnostic's
+    # file first, relative to the workspace for our crates and for the
+    # vendored path crates under vendor/. The vendored crates' upstream
+    # warnings (vendor/russh, vendor/russh-sftp) are not ours to fix here, so
+    # a warning counts when its file is relative and outside vendor/.
+    # -D warnings in RUSTFLAGS and Cargo's build.warnings both apply to every
+    # path crate, so they would fail on those vendored warnings.
     default_check_started=$SECONDS
-    env "${env[@]}" cargo check --locked --target aarch64-apple-darwin \
-        --package infraternal --bin infraternal || failed=1
+    default_check_log="$(mktemp)" || return 1
+    env "${env[@]}" cargo check --locked --message-format short --target aarch64-apple-darwin \
+        --package infraternal --bin infraternal 2>&1 | tee "$default_check_log"
+    [[ "${PIPESTATUS[0]}" == 0 ]] || failed=1
+    if grep -E '^[^ /][^ :]*:[0-9]+:[0-9]+: warning: ' "$default_check_log" |
+        grep -v '^vendor/' >/dev/null; then
+        printf 'default-feature macOS arm64 check: warnings in workspace crates (above)\n' >&2
+        failed=1
+    fi
+    rm -f -- "$default_check_log"
     printf '(default-feature macOS arm64 check: %ss)\n' "$((SECONDS - default_check_started))"
     return "$failed"
 }
