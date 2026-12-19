@@ -515,12 +515,11 @@ pub(crate) fn proof_routes(
 /// skip that reads as a pass. The condition is opaque to the compiler only so the proof body
 /// stays compiled and type-checked.
 pub(crate) fn embedded_server_node_proof_awaits_1117() {
-    if std::hint::black_box(true) {
-        panic!(
-            "this proof runs the server's mesh node as a bare child, which is not the server's own \
-             device the coordinator uses since #1116; moving it there is #1117"
-        );
-    }
+    assert!(
+        !std::hint::black_box(true),
+        "this proof runs the server's mesh node as a bare child, which is not the server's own \
+         device the coordinator uses since #1116; moving it there is #1117"
+    );
 }
 
 pub(crate) fn local_daemon(binary: &Path, state: &Path) -> (Child, EmbeddedAgent) {
