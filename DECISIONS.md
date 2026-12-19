@@ -9296,3 +9296,33 @@ access (#341 B19).
        choice comes back to kayg.
      - **Rejected:** keeping OpenSSL for the listener; (a) making the
        certificates with OpenSSL; writing our own certificate code.
+
+558. **The signed device list needs no witness (owner, 2026-12-18
+     23:07 IST, U13-W = S; approved by kayg 2026-12-19; follows D491 Q3 and
+     D552; replaces U13 question 1):** asked whether every change to the
+     signed device list needs a witness, after asking "what's a server
+     operator and are we going to have the tailscale lock approach where we
+     have two signing keys or what? didn't we want a simpler and more secure
+     approach than them?" (21:11 IST) and "wasn't a signed device list our
+     initital design as well?" (23:00 IST), kayg answered "S".
+     - Before signing a change, the person's app or CLI asks the person's
+       other devices for their latest list for a short time, then signs.
+       There is no witness step, no limited first phase, and no waiting
+       because a home device is off.
+     - What holds either way: the server cannot add a device or a key,
+       cannot grant access, and cannot roll a device back, and one honest
+       app never splits the person's list. A terminal is opened only on a
+       device confirmed as the person's for login rules and restores.
+     - **Accepted costs.** If the server cuts the signing device off from
+       every up-to-date device, it can get a change signed that conflicts
+       with one made elsewhere (for example by a spare), and the person
+       might never find out. Even with honest signers, the server can stall
+       signing for as long as it wants by handing over a newer signed
+       change while hiding the one before it. It can already hold back
+       changes under either option.
+     - Reviewed text: `reviews/u13-simple-option-r5.md` (R-U13S5 GREEN).
+       U13 questions 2 to 6 (spares, terminals on a server-run device,
+       warnings, the add-device code, script joins) are still open.
+     - **Rejected:** (W) a witness for every change after the first one
+       (changes wait while no witness answers, a stale witness can still
+       miss a removal, and losing the last witness forces a fresh setup).
