@@ -56,7 +56,7 @@ mod listen;
 #[cfg(test)]
 use embedded_start::EmbeddedStartup;
 #[cfg(target_os = "linux")]
-use embedded_start::{bind_mesh_identity_to_host, migrate_legacy_mesh_state, relay_child_socket};
+use embedded_start::{bind_mesh_identity_to_host, relay_child_socket};
 #[cfg(any(target_os = "linux", test))]
 use embedded_start::{create_private_mesh_folder, embedded_startup};
 use listen::{https_listener, serve_plain};
@@ -800,11 +800,9 @@ async fn build_router_core(
                 &config.data_dir,
                 Path::new(crate::system_scope::SYSTEM_SERVER_DATA),
             );
-            if startup.legacy_mesh_migration {
-                // The host binding is its own step, first, so a copied identity refuses start
-                // before anything moves (D392); it runs for the same layouts as before (J501).
+            if startup.bind_mesh_identity {
+                // A copied identity refuses start before the child can use it (D392).
                 bind_mesh_identity_to_host(mesh_state.clone()).await?;
-                migrate_legacy_mesh_state(&pool, mesh_state.clone()).await?;
             }
             if startup.private_mesh_folder {
                 create_private_mesh_folder(&mesh_state)?;

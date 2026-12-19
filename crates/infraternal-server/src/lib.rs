@@ -47,7 +47,9 @@ mod embedded;
 /// Finds a trusted on-disk image for the embedded process after warm replacement.
 #[cfg(all(feature = "release", target_os = "linux"))]
 mod embedded_image;
-/// Moves embedded server mesh state between durable storage and rollback runtime paths [J501, #489].
+/// Binds the embedded server node's Mesh identity to this host (D392). Linux only: its one
+/// caller, the embedded start step, runs only there.
+#[cfg(target_os = "linux")]
 pub mod embedded_mesh_state;
 mod node_bridge;
 /// The bounded run-and-wait queue of one socket's plugin calls (#556).

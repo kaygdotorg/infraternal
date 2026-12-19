@@ -1,29 +1,27 @@
 //! How the embedded infraternal agent starts in each install scope (D436, #892).
 //!
 //! [`embedded_startup`] decides, from the effective uid and the data folder, whether the
-//! unprivileged system server's rules apply: sessions in `<data>/sessions`, no legacy mesh
-//! migration, shells refused as the server's own account, and a private `<data>/mesh` made
+//! unprivileged system server's rules apply: sessions in `<data>/sessions`, no Mesh host
+//! binding, shells refused as the server's own account, and a private `<data>/mesh` made
 //! up front. The helpers here carry out those steps for `build_router_core`, which keeps only
 //! the calls. They live apart from `runtime.rs` to keep that file within the repository's
 //! per-file size limit; nothing about their behaviour depends on where they sit.
 
 use super::ServerError;
-#[cfg(target_os = "linux")]
-use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 
 /// How the embedded infraternal agent starts for this install scope (D436, #892).
 ///
 /// Built by [`embedded_startup`] before the child is spawned. The unprivileged system server
 /// has no root runtime folder: `/run/infraternal` belongs to root and `XDG_RUNTIME_DIR` is
-/// unset for a system service. So its child keeps sessions in the server's own data folder,
-/// and there is no legacy runtime copy of the mesh state to move.
+/// unset for a system service. So its child keeps sessions in the server's own data folder.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct EmbeddedStartup {
-    /// Whether to move mesh state left in the legacy runtime folder (`/run/infraternal`
-    /// for root, `$XDG_RUNTIME_DIR/infraternal` for a user) into `<data>/mesh` first.
-    pub(super) legacy_mesh_migration: bool,
+    /// Whether start binds the Mesh identity in `<data>/mesh` to this host first (D392). The
+    /// rootful and user servers do; the unprivileged system server does not (J501, unchanged
+    /// from when the binding ran inside the legacy state move).
+    pub(super) bind_mesh_identity: bool,
     /// The session folder the child gets as `--state`. `None` keeps the child's default
     /// runtime folder, as before D436.
     pub(super) sessions: Option<PathBuf>,
@@ -31,7 +29,7 @@ pub(super) struct EmbeddedStartup {
     /// (`--refuse-own-account`, D422, D436, #892). Only the unprivileged system server sets it.
     pub(super) refuse_own_account: bool,
     /// Whether the server creates `<data>/mesh` (0700) before the child starts. Only the
-    /// unprivileged system server sets it: no migration makes the folder there, and without
+    /// unprivileged system server sets it: no binding step makes the folder there, and without
     /// it the child's mesh restore failed with `NotFound` and logged a misleading line at
     /// every start (#892 VM proof run 8). With the empty folder the child takes the mesh
     /// plugin's "not root and nothing to restore" path: an inactive node, nothing logged.
@@ -42,21 +40,21 @@ pub(super) struct EmbeddedStartup {
 /// `euid` serving `data`. `system_data` is the system server's data folder
 /// ([`crate::system_scope::SYSTEM_SERVER_DATA`] in production); tests pass a temporary one.
 ///
-/// The unprivileged system server skips the legacy migration, hands its child
+/// The unprivileged system server skips the host binding, hands its child
 /// `<data>/sessions` and has it refuse shells as the server's own account. Every other scope
-/// keeps the migration, the child's default folder and its own-account shells.
+/// keeps the binding, the child's default folder and its own-account shells.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn embedded_startup(euid: u32, data: &Path, system_data: &Path) -> EmbeddedStartup {
     if crate::system_scope::unprivileged_system_at(euid, data, system_data) {
         EmbeddedStartup {
-            legacy_mesh_migration: false,
+            bind_mesh_identity: false,
             sessions: Some(data.join("sessions")),
             refuse_own_account: true,
             private_mesh_folder: true,
         }
     } else {
         EmbeddedStartup {
-            legacy_mesh_migration: true,
+            bind_mesh_identity: true,
             sessions: None,
             refuse_own_account: false,
             private_mesh_folder: false,
@@ -146,62 +144,6 @@ pub(super) async fn bind_mesh_identity_to_host(mesh_state: PathBuf) -> Result<()
         tracing::error!(
             error_kind = ?error.kind(),
             "embedded Mesh host binding refused start"
-        );
-        ServerError::InvalidConfiguration
-    })
-}
-
-/// Move the embedded node's mesh state from the legacy runtime folder into `mesh_state`
-/// (`<data>/mesh`), keeping a key rotation that was in progress.
-///
-/// Only keys this server's database names as its own are moved, so a folder shared with
-/// another node never hands this server a foreign identity.
-///
-/// # Errors
-/// `InvalidConfiguration` when the runtime folder cannot be named, the database cannot say
-/// which keys are this server's (guessing "not ours" would mint a new key), or the move fails.
-#[cfg(target_os = "linux")]
-pub(super) async fn migrate_legacy_mesh_state(
-    pool: &SqlitePool,
-    mesh_state: PathBuf,
-) -> Result<(), ServerError> {
-    let legacy_state = infraternal_agent::sessions::state_path(None).map_err(|error| {
-        tracing::error!(
-            error_kind = ?error.kind(),
-            "embedded Mesh runtime state location is unavailable"
-        );
-        ServerError::InvalidConfiguration
-    })?;
-    // A database error fails start closed: guessing "not ours" here would mint a new key.
-    let own_keys = crate::embedded_mesh_state::server_node_ownership(pool)
-        .await
-        .map_err(|error| {
-            tracing::error!(
-                error_kind = ?error.kind(),
-                "embedded Mesh identity ownership could not be read"
-            );
-            ServerError::InvalidConfiguration
-        })?;
-    let migration = tokio::task::spawn_blocking(move || {
-        crate::embedded_mesh_state::migrate_preserving_rotation(
-            &legacy_state,
-            &mesh_state,
-            &|public| own_keys.keys.contains(public),
-            own_keys.rotation_open,
-        )
-    })
-    .await
-    .map_err(|error| {
-        tracing::error!(
-            task_panicked = error.is_panic(),
-            "embedded Mesh state migration task failed"
-        );
-        ServerError::InvalidConfiguration
-    })?;
-    migration.map_err(|error| {
-        tracing::error!(
-            error_kind = ?error.kind(),
-            "embedded Mesh state migration failed"
         );
         ServerError::InvalidConfiguration
     })
