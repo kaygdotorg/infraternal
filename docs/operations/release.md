@@ -849,10 +849,9 @@ Production today: root, data `/var/lib/infraternal`, unit
 ```sh
 sudo cp /var/lib/infraternal/unit-backups/infraternal-server.service.<stamp> /etc/systemd/system/infraternal-server.service
 sudo systemctl daemon-reload
-sudo infraternal server restart --binary /opt/infraternal/<build>/infraternal --rollback
+sudo infraternal server restart --binary /opt/infraternal/<build>/infraternal
 ```
-`--rollback` hands the mesh identity back first (see `server restart`). `restart
---binary` admits only a signed image, so the `/opt` folder must still hold its signed
+`restart --binary` admits only a signed image, so the `/opt` folder must still hold its signed
 `SHA256SUMS`, `SHA256SUMS.csig` and `VERSION`; otherwise `sudo systemctl restart
 infraternal-server` starts it cold (the CA then needs a passkey unlock). The boot
 pointer stays in `updates/`, unused.

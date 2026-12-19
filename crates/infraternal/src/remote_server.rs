@@ -179,7 +179,7 @@ pub(crate) async fn serve(
                 }
                 Some(request) = switch => {
                     #[cfg(feature = "release")]
-                    if let Some(replacement) = crate::restart::switch(request, source.as_ref(), &data_dir) {
+                    if let Some(replacement) = crate::restart::switch(request, source.as_ref()) {
                         return Ok(Outcome::Restart(Box::new(replacement)));
                     }
                     #[cfg(not(feature = "release"))]

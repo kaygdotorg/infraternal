@@ -2807,7 +2807,7 @@ mod tests {
     /// J595 P1: after any start of the new build, the previous build started cold keeps the key.
     ///
     /// This covers a crash or failed start of the new build (Restart=on-failure runs the previous
-    /// build), a cold rollback, and `server restart --binary <old>` without `--rollback`.
+    /// build), a cold rollback, and `server restart --binary <old>`.
     #[test]
     fn a_previous_build_started_cold_finds_the_same_identity() {
         let root = fixture_root();

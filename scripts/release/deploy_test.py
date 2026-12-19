@@ -215,93 +215,6 @@ class DeploymentTests(unittest.TestCase):
             "pre-upgrade snapshots must omit crash-left Mesh secret staging copies",
         )
 
-    def test_d295_rollback_restores_latest_mesh_state_before_old_binary_starts(self):
-        """Make the old binary's legacy Mesh path ready before a warm rollback."""
-        root = self.root / "deployment"
-        release = root / "releases" / "candidate"
-        release.mkdir(parents=True)
-        (release / "infraternal").write_bytes(b"candidate")
-        (release / "web").mkdir()
-        (release / "web/index.html").write_text("new web")
-
-        old_release = self.root / "old-release"
-        old_release.mkdir()
-        old_binary = old_release / "infraternal"
-        old_binary.write_bytes(b"c4")
-        for name, value in (("SHA256SUMS", b"sums"),
-                            ("SHA256SUMS.sig", b"signature"),
-                            ("VERSION", b"edge-20261012T000000Z\n")):
-            (old_release / name).write_bytes(value)
-
-        data = self.root / "data"
-        data.mkdir()
-        with closing(sqlite3.connect(data / "infraternal.sqlite")):
-            pass
-        (data / "restart").mkdir()
-        web = self.root / "web"
-        web.mkdir()
-        (web / "index.html").write_text("old web")
-        legacy = self.root / "run/infraternal"
-        legacy.mkdir(parents=True, mode=0o700)
-        legacy_key = legacy / "mesh-private-key"
-        legacy_public = legacy / "mesh-public.json"
-        legacy_key.write_bytes(b"old-key")
-        legacy_key.chmod(0o600)
-
-        observed_by_old_binary = []
-
-        def restart_for_test(_data, binary, rollback=False):
-            if binary == release / "infraternal":
-                self.assertFalse(rollback, "candidate upgrade must use the normal restart path")
-                mesh = data / "mesh"
-                mesh.mkdir(mode=0o700)
-                # The candidate copies the owned legacy identity and keeps the legacy copy.
-                shutil.copy2(legacy_key, mesh / "mesh-private-key")
-                # It then rotates its durable key; the legacy mirror is stale until a handoff.
-                (mesh / "mesh-private-key").write_bytes(b"latest-candidate-key")
-                (mesh / "mesh-public.json").write_bytes(b'{"enabled":true}')
-            else:
-                if rollback:
-                    mesh = data / "mesh"
-                    legacy_key.write_bytes((mesh / "mesh-private-key").read_bytes())
-                    legacy_public.write_bytes((mesh / "mesh-public.json").read_bytes())
-                observed_by_old_binary.append(
-                    (
-                        legacy_key.read_bytes() if legacy_key.exists() else None,
-                        legacy_public.read_bytes() if legacy_public.exists() else None,
-                    )
-                )
-
-        config = {
-            "root": root,
-            "sha": "candidate",
-            "data": data,
-            "binary": old_binary,
-            "web": web,
-            "pid": 1234,
-            "web_only": False,
-        }
-        with (patch.object(remote.os, "geteuid", return_value=0),
-              patch.object(remote, "checksums"),
-              patch.object(remote, "verify_signed"),
-              patch.object(remote, "healthy", side_effect=[True, False, True]),
-              patch.object(remote, "same_image", return_value=True),
-              patch.object(remote, "endpoint", return_value=(1, 1)),
-              patch.object(remote, "restart", side_effect=restart_for_test) as restart_requested,
-              patch.object(remote, "wait_for_success")):
-            with self.assertRaisesRegex(ValueError, "deployment refused"):
-                remote.apply(config)
-
-        self.assertEqual(
-            observed_by_old_binary,
-            [(b"latest-candidate-key", b'{"enabled":true}')],
-            "the previous binary must see latest Mesh identity and public state at the legacy path",
-        )
-        self.assertTrue(
-            restart_requested.call_args_list[1].kwargs.get("rollback"),
-            "warm rollback must request the server's writer-quiesced Mesh handoff",
-        )
-
     def test_previous_binary_restarted_after_candidate_failure_keeps_mesh_identity(self):
         """J595 P1: a cold return to the previous build must not mint a new Mesh identity.
 
@@ -310,7 +223,7 @@ class DeploymentTests(unittest.TestCase):
         rollback handoff. The unit's ExecStart still names the previous release during the D295
         window, so systemd's Restart=on-failure starts the previous build, which reads only the
         legacy path. A cold rollback (stop, point the unit back, start), a reboot onto the
-        previous build, or `server restart --binary <old>` without `--rollback` take the same
+        previous build, or `server restart --binary <old>` take the same
         path. The previous build must still find the same key at the legacy path.
 
         What this test proves: deploy_remote.py's failure path leaves the legacy path alone and
@@ -402,8 +315,8 @@ class DeploymentTests(unittest.TestCase):
             "the previous build restarted after a candidate failure must keep the Mesh identity",
         )
 
-    def test_rollback_restart_signals_handoff_and_refusal(self):
-        """Mark rollback on the private control frame and stop if handoff is refused."""
+    def test_restart_frame_names_only_the_image_and_stops_on_refusal(self):
+        """The control frame is the path alone (no Mesh rollback bit, #1137); a refusal stops."""
         data = self.root
         (data / "restart").mkdir()
         requested = []
@@ -414,7 +327,7 @@ class DeploymentTests(unittest.TestCase):
             server.listen()
             server.settimeout(2)
 
-            def refuse_handoff():
+            def refuse_restart():
                 try:
                     peer, _ = server.accept()
                 except socket.timeout:
@@ -423,23 +336,19 @@ class DeploymentTests(unittest.TestCase):
                     requested.append(peer.recv(4098))
                     peer.sendall(b"REFUSED\n")
 
-            worker = threading.Thread(target=refuse_handoff)
+            worker = threading.Thread(target=refuse_restart)
             worker.start()
             try:
-                try:
-                    with self.assertRaisesRegex(ValueError, "refused"):
-                        remote.restart(data, binary, rollback=True)
-                except TypeError as error:
-                    self.fail(f"rollback handoff is not available on the restart path: {error}")
+                with self.assertRaisesRegex(ValueError, "refused"):
+                    remote.restart(data, binary)
             finally:
                 worker.join(3)
 
         self.assertFalse(worker.is_alive(), "the control fixture must finish")
-        self.assertEqual(len(requested), 1, "the rollback request reaches the server")
+        self.assertEqual(len(requested), 1, "the restart request reaches the server")
         frame = requested[0]
         encoded_length = int.from_bytes(frame[:2], "big")
-        self.assertEqual(encoded_length & 0x7FFF, len(payload))
-        self.assertEqual(encoded_length & 0x8000, 0x8000, "the request carries rollback intent")
+        self.assertEqual(encoded_length, len(payload), "the length carries no flag bit")
         self.assertEqual(frame[2:], payload)
 
     def test_ca_status_refuses_redirect_without_forwarding_session(self):

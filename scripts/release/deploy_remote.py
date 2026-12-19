@@ -156,16 +156,15 @@ def same_image(pid, binary):
         return hashlib.file_digest(running, "sha256").digest() == hashlib.file_digest(installed, "sha256").digest()
 
 
-def restart(data, binary, rollback=False):
-    """Request a restart, asking the current server to hand Mesh state back on rollback."""
+def restart(data, binary):
+    """Request a warm restart into `binary` over the server's private control socket."""
     payload = os.fsencode(binary)
     if len(payload) > 4096:
         raise ValueError("replacement path exceeds control bound")
     with socket.socket(socket.AF_UNIX) as peer:
         peer.settimeout(5)
         peer.connect(str(data / "restart/control.sock"))
-        length = len(payload) | (0x8000 if rollback else 0)
-        peer.sendall(struct.pack("!H", length) + payload)
+        peer.sendall(struct.pack("!H", len(payload)) + payload)
         reply = bytearray()
         while b"\n" not in reply and len(reply) < 128:
             part = peer.recv(128 - len(reply))
@@ -329,7 +328,7 @@ def apply(config):
             # recovery: its signed image already exists in the retained backup.
             if requested:
                 before_rollback = endpoint(data)
-                restart(data, previous, rollback=True)
+                restart(data, previous)
                 wait_for_success(config, before_rollback, previous)
             # Never overwrite a running SQLite database. Restoring a database is
             # a separate cold recovery operation; automatic rollback keeps its data.
