@@ -31,6 +31,8 @@
 //!   record, the link and `tag_browser`, and the sealed pairing payload.
 //! - [`permit`]: the permit publisher role's grant subkeys (owner Q3 a).
 //! - [`cutover`]: the one-time genesis from a D168 inventory.
+//! - `test_support` (feature `test-support`, tests only): an empty genesis followed by one
+//!   signed `AddMachine` per machine, and a raw state encoder.
 //! - `keeper` (feature `keeper`): the roster keeper (owner Q1 a), with its
 //!   own SQLite database and key.
 //!
@@ -107,6 +109,10 @@ pub mod setup;
 pub mod state;
 /// The durable pin store a peer reloads on start.
 pub mod store;
+/// TEST ONLY (feature `test-support`): fixtures that add machines by signed changes after an
+/// empty genesis, and a raw state encoder for bad-input tests (#1134 S0-a).
+#[cfg(feature = "test-support")]
+pub mod test_support;
 /// The peer-side verifier that applies changes from a pin.
 pub mod verify;
 

@@ -317,8 +317,8 @@ def anchor_nodes(nodes: list[MeshNode], host_fixture: Path, genesis_fixture: Pat
 
     A node admits only the mesh peers its own roster lists. Every node must have been started
     with `identity=True` (so `mesh.up` made its `WireGuard` key). Each node stops, the debug-only
-    test genesis helpers (feature `test-only-roster-genesis`) list all of them in one genesis
-    and keep it in each node's folders, and each node starts again, loading it from disk on the
+    test roster helpers (feature `test-only-roster-genesis`) add all of them to one roster (an
+    empty genesis, then one signed change per node, #1134) and keep it in each node's folders, and each node starts again, loading it from disk on the
     infraternal agent's normal start path.
     """
     scripts = str(Path(__file__).resolve().parent.parent)

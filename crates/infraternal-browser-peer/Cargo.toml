@@ -60,6 +60,8 @@ tracing = { workspace = true, features = ["max_level_off"] }
 # Writing and reading the tab roster test vector (contracts/vectors/browser-roster).
 base64.workspace = true
 serde_json.workspace = true
+# Roster fixtures that add each host by a signed change after an empty genesis (#1134 S0-a).
+infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", default-features = false, features = ["test-support"] }
 
 [lints]
 workspace = true

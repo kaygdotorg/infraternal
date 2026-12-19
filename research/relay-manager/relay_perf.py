@@ -30,8 +30,9 @@ Every node admits only the mesh peers its own verified roster lists, and the rel
 while that roster tags it `relay` (D491, #801 U5). So each of the three nodes starts once with an
 identity folder to make its keys and stops; the debug-only helpers `roster_host_fixture`
 (`infraternal-agent`) and `roster_genesis_fixture` (`infraternal-roster`, both feature
-`test-only-roster-genesis`) put all three in one genesis that tags the relay; and the real starts
-load it from disk. The restarted relay keeps its identity and state folders, as a real host
+`test-only-roster-genesis`) put all three in one roster (an empty genesis, then one signed change
+adding each node, the relay's carrying its `relay` tag, #1134); and the real starts load it from
+disk. The restarted relay keeps its identity and state folders, as a real host
 would, so its restart time includes signing its role again.
 """
 

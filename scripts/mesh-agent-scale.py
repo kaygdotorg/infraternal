@@ -2,8 +2,9 @@
 """Measure shipping infraternal agent apply and idle cost with 1,000 public peers [169,170].
 
 A node admits only the mesh peers its own roster lists (D491, #801 U5), so the node starts once
-to make its keys, stops, and is anchored in one genesis that lists it and the 1,000 peers'
-`WireGuard` keys (as stand-in hosts) with the debug-only test genesis helpers
+to make its keys, stops, and is anchored in one roster that adds it and the 1,000 peers'
+`WireGuard` keys (as stand-in hosts), one signed change each after an empty genesis (#1134), with
+the debug-only test roster helpers
 (`--roster-host-fixture`, `--roster-genesis-fixture`, feature `test-only-roster-genesis`). Its
 real start loads that roster from disk. The binary under test can still be the shipping one.
 """

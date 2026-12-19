@@ -3,9 +3,10 @@
 #![allow(clippy::unwrap_used)]
 
 use infraternal_roster::join_link::{self, HostOffer, JoinOperation};
+use infraternal_roster::test_support::genesis_then_machines;
 use infraternal_roster::{
-    AccountId, AdminId, CompositeKey, DeploymentId, GenesisBuilder, InstallMode, InstallationId,
-    LocalAdminKey, Role, RoleKey,
+    AccountId, AdminId, CompositeKey, DeploymentId, InstallMode, InstallationId, LocalAdminKey,
+    RoleKey,
 };
 use infraternal_sig::SECRET_KEY_BYTES;
 use zeroize::Zeroizing;
@@ -13,7 +14,7 @@ use zeroize::Zeroizing;
 use super::{JoinApproval, JoinError, operation_name};
 use crate::roster::{Anchor, TabRoster};
 
-/// A deployment with one admin key, the keeper, an optional host already in genesis, and the
+/// A deployment with one admin key, the keeper, an optional host already in the roster, and the
 /// tab's verified roster.
 struct World {
     /// The tab's verified roster.
@@ -35,8 +36,10 @@ fn host() -> (HostOffer, infraternal_sig::SecretKey) {
     (offer, secret)
 }
 
-/// Build the world, with `live` already in genesis when given.
-fn world(live: Option<&HostOffer>) -> World {
+/// Build the world: a genesis with the admin and keeper only and, when `live` is given, one
+/// admin-signed change adding that host (its own key proves the record), so the tab opens its
+/// roster from the genesis and that change (#1134 S0-a).
+fn world(live: Option<(&HostOffer, &infraternal_sig::SecretKey)>) -> World {
     let mut seed = [0; SECRET_KEY_BYTES];
     getrandom::fill(&mut seed).unwrap();
     let admin = AdminId::random().unwrap();
@@ -47,20 +50,20 @@ fn world(live: Option<&HostOffer>) -> World {
         infraternal_sig::SecretKey::from_seed_bytes(Zeroizing::new(seed)),
     );
     let keeper = RoleKey::generate().unwrap();
-    let mut builder = GenesisBuilder::new(DeploymentId::random().unwrap())
-        .admin(key.record())
-        .delegation(keeper.delegation(Role::Keeper, 1));
-    if let Some(offer) = live {
-        builder = builder.machine(offer.record(account, None, None, vec![]));
-    }
-    let pin = builder.pin().unwrap();
-    let genesis = builder.sign(&[&key], &keeper).unwrap().to_bytes();
+    let chain = genesis_then_machines(
+        DeploymentId::random().unwrap(),
+        &key,
+        &keeper,
+        live.map(|(offer, secret)| (offer.record(account, None, None, vec![]), secret)),
+    )
+    .unwrap();
     let anchor = Anchor {
-        genesis: pin,
+        genesis: chain.pin,
         floor: 0,
     };
     World {
-        roster: TabRoster::open(&anchor, None, Some(&genesis), &[]).unwrap(),
+        roster: TabRoster::open(&anchor, None, Some(&chain.genesis), &chain.change_slices())
+            .unwrap(),
     }
 }
 
@@ -89,8 +92,8 @@ fn the_page_names_the_operation_and_answers_nothing() {
     assert_eq!(approval.operation(&w.roster), JoinOperation::Add);
     assert_eq!(operation_name(approval.operation(&w.roster)), "add");
 
-    let (live, _) = host();
-    let w = world(Some(&live));
+    let (live, live_secret) = host();
+    let w = world(Some((&live, &live_secret)));
     let (fresh, _) = host();
     let rekeyed = HostOffer::new(
         live.installation_id,
