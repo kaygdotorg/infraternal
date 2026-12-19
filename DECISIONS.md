@@ -93,6 +93,21 @@ access (#341 B19).
        deletion plan and a strict review.
      - **Rejected:** dropping the link before the proof; deciding a failing
        case without the owner.
+   - *Amended (owner, 2026-12-18, #1143, B10 Q1 to Q3; approved by kayg
+     2026-12-19):* how the proof is
+     run and what counts as a pass.
+     - **Q1 (a), "agreed".** One script runs the proof: the device-to-server
+       model is added to the existing NAT and censorship script, with one
+       shared list of blocked networks.
+     - **Q2, failover must not get slower.** Asked how much slower failover
+       may get, kayg said "why should it get any slower?". Without raw TCP,
+       the WebSocket fallback takes raw TCP's old slot (it starts 100 ms
+       after QUIC, not 200 ms). The pass bar is failover p50 no worse than
+       today's raw TCP fallback, within measured noise. If the extra TLS
+       and upgrade step makes it measurably slower, raw TCP stays and the
+       numbers go back to kayg.
+     - **Q3 (a).** Networks with an MTU of 576 and networks that drop
+       QUIC-shaped traffic are among the cases that must pass.
 12. **Wire format.** A custom binary protocol. Keep it only while it fits the
     product and benchmarks faster than protobuf, flatbuffers and Cap'n Proto.
     The parser is fuzzed.
