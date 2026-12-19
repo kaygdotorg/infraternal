@@ -9349,3 +9349,29 @@ access (#341 B19).
        keys are.
      - **Rejected:** hiding that a device exists, with one trusted checker
        (b) or with no trusted party (c); both add a lot of machinery.
+
+560. **No browser terminals until signed login rules exist; an empty
+     account is refused (owner, 2026-12-17 14:04 IST, #1118, #895, O1 (a),
+     O2, O3 (a); approved by kayg 2026-12-19; follows D491 Q3, D552 records
+     O6):** asked the signed-opens questions, kayg answered:
+     - **O1 (a), "agreed".** Browser terminals are refused on every route,
+       kind and device until signed login rules (U13) are designed and
+       built and a client signs (Path B). Shells on the device itself, and
+       SSH with the person's own keys to an independent sshd, keep working.
+     - **O2, "that's fine there is no server running anyways".** kayg
+       accepts what the cut switches off until its successor lands: mesh
+       SSH until U14; remote root work and setup until U15; publishing and
+       mesh changes only from the device's CLI until U13; login revoke
+       returns a receipt but no access report; queued output can still
+       leave after a revoke; a roster removal survives a restart only once
+       the device has synced its marker.
+     - **O3 (a), "ofc, i feel like this could also come from emil's
+       break-ui https://github.com/emilkowalski/skills".** An empty OS
+       account name for a new terminal is refused. The person names the
+       account, and the name is signed. Nothing ever falls back to the
+       infraternal agent's own effective account. This replaces the earlier
+       plan amendment that let an empty name mean "the person's own
+       ordinary account", which had no trusted basis.
+     - Plan: `reviews/signed-opens-plan-r9b.md` (R-SOPEN9 GREEN).
+     - **Rejected:** (O1 b) keeping today's server-trusted browser
+       terminals until U13; (O3 b) keeping the empty-name fallback.
