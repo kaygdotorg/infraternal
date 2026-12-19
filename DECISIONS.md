@@ -9200,6 +9200,21 @@ access (#341 B19).
        rendering without a new foundational library, or a measured choice
        for the owner.
      - **Rejected:** a second, terminal-only setup path.
+   - *Amended (owner, 2026-12-18 17:26 IST, #1145, U13 first trust; approved
+     by kayg 2026-12-19):* setup
+     ends in the browser. Shown the whole first-run flow, kayg said of the
+     step where the person can use the product right after browser setup
+     "i really think the setup should end here? the rest of the setup
+     needs to be simplified?", and on "setup ends in the browser, and adding
+     your first device is the key check", "agreded".
+     - Browser setup is the end of setup. Nothing else is required before
+       the person can use the product.
+     - The first device the person adds from the app or the CLI is the
+       check of the account's first trusted key (U13). It is not a separate
+       setup step.
+     - How the check works is part of the U13 first-trust design
+       (`reviews/u13-first-trust-memo.md`) and is not decided here.
+     - **Rejected:** more setup steps after the browser.
 
 554. **One approval flow for every passkey tap (owner, 2026-12-17, #1137, B12):**
      asked, kayg answered "agreed". Every passkey tap that approves
