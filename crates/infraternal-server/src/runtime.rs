@@ -800,13 +800,11 @@ async fn build_router_core(
                 &config.data_dir,
                 Path::new(crate::system_scope::SYSTEM_SERVER_DATA),
             );
-            if startup.bind_mesh_identity {
-                // A copied identity refuses start before the child can use it (D392).
-                bind_mesh_identity_to_host(mesh_state.clone()).await?;
-            }
             if startup.private_mesh_folder {
                 create_private_mesh_folder(&mesh_state)?;
             }
+            // Every layout: a copied identity refuses start before the child can use it (D392).
+            bind_mesh_identity_to_host(mesh_state.clone()).await?;
             // The server's host is a roster host like any other (U5, #801, D436, K1): a durable
             // installation ID and identity folder in the server's data, handed to the child.
             let data = config.data_dir.clone();

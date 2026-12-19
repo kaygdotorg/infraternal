@@ -6,16 +6,14 @@ use super::{EmbeddedStartup, create_private_mesh_folder, embedded_startup};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-/// The unprivileged system server hands its child `<data>/sessions`, skips the host binding
-/// (it runs only for the rootful and user servers, J501), and tells the child to refuse shells as
-/// the server's own account (D422).
+/// The unprivileged system server hands its child `<data>/sessions` and tells the child to
+/// refuse shells as the server's own account (D422).
 #[test]
-fn unpriv_startup_uses_data_sessions_and_skips_the_host_binding() {
+fn unpriv_startup_uses_data_sessions_and_refuses_own_account_shells() {
     let system = Path::new("/srv/test/infraternal/server");
     assert_eq!(
         embedded_startup(991, system, system),
         EmbeddedStartup {
-            bind_mesh_identity: false,
             sessions: Some(system.join("sessions")),
             refuse_own_account: true,
             private_mesh_folder: true,
@@ -23,14 +21,13 @@ fn unpriv_startup_uses_data_sessions_and_skips_the_host_binding() {
     );
 }
 
-/// A root server on the same folder keeps today's start: host binding, default sessions.
+/// A root server on the same folder keeps today's start: default sessions, own-account shells.
 #[test]
-fn unpriv_startup_root_on_system_folder_binds_and_keeps_default_sessions() {
+fn unpriv_startup_root_on_system_folder_keeps_default_sessions() {
     let system = Path::new("/srv/test/infraternal/server");
     assert_eq!(
         embedded_startup(0, system, system),
         EmbeddedStartup {
-            bind_mesh_identity: true,
             sessions: None,
             refuse_own_account: false,
             private_mesh_folder: false,
@@ -51,7 +48,6 @@ fn unpriv_startup_other_folders_are_unchanged() {
             assert_eq!(
                 embedded_startup(euid, data, system),
                 EmbeddedStartup {
-                    bind_mesh_identity: true,
                     sessions: None,
                     refuse_own_account: false,
                     private_mesh_folder: false,
