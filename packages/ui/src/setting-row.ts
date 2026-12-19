@@ -86,6 +86,13 @@ export interface SettingRow {
   value(): SettingValue;
   /** Puts a value that came from the store on screen (not a save): a row is drawn before a server has answered. */
   set(value: SettingValue): void;
+  /**
+   * Takes the first stored value when the store answers a row that was drawn with its default. A slow store never wipes
+   * what the person did: after they saved a value the answer is dropped, and while they have an unsaved draft in the
+   * field the answer becomes the saved value without repainting the field, so Escape then shows the real stored value.
+   * Returns whether the stored value was taken.
+   */
+  load(value: SettingValue): boolean;
   /** Quiet highlight that fades: how ⌘K shows which row it jumped to. */
   found(): void;
   /** Lets a switch row's control change again, or stops it (see `SettingRowOptions.disabled`). Other kinds ignore it. */
@@ -208,7 +215,12 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     refuse(undefined);
     paintReset();
   };
+  /** True once the person saved a value (typed and committed, picked, switched or reset): a late `load` must not undo it. */
+  let savedByPerson = false;
+  /** True while the field holds text the person typed that is not the saved value, or a refused value. */
+  let drafting = (): boolean => false;
   const save = (value: SettingValue): void => {
+    savedByPerson = true;
     const before = saved;
     saved = value;
     show();
@@ -239,6 +251,7 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     control.prepend(input);
     const field = input;
     paintControl = (value) => { field.value = formatValue(spec, value); };
+    drafting = () => field.value !== formatValue(spec, saved) || root.hasAttribute("data-invalid");
     const commit = (): void => {
       const parsed = parseValue(spec, field.value, saved);
       if (!parsed.ok) { refuse(parsed.message); return; }
@@ -302,6 +315,15 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     ...(note?.childElementCount ? { note } : {}),
     value: () => saved,
     set(value) { saved = value; show(); },
+    load(value) {
+      if (savedByPerson) return false;
+      if (!drafting()) { saved = value; show(); return true; }
+      // Keep the person's draft on screen; only the saved value, its explanation and the reset button follow the store.
+      saved = value;
+      if (options.explainFor) explain.textContent = options.explainFor(saved);
+      paintReset();
+      return true;
+    },
     found,
     setDisabled(disabled) { if (switchBox) switchBox.disabled = disabled; },
     dispose() {
