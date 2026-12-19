@@ -339,6 +339,11 @@ export function branchedMenu(
 
   const marker = host.querySelector<HTMLElement>(".bm-marker")!;
   let active = opts.active;
+  // The current row is marked as the tree is built, not left to the first layout. That layout waits for the resize observer, so a
+  // tree rebuilt by a redraw (the shell rebuilds it whenever its sections change) had no current row for up to a frame: anything
+  // reading the tree in that gap, a screen reader or a test, found none (#1133). `aria-current` is state, not geometry, so nothing
+  // has to be measured to set it; layout() keeps it in step afterwards.
+  for (const leaf of host.querySelectorAll<HTMLElement>(".bm-leaf")) leaf.toggleAttribute("aria-current", leaf.dataset.id === active);
   /** Where the marker stands ("" when it is hidden). */
   let markerAt: string | undefined;
   let disposed = false;
