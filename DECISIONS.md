@@ -9271,3 +9271,28 @@ access (#341 B19).
      - `infraternal server uninstall` goes away. There is no old spelling
        kept (D548).
      - Work starts after #1064 lands.
+
+557. **Proxy certificates come from rcgen on AWS-LC; no new OpenSSL
+     code in the product (owner, 2026-12-18 20:55 and 21:11 IST, #1124,
+     Q-TLS and Q-ISSUE (b); approved by kayg 2026-12-19; applies D434,
+     follows D537's amendment of 2026-12-17 and 2026-12-18):** asked to keep
+     OpenSSL for the proxy listener, kayg said "didn't we plan on removing
+     OpenSSL and keeping only AWS-LC-RS?". Asked how the server should make
+     the proxy certificates, kayg chose (b) rcgen: "add it as long as rcgen
+     is mature and stable and updated to cover coming up cves".
+     - The proxy listener (mutual TLS, D537) runs on rustls with the AWS-LC
+       provider, like the rest of the product's TLS (D434).
+     - The server's private CA and each proxy's certificate are made with
+       rcgen 0.14 using its `aws_lc_rs` backend. Certificates are checked
+       with rustls.
+     - No new OpenSSL code goes into product code. Test fixtures may still
+       use OpenSSL. OpenSSL code that already ships (for example D86's
+       passkey checks) is not changed by this decision.
+     - **The condition.** rcgen stays only while it is mature, stable and
+       kept up to date for new security advisories. Checked on 2026-12-18:
+       rcgen 0.14.12 (released 2026-12-07), maintained by the rustls team,
+       no security advisories, and covered by CI's advisory check. If rcgen
+       stops being maintained or an advisory against it goes unfixed, the
+       choice comes back to kayg.
+     - **Rejected:** keeping OpenSSL for the listener; (a) making the
+       certificates with OpenSSL; writing our own certificate code.
