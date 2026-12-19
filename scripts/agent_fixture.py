@@ -965,3 +965,22 @@ def terminal_marker(client, text):
     client.until(text.encode())
     client.wait_ack()
     client.data.clear()
+
+
+def published_pid(path, what):
+    """Wait for a fixture process to publish its PID in `path` and return it.
+
+    A shell `printf ... > path` creates the file empty before printf writes, so a file that exists may still be empty or hold a
+    partial line (#1168: `int('')` under load). The PID counts only once the file holds one whole newline-terminated integer.
+    HANG is the stall guard, as for every fixture wait: it detects a hang and sets no startup time.
+    """
+    deadline = time.monotonic() + HANG
+    while True:
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            text = ''
+        if re.fullmatch(r'[0-9]+\n', text):
+            return int(text)
+        assert time.monotonic() < deadline, f'{what} did not publish its PID in {path} within the fixture hang bound (holds {text!r})'
+        time.sleep(.01)
