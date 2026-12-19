@@ -152,26 +152,56 @@ pub(crate) fn migrate_preserving_rotation(
     owns: &dyn Fn(&[u8; 32]) -> bool,
     rotation_open: bool,
 ) -> io::Result<()> {
-    migrate_with_receipt_policy(
-        volatile,
-        durable,
-        owns,
-        &host_identity(),
-        LOCK_WAIT_LIMIT,
-        rotation_open,
-    )
+    migrate_with_receipt_policy(volatile, durable, owns, LOCK_WAIT_LIMIT, rotation_open)
 }
 
-/// [`migrate_preserving_rotation`] with an explicit host identity, so tests can play two machines.
+/// Bind the embedded node's Mesh identity in `durable` (`<data>/mesh`) to this host, before the
+/// child starts (J595 P2-3, D392).
 ///
 /// A data directory restored or copied to another machine would bring its Mesh identity along,
-/// and two nodes would then share one key and overlay address. Before anything moves, a durable
-/// identity recorded for another host refuses start with recovery commands (J595 P2-3, D392).
-/// A host without a persistent machine ID records no binding, and refuses an identity that was
-/// bound elsewhere, because it cannot tell a copy from the original (J628).
+/// and two nodes would then share one key and overlay address. So an identity recorded for
+/// another host refuses start with recovery commands, and an identity this host has not bound
+/// yet is bound to it. A host without a persistent machine ID records no binding, and refuses
+/// an identity that was bound elsewhere, because it cannot tell a copy from the original (J628).
+/// An empty folder records nothing: a key the child mints is bound at the next start.
+///
+/// It runs under the same directory lock as every mesh-store write, as its own start step: it
+/// used to run inside the legacy runtime-state move, which is going away (#1137).
 /// # Errors
-/// Everything [`migrate_preserving_rotation`] refuses, plus `PermissionDenied` for an identity bound to another host
-/// or bound at all on a host without a persistent machine ID.
+/// Unsafe folder or record, a lock timeout, a failed record write, or `PermissionDenied` for an
+/// identity bound to another host or bound at all on a host without a persistent machine ID.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_to_host(durable: &Path) -> io::Result<()> {
+    bind_to_host_on(durable, &host_identity(), LOCK_WAIT_LIMIT)
+}
+
+/// [`bind_to_host`] with an explicit host identity and lock budget, so tests can play two
+/// machines and queue starts.
+/// # Errors
+/// Everything [`bind_to_host`] refuses, with `TimedOut` after `lock_limit`.
+#[cfg(any(target_os = "linux", test))]
+fn bind_to_host_on(
+    durable: &Path,
+    host: &HostIdentity,
+    lock_limit: std::time::Duration,
+) -> io::Result<()> {
+    let uid = nix::unistd::Uid::effective().as_raw();
+    ensure_mesh_directory(durable, uid)?;
+    let _durable_lock = lock_mesh_directory_within(durable, lock_limit)?;
+    sweep_migration_temporaries(durable, uid)?;
+    match host {
+        HostIdentity::Stable(host) => {
+            check_host_binding(durable, host, uid)?;
+            record_host_binding(durable, host, uid)
+        }
+        HostIdentity::Unusable(reason) => check_unbound_host(durable, reason, uid),
+    }
+}
+
+/// One test start on host `host`: the host binding step, then [`migrate_preserving_rotation`],
+/// in the order the server runs them.
+/// # Errors
+/// Everything [`bind_to_host`] and [`migrate_preserving_rotation`] refuse.
 #[cfg(test)]
 fn migrate_on_host(
     volatile: &Path,
@@ -198,18 +228,18 @@ fn migrate_on_host_within(
     host: &HostIdentity,
     lock_limit: std::time::Duration,
 ) -> io::Result<()> {
-    migrate_with_receipt_policy(volatile, durable, owns, host, lock_limit, false)
+    bind_to_host_on(durable, host, lock_limit)?;
+    migrate_with_receipt_policy(volatile, durable, owns, lock_limit, false)
 }
 
 /// Hold both directory leases while applying the database's runtime receipt retention policy.
 /// # Errors
-/// Refuses unsafe state, foreign host bindings, lock timeouts and failed durable copies.
+/// Refuses unsafe state, lock timeouts and failed durable copies.
 #[cfg(any(target_os = "linux", test))]
 fn migrate_with_receipt_policy(
     volatile: &Path,
     durable: &Path,
     owns: &dyn Fn(&[u8; 32]) -> bool,
-    host: &HostIdentity,
     lock_limit: std::time::Duration,
     rotation_open: bool,
 ) -> io::Result<()> {
@@ -227,15 +257,7 @@ fn migrate_with_receipt_policy(
     if legacy_exists {
         sweep_migration_temporaries(volatile, uid)?;
     }
-    match host {
-        HostIdentity::Stable(host) => check_host_binding(durable, host, uid)?,
-        HostIdentity::Unusable(reason) => check_unbound_host(durable, reason, uid)?,
-    }
-    migrate_locked(volatile, durable, owns, legacy_exists, uid, rotation_open)?;
-    match host {
-        HostIdentity::Stable(host) => record_host_binding(durable, host, uid),
-        HostIdentity::Unusable(_) => Ok(()),
-    }
+    migrate_locked(volatile, durable, owns, legacy_exists, uid, rotation_open)
 }
 
 /// The body of [`migrate_preserving_rotation`] once both directory locks are held and temporaries are swept.
@@ -3100,16 +3122,14 @@ mod tests {
         let root = fixture_root();
         let (volatile, durable) = private_directories(&root);
         write_private(&durable.join("mesh-private-key"), &[0x71; 32]);
-        super::migrate_on_host(&volatile, &durable, &owned, &Stable([0xa1; 32]))
-            .expect("first start binds the identity to host A");
+        let bind = |host| super::bind_to_host_on(&durable, &host, super::LOCK_WAIT_LIMIT);
+        bind(Stable([0xa1; 32])).expect("first start binds the identity to host A");
         fs::remove_dir_all(&volatile).expect("the copy lands on a host with no runtime state");
 
-        let on_other_host =
-            super::migrate_on_host(&volatile, &durable, &owned, &Stable([0xb2; 32]));
-        let again_on_first =
-            super::migrate_on_host(&volatile, &durable, &owned, &Stable([0xa1; 32]));
+        let on_other_host = bind(Stable([0xb2; 32]));
+        let again_on_first = bind(Stable([0xa1; 32]));
         fs::remove_file(durable.join(super::HOST_BINDING_RECORD)).expect("operator keeps the move");
-        let after_rebind = super::migrate_on_host(&volatile, &durable, &owned, &Stable([0xb2; 32]));
+        let after_rebind = bind(Stable([0xb2; 32]));
         let key = fs::read(durable.join("mesh-private-key")).ok();
         fs::remove_dir_all(root).expect("remove fixture root");
 
@@ -3128,20 +3148,19 @@ mod tests {
     fn a_host_without_a_persistent_machine_id_never_binds_and_refuses_a_bound_copy() {
         use super::HostIdentity::{Stable, Unusable};
         let root = fixture_root();
-        let (volatile, durable) = private_directories(&root);
+        let (_, durable) = private_directories(&root);
         write_private(&durable.join("mesh-private-key"), &[0x75; 32]);
         let record = durable.join(super::HOST_BINDING_RECORD);
+        let bind = |host| super::bind_to_host_on(&durable, &host, super::LOCK_WAIT_LIMIT);
 
-        let first_boot = super::migrate_on_host(&volatile, &durable, &owned, &Unusable("empty"));
+        let first_boot = bind(Unusable("empty"));
         let recorded_unbound = record.exists();
-        let next_boot = super::migrate_on_host(&volatile, &durable, &owned, &Unusable("empty"));
-        super::migrate_on_host(&volatile, &durable, &owned, &Stable([0xc1; 32]))
-            .expect("a persistent ID binds the identity");
-        let bound_copy = super::migrate_on_host(&volatile, &durable, &owned, &Unusable("missing"));
+        let next_boot = bind(Unusable("empty"));
+        bind(Stable([0xc1; 32])).expect("a persistent ID binds the identity");
+        let bound_copy = bind(Unusable("missing"));
         let key = fs::read(durable.join("mesh-private-key")).ok();
         fs::remove_file(&record).expect("the operator runs it unbound");
-        let after_unbind =
-            super::migrate_on_host(&volatile, &durable, &owned, &Unusable("missing"));
+        let after_unbind = bind(Unusable("missing"));
         fs::remove_dir_all(root).expect("remove fixture root");
 
         assert!(first_boot.is_ok() && next_boot.is_ok());

@@ -55,10 +55,10 @@ mod forwarded;
 mod listen;
 #[cfg(test)]
 use embedded_start::EmbeddedStartup;
+#[cfg(target_os = "linux")]
+use embedded_start::{bind_mesh_identity_to_host, migrate_legacy_mesh_state, relay_child_socket};
 #[cfg(any(target_os = "linux", test))]
 use embedded_start::{create_private_mesh_folder, embedded_startup};
-#[cfg(target_os = "linux")]
-use embedded_start::{migrate_legacy_mesh_state, relay_child_socket};
 use listen::{https_listener, serve_plain};
 
 /// A CIDR network whose peers are permitted to supply `X-Forwarded-For` [keywrap.md].
@@ -801,6 +801,9 @@ async fn build_router_core(
                 Path::new(crate::system_scope::SYSTEM_SERVER_DATA),
             );
             if startup.legacy_mesh_migration {
+                // The host binding is its own step, first, so a copied identity refuses start
+                // before anything moves (D392); it runs for the same layouts as before (J501).
+                bind_mesh_identity_to_host(mesh_state.clone()).await?;
                 migrate_legacy_mesh_state(&pool, mesh_state.clone()).await?;
             }
             if startup.private_mesh_folder {

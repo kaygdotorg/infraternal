@@ -123,6 +123,34 @@ pub(super) fn relay_child_socket(
     Ok(None)
 }
 
+/// Bind the embedded node's Mesh identity in `mesh_state` (`<data>/mesh`) to this host before
+/// the child starts, refusing an identity copied from another machine (D392, J595 P2-3). See
+/// [`crate::embedded_mesh_state::bind_to_host`].
+///
+/// # Errors
+/// `InvalidConfiguration` when the identity is bound to another host, the folder or record is
+/// unsafe, the lock is not released in time, or the record cannot be written.
+#[cfg(target_os = "linux")]
+pub(super) async fn bind_mesh_identity_to_host(mesh_state: PathBuf) -> Result<(), ServerError> {
+    let bound =
+        tokio::task::spawn_blocking(move || crate::embedded_mesh_state::bind_to_host(&mesh_state))
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    task_panicked = error.is_panic(),
+                    "embedded Mesh host binding task failed"
+                );
+                ServerError::InvalidConfiguration
+            })?;
+    bound.map_err(|error| {
+        tracing::error!(
+            error_kind = ?error.kind(),
+            "embedded Mesh host binding refused start"
+        );
+        ServerError::InvalidConfiguration
+    })
+}
+
 /// Move the embedded node's mesh state from the legacy runtime folder into `mesh_state`
 /// (`<data>/mesh`), keeping a key rotation that was in progress.
 ///
