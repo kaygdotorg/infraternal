@@ -350,12 +350,17 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-# Keep unwinding (the default). With panic = "abort", one bug in one session
-# task would kill the whole server and every other user's connection. With
-# unwinding, tokio isolates a panicking task. The cost is a slightly larger
-# binary. That is acceptable (DECISIONS 5: measure; robustness here is worth
-# a few hundred KiB).
-panic = "unwind"
+# Abort on panic (D205 as amended 2026-12-19, #1125). Size run r2c measured
+# 6.65 MiB saved on the server and 2.63 MiB on a device with abort plus unwind
+# tables off; abort alone saves less, and its own kit measures it. The cost
+# is accepted by the owner: a panic in any task, thread or session stops the
+# whole process, where unwinding let tokio isolate one task. Code that catches
+# panics (`catch_unwind`, `JoinError::is_panic`) no longer catches them in
+# release builds; the follow-up issue lists each site. Cargo ignores this
+# setting for test and bench builds, so those still unwind and `#[should_panic]`
+# tests keep working. Do not add -Cforce-unwind-tables=no here: that is a
+# separate measured step.
+panic = "abort"
 
 # Bound async orchestration code; Mesh and cryptographic dependencies retain speed optimization [5,198].
 [profile.release.package.infraternal-server]
