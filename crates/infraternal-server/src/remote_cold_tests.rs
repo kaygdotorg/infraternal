@@ -147,10 +147,20 @@ fn cold_cli(binary: &Path, directory: &Directory, ca: &Path) -> Process {
     )
 }
 
+/// A CA directory in the current layout, as first-run setup leaves it (`active/issuer.pem` and
+/// the server's leaf with its key in `active/remote-leaf.pem`), plus the `--tls-cert` pair.
 fn retained_trust(directory: &Directory, fixture: &Fixture) -> PathBuf {
     let ca = directory.0.join("ca");
+    let active = ca.join("active");
     std::fs::DirBuilder::new().mode(0o700).create(&ca).unwrap();
-    write_private(&ca.join("issuer.pem"), &fixture.root.to_pem().unwrap());
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&active)
+        .unwrap();
+    write_private(&active.join("issuer.pem"), &fixture.root.to_pem().unwrap());
+    let mut leaf = fixture.identity.certificate.to_pem().unwrap();
+    leaf.extend_from_slice(&fixture.identity.key.private_key_to_pem_pkcs8().unwrap());
+    write_private(&active.join("remote-leaf.pem"), &leaf);
     write_private(
         &directory.0.join("server.pem"),
         &fixture.identity.certificate.to_pem().unwrap(),

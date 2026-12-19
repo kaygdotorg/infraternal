@@ -75,7 +75,10 @@ impl RemoteStartup {
         if ca_dir.join("active").symlink_metadata().is_ok() {
             self.retained_service(config, ca_dir, name)
         } else if ca_dir.join("issuer.pem").symlink_metadata().is_ok() {
-            self.legacy_service(config, ca_dir, name)
+            // A CA directory with `issuer.pem` at its top and no `active` generation is the
+            // retired single-issuer layout. Nothing writes it any more and nothing is deployed
+            // (D548), so it is refused rather than read; the message says to set the CA up again.
+            Err(TlsPart::Issuer.error(TlsFault::RetiredLayout))
         } else {
             self.fresh_service(config, ca_dir, name)
         }
@@ -187,65 +190,6 @@ impl RemoteStartup {
             clock_health: Arc::new(crate::clock_health::ClockHealth::default()),
         })
     }
-    /// Start the remote service from a legacy single-issuer CA directory.
-    fn legacy_service(
-        &self,
-        config: &ServerConfig,
-        ca_dir: PathBuf,
-        name: &str,
-    ) -> Result<RemoteService, ServerError> {
-        if config.behind_proxy {
-            return Err(ServerError::InvalidConfiguration);
-        }
-        let issuer = certificate_from(TlsPart::Issuer, &ca_dir.join("issuer.pem"))?;
-        let public = issuer.public_key().map_err(TlsPart::Issuer.failed())?;
-        // Trust anchors are retained independently of signing. Validate their
-        // self-signature too: OpenSSL need not check an anchor's signature while
-        // verifying a leaf chain.
-        let algorithm_ok = match crate::ca::CA_KEY_ALGORITHM {
-            crate::ca::CaAlgorithm::Ed25519 => public.id() == openssl::pkey::Id::ED25519,
-            crate::ca::CaAlgorithm::P256 => {
-                public.id() == openssl::pkey::Id::EC
-                    && public.ec_key().is_ok_and(|key| {
-                        key.group().curve_name() == Some(openssl::nid::Nid::X9_62_PRIME256V1)
-                    })
-            }
-        };
-        if !algorithm_ok
-            || issuer
-                .subject_name()
-                .to_der()
-                .map_err(TlsPart::Issuer.failed())?
-                != issuer
-                    .issuer_name()
-                    .to_der()
-                    .map_err(TlsPart::Issuer.failed())?
-            || !issuer.verify(&public).map_err(TlsPart::Issuer.failed())?
-        {
-            return Err(TlsPart::Issuer.error(TlsFault::NotIssuer));
-        }
-        let Identity { certificate, key } = https_identity(config)?
-            .ok_or_else(|| TlsPart::Certificate.error(TlsFault::NotConfigured))?;
-        verify_server(TlsPart::Certificate, &issuer, &certificate, name)?;
-        let source = Arc::new(MemoryCaSource::cold_start(issuer.clone()));
-        Ok(RemoteService {
-            ca_administration: Some(crate::ca_administration::CaAdministrationConfig::new(
-                source.clone(),
-                ca_dir,
-            )),
-            enrollment: EnrollmentService {
-                source,
-                endpoint: EnrollmentEndpoint {
-                    ca_der: issuer.to_der().map_err(TlsPart::Issuer.failed())?,
-                    endpoint: self.listen,
-                    server_name: name.to_owned(),
-                },
-            },
-            identity: Some(Identity { certificate, key }),
-            roots: vec![issuer],
-            clock_health: Arc::new(crate::clock_health::ClockHealth::default()),
-        })
-    }
 }
 
 /// Where the device-link listener binds when the operator named none: loopback, any free port.
@@ -317,24 +261,6 @@ fn certificate_from(part: TlsPart, path: &Path) -> Result<X509, ServerError> {
     X509::from_pem(&read_private(part, path)?).map_err(|_| part.error(TlsFault::NotCertificate))
 }
 
-/// Check that `leaf` chains to `issuer` for the server purpose and `name`, valid now.
-/// A refusal is reported against `part`, the leaf that was checked.
-fn verify_server(part: TlsPart, issuer: &X509, leaf: &X509, name: &str) -> Result<(), ServerError> {
-    verify_server_with(part, issuer, leaf, name, false)
-}
-
-/// [`verify_server`] without the validity-time check: the retained leg-B leaf
-/// may have expired while the server was down or locked, and only an unlock
-/// can replace it (#559).
-fn verify_server_at_any_time(
-    part: TlsPart,
-    issuer: &X509,
-    leaf: &X509,
-    name: &str,
-) -> Result<(), ServerError> {
-    verify_server_with(part, issuer, leaf, name, true)
-}
-
 /// The name the leg-B certificate keeps: `configured` when the leaf carries it, otherwise the
 /// leaf's own single DNS name (the host of the server's first address before a move, D478).
 fn stable_leg_b_name(leaf: &X509, configured: &str) -> String {
@@ -369,22 +295,21 @@ fn stable_leg_b_name(leaf: &X509, configured: &str) -> String {
         .unwrap_or_else(|| configured.to_owned())
 }
 
-/// Shared chain, purpose and name check; `any_time` skips validity dates.
-fn verify_server_with(
+/// Check that `leaf` chains to `issuer` for the server purpose and `name`, without the
+/// validity-time check: the retained leg-B leaf may have expired while the server was down or
+/// locked, and only an unlock can replace it (#559). A refusal is reported against `part`.
+fn verify_server_at_any_time(
     part: TlsPart,
     issuer: &X509,
     leaf: &X509,
     name: &str,
-    any_time: bool,
 ) -> Result<(), ServerError> {
     let mut trust = X509StoreBuilder::new().map_err(part.failed())?;
     trust.add_cert(issuer.clone()).map_err(part.failed())?;
     let mut params = X509VerifyParam::new().map_err(part.failed())?;
-    if any_time {
-        params
-            .set_flags(openssl::x509::verify::X509VerifyFlags::NO_CHECK_TIME)
-            .map_err(part.failed())?;
-    }
+    params
+        .set_flags(openssl::x509::verify::X509VerifyFlags::NO_CHECK_TIME)
+        .map_err(part.failed())?;
     params
         .set_purpose(openssl::x509::X509PurposeId::SSL_SERVER)
         .map_err(part.failed())?;

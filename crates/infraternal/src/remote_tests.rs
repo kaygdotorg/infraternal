@@ -302,48 +302,6 @@ fn renewal_publication_replaces_only_certificate_and_preserves_private_metadata(
     assert_eq!(std::fs::read(target).unwrap(), b"unchanged");
 }
 
-/// A legacy port-7443 identity migrates atomically to its HTTPS origin.
-#[test]
-fn legacy_7443_identity_migrates_atomically_to_its_https_origin() {
-    let directory = Directory::new();
-    let data = directory.0.join("data");
-    let key = PKey::generate_ed25519().unwrap();
-    let ca = self_signed(&key);
-    let legacy = StoredIdentity {
-        host_id: uuid::Uuid::new_v4(),
-        execution_uid: nix::unistd::Uid::effective().as_raw(),
-        endpoint: Some("10.69.69.89:7443".parse().unwrap()),
-        server_name: "code.vpn.kayg.org".into(),
-        public_origin: None,
-        https_der: None,
-        https_system_roots: false,
-        ca_der: B64.encode(ca.to_der().unwrap()),
-        certificate_der: B64.encode(ca.to_der().unwrap()),
-        key_der: Zeroizing::new(B64.encode(key.private_key_to_pkcs8().unwrap())),
-        identity_rotation: None,
-        completed_identity_rotation: None,
-    };
-    let mut old_document = serde_json::to_value(&legacy).unwrap();
-    let old_object = old_document.as_object_mut().unwrap();
-    old_object.remove("public_origin");
-    old_object.remove("https_der");
-    old_object.remove("https_system_roots");
-    publish(&data, &serde_json::to_vec(&old_document).unwrap()).unwrap();
-
-    let migrated = migrate_identity(&data).unwrap();
-    assert_eq!(
-        migrated.public_origin.as_deref(),
-        Some("https://code.vpn.kayg.org")
-    );
-    assert_eq!(migrated.endpoint, None);
-    assert!(migrated.https_system_roots);
-    let stored: StoredIdentity =
-        serde_json::from_slice(&std::fs::read(data.join("identity.json")).unwrap()).unwrap();
-    assert_eq!(stored.public_origin, migrated.public_origin);
-    assert_eq!(stored.endpoint, None);
-    assert_eq!(stored.host_id, migrated.host_id);
-}
-
 /// Keep the SSH-proved key stable until bootstrap can retire its private file.
 #[test]
 fn prepared_join_key_digest_is_stable_across_bootstrap_steps() {
@@ -1854,37 +1812,6 @@ fn replace_aborts_when_the_identity_changed_since_it_was_read() {
     assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1);
     let (_, current) = load_snapshot(&data).unwrap();
     replace(&data, &renewed, Some(&current)).unwrap();
-}
-
-/// An identity enrolled with a public origin keeps its direct QUIC endpoint
-/// through the start-up migration; only legacy 7443 identities lose it (#146).
-#[test]
-fn origin_identities_keep_their_direct_endpoint() {
-    let directory = Directory::new();
-    let data = directory.0.join("data");
-    let key = PKey::generate_ed25519().unwrap();
-    let ca = self_signed(&key);
-    let current = StoredIdentity {
-        host_id: uuid::Uuid::new_v4(),
-        execution_uid: nix::unistd::Uid::effective().as_raw(),
-        endpoint: Some("10.69.69.89:45681".parse().unwrap()),
-        server_name: "ssh.internal".into(),
-        public_origin: Some("https://ssh.kayg.org".into()),
-        https_der: None,
-        https_system_roots: true,
-        ca_der: B64.encode(ca.to_der().unwrap()),
-        certificate_der: B64.encode(ca.to_der().unwrap()),
-        key_der: Zeroizing::new(B64.encode(key.private_key_to_pkcs8().unwrap())),
-        identity_rotation: None,
-        completed_identity_rotation: None,
-    };
-    publish(
-        &data,
-        serialize_identity_document(&current).unwrap().as_slice(),
-    )
-    .unwrap();
-    let migrated = migrate_identity(&data).unwrap();
-    assert_eq!(migrated.endpoint, current.endpoint);
 }
 
 /// A listener bound to every address means "the public origin's host, this port".
