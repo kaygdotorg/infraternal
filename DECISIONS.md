@@ -9375,3 +9375,18 @@ access (#341 B19).
      - Plan: `reviews/signed-opens-plan-r9b.md` (R-SOPEN9 GREEN).
      - **Rejected:** (O1 b) keeping today's server-trusted browser
        terminals until U13; (O3 b) keeping the empty-name fallback.
+
+561. **Our own edge and the managed Traefik each get a GUI (owner,
+     2026-12-18 20:55 and 21:11 IST, #1153, Q-GUI; approved by kayg
+     2026-12-19; follows D316, D407 and D555; direction only):** answering
+     Q-WATCH, kayg said "as for our OWN traefik, we should have a full GUI
+     to configure/manage traefik", and then "did you forget our traefik
+     sidecar? we should have a GUI for both our own edge and our managed
+     traefik".
+     - The product gets a full GUI to configure and manage both the
+       built-in edge (D555) and the Traefik it manages for publishing
+       (D316, D407).
+     - This does not change D537's rule that a person's own proxy, one that
+       infraternal does not manage, gets its settings printed and is never
+       edited (D537, amendment of 2026-12-17 and 2026-12-18).
+     - Needs a design grill, a plan and a strict review before code.
