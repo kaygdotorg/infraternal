@@ -717,7 +717,7 @@ mod tests {
             printf '0123456789abcdef0123456789abcdef\\n' > run/machine-id; \
             mount --bind run/machine-id mounted/etc/machine-id; \
             J647_MACHINE_ID_ROOT=\"$2\" exec \"$1\" --exact \
-            embedded_mesh_state::tests::machine_id_mounted_over_inner --ignored --test-threads=1";
+            mesh_host_binding::tests::machine_id_mounted_over_inner --ignored --test-threads=1";
         let Ok(status) = Command::new("unshare")
             .args(["-Urm", "sh", "-c", script, "sh"])
             .arg(std::env::current_exe().expect("find the test binary"))

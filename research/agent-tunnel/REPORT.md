@@ -9,7 +9,7 @@ no node service today and so still use the server path:
 
 1. **The server's own host.** Its infraternal agent runs inside the server process
    (`contracts/node-service.md` §7), and the embedded node's mesh key sits in the server's state
-   (`crates/infraternal-server/src/embedded_mesh_state.rs`). D436 already says the server and the
+   (`crates/infraternal-server/src/mesh_host_binding.rs`, formerly `embedded_mesh_state.rs`). D436 already says the server and the
    infraternal agent run as separate services under separate users.
 2. **Rootless Linux hosts.** No root, so no TUN (`crates/plugins/mesh/src/node.rs:747-764`: "A
    rootless installation without mesh ownership has nothing to restore").

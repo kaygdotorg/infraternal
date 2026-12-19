@@ -123,7 +123,7 @@ pub(super) fn relay_child_socket(
 
 /// Bind the embedded node's Mesh identity in `mesh_state` (`<data>/mesh`) to this host before
 /// the child starts, refusing an identity copied from another machine (D392, J595 P2-3). See
-/// [`crate::embedded_mesh_state::bind_to_host`].
+/// [`crate::mesh_host_binding::bind_to_host`].
 ///
 /// # Errors
 /// `InvalidConfiguration` when the identity is bound to another host, the folder or record is
@@ -131,7 +131,7 @@ pub(super) fn relay_child_socket(
 #[cfg(target_os = "linux")]
 pub(super) async fn bind_mesh_identity_to_host(mesh_state: PathBuf) -> Result<(), ServerError> {
     let bound =
-        tokio::task::spawn_blocking(move || crate::embedded_mesh_state::bind_to_host(&mesh_state))
+        tokio::task::spawn_blocking(move || crate::mesh_host_binding::bind_to_host(&mesh_state))
             .await
             .map_err(|error| {
                 tracing::error!(

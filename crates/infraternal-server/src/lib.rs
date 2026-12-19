@@ -50,7 +50,7 @@ mod embedded_image;
 /// Binds the embedded server node's Mesh identity to this host (D392). Linux only: its one
 /// caller, the embedded start step, runs only there.
 #[cfg(target_os = "linux")]
-pub mod embedded_mesh_state;
+mod mesh_host_binding;
 mod node_bridge;
 /// The bounded run-and-wait queue of one socket's plugin calls (#556).
 mod plugin_calls;
