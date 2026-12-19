@@ -6689,12 +6689,33 @@ access (#341 B19).
      - The server reads the root-owned, read-only web files itself. The
        separate web-file service, its OS account and its unit are
        removed, and the server no longer passes every file through a
-       second process.
+       second process. How it reads them is settled by the amendment of
+       2026-12-18 below.
      - The protection that matters stays: the server's account cannot
        write those files.
      - Needs a plan and a strict review before code. No compatibility with
        the two-process layout (D548).
      - **Rejected:** keeping a second process only to read files.
+   - *Amended (owner, 2026-12-18 ~11:20 IST, #1144, B9 Q1 (c); approved
+     by kayg 2026-12-19):* the
+     server answers from memory. Asked where the mapping from a web address
+     to a file happens, kayg answered option (c) with "agreed".
+     - The server loads the checked app files into memory once, when it
+       starts, and answers every request from memory. A request never
+       touches the disk, so a bug in mapping an address to a file has no
+       file to escape to (the database and the TLS key stay out of reach).
+     - Measured on perf01 and a fresh test VM with a real release build:
+       the whole app in memory is 13.6 MB (9.6 plain, 1.8 brotli, 2.2
+       gzip), about what the separate web service cost (12 to 14 MB). A
+       small page takes 0.09 ms against 0.13 ms; a full first load of 395
+       files takes 17 ms typical and 71 ms slowest, against 19 ms and
+       128 ms. Server start to first answer is unchanged at 230 ms.
+     - This is how D538's "holds in memory" is built; D538 otherwise
+       stands.
+     - **Rejected:** (a) keeping the separate web service (safest against
+       a mapping bug, but keeps the extra process and account); (b)
+       reading files from disk per request (a mapping bug could read the
+       database or the TLS key).
 
 437. **A device proves its ID with its enrolment key (owner, 2026-12-03,
      #580; extends D427 and applies D434):** when a client binds a Console
