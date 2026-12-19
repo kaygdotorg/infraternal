@@ -8778,6 +8778,8 @@ access (#341 B19).
      self-hosted server that sits behind the person's own HTTPS proxy. The
      full text of this amendment is still open with kayg; only these three
      answers are recorded here.
+     - *Superseded on 2026-12-19 by the owner (#1124):* replaced by the
+       amendment of 2026-12-17 and 2026-12-18 below.
      - **Q2 (a): both modes are permanent.** kayg said "So it should be
        both, in the sense that the server could end its own HTTPS as well as
        it could trust a reverse proxy that's basically configured by the
@@ -8796,6 +8798,76 @@ access (#341 B19).
        networks.
      - **Rejected:** trust by address; a proof that always needs two outside
        networks.
+   - *Amended (owner, 2026-12-17 and 2026-12-18, #1124; approved by kayg
+     2026-12-19):* a self-hosted
+     server's web app may sit behind the person's own HTTPS proxies. On
+     2026-12-17 kayg said "So it should be both, in the sense that the
+     server could end its own HTTPS as well as it could trust a reverse
+     proxy that's basically configured by the admin on the node where the
+     server runs." (Q2 (a)), "i feel like this is a simple solution, can't
+     we just tell the infraternal server which proxies to trust?" (Q4) and
+     "agreed" (Q5 (a)). On 2026-12-18 kayg asked of the first text "how can
+     we simplify?", agreed to one way in, the proxy's own certificate
+     ("agreed"), asked "why one trusted proxy? can we not have multiple?",
+     agreed to several side by side, each with its own certificate and no
+     chains ("agreed"), and approved this text with Q-TEXT (a) ("agreed").
+     - **Modes.** Behind the person's proxies and direct (D555) are both
+       permanent. Behind-proxy mode is the one exception to "port 443 is
+       the edge's ... every service ends its own TLS" above: the person's
+       proxy ends the outer HTTPS for a self-hosted server. Hosted
+       instances keep D477. D291 holds: no extra port is opened for joins.
+     - **What a proxy controls.** All outer HTTPS, including device
+       connections carried over HTTPS. It can read and change those
+       requests and the app files as delivered. Inner protocols (device
+       mutual TLS #559, WireGuard) keep their content from it. Extension
+       verification of the signed app (D491 Q2) detects changed app code
+       only when the browser uses the verifying extension.
+     - **How the server knows a proxy.** Only by that proxy's own
+       certificate from this server's private CA, proven in every TLS
+       handshake. Only keys in the server's root-owned list reach the app.
+       Trust never comes from an IP address, an OS account on its own, or
+       an HTTP header, and there is no plain TCP backend. Several proxies
+       may be listed, each with its own key. For a proxy on the same
+       computer, its key file can be owned by that proxy's OS account; for
+       a proxy elsewhere, the key file is root-owned and the person copies
+       it there.
+     - **Adding, removing and reset.** A proxy is trusted as soon as it is
+       added: its normal requests reach the app before its test, after a
+       failed or skipped test, and until it is removed. Adding a proxy,
+       removing one, or changing settings restarts the server once, so
+       existing proxies drop briefly. After that one restart, the server
+       stays up while the person sets up the proxy and runs its test.
+       After a successful removal, no connection admitted under that key
+       remains, and the key is refused. A reset replaces the server's
+       private CA and removes every proxy; each one stays disconnected
+       until it is added again with a new key.
+     - **The proxy's own settings are printed, never written (Q-WATCH (a),
+       "agreed").** `server proxy add` prints the settings file for the
+       proxy; the person checks it and installs it. infraternal never
+       writes into another program's folders, the same rule D555 E3 sets
+       for `init`.
+     - **The visitor's address.** One proxy per request, no chains. The
+       server takes the last X-Forwarded-For value. With the printed
+       settings, a CDN in front means the CDN's address is used. Addresses
+       shown to people are labelled as reported.
+     - **The self-test.** After adding, one test request is sent through
+       the proxy, unless the person skips it with `--no-wait`. It passes
+       only if the request arrives on that proxy's key with a final address
+       that isn't one of the fake addresses the test sent. A failed or
+       skipped test is reported, and the proxy stays trusted until removed.
+       The test cannot catch proxy settings that trust forwarded addresses
+       from other networks, route changes made later, or a proxy that
+       always sends the same fixed address. A proxy set up to pass a
+       visitor's own X-Forwarded-For through unchanged lets that visitor
+       choose the address the server sees.
+     - **What turns on behind-proxy mode (Q5 (a)).** The proof runs from the
+       server's own two addresses, or from two outside networks.
+     - **Rejected.** Trust by address; recognizing a same-computer proxy by
+       its OS account alone (the 2026-12-17 Q4 text); plain TCP; a Unix
+       socket channel; chains; exactly one trusted proxy; (b) requiring a
+       passed test before a new proxy is trusted; writing the proxy's
+       settings into its watched folder; a proof that always needs two
+       outside networks.
 
 538. **The server serves the app files itself, only from the signed bundle
      it holds in memory (owner, 2026-12-13, #930; amends D436's separate
