@@ -146,6 +146,11 @@ tokio-tungstenite.workspace = true
 # Exercise the existing server HTTP/2 and OpenSSL stack over real TLS in auth tests.
 h2 = "0.4"
 
+# The browser auth fixture finishes the real owner setup with a stand-in host (#1171).
+[[example]]
+name = "browser_auth"
+required-features = ["test-support"]
+
 [[example]]
 name = "remote_ca_bench"
 required-features = ["remote"]
