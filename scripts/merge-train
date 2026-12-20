@@ -3,8 +3,8 @@
 
 Before the train, each job merged current `dev` into its branch and re-ran the full gate on that
 merge, and started again whenever `dev` moved first. Now a job gates its own head once (the full
-`scripts/verify fast` locally; the `Gate` workflow runs the scripts lane on every branch push)
-and marks it ready:
+`scripts/verify fast` locally, and its kit on the build hosts) and marks it ready. The train reads
+no per-branch CI status (#1173): the train's gate on the merged batch is the one CI verdict.
 
     scripts/merge-train ready j1234-thing --message-file msg.txt   # job or orchestrator
     scripts/merge-train status                                     # what is ready, what is green
@@ -14,7 +14,7 @@ and marks it ready:
 
 The queue lives in git, so the train itself keeps no state between runs:
 
-- `ready/<name>` is an annotated tag on the exact commit that passed its branch gate. Its message
+- `ready/<name>` is an annotated tag on the exact commit that passed its own gate and kit. Its message
   is the merge message, with the issue number (`#N`). Pushing it starts the `Merge train`
   workflow (`.forgejo/workflows/train.yml`). Pushing it again moves the mark to a new commit.
 - `green/<n>` is an annotated tag on every `dev` commit the train gated green, numbered 1, 2, 3...
@@ -22,9 +22,9 @@ The queue lives in git, so the train itself keeps no state between runs:
 
 What `run` does:
 
-1. Collect the ready tags, oldest first. A branch whose own gate failed is dropped; one whose
-   gate is still running (or never ran) waits for a later train. The first `--batch` (4) of the
-   rest form the batch.
+1. Collect the ready tags, oldest first, skipping branches already in `dev`. The ready mark is
+   the admission: the train reads no per-branch CI status (#1173). The first `--batch` (4) form
+   the batch.
 2. Merge them onto `dev` in order, each with `--no-ff` and its message. A conflict drops only that
    branch.
 3. Run the full gate once on the result.
@@ -37,10 +37,10 @@ What `run` does:
    front half first, so the good part still lands and the culprit is found by its own red gate.
 6. Every landed or dropped branch gets a comment on its issue, with a link to the run.
 
-Every step is plain git plus three Forgejo API calls (read a commit's gate status, comment on an
-issue, set a commit status). In CI they use the run's automatic token, which reaches only this
-repository and expires with the run; the train stores no secret. `--dry-run` gates for real but
-moves only a private ref and posts nothing, for measurements.
+Every step is plain git plus two Forgejo API calls (comment on an issue, set a commit status). In
+CI they use the run's automatic token, which reaches only this repository and expires with the
+run; the train stores no secret. `--dry-run` gates for real but moves only a private ref and posts
+nothing, for measurements.
 """
 
 import argparse
@@ -89,12 +89,6 @@ WARM_GATE_GUESS = 30 * 60
 DRY_DEV = "refs/merge-train/dry-dev"
 # Who the train's merge commits and green tags are from (the repository's one identity).
 IDENTITY = ["-c", "user.name=kayg", "-c", "user.email=mail@kayg.org"]
-# The commit status the branch push leaves: "<workflow name> / <job name> (<event>)", compared
-# exactly, so a similarly named job or a run for another event never counts. Branch pushes run
-# only the scripts lane (#1046), so the job is `verify scripts`; the train still runs the full
-# gate on each merged batch. `MERGE_TRAIN_GATE_CONTEXT` replaces it when the workflow or job is
-# renamed.
-GATE_CONTEXT = os.environ.get("MERGE_TRAIN_GATE_CONTEXT", "Gate / verify scripts (push)")
 
 
 class TrainError(Exception):
@@ -238,40 +232,10 @@ class Forge:
             text = answer.read()
         return json.loads(text) if text else None
 
-    def gate_state(self, sha):
-        """The branch push's scripts-lane result for `sha`: success, failure, pending or missing.
-
-        Several runs can leave a status on one commit (this train's own run does too, because the
-        ready tag points at the branch commit), so only the gate's context is read. The newest
-        status per context wins, as the forge reports it.
-
-        When the forge cannot be asked (network, a 5xx, an answer that is not JSON), the branch
-        counts as pending: it keeps its mark and waits for a later train, and one unreachable
-        API call never stops the train or drops a branch.
-        """
-        try:
-            answer = self.call("GET", f"/commits/{sha}/status")
-        except (urllib.error.URLError, OSError, ValueError) as error:
-            log("gate_state_unknown", sha=sha, error=str(error)[:300])
-            return "pending"
-        # An empty answer (None) or an unexpected shape reads as "no statuses yet".
-        statuses = answer.get("statuses") if isinstance(answer, dict) else None
-        if not isinstance(statuses, list):
-            statuses = []
-        states = [s.get("status") or s.get("state") for s in statuses
-                  if isinstance(s, dict) and s.get("context") == GATE_CONTEXT]
-        if not states:
-            return "missing"
-        if any(state in ("failure", "error") for state in states):
-            return "failure"
-        if all(state == "success" for state in states):
-            return "success"
-        return "pending"
-
     def comment(self, issue, body):
         """Comment on `issue`, or on the train's own issue when the branch named none. A failed
         comment is logged, never fatal: dev is already right, and the run log has the details.
-        An answer that is not JSON (ValueError) counts as a failed call, as in gate_state."""
+        An answer that is not JSON (ValueError) counts as a failed call."""
         issue = issue or self.issue
         if not issue:
             return
@@ -291,14 +255,10 @@ class Forge:
 
 
 class LocalForge:
-    """Stands in for Forgejo when the train runs by hand with `--no-forge`: every branch gate
-    counts as green and comments are printed instead of posted."""
+    """Stands in for Forgejo when the train runs by hand with `--no-forge`: comments are printed
+    instead of posted and no status is set."""
 
     run_url = None
-
-    def gate_state(self, sha):
-        """Assume the branch gate passed; the operator checked it."""
-        return "success"
 
     def comment(self, issue, body):
         """Print the comment the train would post."""
@@ -470,7 +430,8 @@ class Train:
     # Train -------------------------------------------------------------------------------------
 
     def collect(self):
-        """Read the queue and sort it: entries to merge now, and drop the ones that cannot."""
+        """Read the queue: every ready entry not yet in `dev` and not already handled in this run,
+        oldest first. A ready mark is enough; no per-branch CI status is read (#1173)."""
         base = self.dev()
         ready = []
         for entry in ready_entries(self.git):
@@ -480,13 +441,7 @@ class Train:
                 log("already_in_dev", name=entry["name"], sha=entry["sha"])
                 self.unmark(entry)
                 continue
-            state = self.forge.gate_state(entry["sha"])
-            if state == "success":
-                ready.append(entry)
-            elif state == "failure":
-                self.drop(entry, "its own branch gate failed")
-            else:
-                log("waiting", name=entry["name"], sha=entry["sha"], branch_gate=state)
+            ready.append(entry)
         return ready
 
     def gate_estimate(self):
@@ -703,7 +658,7 @@ def main(argv=None):
                      help="private TMPDIR for the gate; keep it short (test sockets live under it)")
     run.add_argument("--target", type=Path, required=True, help="the gate's build folder")
     run.add_argument("--dry-run", action="store_true", help="gate for real, move only a private ref, post nothing")
-    run.add_argument("--no-forge", action="store_true", help="by hand: assume branch gates passed, print comments")
+    run.add_argument("--no-forge", action="store_true", help="by hand: print comments instead of posting them")
     copy = sub.add_parser("mirror", help="copy dev and main to the public mirror (orchestrator)")
     copy.add_argument("--to", required=True, help="the mirror's remote name or URL")
     args = parser.parse_args(argv)

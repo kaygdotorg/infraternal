@@ -3,9 +3,9 @@
 
 Each case builds a throwaway bare "origin", a seed clone that makes the job branches and their
 `ready/*` tags, and the train's own clone (the CI workspace). The train drives them for real with
-git; only Forgejo and the gate are stand-ins: `FakeForge` answers the branch-gate status and keeps
-comments, and `FakeGate` is red when the candidate tree contains a file named `BAD`, like a
-failing test in that branch. No network, no build host, no forge.
+git; only Forgejo and the gate are stand-ins: `FakeForge` keeps comments and statuses (the
+train reads no branch CI status, #1173), and `FakeGate` is red when the candidate tree contains
+a file named `BAD`, like a failing test in that branch. No network, no build host, no forge.
 """
 
 import contextlib
@@ -30,16 +30,14 @@ mt.log = lambda event, **fields: None  # keep the test output to unittest's own 
 
 
 class FakeForge:
-    """Stands in for Forgejo: per-commit branch-gate states (default green) and kept comments."""
+    """Stands in for Forgejo: keeps comments and statuses. It has no way to report a branch's CI
+    status on purpose: the train reads none (#1173), and a call to one would fail the case."""
 
     run_url = "https://forge.invalid/run/1"
 
     def __init__(self):
-        self.states, self.comments, self.statuses = {}, [], []
-
-    def gate_state(self, sha):
-        """The branch gate's state for `sha`, green unless a case set another."""
-        return self.states.get(sha, "success")
+        """Start with no comments and no statuses."""
+        self.comments, self.statuses = [], []
 
     def comment(self, issue, body):
         """Keep the comment instead of posting it."""
@@ -217,18 +215,20 @@ class TrainTests(unittest.TestCase):
         self.assertEqual(len(self.gate.gated), 1)
         self.assertIn("does not merge cleanly", [b for i, b in self.forge.comments if i == 31][0])
 
-    def test_branch_gate_states(self):
-        """A failed branch gate drops the branch; a running one keeps its mark for a later train."""
-        failed = self.branch("j1-failed", {"a.rs": "a\n"}, issue=41)
-        running = self.branch("j2-running", {"b.rs": "b\n"})
-        self.forge.states = {failed: "failure", running: "pending"}
-        summary = self.train().run()
-        self.assertEqual(summary["landed"], [])
-        self.assertEqual([e["name"] for e in summary["dropped"]], ["j1-failed"])
-        self.assertEqual(self.gate.gated, [])
-        self.assertIsNone(self.remote("refs/tags/ready/j1-failed"))
-        self.assertIsNotNone(self.remote("refs/tags/ready/j2-running"))
-        self.assertIn("branch gate failed", self.forge.comments[0][1])
+    def test_ready_mark_alone_admits_a_branch(self):
+        """A ready branch with no CI status of its own is batched and lands (#1173): the ready mark
+        is the admission and the batch gate the verdict, so a branch needs no CI run of its own.
+        The train asks the forge only to comment and to set the green status, never to read one."""
+        sha = self.branch("j1-a", {"a.rs": "a\n"}, issue=41)
+        calls = []
+        forge = mt.Forge("https://forge.invalid", "o/r", "unused")
+        forge.call = lambda method, path, body=None: calls.append((method, path))
+        summary = mt.Train(self.git, forge, self.gate).run()
+        self.assertEqual([e["name"] for e in summary["landed"]], ["j1-a"])
+        self.assertEqual(len(self.gate.gated), 1)
+        self.assertTrue(self.git.ok("merge-base", "--is-ancestor", sha, self.remote("refs/heads/dev")))
+        self.assertEqual(sorted({method for method, _ in calls}), ["POST"], calls)
+        self.assertFalse([path for _, path in calls if path.startswith("/commits/")], calls)
 
     def test_more_than_a_batch_runs_several_batches(self):
         """Six ready branches go in two batches (4 + 2): two gates, `green/1` and `green/2`."""
@@ -332,9 +332,8 @@ class TrainTests(unittest.TestCase):
 
     def test_dry_run_drops_a_branch_once(self):
         """A dry run keeps the ready tags, so a dropped branch must not be dropped on every pass."""
-        failed = self.branch("j1-failed", {"a.rs": "a\n"})
+        self.branch("j1-failed", {"BAD": "red\n"})
         self.branch("j2-ok", {"b.rs": "b\n"})
-        self.forge.states = {failed: "failure"}
         summary = self.train(dry_run=True).run()
         self.assertEqual([e["name"] for e in summary["dropped"]], ["j1-failed"])
         self.assertEqual([e["name"] for e in summary["landed"]], ["j2-ok"])
@@ -483,48 +482,7 @@ class TrainTests(unittest.TestCase):
 
 
 class ForgeStatusTests(unittest.TestCase):
-    """How the branch gate's result is read from Forgejo's combined commit status."""
-
-    def state(self, statuses):
-        """The gate state the train reads from these statuses, with the API call stubbed."""
-        forge = mt.Forge("https://forge.invalid", "o/r", "unused")
-        forge.call = lambda method, path, body=None: {"statuses": statuses}
-        return forge.gate_state("0" * 40)
-
-    def test_only_the_branch_gate_counts(self):
-        """The train's own status on the same commit (a tag push) is ignored."""
-        gate = {"context": "Gate / verify scripts (push)", "status": "success"}
-        train = {"context": "Merge train / train (push)", "status": "failure"}
-        self.assertEqual(self.state([gate, train]), "success")
-        self.assertEqual(self.state([train]), "missing")
-        self.assertEqual(self.state([]), "missing")
-
-    def test_context_is_exact(self):
-        """Only `Gate / verify scripts (push)` counts: not an event, lane, job or caller status."""
-        other_event = {"context": "Gate / verify scripts (pull_request)", "status": "failure"}
-        longer = {"context": "Gate / verify scripts-nightly (push)", "status": "failure"}
-        caller = {"context": "Gate / scripts (push)", "status": "failure"}
-        other_lanes = [{"context": name, "status": "failure"}
-                       for name in ("Gate / verify tests (push)", "Gate / verify host (push)",
-                                    "Gate / verify cross (push)")]
-        gate = {"context": "Gate / verify scripts (push)", "status": "success"}
-        self.assertEqual(self.state([other_event, longer, caller, *other_lanes, gate]), "success")
-        self.assertEqual(self.state([other_event, longer, caller, *other_lanes]), "missing")
-        # The reusable workflow's caller status is not the lane gate even when it succeeds.
-        self.assertEqual(self.state([{"context": "Gate / scripts (push)", "status": "success"}]), "missing")
-
-    def test_unreachable_forge_or_empty_answer_is_pending_or_missing(self):
-        """An API error keeps the branch waiting; an empty or odd answer means no status yet."""
-        forge = mt.Forge("https://forge.invalid", "o/r", "unused")
-        for error in (urllib.error.URLError("down"), urllib.error.HTTPError("u", 502, "bad", {}, None),
-                      TimeoutError("slow"), ValueError("not json")):
-            def fail(method, path, body=None, error=error):
-                raise error
-            forge.call = fail
-            self.assertEqual(forge.gate_state("0" * 40), "pending", error)
-        for answer in (None, [], {"statuses": None}, {"statuses": "x"}):
-            forge.call = lambda method, path, body=None, answer=answer: answer
-            self.assertEqual(forge.gate_state("0" * 40), "missing", answer)
+    """The train's two Forgejo calls, a comment and a commit status, and how they fail."""
 
     def test_comment_and_status_failures_are_not_fatal(self):
         """A comment or status call that fails, or whose answer is not JSON, is logged and the
@@ -537,11 +495,6 @@ class ForgeStatusTests(unittest.TestCase):
             forge.call = fail
             forge.comment(7, "landed")
             forge.set_status("0" * 40, "green")
-
-    def test_running_and_failed(self):
-        """A running gate is pending; a failed or errored one is failure."""
-        self.assertEqual(self.state([{"context": "Gate / verify scripts (push)", "status": "pending"}]), "pending")
-        self.assertEqual(self.state([{"context": "Gate / verify scripts (push)", "status": "error"}]), "failure")
 
 
 class GateEnvTests(unittest.TestCase):
