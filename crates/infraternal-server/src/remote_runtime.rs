@@ -211,7 +211,7 @@ pub struct RemoteService {
     pub clock_health: Arc<crate::clock_health::ClockHealth>,
 }
 
-/// Coordinate terminal opens, login restoration and device promotion.
+/// Coordinate terminal opens and device promotion.
 #[cfg(any(feature = "mesh", feature = "ssh", test))]
 mod admission;
 #[cfg(any(feature = "mesh", test))]

@@ -1,14 +1,14 @@
 //! Keep terminal opens and upgrades mutually safe without holding a lock across network calls.
+//!
+//! Opens are admitted only where a browser terminal opens over the mesh (`session_permit`), so the
+//! open side is compiled with `mesh` (or tests); the promotion side that blocks opens is compiled
+//! with `ssh` (or tests), where root upgrades run.
 
 use super::RemoteHosts;
-#[cfg(any(feature = "mesh", test))]
-use crate::embedded::EmbeddedAgent;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering as AtomicOrdering},
 };
-#[cfg(any(feature = "mesh", test))]
-use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -22,9 +22,6 @@ pub(super) struct TerminalAdmission {
     pub(super) state: AtomicUsize,
     /// Wakes the single promotion that is waiting for admitted opens to finish.
     opens_drained: Notify,
-    /// Serializes the new enrollment's one-time restore across simultaneous shell opens.
-    #[cfg(any(feature = "mesh", test))]
-    login_restore: Mutex<()>,
 }
 
 /// Why a host's terminal admission turned an open away.
@@ -32,6 +29,7 @@ pub(super) struct TerminalAdmission {
 /// Only [`AdmissionRefused::Upgrading`] tells the person the host is being upgraded (D393), so it
 /// must come from the promotion guard's own bit and nothing else: a broken admission map would
 /// otherwise make every host look "being upgraded" for good.
+#[cfg(any(feature = "mesh", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmissionRefused {
     /// A root upgrade (D376) holds this host's admission closed. It reopens by itself when the
@@ -42,88 +40,10 @@ pub(crate) enum AdmissionRefused {
 }
 
 /// Keeps a remote terminal open inside its admission window until its row is persisted.
+#[cfg(any(feature = "mesh", test))]
 pub(crate) struct TerminalOpenGuard {
     /// Its count keeps a promotion from passing the final session census.
     admission: Arc<TerminalAdmission>,
-}
-
-#[cfg(any(feature = "mesh", test))]
-impl TerminalOpenGuard {
-    /// A new, passkey-approved system enrollment can carry one durable restore.
-    /// The host must have consumed the matching join receipt and acknowledged the
-    /// restore before we spend it. An ordinary reconnect never creates a grant.
-    pub(crate) async fn restore_approved_login(
-        &self,
-        pool: &sqlx::SqlitePool,
-        host: Uuid,
-        person: Uuid,
-        actor: &EmbeddedAgent,
-    ) -> Result<(), crate::embedded::AgentError> {
-        use crate::embedded::AgentError;
-        let _restore = self.admission.login_restore.lock().await;
-        let owner = person.to_string();
-        let pending: Option<bool> = sqlx::query_scalar(
-            "SELECT login_restore_pending FROM remote_hosts h
-             JOIN users u ON u.id=h.owner_id
-             WHERE h.id=? AND h.owner_id=? AND h.revoked_at IS NULL AND u.removed_at IS NULL
-               AND h.mode='rootful' AND h.device_approved=1
-               AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0)
-               AND NOT EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=h.id)
-               AND EXISTS(SELECT 1 FROM remote_join_tokens j WHERE j.host_id=h.id AND j.consumed_at IS NOT NULL)",
-        )
-        .bind(host.as_bytes().as_slice())
-        .bind(&owner)
-        .fetch_optional(pool)
-        .await
-        .map_err(|_| AgentError::Unavailable)?;
-        match pending {
-            Some(false) => return Ok(()),
-            Some(true) => {}
-            None => return Err(AgentError::Unavailable),
-        }
-        actor.restore_login(person).await?;
-        sqlx::query("UPDATE remote_hosts SET login_restore_pending=0 WHERE id=? AND owner_id=?")
-            .bind(host.as_bytes().as_slice())
-            .bind(owner)
-            .execute(pool)
-            .await
-            .map_err(|_| AgentError::Unavailable)?;
-        Ok(())
-    }
-
-    /// [`TerminalOpenGuard::restore_approved_login`] in a task of its own, awaited here.
-    ///
-    /// A browser that goes away drops its request's future. Dropped between the device's
-    /// reply and the cleared flag, the restore would stay owed and be sent again on the next
-    /// open. The task finishes the restore whatever happens to the caller, and holds its own
-    /// admission so a root upgrade still waits for it (D393). It is bounded by the restore's
-    /// own 10 s call time.
-    ///
-    /// # Errors
-    /// [`AgentError::Unavailable`](crate::embedded::AgentError) when the admission closed for
-    /// an upgrade or the task failed, else whatever the restore answered.
-    #[cfg(feature = "mesh")]
-    pub(crate) async fn restore_approved_login_to_completion(
-        &self,
-        pool: &sqlx::SqlitePool,
-        host: Uuid,
-        person: Uuid,
-        actor: &EmbeddedAgent,
-    ) -> Result<(), crate::embedded::AgentError> {
-        use crate::embedded::AgentError;
-        let guard = self
-            .admission
-            .admit()
-            .map_err(|_| AgentError::Unavailable)?;
-        let (pool, actor) = (pool.clone(), actor.clone());
-        tokio::spawn(async move {
-            guard
-                .restore_approved_login(&pool, host, person, &actor)
-                .await
-        })
-        .await
-        .map_err(|_| AgentError::Unavailable)?
-    }
 }
 
 /// Keeps a host's terminal-open admission closed for one complete promotion.
@@ -144,6 +64,7 @@ impl TerminalAdmission {
     /// The refusal names its cause: the promotion bit is `Upgrading`, a full counter is
     /// `Unavailable`. Both are read from the same atomic word the open would claim, so the reason
     /// is exact at the moment of refusal.
+    #[cfg(any(feature = "mesh", test))]
     fn admit(self: &Arc<Self>) -> Result<TerminalOpenGuard, AdmissionRefused> {
         let mut current = self.state.load(AtomicOrdering::Acquire);
         loop {
@@ -204,6 +125,7 @@ impl TerminalAdmission {
     }
 }
 
+#[cfg(any(feature = "mesh", test))]
 impl Drop for TerminalOpenGuard {
     /// Release this open and wake a promotion when it was the final in-flight one.
     fn drop(&mut self) {
@@ -238,8 +160,6 @@ impl RemoteHosts {
         let admission = Arc::new(TerminalAdmission {
             state: AtomicUsize::new(0),
             opens_drained: Notify::new(),
-            #[cfg(any(feature = "mesh", test))]
-            login_restore: Mutex::new(()),
         });
         admissions.insert(id, Arc::downgrade(&admission));
         Ok(admission)
@@ -250,6 +170,7 @@ impl RemoteHosts {
     /// The error says why (see [`AdmissionRefused`]); a poisoned admission map is `Unavailable`,
     /// never `Upgrading`. Callers check that the person owns the host first, so the upgrade state
     /// is only ever told to the host's owner.
+    #[cfg(any(feature = "mesh", test))]
     pub(crate) fn admit_terminal_open(
         &self,
         id: Uuid,

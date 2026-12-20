@@ -40,12 +40,12 @@ const COMMAND_CAPACITY: usize = 64;
 pub(crate) const PRIVILEGE_INPUT_BYTES: usize = 2 * 1024 * 1024;
 // Trusted lifecycle requests have their own mailbox and never consume ordinary
 // command or pending-call quota. Only authorized host removal can produce them.
-// Call ids are opaque u32 values on the wire. Only opportunistic login
-// preparations use this bit, so late canceled replies can be discarded without
-// accepting an unknown result for an ordinary action or restarting terminals.
-const PREPARATION_CALL_BIT: u32 = 1 << 31;
+// Call ids are opaque u32 values on the wire. Only login revocations use this
+// bit, so a late reply to a cancelled one can be discarded without accepting an
+// unknown result for an ordinary action or restarting terminals.
 const RETIREMENT_CALL_BIT: u32 = 1 << 30;
-const BACKGROUND_CALL_BITS: u32 = PREPARATION_CALL_BIT | RETIREMENT_CALL_BIT;
+/// Every call-id bit that marks a background call whose late reply may be discarded.
+const BACKGROUND_CALL_BITS: u32 = RETIREMENT_CALL_BIT;
 // A full output queue retires only that attachment; reconnect replays from its last offset.
 /// Each browser stream's output queue, bounded in bytes tied to the credit window [D381, #477].
 #[path = "embedded_output_queue.rs"]
@@ -863,55 +863,6 @@ impl EmbeddedAgent {
             .map_err(|_| AgentError::Unavailable)?;
         result.await.map_err(|_| AgentError::Unavailable)?
     }
-    /// Prepare one person's host login in advance without starting a terminal.
-    #[cfg_attr(not(feature = "ssh"), allow(dead_code))]
-    pub async fn prepare_login(
-        &self,
-        person: uuid::Uuid,
-        account: Option<String>,
-        grant: LoginGrant,
-    ) -> Result<(), AgentError> {
-        let (reply, result) = oneshot::channel();
-        self.commands
-            .send(Command::PrepareLogin {
-                login: PersonLogin {
-                    person,
-                    account,
-                    grant,
-                },
-                reply,
-            })
-            .await
-            .map_err(|_| AgentError::Unavailable)?;
-        result.await.map_err(|_| AgentError::Unavailable)??;
-        Ok(())
-    }
-
-    /// Apply a passed enrollment's explicit login restore and require the host's durable receipt.
-    #[cfg(all(feature = "remote", any(feature = "mesh", feature = "ssh", test)))]
-    pub(crate) async fn restore_login(&self, person: uuid::Uuid) -> Result<(), AgentError> {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Restored {
-            restored: bool,
-        }
-        let input = serde_json::to_vec(&serde_json::json!({"person": person}))
-            .map_err(|_| AgentError::Rejected)?;
-        let reply = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            self.call("terminal.login.restore".into(), input),
-        )
-        .await
-        .map_err(|_| AgentError::Unavailable)??;
-        if reply.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
-            && serde_json::from_slice::<Restored>(&reply).is_ok_and(|reply| reply.restored)
-        {
-            Ok(())
-        } else {
-            Err(AgentError::Unavailable)
-        }
-    }
-
     /// Calls one bounded action declared by the embedded agent's plugin registry.
     pub async fn call(
         &self,
@@ -1225,10 +1176,6 @@ enum Command {
         size: TerminalSize,
         login: Option<PersonLogin>,
         reply: oneshot::Sender<Result<TerminalOpened, AgentError>>,
-    },
-    PrepareLogin {
-        login: PersonLogin,
-        reply: oneshot::Sender<Result<Vec<u8>, AgentError>>,
     },
     #[cfg(feature = "remote")]
     RevokeLogin {
@@ -1746,7 +1693,6 @@ fn name_removed_publication(
 enum PendingCall {
     #[cfg(feature = "remote")]
     Revoke(oneshot::Sender<Result<Revoked, AgentError>>),
-    Preparation(oneshot::Sender<Result<Vec<u8>, AgentError>>),
     Action(ActionReply),
     Open(oneshot::Sender<Result<TerminalOpened, AgentError>>),
     #[cfg(feature = "remote")]
@@ -1764,9 +1710,6 @@ impl PendingCall {
                 let _ = reply.send(Err(error));
             }
             Self::Action(reply) => reply.finish(Err(error)),
-            Self::Preparation(reply) => {
-                let _ = reply.send(Err(error));
-            }
             #[cfg(feature = "remote")]
             Self::Control(reply) => {
                 let _ = reply.send(Err(error));
@@ -2749,7 +2692,7 @@ async fn process_command(
                 let _ = reply.send(Err(AgentError::Unsupported));
                 return true;
             }
-            prune_cancelled_preparations(pending);
+            prune_cancelled_revokes(pending);
             if json.len() > infraternal_plugin_api::channel::MAX_CONTROL_JSON
                 || pending
                     .values()
@@ -2790,7 +2733,7 @@ async fn process_command(
                 let _ = reply.send(Err(AgentError::Unavailable));
                 return false;
             }
-            prune_cancelled_preparations(pending);
+            prune_cancelled_revokes(pending);
             if ordinary_pending(pending) >= COMMAND_CAPACITY {
                 let _ = reply.send(Err(AgentError::Unavailable));
                 return true;
@@ -2828,48 +2771,6 @@ async fn process_command(
             pending.insert(call_id, PendingCall::Open(reply));
             true
         }
-        Command::PrepareLogin { login, reply } => {
-            if reply.is_closed() {
-                return true;
-            }
-            #[cfg(feature = "remote")]
-            if let Peer::Remote(link) = &connection.peer
-                && link.admit_operation().await.is_err()
-            {
-                let _ = reply.send(Err(AgentError::Unavailable));
-                return false;
-            }
-            // A timeout may cancel this receiver during a remote ledger check.
-            if reply.is_closed() {
-                return true;
-            }
-            prune_cancelled_preparations(pending);
-            if ordinary_pending(pending) >= COMMAND_CAPACITY {
-                let _ = reply.send(Err(AgentError::Unavailable));
-                return true;
-            }
-            let Some(call_id) = allocate_call_id(connection, pending, PREPARATION_CALL_BIT) else {
-                let _ = reply.send(Err(AgentError::Unavailable));
-                return true;
-            };
-            let Ok(json) = serde_json::to_vec(
-                &serde_json::json!({"uid":connection.execution_uid,"person":login.person,"account":login.account,"grant":login.grant,"cols":80,"rows":24}),
-            ) else {
-                let _ = reply.send(Err(AgentError::Protocol));
-                return true;
-            };
-            let frame = Frame::Call {
-                call_id,
-                action_id: "terminal.login.prepare",
-                input_json: &json,
-            };
-            if !write_frame(connection, CONTROL_STREAM, &frame).await {
-                let _ = reply.send(Err(AgentError::Unavailable));
-                return false;
-            }
-            pending.insert(call_id, PendingCall::Preparation(reply));
-            true
-        }
         #[cfg(feature = "remote")]
         Command::RevokeLogin {
             person,
@@ -2877,7 +2778,7 @@ async fn process_command(
             reply,
         } => {
             // Once queued, cleanup remains owned even if its caller times out.
-            prune_cancelled_preparations(pending);
+            prune_cancelled_revokes(pending);
             // Pending ordinary calls and other people cannot fence lifecycle
             // requests. Canceled recipients are pruned; host cleanup survives.
             let Some(call_id) = allocate_call_id(connection, pending, RETIREMENT_CALL_BIT) else {
@@ -2928,7 +2829,7 @@ async fn process_command(
             mut input_json,
             reply,
         } => {
-            prune_cancelled_preparations(pending);
+            prune_cancelled_revokes(pending);
             if ordinary_pending(pending) >= COMMAND_CAPACITY {
                 reply.finish(Err(AgentError::Unavailable));
                 return true;
@@ -3215,16 +3116,15 @@ async fn process_command(
     }
 }
 
-// Receiver cancellation frees bounded admission on the next control request.
-// The preparation namespace handles any later reply without retaining tombstones.
-fn prune_cancelled_preparations(pending: &mut HashMap<u32, PendingCall>) {
-    pending.retain(|_, call| {
-        #[cfg(feature = "remote")]
-        if let PendingCall::Revoke(reply) = call {
-            return !reply.is_closed();
-        }
-        !matches!(call, PendingCall::Preparation(reply) if reply.is_closed())
-    });
+/// Drop pending login revocations whose caller went away, freeing their budget on the next
+/// control request. A later reply to one carries [`RETIREMENT_CALL_BIT`] and is discarded, so
+/// no tombstone is kept. Ordinary calls are never pruned: their late replies must still find
+/// their entry. Without `remote` there are no revocations and nothing to prune.
+fn prune_cancelled_revokes(pending: &mut HashMap<u32, PendingCall>) {
+    #[cfg(feature = "remote")]
+    pending.retain(|_, call| !matches!(call, PendingCall::Revoke(reply) if reply.is_closed()));
+    #[cfg(not(feature = "remote"))]
+    let _ = pending;
 }
 
 fn allocate_call_id(
@@ -3443,7 +3343,7 @@ async fn process_incoming(
         Incoming::Activate => false,
         Incoming::Result { call_id, ok, json } => {
             let Some(call) = pending.remove(&call_id) else {
-                // A preparation or cleanup timeout can win before the node reply.
+                // A cleanup timeout can win before the node reply.
                 // Unknown ordinary results still fail closed as protocol errors.
                 return call_id & BACKGROUND_CALL_BITS != 0;
             };
@@ -3461,9 +3361,6 @@ async fn process_incoming(
                     PendingCall::Action(reply) => reply
                         .finish(Err(BrowserPeerRefusal::parse(&json)
                             .map_or(AgentError::Rejected, AgentError::Refused))),
-                    PendingCall::Preparation(reply) => {
-                        let _ = reply.send(Err(AgentError::Rejected));
-                    }
                     #[cfg(feature = "remote")]
                     PendingCall::Control(reply) => {
                         let _ = reply.send(Err(AgentError::Rejected));
@@ -3542,9 +3439,6 @@ async fn process_incoming(
                     let _ = reply.send(Ok(json));
                 }
                 PendingCall::Action(reply) => reply.finish(bounded_action_result(json)),
-                PendingCall::Preparation(reply) => {
-                    let _ = reply.send(bounded_action_result(json));
-                }
             }
             true
         }

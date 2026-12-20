@@ -1,8 +1,8 @@
-//! Host ownership and pending login restoration shared by socket and bearer actions.
+//! Host ownership shared by socket and bearer actions.
 
 use super::WebSocketState;
 
-/// Read the owner's pending login restore for a live host that can run the infraternal agent.
+/// Succeed when `user` owns `host`, a live host that can run the infraternal agent.
 /// A `device` (#580) is never a place for terminals, so it answers like a host that does not exist.
 ///
 /// Run this before telling a person anything about a host the browser named: a host ID from the
@@ -14,11 +14,15 @@ pub(super) async fn owns_remote_host(
     state: &WebSocketState,
     user: &str,
     host: uuid::Uuid,
-) -> Result<bool, ()> {
-    remote_host_restore_pending(&state.pool, user, host)
+) -> Result<(), ()> {
+    if remote_host_owned(&state.pool, user, host)
         .await
         .map_err(|_| ())?
-        .ok_or(())
+    {
+        Ok(())
+    } else {
+        Err(())
+    }
 }
 
 /// Apply the same own-machine check to actions without a browser socket.
@@ -28,22 +32,24 @@ pub(crate) async fn remote_host_belongs_to<'e>(
     user: &str,
     host: uuid::Uuid,
 ) -> Result<bool, sqlx::Error> {
-    Ok(remote_host_restore_pending(db, user, host).await?.is_some())
+    remote_host_owned(db, user, host).await
 }
 
-/// Find an owned machine and report whether its login authority still needs repair.
-async fn remote_host_restore_pending<'e>(
+/// Whether `user`, not removed, owns `host`, a live host in a mode that runs the infraternal
+/// agent. The server keeps nothing about a device's logins to report with it (#1118).
+async fn remote_host_owned<'e>(
     db: impl sqlx::SqliteExecutor<'e>,
     user: &str,
     host: uuid::Uuid,
-) -> Result<Option<bool>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT h.login_restore_pending FROM remote_hosts AS h JOIN users AS u ON h.owner_id=u.id
+) -> Result<bool, sqlx::Error> {
+    let owned: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM remote_hosts AS h JOIN users AS u ON h.owner_id=u.id
          WHERE h.id=? AND h.owner_id=? AND h.revoked_at IS NULL AND u.removed_at IS NULL
            AND h.mode IN ('rootless','rootful')",
     )
     .bind(host.as_bytes().as_slice())
     .bind(user)
     .fetch_optional(db)
-    .await
+    .await?;
+    Ok(owned.is_some())
 }

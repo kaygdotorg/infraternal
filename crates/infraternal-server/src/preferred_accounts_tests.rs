@@ -292,8 +292,6 @@ async fn rootless_hosts_delegate_login_to_the_enrolled_uid() {
             resolve(&pool, "alice", "alice-token", Some(host)).await,
             Ok(None)
         );
-        #[cfg(feature = "remote")]
-        assert_eq!(resolve_for_key(&pool, "alice", host).await, Ok(None));
         change(&service, Scope::Global, None, None).await.unwrap();
     }
 }

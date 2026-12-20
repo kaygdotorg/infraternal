@@ -835,17 +835,6 @@ async fn run_socket(
         let user_id = user_id.clone();
         tokio::spawn(async move { log_refused_resume_writers(&state, &user_id, stale).await });
     }
-    // The socket owns this task and aborts it on drop. Polling preparation
-    // only inside select can hold a SQLite connection while a selected frame
-    // awaits authority from the same bounded pool, so it must progress during
-    // those awaits as well. JoinSet preserves cancellation without detaching.
-    let mut login_preparation = tokio::task::JoinSet::new();
-    login_preparation.spawn(prepare_preferred_login(
-        state.clone(),
-        user_id.clone(),
-        session_token.clone(),
-    ));
-
     // Poll plugin calls beside inbound frames; dropping this socket drops any unfinished waits.
     // Calls keep polling while this loop authorizes another frame. An in-loop
     // future can hold the only SQLite connection while the loop awaits that same
@@ -884,7 +873,6 @@ async fn run_socket(
                     loop_result = Err(());
                     break;
                 }
-                Some(_) = login_preparation.join_next(), if !login_preparation.is_empty() => {}
                 Some(reply) = plugins.recv() => {
                     let Some(wire) = plugins.accept(reply, &mut encode) else {continue;};
                     if while_authorized(&state, &user_id, &session_token, true,
@@ -1226,33 +1214,6 @@ use remote_host_access::owns_remote_host;
 pub(crate) use session_permit::{
     BrowserTerminal, GrantRefusal, browser_terminal, record_browser_open,
 };
-
-#[cfg(feature = "ssh")]
-mod login_preparation;
-
-/// Preparation belongs to the socket's `JoinSet` and advances during frame awaits.
-/// Revocation aborts its outstanding requests; offline hosts remain cold until used.
-#[cfg_attr(
-    not(feature = "ssh"),
-    expect(
-        clippy::unused_async,
-        reason = "Keep the async signature identical when the ssh feature is compiled out."
-    )
-)]
-pub(crate) async fn prepare_preferred_login(
-    state: Arc<WebSocketState>,
-    user: String,
-    token: String,
-) {
-    #[cfg(feature = "ssh")]
-    // The owning socket already watches expiry/revocation and aborts its JoinSet.
-    // Each target resolves preferences under exact session authority. A second
-    // watchdog here can cancel a SQLite checkout during a clock transition and
-    // interfere with the socket's authority read on a bounded connection pool.
-    login_preparation::prepare(state.clone(), &user, &token).await;
-    #[cfg(not(feature = "ssh"))]
-    let _ = (state, user, token);
-}
 
 /// Keep owned results behind the shared guard until its final authority check.
 /// Only value-returning operations need this slot; ordinary frames retain the

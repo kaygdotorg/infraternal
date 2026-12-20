@@ -358,7 +358,7 @@ async fn a_removed_owner_cannot_pass_the_terminal_host_check() {
     let owner = fixture.person.to_string();
     assert_eq!(
         owns_remote_host(&fixture.state, &owner, fixture.host).await,
-        Ok(false)
+        Ok(())
     );
     sqlx::query("UPDATE users SET removed_at=unixepoch() WHERE id=?")
         .bind(&owner)

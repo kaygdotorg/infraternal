@@ -61,7 +61,7 @@ async fn authorize_host(
 fn host_key(host: Option<uuid::Uuid>) -> Vec<u8> {
     host.map_or_else(Vec::new, |host| host.as_bytes().to_vec())
 }
-/// Resolve the account selection for login preparation and terminal opens.
+/// Resolve the account selection for terminal opens.
 ///
 /// A remote user-mode host resolves its enrolled execution UID in its own
 /// account database. System-mode and embedded hosts keep the per-host choice,
@@ -118,22 +118,6 @@ pub async fn resolve(
         .get(person, hash, Selection { host_id: host })
         .await
         .map(|preference| preference.account)
-}
-/// Resolve the same preference for an API-key add-host. The caller rechecks the key's
-/// `hosts:write` liveness around this read; host ownership is checked here as above.
-/// # Errors
-/// Refuses foreign/revoked hosts and unavailable storage.
-#[cfg(feature = "remote")]
-pub(crate) async fn resolve_for_key(
-    pool: &SqlitePool,
-    person: &str,
-    host: uuid::Uuid,
-) -> Result<Option<String>, &'static str> {
-    let mut tx = pool.begin().await.map_err(|_| REFUSED)?;
-    authorize_host(&mut tx, person, Some(host)).await?;
-    let preference = read(&mut tx, person, Some(host)).await?;
-    tx.commit().await.map_err(|_| REFUSED)?;
-    Ok(preference.account)
 }
 impl Backend for AccountsPlugin {
     fn get<'a>(
