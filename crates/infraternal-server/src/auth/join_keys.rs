@@ -1075,6 +1075,10 @@ impl RosterFeed {
     }
 
     /// The keeper's head, or `None` with no keeper yet or when it cannot be read.
+    ///
+    /// Only the remote runtime's Linux roster sync and tests ask for it, so it is compiled
+    /// there (#1166).
+    #[cfg(any(all(feature = "remote", target_os = "linux"), test))]
     pub(crate) async fn head(&self) -> Option<infraternal_roster::HeadTuple> {
         let keeper = self.slot.get()?.keeper.clone();
         tokio::task::spawn_blocking(move || keeper.lock().ok().map(|keeper| keeper.head()))
