@@ -8,6 +8,11 @@ import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '../..');
 const target = resolve(process.env.CARGO_TARGET_DIR || resolve(root, 'target'));
+/**
+ * The roster signer WASM: registerOwner finishes the owner setup with a roster genesis signed in it
+ * (D26 as amended on 2026-12-12, #1171). The page route serves it.
+ */
+const signerWasm = await readFile(resolve(root, 'packages/browser-signer/vendor/infraternal_browser_signer_bg.wasm'));
 const browser = await chromium.launch({ headless: true });
 try {
   for (const live of [true, false]) {
@@ -28,6 +33,10 @@ try {
       await page.route('https://auth.example.test/**', async route => {
         const request = route.request();
         if (request.method() === 'GET') {
+          if (new URL(request.url()).pathname === '/signer.wasm') {
+            await route.fulfill({ contentType: 'application/wasm', body: signerWasm });
+            return;
+          }
           await route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Native recovery verification</title>' });
           return;
         }
@@ -43,6 +52,7 @@ try {
       await page.waitForFunction(() => globalThis.recoveryBrowser !== undefined, null, { timeout: 15000 });
       await page.evaluate(async token => {
         const api = globalThis.recoveryBrowser;
+        await api.loadBrowserSignerWasm('/signer.wasm');
         globalThis.recoveryUser = await api.registerOwner(token, 'recovery_owner', 'Recovery owner', async (words, finish) => {
           globalThis.recoveryWords = words;
           await finish();
