@@ -106,6 +106,10 @@ pub(crate) mod server_move;
 mod session_ends;
 mod sessions;
 mod setup;
+/// A stand-in for the server's own host, so a fixture outside this crate can finish a real owner
+/// setup (#1171). Only behind `test-support`, which no release feature set enables.
+#[cfg(feature = "test-support")]
+mod test_support;
 mod webauthn;
 mod wraps;
 
