@@ -36,7 +36,11 @@ try {
         await route.fulfill({ status: response.status, headers: responseHeaders(response.headers), body: JSON.stringify(response.body) });
       });
       await page.goto('https://auth.example.test/');
-      await page.addScriptTag({ content: await readFile(resolve(target, 'auth-rework/recovery.js'), 'utf8') });
+      // The bundle finds its WASM through `import.meta.url`, which only a module may use: as a
+      // classic script it fails to parse, silently (#1171). An inline module runs after the tag is
+      // added, so wait for the API it publishes.
+      await page.addScriptTag({ content: await readFile(resolve(target, 'auth-rework/recovery.js'), 'utf8'), type: 'module' });
+      await page.waitForFunction(() => globalThis.recoveryBrowser !== undefined, null, { timeout: 15000 });
       await page.evaluate(async token => {
         const api = globalThis.recoveryBrowser;
         globalThis.recoveryUser = await api.registerOwner(token, 'recovery_owner', 'Recovery owner', async (words, finish) => {

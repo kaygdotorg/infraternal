@@ -16,5 +16,7 @@ bun install --cwd apps/tracer --frozen-lockfile
 mkdir -p "${CARGO_TARGET_DIR}/auth-rework"
 bun build scripts/browser-auth/entropy.mjs --target browser --outfile "${CARGO_TARGET_DIR}/auth-rework/entropy.js"
 bun run scripts/browser-auth/check.mjs
-bun build scripts/browser-auth/recovery-entry.mjs --target browser --outfile "${CARGO_TARGET_DIR}/auth-rework/recovery.js"
+# The bundle carries the signer WASM as a second file (the web app's auth module loads it for the
+# owner's genesis), and bun writes more than one file only into a directory (#1171).
+bun build scripts/browser-auth/recovery-entry.mjs --target browser --outdir "${CARGO_TARGET_DIR}/auth-rework" --entry-naming recovery.js
 bun run scripts/browser-auth/recovery-check.mjs
