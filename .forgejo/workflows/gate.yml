@@ -1,5 +1,5 @@
 # The fast gate for gate refs (#793; split into lanes with warm builds, #798;
-# branch pushes run only the scripts lane, #1046).
+# only gate refs run on push, #1173).
 #
 # What it does: runs every row of `scripts/verify fast` for a push to `dev`,
 # `main` or a merge train `train/*` branch, spread over four jobs, one per gate
@@ -10,11 +10,12 @@
 # fails when a lane is missing or a row from the lanes. A gate run is green only
 # when all its jobs are green.
 #
-# Why the split is in the push filters: Forgejo folds case for expression
+# Why the selection is a push filter: Forgejo folds case for expression
 # equality and startsWith, so a ref expression would treat Dev, MAIN or Train/a
 # as gate refs. Branch filters are case-sensitive: this workflow takes only the
-# lowercase gate refs, and gate-branch.yml takes every other branch except the
-# wip/** save points and runs only the scripts lane there.
+# lowercase gate refs. A push to any other branch starts no CI run (owner
+# decision 2026-12-20, #1173); gate-branch.yml runs the scripts lane on a
+# branch only when started by hand.
 name: Gate
 
 on:
@@ -29,8 +30,8 @@ on:
 # group is per branch ref, so pushes to different branches never cancel each
 # other. It has its own `gate-full-` prefix because Forgejo lowercases group
 # names and cancels across workflows, so gate-branch.yml's separate prefix
-# keeps a push to a mixed-case branch such as Dev from cancelling dev's full
-# run (#1046). Pushes to dev cancel older dev runs too: the newer dev head
+# keeps a hand-started run on a mixed-case branch such as Dev from cancelling
+# dev's full run (#1046). Pushes to dev cancel older dev runs too: the newer dev head
 # contains the older one.
 concurrency:
   group: gate-full-${{ forgejo.ref }}

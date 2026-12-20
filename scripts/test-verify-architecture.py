@@ -421,10 +421,11 @@ def ci_lanes_cover_gate():
 
     CI runs `scripts/verify lane <name>` once per lane job. A lane missing from a workflow,
     a job that is not a lane, or a row that no lane (or two lanes) runs would quietly change
-    what a green push means, so each one fails here. Gate refs run every lane; other branch
-    pushes run only scripts (#1046). The split is in case-sensitive push filters because
-    Forgejo folds case for expression equality and startsWith, so the branch selection is
-    tested with mixed-case refs too.
+    what a green push means, so each one fails here. A push to a gate ref runs every lane;
+    a push to any other branch runs nothing, and gate-branch.yml runs only scripts when
+    started by hand (#1046, #1173). The selection is a case-sensitive push filter because
+    Forgejo folds case for expression equality and startsWith, so it is tested with
+    mixed-case refs too.
     """
     lanes = subprocess.run(
         ["bash", "-c", 'source "$1"; printf "%s\\n" "${RUST_LANES[@]}"', "verify-lanes",
@@ -477,17 +478,29 @@ def ci_lanes_cover_gate():
         return chosen
 
     assert selected(["train/**"], "train/a/b") and not selected(["train/*"], "train/a/b")
+    def triggers(workflow):
+        """The event names under the top-level `on:` mapping, in file order."""
+        lines = workflow.splitlines()
+        start = lines.index("on:")
+        events = []
+        for line in lines[start + 1:]:
+            if line and not line.startswith(" "):
+                break
+            if re.match(r"  [a-z_]+:", line):
+                events.append(line.strip().split(":", 1)[0])
+        return events
+
+    # Only gate refs run on push; the scripts-only workflow runs only when started by hand
+    # (owner decision 2026-12-20, #1173), so no other branch push queues a CI job.
+    assert triggers(gate) == ["push"], triggers(gate)
+    assert triggers(branch) == ["workflow_dispatch"], triggers(branch)
+    assert "branches:" not in branch, "gate-branch.yml has a push branch filter again"
     gate_patterns = branch_patterns(gate)
-    branch_patterns_list = branch_patterns(branch)
     for ref in ("dev", "main", "train/t1", "train/a/b"):
         assert selected(gate_patterns, ref), (ref, gate_patterns)
-        assert not selected(branch_patterns_list, ref), (ref, branch_patterns_list)
-    for ref in ("jci1046", "feature/x", "Dev", "MAIN", "Train/a/b", "WIP/x", "train", "mainline"):
+    for ref in ("jci1046", "feature/x", "Dev", "MAIN", "Train/a/b", "WIP/x", "train", "mainline",
+                "wip/x", "wip/a/b"):
         assert not selected(gate_patterns, ref), (ref, gate_patterns)
-        assert selected(branch_patterns_list, ref), (ref, branch_patterns_list)
-    for ref in ("wip/x", "wip/a/b"):
-        assert not selected(gate_patterns, ref), (ref, gate_patterns)
-        assert not selected(branch_patterns_list, ref), (ref, branch_patterns_list)
 
     def concurrency_group(workflow):
         """Read the one concurrency `group:` expression verbatim."""
@@ -502,7 +515,7 @@ def ci_lanes_cover_gate():
     assert gate_group != branch_group, (gate_group, branch_group)
     assert gate_group.split("${{ forgejo.ref }}")[0] != branch_group.split("${{ forgejo.ref }}")[0]
     # Forgejo lowercases concurrency group names and cancels across workflows: a
-    # case-only branch push must not land in the gate-ref workflow's group.
+    # hand-started run on a case-only twin of a gate ref must not land in its group.
     for ref in ("refs/heads/dev", "refs/heads/Dev", "refs/heads/MAIN", "refs/heads/Train/x"):
         gate_key = gate_group.replace("${{ forgejo.ref }}", ref).lower()
         branch_key = branch_group.replace("${{ forgejo.ref }}", ref).lower()

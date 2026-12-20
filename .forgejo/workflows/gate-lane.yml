@@ -2,9 +2,9 @@
 # and gate-branch.yml, #1046).
 #
 # What it does: runs `scripts/verify lane <name>` (`scripts/verify.d/rust.sh`)
-# for the pushed commit, one lane per called job. The calling workflows choose
-# the lanes: gate.yml runs all four for gate refs, gate-branch.yml runs only
-# scripts for other branch pushes. The job name `verify <lane>` stays the
+# for the commit of the run, one lane per called job. The calling workflows
+# choose the lanes: gate.yml runs all four on a push to a gate ref,
+# gate-branch.yml runs only scripts when started by hand (#1173). The job name `verify <lane>` stays the
 # commit status context. Together the four lanes run exactly the rows of
 # `scripts/verify fast`; scripts/test-verify-architecture.py checks the lane
 # lists and the runner labels.
@@ -23,10 +23,10 @@
 #
 # Where it runs: tests, host and cross build and test the x86_64 binaries that
 # ship, so they take `x86-gate`, a runner of capacity 1 on each x86 host that
-# branch pushes never use. scripts (Python, Bun, Nix, WebAssembly, TypeScript)
+# by-hand scripts runs never use. scripts (Python, Bun, Nix, WebAssembly, TypeScript)
 # is the same on any architecture and runs on `gate-any`, a label every runner
 # of this repo carries (build-compute01, build-compute02 and the aarch64
-# build-std); a branch push's scripts job can share a compute host with a gate
+# build-std); a by-hand scripts job can share a compute host with a gate
 # job. The steps run as the `infraternal` user directly on the machine, with no
 # container and no Node.js. That is why checkout is plain git and not a `uses:`
 # action.

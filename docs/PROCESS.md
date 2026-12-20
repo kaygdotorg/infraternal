@@ -103,14 +103,16 @@ Definition of Done (it is in every job prompt):
    per lane and slot (`scripts/verify lane <name>`,
    `.forgejo/workflows/gate-lane.yml`, called by `gate.yml` and
    `gate-branch.yml`, #798). A push to `dev`, `main` or a `train/*` branch
-   runs all four lanes; a push to any other branch (except the excluded
-   `wip/**` save points) runs only the `scripts` lane on `gate-any`, because
-   branch heads gate locally and in the merge train (`docs/operations/ci.md`,
-   #1046). Case-sensitive push filters make the split, because Forgejo folds
-   case for expression equality and `startsWith`. Local `fast` and `iterate`
-   still run every row, and `scripts/test-verify-architecture.py` lists them
-   all and checks that the CI lane jobs cover every lane on gate refs and only
-   scripts on other branch pushes. A lane, `fast` or `iterate` refuses to
+   runs all four lanes; a push to any other branch starts no CI run (owner
+   decision 2026-12-20, #1173), because branch heads gate locally, in their
+   kits on the build hosts and in the merge train (`docs/operations/ci.md`).
+   `gate-branch.yml` runs only the `scripts` lane on `gate-any`, and only
+   when started by hand. A case-sensitive push filter selects the gate refs,
+   because Forgejo folds case for expression equality and `startsWith`. Local
+   `fast` and `iterate` still run every row, and
+   `scripts/test-verify-architecture.py` lists them all and checks that the
+   CI lane jobs cover every lane on gate refs, that no other branch push
+   triggers a run, and that the by-hand workflow runs only scripts. A lane, `fast` or `iterate` refuses to
    start when the filesystem of its target has less than
    `VERIFY_MIN_FREE_GIB` GiB free (default 40, 0 turns it off). It exits 75
    and names the free space and the threshold (#798). Set

@@ -15,12 +15,13 @@ Everything is in two files:
 
 ## For a job: getting a branch onto `dev`
 
-1. Push the branch. The `Gate` workflow runs the `scripts` lane on its head;
-   a full gate for the branch is still run locally before it is marked ready
-   (docs/operations/ci.md, #1046).
-2. When the local full gate is green, mark the branch ready with its merge
-   message. If the branch changes `.forgejo/workflows/train.yml`, wait for
-   the orchestrator's review first (see "Trust boundary" below).
+1. Push the branch. A branch push starts no CI run (owner decision
+   2026-12-20, #1173): the branch is proven by the full gate run locally and
+   by its kit on the build hosts. `gate-branch.yml` can still run the
+   `scripts` lane on it when started by hand (docs/operations/ci.md).
+2. When the local full gate and the kit are green, mark the branch ready
+   with its merge message. If the branch changes `.forgejo/workflows/train.yml`,
+   wait for the orchestrator's review first (see "Trust boundary" below).
    The message must name the issue (`#N`), because the train reports there:
 
    ```sh
@@ -43,18 +44,10 @@ The push of a `ready/*` tag starts the `Merge train` workflow on the `x86-gate`
 runner. One train runs at a time (concurrency group `merge-train`). A second
 push queues behind the running one.
 
-1. **Collect.** Read every `ready/*` tag, oldest first. For each one, ask
-   Forgejo for the branch push's scripts-lane status on that exact commit
-   (context `Gate / verify scripts (push)`, matched exactly;
-   `MERGE_TRAIN_GATE_CONTEXT` in the workflow's environment replaces it if the
-   workflow or job is renamed). Branch pushes run only the scripts lane
-   (#1046); the job still runs the full gate locally before marking ready, and
-   the train gates each merged batch with the full `scripts/verify fast`:
-   - green: the branch can go into a batch;
-   - red: dropped, and its issue is told;
-   - running or missing: left for a later train (see "Known limits"). So is
-     a branch whose status the train could not read (network, a 5xx): it
-     logs `gate_state_unknown` and waits.
+1. **Collect.** Read every `ready/*` tag, oldest first. The ready mark is
+   the admission: the train reads no per-branch CI status (#1173), because
+   each branch is proven by its own gate and kit, and the train gates every
+   batch with the full `scripts/verify fast`, the scripts rows included.
    A mark whose commit is already in `dev` is removed.
 2. **Batch.** Take the first 4. Merge them onto `dev` in order, each with
    `--no-ff` and its message, the same merge commits a person would make. A
@@ -103,7 +96,7 @@ and the issue comments.
 that passed its gate, so later pushes to the branch are not merged by
 accident. It carries the merge message, and pushing it needs only the git
 access a job already has. A tag push does not start the `Gate` workflow,
-which runs for branch pushes only.
+which runs on push only for the gate refs (`dev`, `main`, `train/*`).
 Rejected:
 - A label on the issue: it pins no commit, carries no message, and needs
   an API token to set.
@@ -125,8 +118,8 @@ gives every run a token that "has write permission to the repository and can
 be used to push commits", reaches only this repository, and expires with the
 run. Pushes made with it start no workflows, so moving `dev` does not re-run
 the gate on `dev`. The train uses that token for its pushes (`dev`, the
-green tag, deleting ready tags) and for three API calls (read a commit
-status, comment on an issue, set a commit status). The token reaches git
+green tag, deleting ready tags) and for two API calls (comment on an
+issue, set a commit status). The token reaches git
 through its environment and the API through a request header, never argv.
 Rejected: a scheduled script on a build host with its own deploy key. That
 adds a credential to keep, rotate and protect, and the token makes it
@@ -195,9 +188,9 @@ GitHub token as an Actions secret, which breaks "CI holds no secrets".
 
 ## Known limits and later slices
 
-- A branch marked ready while its own gate is still running waits until the
-  next train starts. Mark branches after their gate is green, or dispatch the
-  train once more.
+- The train trusts the ready mark: a branch marked before its kit is green
+  goes into the next batch, and only the batch gate stops it. Mark branches
+  after their kit is green.
 - The full gate is today's `scripts/verify fast` (about 47 minutes cold on
   build-compute01). The ≤10-minute branch tier and ≤30-minute train tier
   are slice 4 (J1). `MERGE_TRAIN_GATE` in the workflow's environment

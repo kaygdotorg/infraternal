@@ -1,27 +1,28 @@
-# The fast gate for ordinary branch pushes (#793; warm builds #798; branch
-# pushes run only the scripts lane, #1046).
+# The scripts lane on demand (#793; warm builds #798; scripts lane only #1046;
+# by hand only #1173).
 #
-# What it does: runs only the scripts lane of `scripts/verify fast` for a push
-# to any branch other than the gate refs (`dev`, `main` and the merge train's
-# `train/*` branches), which gate.yml runs with all four lanes. The branch
-# filters are case-sensitive, so mixed-case branches such as Dev, MAIN or
-# Train/a stay on this scripts-only path; Forgejo folds case for expression
-# equality and startsWith, which is why the split lives here instead. `wip/**`
-# stays excluded: those are worktree save points (a snapshot of unfinished work
-# so it survives a lost machine), not candidates to land, so gating them only
-# queues jobs ahead of real branches (on 2026-12-12 one batch of 54 save pushes
-# put 162 jobs in front of the night's land branches).
+# What it does: runs only the scripts lane of `scripts/verify fast` for the
+# branch it is started on, when someone starts it by hand (workflow_dispatch).
+# A lane uses it to ask CI for a quick Python, Bun, Nix and TypeScript check
+# of a branch without a build host.
+#
+# Why it no longer runs on push (owner decision, 2026-12-20, #1173): push CI
+# runs only for the gate refs (`dev`, `main` and the merge train's `train/*`
+# branches, gate.yml). A kit branch is proven by its kit on the build hosts,
+# and the merge train gates every merged batch with all four lanes, so a
+# per-branch push run added no coverage. It did add queueing: on 2026-12-19/20
+# scripts runs for already-replaced kit branches sat ahead of the merge train.
+# The merge train reads no per-branch status either; its ready mark is the
+# admission.
 name: Gate
 
 on:
-  push:
-    # Case-sensitive: every branch except wip/** save points and the gate refs.
-    branches: ['**', '!wip/**', '!dev', '!main', '!train/**']
+  workflow_dispatch:
 
-# A newer push to the same branch cancels its older scripts-only run. The
+# A newer start on the same branch cancels its older scripts-only run. The
 # `gate-branch-` prefix differs from gate.yml because Forgejo lowercases group
-# names and cancels across workflows, so a push to a mixed-case branch such as
-# Dev must not cancel dev's full gate run (#1046).
+# names and cancels across workflows, so a run started on a mixed-case branch
+# such as Dev must not cancel dev's full gate run (#1046).
 concurrency:
   group: gate-branch-${{ forgejo.ref }}
   cancel-in-progress: true
