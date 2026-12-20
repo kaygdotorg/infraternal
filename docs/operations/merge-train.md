@@ -15,8 +15,10 @@ Everything is in two files:
 
 ## For a job: getting a branch onto `dev`
 
-1. Push the branch. A full gate for the branch is run locally, and its kit
-   on the build hosts, before it is marked ready (docs/operations/ci.md).
+1. Push the branch. A branch push starts no CI run (owner decision
+   2026-12-20, #1173): the branch is proven by the full gate run locally and
+   by its kit on the build hosts. `gate-branch.yml` can still run the
+   `scripts` lane on it when started by hand (docs/operations/ci.md).
 2. When the local full gate and the kit are green, mark the branch ready
    with its merge message. If the branch changes `.forgejo/workflows/train.yml`,
    wait for the orchestrator's review first (see "Trust boundary" below).
@@ -94,7 +96,7 @@ and the issue comments.
 that passed its gate, so later pushes to the branch are not merged by
 accident. It carries the merge message, and pushing it needs only the git
 access a job already has. A tag push does not start the `Gate` workflow,
-which runs for branch pushes only.
+which runs on push only for the gate refs (`dev`, `main`, `train/*`).
 Rejected:
 - A label on the issue: it pins no commit, carries no message, and needs
   an API token to set.
