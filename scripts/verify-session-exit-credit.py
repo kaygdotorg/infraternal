@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import struct
@@ -12,11 +13,31 @@ import time
 sys.dont_write_bytecode = True
 from agent_fixture import Binary, cleanup, exact, fixture_state
 
+# Hang guard for the shim's exit, not a speed bound: a loaded host may take
+# seconds to schedule the shim's teardown, and the check is that the socket is
+# gone once the shim has exited, not how fast it exits (#1029).
+SHIM_EXIT_HANG_S = 300
+
+
+def wait_for_retirement(shim, path, why):
+    """Wait for the shim's exit, then check it removed its socket on the way out.
+
+    `shim` is a pidfd opened while the shim was known alive (a connected peer),
+    so a recycled pid can never answer for it. A pidfd turns readable when the
+    process ends. The shim removes its socket before it exits, so the socket
+    must be gone by then; waiting on the exit instead of polling the path on a
+    1 s wall clock keeps the check without timing the scheduler.
+    """
+    ready, _, _ = select.select([shim], [], [], SHIM_EXIT_HANG_S)
+    assert ready, f'{why}: shim still running after {SHIM_EXIT_HANG_S} s'
+    assert not path.exists(), f'{why}: shim exited and left its socket'
+
 
 def run(binary, exit_after_detach=False):
     state = fixture_state('e')
     state.mkdir(mode=0o700)
     client = Binary(binary.resolve(), state)
+    shim = None
     try:
         client.open()
         path = state / 'sessions' / f'{client.id.hex}.sock'
@@ -29,6 +50,8 @@ def run(binary, exit_after_detach=False):
             hello = exact(peer, struct.unpack('<I', exact(peer, 4))[0])
             assert hello[11:27] == client.id.bytes
             pid = struct.unpack('<I', hello[27:31])[0]
+            # Opened while this connection proves the shim is alive.
+            shim = os.pidfd_open(pid)
             retained_owner = bool(struct.unpack('<Q', hello[3:11])[0] & 8)
             for body in [b'\x02' + struct.pack('<Q', 0), b'\x13' + struct.pack('<Q', 0)]:
                 peer.sendall(struct.pack('<I', len(body)) + body)
@@ -55,10 +78,7 @@ def run(binary, exit_after_detach=False):
         else:
             os.kill(int(children[0]), signal.SIGKILL)
         if not retained_owner:
-            deadline = time.monotonic() + 1
-            while path.exists():
-                assert time.monotonic() < deadline, 'shim did not retire after writing its exit'
-                time.sleep(.005)
+            wait_for_retirement(shim, path, 'shim did not retire after writing its exit')
         # Cross the existing one-shot 250 ms relay starvation deadline with no
         # Credit. Legacy shims retain socket bytes; new shims retain owned state.
         time.sleep(.35)
@@ -79,12 +99,11 @@ def run(binary, exit_after_detach=False):
         assert terminal_exit['final_seq'] == client.out
         if exit_after_detach:
             assert b'FINAL_OUTPUT' in received, 'final output was not delivered'
-        deadline = time.monotonic() + 1
-        while path.exists():
-            assert time.monotonic() < deadline, 'shim did not retire after ordered delivery'
-            time.sleep(.005)
+        wait_for_retirement(shim, path, 'shim did not retire after ordered delivery')
         print('Reaped shim final output and ordered exit survive delayed credit: PASS')
     finally:
+        if shim is not None:
+            os.close(shim)
         client.kill()
         cleanup(state)
 
