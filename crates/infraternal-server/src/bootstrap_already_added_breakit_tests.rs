@@ -1,7 +1,8 @@
+//! Break-it review of the already-added host id (#189): the id reaches only the
+//! owner, never through a revoked host or a non-owner session, and names the
+//! host the person actually typed when two retained hosts match.
+
 // SPDX-License-Identifier: AGPL-3.0-only
-// Break-it review of the already-added host id (#189): the id reaches only the
-// owner, never through a revoked host or a non-owner session, and names the
-// host the person actually typed when two retained hosts match.
 use super::*;
 
 /// A session whose application SSH lookup is fixed, so the duplicate check can
@@ -36,11 +37,14 @@ impl SshSession for LookedSession {
     }
 }
 
+/// The `host_id` an event's failure names, if any.
 fn host_id_of(event: &Event) -> Option<serde_json::Value> {
-    event
-        .failure
-        .as_ref()
-        .and_then(|failure| serde_json::to_value(failure).unwrap().get("host_id").cloned())
+    event.failure.as_ref().and_then(|failure| {
+        serde_json::to_value(failure)
+            .unwrap()
+            .get("host_id")
+            .cloned()
+    })
 }
 
 async fn all_events(batch: &Batch) -> Vec<Event> {
@@ -48,25 +52,35 @@ async fn all_events(batch: &Batch) -> Vec<Event> {
     batch.events(0).1
 }
 
+/// A revoked host at the typed address is not reported as already added, so its id
+/// is never named.
 #[tokio::test]
 async fn a_revoked_host_never_names_its_id() {
     let f = fixture(true).await;
     sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,trust_lookup) VALUES(?,'user@fixture',NULL)")
         .bind(f.prior.as_bytes().as_slice()).execute(&f.pool).await.unwrap();
     sqlx::query("UPDATE remote_hosts SET revoked_at=200 WHERE id=?")
-        .bind(f.prior.as_bytes().as_slice()).execute(&f.pool).await.unwrap();
+        .bind(f.prior.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .unwrap();
     for event in all_events(&start(&f, "owner")).await {
-        assert!(host_id_of(&event).is_none(), "revoked host id leaked: {:?}", event.failure);
+        assert!(
+            host_id_of(&event).is_none(),
+            "revoked host id leaked: {:?}",
+            event.failure
+        );
         assert!(!event.failure.as_ref().is_some_and(|f| f.already_added));
     }
 }
 
+/// A member who types the owner's host address never learns that host's id.
 #[tokio::test]
 async fn a_non_owner_session_never_learns_the_owners_host_id() {
     let f = fixture(true).await;
     sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,trust_lookup) VALUES(?,'user@fixture',NULL)")
         .bind(f.prior.as_bytes().as_slice()).execute(&f.pool).await.unwrap();
-    sqlx::query("INSERT INTO users (id, name, owner, recovery_hash, username, display_name) VALUES ('member','member',0,'test','member','Member')")
+    sqlx::query("INSERT INTO users (id, owner, recovery_hash, username, display_name) VALUES ('member',0,'test','member','Member')")
         .execute(&f.pool).await.unwrap();
     let cookie = "M".repeat(43);
     let now = unix_now().unwrap();
@@ -78,7 +92,10 @@ async fn a_non_owner_session_never_learns_the_owners_host_id() {
             refuse_key_payload_upload: false,
         }),
         f.backend.clone(),
-        BinaryPaths { x86_64: "must-not-read-payload".into(), aarch64: "must-not-read-payload".into() },
+        BinaryPaths {
+            x86_64: "must-not-read-payload".into(),
+            aarch64: "must-not-read-payload".into(),
+        },
     );
     let batch = runner
         .start_authenticated(
@@ -95,7 +112,11 @@ async fn a_non_owner_session_never_learns_the_owners_host_id() {
         )
         .unwrap();
     for event in all_events(&batch).await {
-        assert!(host_id_of(&event).is_none(), "member learned a host id: {:?}", event.failure);
+        assert!(
+            host_id_of(&event).is_none(),
+            "member learned a host id: {:?}",
+            event.failure
+        );
     }
 }
 
@@ -115,7 +136,11 @@ async fn the_typed_address_decides_which_host_is_named_when_two_match() {
         .bind(f.prior.as_bytes().as_slice()).execute(&f.pool).await.unwrap();
     let batch = start_backend_with(&f, Arc::new(Looked(f.opens.clone(), "fixture-lookup")));
     let event = finished(&batch).await;
-    assert!(event.failure.as_ref().unwrap().already_added, "{:?}", event.failure);
+    assert!(
+        event.failure.as_ref().unwrap().already_added,
+        "{:?}",
+        event.failure
+    );
     assert_eq!(
         host_id_of(&event),
         Some(serde_json::Value::String(f.prior.to_string())),
@@ -123,11 +148,15 @@ async fn the_typed_address_decides_which_host_is_named_when_two_match() {
     );
 }
 
+/// Start one authenticated add of `user@fixture` as the owner over `transport`.
 fn start_backend_with(f: &Fixture, transport: Arc<dyn SshTransport>) -> Batch {
     Bootstrap::new(
         transport,
         f.backend.clone(),
-        BinaryPaths { x86_64: "must-not-read-payload".into(), aarch64: "must-not-read-payload".into() },
+        BinaryPaths {
+            x86_64: "must-not-read-payload".into(),
+            aarch64: "must-not-read-payload".into(),
+        },
     )
     .start_authenticated(
         "owner".into(),

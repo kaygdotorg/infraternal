@@ -8,7 +8,7 @@ async fn waiting_device_changes_and_reconnect_use_the_control_stream() {
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let now = crate::websocket::now_seconds().unwrap();
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let subscribe = Frame::Subscribe {
         sub_id: 71,
         filter_json: br#"{"topic":"auth.device-waiting"}"#,
@@ -56,7 +56,7 @@ async fn a_waiting_device_watch_follows_the_signed_in_accounts_role() {
     let now = crate::websocket::now_seconds().unwrap();
     let member = Uuid::new_v4().to_string();
     let token = random();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'member',0,'unused','member','Member')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused','member','Member')")
         .bind(&member).execute(&f.auth.pool).await.unwrap();
     let mut tx = f.auth.pool.begin().await.unwrap();
     insert_session(&mut tx, &token, &member, "member", now, None)
@@ -66,7 +66,7 @@ async fn a_waiting_device_watch_follows_the_signed_in_accounts_role() {
 
     let (mut socket, _) = connect_async(test_ws_request(
         address,
-        &format!("__Host-infraternal={token}"),
+        &format!("__Host-infraternal-session-0-1={token}"),
     ))
     .await
     .unwrap();

@@ -98,8 +98,8 @@ async fn administrator_guard_cost_at_1000_memberships() {
     let mut tx = f.auth.pool.begin().await.unwrap();
     for index in 1..1000 {
         let id = format!("membership-diagnostic-{index}");
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,?,0,'public-fixture',?,?)")
-            .bind(&id).bind(&id).bind(&id).bind(&id).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES(?,0,'public-fixture',?,?)")
+            .bind(&id).bind(&id).bind(&id).execute(&mut *tx).await.unwrap();
         sqlx::query("INSERT INTO ca_administrators(user_id,generation,active) VALUES(?,1,1)")
             .bind(&id)
             .execute(&mut *tx)

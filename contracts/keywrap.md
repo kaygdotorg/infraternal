@@ -87,7 +87,7 @@ Argon2 work at two simultaneous calls; exhausted capacity fails closed.
 | Action | JSON body | Result |
 | --- | --- | --- |
 | setup-check | `{token}` | `204` if current and no owner exists; `401` for wrong/expired tokens; `404` after owner creation |
-| setup-start | legacy `{token,name}` or `{token,username,display_name?}` | `{ceremony,user_id,options,recovery_words}` |
+| setup-start | `{token,username,display_name?}` | `{ceremony,user_id,options,recovery_words}` |
 | registration-finish | `{ceremony,proof,passkey_wrap,recovery_wrap}` | secure session cookie |
 | status | `{}` | `{setup_required: bool, setup_token_command: string}` only |
 | login-start | `{}` (legacy `{user_id}` supported), optional `action` (per-action tap, below) | `{ceremony,options}` |

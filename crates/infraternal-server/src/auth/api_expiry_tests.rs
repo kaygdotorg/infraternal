@@ -155,72 +155,6 @@ async fn api_key_denied_scope_never_renews_and_revocation_stays_immediate() {
     ));
 }
 
-#[tokio::test]
-async fn api_key_upgrade_starts_thirty_days_at_migration_once() {
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    let mut old = sqlx::migrate!("./migrations");
-    old.migrations = old
-        .iter()
-        .filter(|m| m.version <= 33)
-        .cloned()
-        .collect::<Vec<_>>()
-        .into();
-    old.run(&pool).await.unwrap();
-    sqlx::raw_sql("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('legacy','legacy',1,'unused','legacy','Legacy'); INSERT INTO api_keys(token_hash,user_id,device,scopes) VALUES ('legacy-hash','legacy','cli','[\"hosts:read\"]');")
-        .execute(&pool).await.unwrap();
-    let before: i64 = sqlx::query_scalar("SELECT unixepoch()")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    let auth = Auth::new(pool.clone(), "auth.example.test", ORIGIN)
-        .await
-        .unwrap();
-    let after: i64 = sqlx::query_scalar("SELECT unixepoch()")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    let deadline: i64 = sqlx::query_scalar("SELECT expires_at FROM api_keys")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!((before + 2_592_000..=after + 2_592_000).contains(&deadline));
-    Auth::new(pool.clone(), "auth.example.test", ORIGIN)
-        .await
-        .unwrap();
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT expires_at FROM api_keys")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        deadline
-    );
-    // Check the upgraded record through real authorization without needing its raw secret.
-    let key = random();
-    sqlx::query("UPDATE api_keys SET token_hash=?")
-        .bind(hash(&key))
-        .execute(&pool)
-        .await
-        .unwrap();
-    // J154 P3-1 (migration 0047): a key from before D333 also ends at most 24 hours after
-    // the upgrade, however long its sliding deadline still is.
-    let hard_end: i64 = sqlx::query_scalar("SELECT hard_expires_at FROM api_keys")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!((before + 86_400..=after + 86_400).contains(&hard_end));
-    auth.set_test_http_time(hard_end - 1);
-    auth.api_authorize(&key, "hosts:read").await.unwrap();
-    auth.set_test_http_time(hard_end);
-    assert!(matches!(
-        auth.api_authorize(&key, "hosts:read").await,
-        Err(Error::Denied)
-    ));
-}
-
 /// A shorter owner policy ends existing keys at its new deadline.
 #[tokio::test]
 async fn api_key_lifetime_settings_validate_and_apply_to_existing_keys() {
@@ -230,7 +164,7 @@ async fn api_key_lifetime_settings_validate_and_apply_to_existing_keys() {
     let id = fixture_key_id(&f.auth, &hash(&key)).await;
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (status, _, body) =
         http_post_json_with_cookie(&app, "security-settings", json!({}), &cookie).await;
     assert_eq!(status, StatusCode::OK);
@@ -282,6 +216,7 @@ async fn api_key_lifetime_settings_validate_and_apply_to_existing_keys() {
     );
 }
 
+/// API key settings change only for a live owner session on a fresh same-origin request.
 #[tokio::test]
 async fn api_key_settings_require_live_owner_and_fresh_same_origin_mutation() {
     use axum::{
@@ -291,7 +226,7 @@ async fn api_key_settings_require_live_owner_and_fresh_same_origin_mutation() {
     let f = fixture().await;
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let update = json!({"api_key_lifetime_days":1});
     bind_tap(
         &f.auth,

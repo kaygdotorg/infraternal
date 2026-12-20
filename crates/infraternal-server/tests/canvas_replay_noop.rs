@@ -3,6 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use infraternal_server::canvas_store::Store;
 use serde_json::json;
+/// A no-op commit is reported explicitly, without sending every closed window id
+/// to clients.
 #[tokio::test]
 async fn committed_noop_is_explicit_without_sending_all_closed_ids_to_clients() {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -11,11 +13,7 @@ async fn committed_noop_is_explicit_without_sending_all_closed_ids_to_clients() 
         .await
         .unwrap();
     sqlx::raw_sql("CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('a'); CREATE TABLE terminal_sessions(id BLOB PRIMARY KEY,user_id TEXT);").execute(&pool).await.unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0028_canvas_layout.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0030_canvas_receipt_count.sql"))
+    sqlx::raw_sql(include_str!("fixtures/canvas-layout.sql"))
         .execute(&pool)
         .await
         .unwrap();

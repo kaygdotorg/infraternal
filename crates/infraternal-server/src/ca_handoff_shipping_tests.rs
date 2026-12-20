@@ -126,6 +126,7 @@ impl Drop for Fixture {
     }
 }
 
+/// Send one HTTP request to `path` at `address`, with an optional session token.
 async fn http(
     address: std::net::SocketAddr,
     path: &str,
@@ -133,7 +134,7 @@ async fn http(
 ) -> Option<serde_json::Value> {
     let mut socket = tokio::net::TcpStream::connect(address).await.ok()?;
     let cookie = token.map_or_else(String::new, |token| {
-        format!("Cookie: __Host-infraternal={token}\r\n")
+        format!("Cookie: __Host-infraternal-session-0-1={token}\r\n")
     });
     let request = format!(
         "{} {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: https://localhost\r\n{cookie}Content-Length: 0\r\nConnection: close\r\n\r\n",
@@ -167,6 +168,8 @@ async fn healthy(address: std::net::SocketAddr) {
     }
 }
 
+/// With the shipping binary, the CA handoff survives a restart, a reload, a rollback
+/// and a cold start while real terminal sessions stay attached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "explicit shipping-binary integration/benchmark; set INFRATERNAL_TEST_BINARY"]
 async fn shipping_restart_reload_rollback_and_cold_start() {
@@ -237,9 +240,9 @@ async fn shipping_restart_reload_rollback_and_cold_start() {
     // This fixture session tests status/terminal continuity; CA authorization is
     // separately exercised by the real passkey suite. Only its hash is persisted.
     let token = B64.encode(rand::random::<[u8; 32]>());
-    sqlx::query("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES('test-owner','Fixture','fixture','Fixture',1,'unused')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES('test-owner','fixture','Fixture',1,'unused')").execute(&pool).await.unwrap();
     sqlx::query(
-        "INSERT INTO passkeys(id,user_id,credential) VALUES('fixture-key','test-owner','{}')",
+        "INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES('fixture-key','test-owner','{}','fixture-prf-input')",
     )
     .execute(&pool)
     .await
@@ -299,7 +302,7 @@ async fn shipping_restart_reload_rollback_and_cold_start() {
 
     let mut transaction = pool.begin().await.unwrap();
     for index in 0..49 {
-        sqlx::query("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES(?, 'Fixture', ?, 'Fixture',0,'unused')")
+        sqlx::query("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES(?, ?, 'Fixture',0,'unused')")
             .bind(format!("fixture-{index}")).bind(format!("fixture-{index}")).execute(&mut *transaction).await.unwrap();
     }
     for _ in 0..10000 {
@@ -587,6 +590,7 @@ pub(crate) async fn wire_send(
 pub(crate) async fn wire_read(socket: &mut Browser) -> bytes::Bytes {
     socket.read().await
 }
+/// Open a signed-in browser socket with `token` from `origin`.
 pub(crate) async fn connect_browser(
     address: std::net::SocketAddr,
     token: &str,
@@ -601,7 +605,9 @@ pub(crate) async fn connect_browser(
         .insert("Origin", origin.parse().unwrap());
     request.headers_mut().insert(
         "Cookie",
-        format!("__Host-infraternal={token}").parse().unwrap(),
+        format!("__Host-infraternal-session-0-1={token}")
+            .parse()
+            .unwrap(),
     );
     let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     socket

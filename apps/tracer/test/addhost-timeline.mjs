@@ -8,7 +8,7 @@ let timelinePage;
 try {
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   const origin = "https://addhost-breakit2.test:4929";
-  await context.addCookies([{ name: "__Host-infraternal", value: cookie, url: origin, secure: true, httpOnly: true, sameSite: "Strict" }]);
+  await context.addCookies([{ name: "__Host-infraternal-session-0-1", value: cookie, url: origin, secure: true, httpOnly: true, sameSite: "Strict" }]);
   const page = await context.newPage();
   timelinePage = page;
   const cdp = await context.newCDPSession(page);

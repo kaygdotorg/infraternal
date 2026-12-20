@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Build the canvas tables in the directory given as the first argument, then
+/// measure apply latency from two concurrent devices.
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let root = PathBuf::from(
@@ -45,11 +47,7 @@ async fn main() {
             .await
             .unwrap();
         sqlx::raw_sql("PRAGMA foreign_keys=ON; CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('a'); CREATE TABLE terminal_sessions(id BLOB PRIMARY KEY,user_id TEXT REFERENCES users(id));").execute(&pool).await.unwrap();
-        sqlx::raw_sql(include_str!("../migrations/0028_canvas_layout.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("../migrations/0030_canvas_receipt_count.sql"))
+        sqlx::raw_sql(include_str!("../tests/fixtures/canvas-layout.sql"))
             .execute(&pool)
             .await
             .unwrap();

@@ -32,7 +32,7 @@ async fn mesh() -> (MeshService, [NodeId; 3], SqlitePool) {
         .run(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner'),('alice','alice',0,'fixture','alice','Alice')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner'),('alice',0,'fixture','alice','Alice')")
         .execute(&pool)
         .await
         .unwrap();
@@ -906,7 +906,7 @@ async fn a_removed_account_holds_no_node_grant() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES('boss','boss',0,1,'fixture','boss','Boss')")
+    sqlx::query("INSERT INTO users(id,owner,admin,recovery_hash,username,display_name) VALUES('boss',0,1,'fixture','boss','Boss')")
         .execute(&pool)
         .await
         .unwrap();

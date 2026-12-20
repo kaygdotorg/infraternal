@@ -361,6 +361,7 @@ async fn session(pool: &SqlitePool) -> String {
     token
 }
 
+/// Send one JSON request to `path` on the remote HTTP router.
 async fn request(
     app: &Router,
     path: &str,
@@ -374,7 +375,7 @@ async fn request(
         .header("content-type", "application/json")
         .header("origin", origin);
     if let Some(cookie) = cookie {
-        builder = builder.header("cookie", format!("__Host-infraternal={cookie}"));
+        builder = builder.header("cookie", format!("__Host-infraternal-session-0-1={cookie}"));
     }
     app.clone()
         .oneshot(

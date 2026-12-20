@@ -44,7 +44,7 @@ impl Database {
             .await
             .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        sqlx::query("INSERT INTO users (id, name, owner, recovery_hash, username, display_name) VALUES ('owner', 'owner', 1, 'test', 'owner', 'Owner')")
+        sqlx::query("INSERT INTO users (id, owner, recovery_hash, username, display_name) VALUES ('owner', 1, 'test', 'owner', 'Owner')")
             .execute(&pool).await.unwrap();
         let host = Uuid::new_v4();
         sqlx::query("INSERT INTO remote_hosts (id, owner_id, mode, execution_uid, created_at) VALUES (?, 'owner', 'rootless', 1002, 100)")

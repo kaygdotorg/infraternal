@@ -13,29 +13,25 @@ fuzz_target!(|input: &[u8]| {
             headers.append(header::COOKIE, value);
         }
     }
-    for prefix in ["__Host-infraternal=", "__Host-infraternal-ceremony="] {
-        if let Some(value) = cookies::capability(&headers, prefix) {
-            assert_eq!(value.len(), 43);
-            assert!(
-                value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            );
-            let duplicate = format!("{prefix}{value}");
-            let mut duplicated = headers.clone();
-            duplicated.append(header::COOKIE, duplicate.parse().unwrap());
-            assert!(cookies::capability(&duplicated, prefix).is_none());
-        }
+    let prefix = "__Host-infraternal-ceremony=";
+    if let Some(value) = cookies::capability(&headers, prefix) {
+        assert_eq!(value.len(), 43);
+        assert!(
+            value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        );
+        let duplicate = format!("{prefix}{value}");
+        let mut duplicated = headers.clone();
+        duplicated.append(header::COOKIE, duplicate.parse().unwrap());
+        assert!(cookies::capability(&duplicated, prefix).is_none());
     }
     // Keep the session selector and retirement-name scan in this fuzz corpus too.
     if let Some(session) = cookies::session(&headers) {
         assert_eq!(session.token.len(), 43);
         assert!(session.login_sequence >= 0);
-        assert!(session.expires >= 0);
-        assert!(
-            session.name == "__Host-infraternal"
-                || session.name.starts_with("__Host-infraternal-session-")
-        );
+        assert!(session.expires > 0);
+        assert!(session.name.starts_with("__Host-infraternal-session-"));
     }
     // Logout revokes every presented bearer, up to its cap: each is well formed,
     // none repeats, and the selected session is always among them.
@@ -50,6 +46,6 @@ fuzz_target!(|input: &[u8]| {
         }
     }
     for name in cookies::observed_session_names(&headers) {
-        assert!(name == "__Host-infraternal" || name.starts_with("__Host-infraternal-session-"));
+        assert!(name.starts_with("__Host-infraternal-session-"));
     }
 });

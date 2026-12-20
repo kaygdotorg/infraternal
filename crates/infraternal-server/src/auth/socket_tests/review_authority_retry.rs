@@ -15,8 +15,9 @@ fn call(call_id: u32) -> Frame<'static> {
 type Browser =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// Open a signed-in browser socket and wait for its Welcome.
 async fn welcome(address: SocketAddr, f: &Fixture, label: &str) -> Browser {
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

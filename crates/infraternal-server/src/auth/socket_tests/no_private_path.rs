@@ -105,7 +105,7 @@ async fn session_rows(pool: &SqlitePool) -> i64 {
 #[tokio::test]
 async fn terminal_opens_and_startup_are_refused_before_any_row_or_agent_call() {
     let (f, address, mut agent, mut receive, server) = server_with_agent().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -156,7 +156,7 @@ async fn terminal_opens_and_startup_are_refused_before_any_row_or_agent_call() {
 #[tokio::test]
 async fn attach_input_and_screen_openings_end_their_stream_with_4409() {
     let (f, address, mut agent, mut receive, server) = server_with_agent().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -239,7 +239,7 @@ async fn attach_input_and_screen_openings_end_their_stream_with_4409() {
 async fn screen_sharing_actions_are_unknown_on_both_surfaces() {
     const SCREEN_ACTIONS: [&str; 3] = ["desktop.windows", "desktop.icon", "desktop.session.start"];
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

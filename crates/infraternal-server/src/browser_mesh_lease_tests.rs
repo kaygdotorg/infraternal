@@ -61,7 +61,7 @@ impl Fixture {
             .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let person = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'kayg','kayg',1,'t')")
+        sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES (?,'kayg',1,'t')")
             .bind(&person)
             .execute(&pool)
             .await

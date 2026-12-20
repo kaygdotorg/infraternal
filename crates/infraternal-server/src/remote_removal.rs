@@ -882,8 +882,8 @@ impl Removal {
     ///
     /// The host row is revoked here. The retirement triggers then remove its mesh
     /// node and grants, and record a login-cleanup obligation that is born confirmed
-    /// (migration 20261125055624), so no uninstall or receipt is ever awaited. The
-    /// answer is `removed`, never `pending`.
+    /// (see the retirement triggers in the schema file), so no uninstall or receipt
+    /// is ever awaited. The answer is `removed`, never `pending`.
     async fn retire_device(
         &self,
         mut tx: sqlx::Transaction<'static, sqlx::Sqlite>,

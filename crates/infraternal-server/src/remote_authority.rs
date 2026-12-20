@@ -1076,7 +1076,7 @@ pub(crate) mod tests {
         key: [u8; 32],
     ) -> (EnrollmentStore, sqlx::SqlitePool, Uuid) {
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        sqlx::query("INSERT INTO users (id, name, owner, recovery_hash, username, display_name) VALUES ('owner', 'owner', 1, 'test', 'owner', 'Owner')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users (id, owner, recovery_hash, username, display_name) VALUES ('owner', 1, 'test', 'owner', 'Owner')").execute(&pool).await.unwrap();
         let host = Uuid::from_u128(42);
         sqlx::query("INSERT INTO remote_hosts (id, owner_id, mode, execution_uid, created_at) VALUES (?, 'owner', 'rootless', 1002, 100)")
             .bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
@@ -1141,7 +1141,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        sqlx::query("INSERT INTO users (id, name, owner, recovery_hash, username, display_name) VALUES ('owner', 'owner', 1, 'test', 'owner', 'Owner')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users (id, owner, recovery_hash, username, display_name) VALUES ('owner', 1, 'test', 'owner', 'Owner')").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'owner','test',?,0,1)")
             .bind(DEVICE_SESSION)
             .bind(i64::MAX / 2)
@@ -1312,7 +1312,7 @@ pub(crate) mod tests {
         let (store, pool, host) =
             enrolled_with_key(pool, key.raw_public_key().unwrap().try_into().unwrap()).await;
         let person = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO users (id, name, owner, recovery_hash, username, display_name) VALUES (?, 'p', 0, 'test', 'p', 'P')").bind(&person).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users (id, owner, recovery_hash, username, display_name) VALUES (?, 0, 'test', 'p', 'P')").bind(&person).execute(&pool).await.unwrap();
         sqlx::query("UPDATE remote_hosts SET owner_id=?")
             .bind(&person)
             .execute(&pool)
@@ -1384,7 +1384,7 @@ pub(crate) mod tests {
             let (store, pool, host) =
                 enrolled_with_key(pool, key.raw_public_key().unwrap().try_into().unwrap()).await;
             let person = Uuid::new_v4();
-            sqlx::query("INSERT INTO users (id, name, owner, recovery_hash, username, display_name) VALUES (?, 'p', 0, 'test', 'p', 'P')").bind(person.to_string()).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO users (id, owner, recovery_hash, username, display_name) VALUES (?, 0, 'test', 'p', 'P')").bind(person.to_string()).execute(&pool).await.unwrap();
             sqlx::query("UPDATE remote_hosts SET owner_id=?")
                 .bind(person.to_string())
                 .execute(&pool)
@@ -1567,7 +1567,7 @@ pub(crate) mod tests {
         // The person who owns the hosts being removed: the receipt's cleanup rows name them,
         // and retiring a host rewrites its row to its owner.
         let person = Uuid::new_v4();
-        sqlx::query("INSERT INTO users (id, name, owner, recovery_hash, username, display_name) VALUES (?, 'person', 0, 'test', 'person', 'Person')")
+        sqlx::query("INSERT INTO users (id, owner, recovery_hash, username, display_name) VALUES (?, 0, 'test', 'person', 'Person')")
             .bind(person.to_string())
             .execute(&pool)
             .await

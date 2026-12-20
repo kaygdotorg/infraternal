@@ -74,7 +74,7 @@ impl Fixture {
             .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let person = Uuid::new_v4();
-        sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'kayg','kayg',1,'t')")
+        sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES (?,'kayg',1,'t')")
             .bind(person.to_string())
             .execute(&pool)
             .await
@@ -221,13 +221,11 @@ async fn nothing_is_signed_or_recorded_without_the_right_to_open_there() {
     fixture.unlock();
     // Another person's machine, an unknown one and a rootless one.
     let other = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'bob','bob',0,'t')",
-    )
-    .bind(other.to_string())
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES (?,'bob',0,'t')")
+        .bind(other.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
     let theirs = Uuid::new_v4();
     add_host(&fixture.pool, theirs, other, "rootful").await;
     join_mesh(&fixture.pool, &theirs.to_string(), 3).await;
@@ -320,13 +318,11 @@ async fn another_persons_upgrading_machine_is_unavailable_not_upgrading() {
     let fixture = Fixture::new().await;
     fixture.unlock();
     let other = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'bob','bob',0,'t')",
-    )
-    .bind(other.to_string())
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES (?,'bob',0,'t')")
+        .bind(other.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
     let theirs = Uuid::new_v4();
     add_host(&fixture.pool, theirs, other, "rootful").await;
     join_mesh(&fixture.pool, &theirs.to_string(), 3).await;

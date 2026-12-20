@@ -26,7 +26,7 @@ async fn canvas_real_socket_commits_and_runtime_disable_preserve_control() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(axum::serve(listener, crate::websocket::router(state)).into_future());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

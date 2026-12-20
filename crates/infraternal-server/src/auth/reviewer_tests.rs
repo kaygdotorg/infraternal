@@ -23,7 +23,10 @@ async fn disk_fixture() -> (Fixture, PathBuf) {
         .unwrap();
     let auth = Auth::new(pool, "auth.example.test", ORIGIN).await.unwrap();
     let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
-    let start = auth.setup_start(&token, "owner", NOW).await.unwrap();
+    let start = auth
+        .setup_start_with_identity(&token, "owner", Some("owner"), NOW)
+        .await
+        .unwrap();
     let user = str_field(&start, "user_id").to_owned();
     let words = bip39::Mnemonic::generate(bip39::WordCount::Words24)
         .unwrap()
@@ -59,15 +62,10 @@ async fn disk_fixture() -> (Fixture, PathBuf) {
         path,
     )
 }
+/// Start (or resume) the fixture account's recovery with its verifier at `now`.
 async fn v2_start(f: &Fixture, now: i64) -> (String, i64, i64) {
     f.auth
-        .recovery_start_clock(
-            &f.user,
-            super::super::recovery::RecoveryCredential::Verifier(recovery_verifier(&f.words)),
-            None,
-            || Ok(now),
-            true,
-        )
+        .recovery_start_clock(&f.user, recovery_verifier(&f.words), None, || Ok(now))
         .await
         .unwrap()
 }
@@ -248,7 +246,7 @@ async fn expired_finish_after_writer_wait(ceremony_expires: bool) {
     .await
     .unwrap();
     let mut lock = f.auth.pool.begin().await.unwrap();
-    sqlx::query("UPDATE users SET name=name")
+    sqlx::query("UPDATE users SET recovery_hash=recovery_hash")
         .execute(&mut *lock)
         .await
         .unwrap();

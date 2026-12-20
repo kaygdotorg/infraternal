@@ -145,12 +145,12 @@ fn router_with_state(state: HttpState) -> Router {
 }
 
 // One typed body per action; unknown fields (including PRF/DEK plaintext) fail closed.
+/// The body of `setup-start`: the setup token, the owner's username and an optional display name.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Setup {
     token: String,
-    name: Option<String>,
-    username: Option<String>,
+    username: String,
     display_name: Option<String>,
 }
 /// The body of `login-start`: whose passkey to ask for, and what the tap is for.
@@ -214,19 +214,13 @@ struct Login {
     proof: Value,
     device: String,
 }
+/// A recovery start or resume: one account, by id or username, and the browser's verifier.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Recovery {
     user_id: Option<String>,
     username: Option<String>,
     verifier: String,
-}
-/// A new recovery wrap and its verifier, replacing the old recovery key.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecoveryRotation {
-    recovery_wrap: Wrap,
-    recovery_verifier: String,
 }
 /// Names one open QR unlock request.
 #[cfg(feature = "secrets")]
@@ -1594,10 +1588,10 @@ async fn execute(
             )
             .into_response());
         }
+        // Both answer alike: a live request keeps its deadlines and only gets a new capability.
         "recovery-start" | "recovery-resume" => {
             let b: Recovery = body(value)?;
             super::crypto::valid_secret(&b.verifier)?;
-            let credential = super::recovery::RecoveryCredential::Verifier(b.verifier);
             let user = match (b.user_id, b.username) {
                 (Some(user), None) => user,
                 (None, Some(username)) => {
@@ -1610,31 +1604,11 @@ async fn execute(
                 _ => return Err(Error::Invalid),
             };
             let (token, ready, delay) = auth
-                .recovery_start_clock(
-                    &user,
-                    credential,
-                    cookie(headers).ok(),
-                    || current_time(auth),
-                    action != "recovery-start",
-                )
+                .recovery_start_clock(&user, b.verifier, cookie(headers).ok(), || {
+                    current_time(auth)
+                })
                 .await?;
             json!({"token":token,"delay_seconds":delay,"ready_at":ready})
-        }
-        "recovery-rotate" => {
-            let b: RecoveryRotation = body(value)?;
-            let user = headers
-                .get("x-infraternal-user")
-                .and_then(|value| value.to_str().ok())
-                .ok_or(Error::Denied)?;
-            auth.recovery_rotate_clock(
-                cookie(headers)?,
-                user,
-                b.recovery_wrap,
-                b.recovery_verifier,
-                || current_time(auth),
-            )
-            .await?;
-            json!({"ok":true})
         }
         "recovery-status" => {
             let b: Token = body(value)?;
@@ -2058,17 +2032,11 @@ async fn login_start(
     }
 }
 
-/// Accept the legacy label form or the additive username/display-name form.
+/// Start the owner's enrollment from the setup token, the username and an optional display name.
 async fn setup_start(auth: &Auth, value: Value, now: i64) -> super::Result<Value> {
     let b: Setup = body(value)?;
-    match (b.name, b.username, b.display_name) {
-        (Some(name), None, None) => auth.setup_start(&b.token, &name, now).await,
-        (None, Some(username), display_name) => {
-            auth.setup_start_with_identity(&b.token, &username, display_name.as_deref(), now)
-                .await
-        }
-        _ => Err(Error::Invalid),
-    }
+    auth.setup_start_with_identity(&b.token, &b.username, b.display_name.as_deref(), now)
+        .await
 }
 
 /// Read current approval and issue the same exact-key receipt for either redeem path.

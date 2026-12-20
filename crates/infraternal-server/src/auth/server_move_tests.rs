@@ -444,7 +444,7 @@ async fn post(
                 .method("POST")
                 .uri(format!("/auth/{action}"))
                 .header("Origin", origin)
-                .header("Cookie", format!("__Host-infraternal={token}"))
+                .header("Cookie", format!("__Host-infraternal-session-0-1={token}"))
                 .header("Content-Type", "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -870,7 +870,7 @@ async fn a_member_is_refused_every_move_action_and_cannot_starve_the_owner() {
                     .method("POST")
                     .uri(format!("/auth/{action}"))
                     .header("Origin", ORIGIN)
-                    .header("Cookie", format!("__Host-infraternal={token}"))
+                    .header("Cookie", format!("__Host-infraternal-session-0-1={token}"))
                     .header("Content-Type", "application/json")
                     .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
                         source, 5000,
@@ -943,7 +943,7 @@ async fn the_starting_browser_keeps_its_cookie_for_the_handoff() {
                         .method("POST")
                         .uri(format!("/auth/{action}"))
                         .header("Origin", ORIGIN)
-                        .header("Cookie", format!("__Host-infraternal={token}"))
+                        .header("Cookie", format!("__Host-infraternal-session-0-1={token}"))
                         .header("Content-Type", "application/json")
                         .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
                             source, 5000,
@@ -1002,7 +1002,10 @@ async fn the_handoff_reply_sets_only_the_moved_cookie() {
                 .uri("/auth/move-handoff-redeem")
                 .header("Origin", NEW)
                 // A cookie for the new address that no longer names a live sign-in.
-                .header("Cookie", format!("__Host-infraternal={}", random()))
+                .header(
+                    "Cookie",
+                    format!("__Host-infraternal-session-0-1={}", random()),
+                )
                 .header("Content-Type", "application/json")
                 .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
                     source, 5000,
@@ -1187,7 +1190,12 @@ async fn an_old_address_session_waives_no_recovery_wait() {
     start_move(&f, NOW).await;
     let (_, ready) = f
         .auth
-        .recovery_start_with_session(&f.user, f.words.clone(), Some(&f.session), NOW + 1)
+        .recovery_start_with_session(
+            &f.user,
+            recovery_verifier(&f.words),
+            Some(&f.session),
+            NOW + 1,
+        )
         .await
         .unwrap();
     assert!(ready >= NOW + 1 + DAY, "the full wait applies: {ready}");
@@ -1284,7 +1292,7 @@ async fn parent_fixture() -> (Fixture, SqlitePool) {
         .unwrap();
     *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
     let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
-    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    let start = auth.setup_with_words(&token, "owner", NOW).await.unwrap();
     assert_eq!(start["options"]["publicKey"]["rp"]["id"], "example.test");
     let user = str_field(&start, "user_id").to_owned();
     let words = str_field(&start, "recovery_words").to_owned();
@@ -1292,11 +1300,17 @@ async fn parent_fixture() -> (Fixture, SqlitePool) {
     software.rp_id = "example.test";
     let dek = rand::random::<[u8; 32]>();
     let session = auth
-        .registration_finish(
+        .registration_finish_with_verifier(
             str_field(&start, "ceremony"),
             software.registration(&start, ORIGIN, true),
             browser_wrap(&software.prf(&start), &dek, &user, "passkey"),
-            Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
+            Some(browser_wrap(
+                &recovery_material(&words, "wrap"),
+                &dek,
+                &user,
+                "recovery",
+            )),
+            Some(recovery_verifier(&words)),
             NOW,
         )
         .await
@@ -1471,7 +1485,7 @@ async fn still_trusted(
 /// A second person with a live session at `now`, as (account, session).
 async fn member_with_session(f: &Fixture, now: i64) -> (String, String) {
     let member = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'member',0,'unused','member','Member')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused','member','Member')")
         .bind(&member)
         .execute(&f.auth.pool)
         .await
@@ -1733,7 +1747,7 @@ async fn move_start_wake_measurement() {
     let mut accounts = vec![(f.user.clone(), f.session.clone())];
     for index in 1..ACCOUNTS {
         let user = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'m',0,'unused',?,'M')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused',?,'M')")
             .bind(&user)
             .bind(format!("measure{index}"))
             .execute(&f.auth.pool)

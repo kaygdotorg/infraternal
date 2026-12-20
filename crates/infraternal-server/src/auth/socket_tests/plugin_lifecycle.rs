@@ -66,7 +66,7 @@ async fn mesh_plugin_discovery_disable_and_restart_preserve_control_socket() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(axum::serve(listener, crate::websocket::router(state)).into_future());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -302,7 +302,7 @@ async fn disabling_mesh_joins_pending_writer_and_refuses_nonowner_switches() {
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

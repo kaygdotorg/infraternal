@@ -291,19 +291,20 @@ async fn fixture_with_auth(auth: Auth, token: String) -> Fixture {
     // Tests run on the synthetic clock `NOW`, so the key prune is anchored there, as a server
     // that had stored Activity at `NOW` before it started would be.
     *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
-    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    let start = auth.setup_with_words(&token, "owner", NOW).await.unwrap();
     let user = str_field(&start, "user_id").to_owned();
     let words = str_field(&start, "recovery_words").to_owned();
     let software = Software::new();
     let dek = rand::random::<[u8; 32]>();
     let pw = browser_wrap(&software.prf(&start), &dek, &user, "passkey");
-    let rw = browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery");
+    let rw = browser_wrap(&recovery_material(&words, "wrap"), &dek, &user, "recovery");
     let session = auth
-        .registration_finish(
+        .registration_finish_with_verifier(
             str_field(&start, "ceremony"),
             software.registration(&start, ORIGIN, true),
             pw,
             Some(rw),
+            Some(recovery_verifier(&words)),
             NOW,
         )
         .await
@@ -311,7 +312,11 @@ async fn fixture_with_auth(auth: Auth, token: String) -> Fixture {
     // The setup finishes with a roster genesis (D26 as amended on 2026-12-12); these tests
     // start from the owner it makes.
     auth.finish_setup_for_test(&user, NOW).await.unwrap();
-    assert!(auth.legacy_setup(&token, "attacker", NOW).await.is_err());
+    assert!(
+        auth.setup_with_words(&token, "attacker", NOW)
+            .await
+            .is_err()
+    );
     Fixture {
         auth,
         software,
@@ -371,23 +376,32 @@ async fn tapped_session(auth: &Auth, user: &str, action: Value, now: i64) -> Str
     token
 }
 
+/// Finish a recovery's replacement ceremony as the browser would: unwrap the old recovery wrap,
+/// then enroll the new passkey, the new phrase's wrap and its verifier.
 async fn finish_replacement(f: &Fixture, start: &Value, software: &Software, now: i64) -> String {
     let old: Wrap = serde_json::from_value(start["old_recovery_wrap"].clone()).unwrap();
-    let dek = unwrap_browser(&recovery_ikm(&f.words), &old, &f.user, "recovery").unwrap();
+    let dek = unwrap_browser(
+        &recovery_material(&f.words, "wrap"),
+        &old,
+        &f.user,
+        "recovery",
+    )
+    .unwrap();
     assert_eq!(dek, f.dek);
     let pw = browser_wrap(&software.prf(start), &dek, &f.user, "passkey");
     let rw = browser_wrap(
-        &recovery_ikm(str_field(start, "recovery_words")),
+        &recovery_material(str_field(start, "recovery_words"), "wrap"),
         &dek,
         &f.user,
         "recovery",
     );
     f.auth
-        .registration_finish(
+        .registration_finish_with_verifier(
             str_field(start, "ceremony"),
             software.registration(start, ORIGIN, true),
             pw,
             Some(rw),
+            Some(recovery_verifier(str_field(start, "recovery_words"))),
             now,
         )
         .await
@@ -545,30 +559,49 @@ async fn rejected_origin_uv_challenge_signature_prf_and_expired_ceremonies() {
 #[tokio::test]
 async fn setup_reissue_expiry_and_concurrent_redemption() {
     let (auth, old_token) = empty().await;
-    let stale = auth.legacy_setup(&old_token, "owner", NOW).await.unwrap();
+    let stale = auth
+        .setup_with_words(&old_token, "owner", NOW)
+        .await
+        .unwrap();
     let token = auth.issue_setup_token(NOW).await.unwrap();
     assert!(token.as_str() != old_token, "setup capability must rotate");
-    assert!(auth.legacy_setup(&old_token, "owner", NOW).await.is_err());
-    assert!(auth.legacy_setup(&token, "owner", NOW + DAY).await.is_err());
-    let a = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
-    let b = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    assert!(
+        auth.setup_with_words(&old_token, "owner", NOW)
+            .await
+            .is_err()
+    );
+    assert!(
+        auth.setup_with_words(&token, "owner", NOW + DAY)
+            .await
+            .is_err()
+    );
+    let a = auth.setup_with_words(&token, "owner", NOW).await.unwrap();
+    let b = auth.setup_with_words(&token, "owner", NOW).await.unwrap();
     let software = Software::new();
     let dek = rand::random::<[u8; 32]>();
     let finish = |start: &Value| {
         let user = str_field(start, "user_id");
         let pw = browser_wrap(&software.prf(start), &dek, user, "passkey");
         let rw = browser_wrap(
-            &recovery_ikm(str_field(start, "recovery_words")),
+            &recovery_material(str_field(start, "recovery_words"), "wrap"),
             &dek,
             user,
             "recovery",
         );
         let ceremony = str_field(start, "ceremony").to_owned();
         let proof = software.registration(start, ORIGIN, true);
+        let verifier = recovery_verifier(str_field(start, "recovery_words"));
         let auth = &auth;
         async move {
-            auth.registration_finish(&ceremony, proof, pw, Some(rw), NOW)
-                .await
+            auth.registration_finish_with_verifier(
+                &ceremony,
+                proof,
+                pw,
+                Some(rw),
+                Some(verifier),
+                NOW,
+            )
+            .await
         }
     };
     assert!(matches!(finish(&stale).await, Err(Error::Denied)));
@@ -607,48 +640,52 @@ async fn recovery_delay_cancel_and_replacement_revokes_every_capability() {
     let other_revocations = f.auth.revocation_events("other-account");
     let mut recovery_events = f.auth.recovery_events(&f.user);
     let other_recovery = f.auth.recovery_events("other-account");
-    assert!(
-        f.auth
-            .recovery_start(
-                &f.user,
-                bip39::Mnemonic::generate(bip39::WordCount::Words24)
-                    .unwrap()
-                    .to_string(),
-                NOW
-            )
-            .await
-            .is_err()
-    );
+    assert!(f.auth.recovery_start(&f.user, random(), NOW).await.is_err());
     let token = f
         .auth
-        .recovery_start(&f.user, f.words.clone(), NOW)
+        .recovery_start(&f.user, recovery_verifier(&f.words), NOW)
         .await
         .unwrap();
-    assert!(f.auth.legacy_ready(&token, NOW + DAY - 1).await.is_err());
     assert!(
         f.auth
-            .recovery_start(&f.user, f.words.clone(), NOW + 1)
+            .ready_with_words(&token, NOW + DAY - 1)
             .await
             .is_err()
     );
-    let start = f.auth.legacy_ready(&token, NOW + DAY).await.unwrap();
+    // A repeat request keeps the first deadline and replaces the capability.
+    let (token, ready) = {
+        let again = f
+            .auth
+            .recovery_start_with_session(&f.user, recovery_verifier(&f.words), None, NOW + 1)
+            .await
+            .unwrap();
+        assert!(f.auth.ready_with_words(&token, NOW + DAY).await.is_err());
+        again
+    };
+    // `ready` is an estimate on the caller's wall clock. The check at NOW + DAY - 1 above
+    // moved the recovery clock there, so at wall NOW + 1 one second is left: NOW + 2.
+    assert_eq!(ready, NOW + 2);
+    // The deadline itself is the first one: the new capability is ready at NOW + DAY, which a
+    // deadline restarted by the repeat (NOW + DAY - 1 + DAY) would refuse.
+    let start = f.auth.ready_with_words(&token, NOW + DAY).await.unwrap();
     f.auth.recovery_cancel(&f.session, NOW + DAY).await.unwrap();
-    assert!(f.auth.legacy_ready(&token, NOW + DAY).await.is_err());
+    assert!(f.auth.ready_with_words(&token, NOW + DAY).await.is_err());
     let second = Software::new();
     let pw = browser_wrap(&second.prf(&start), &f.dek, &f.user, "passkey");
     let rw = browser_wrap(
-        &recovery_ikm(str_field(&start, "recovery_words")),
+        &recovery_material(str_field(&start, "recovery_words"), "wrap"),
         &f.dek,
         &f.user,
         "recovery",
     );
     assert!(
         f.auth
-            .registration_finish(
+            .registration_finish_with_verifier(
                 str_field(&start, "ceremony"),
                 second.registration(&start, ORIGIN, true),
                 pw,
                 Some(rw),
+                Some(recovery_verifier(str_field(&start, "recovery_words"))),
                 NOW + DAY
             )
             .await
@@ -656,10 +693,14 @@ async fn recovery_delay_cancel_and_replacement_revokes_every_capability() {
     );
     let token = f
         .auth
-        .recovery_start(&f.user, f.words.clone(), NOW + DAY)
+        .recovery_start(&f.user, recovery_verifier(&f.words), NOW + DAY)
         .await
         .unwrap();
-    let start = f.auth.legacy_ready(&token, NOW + 2 * DAY).await.unwrap();
+    let start = f
+        .auth
+        .ready_with_words(&token, NOW + 2 * DAY)
+        .await
+        .unwrap();
     recovery_events.borrow_and_update();
     let session = finish_replacement(&f, &start, &second, NOW + 2 * DAY).await;
     assert!(recovery_events.has_changed().unwrap());
@@ -676,10 +717,15 @@ async fn recovery_delay_cancel_and_replacement_revokes_every_capability() {
             .is_err()
     );
     assert!(f.auth.session(&f.session, NOW + 2 * DAY).await.is_err());
-    assert!(f.auth.legacy_ready(&token, NOW + 2 * DAY).await.is_err());
     assert!(
         f.auth
-            .recovery_start(&f.user, f.words, NOW + 2 * DAY)
+            .ready_with_words(&token, NOW + 2 * DAY)
+            .await
+            .is_err()
+    );
+    assert!(
+        f.auth
+            .recovery_start(&f.user, recovery_verifier(&f.words), NOW + 2 * DAY)
             .await
             .is_err()
     );
@@ -690,9 +736,9 @@ async fn recovery_delay_cancel_and_replacement_revokes_every_capability() {
 /// Recovery HTTP live same account is immediate.
 #[tokio::test]
 async fn recovery_http_live_same_account_is_immediate() {
-    let f = fixture_v2().await;
+    let f = fixture().await;
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (status, _, body) = http_post_json_with_cookie(
         &app,
         "recovery-start",
@@ -711,9 +757,9 @@ async fn recovery_http_live_same_account_is_immediate() {
 #[tokio::test]
 async fn recovery_http_other_expired_pending_and_missing_sessions_wait() {
     for mode in ["other", "expired", "pending", "missing"] {
-        let f = fixture_v2().await;
+        let f = fixture().await;
         if mode == "other" {
-            sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+            sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('other',0,'unused','other','Other')")
                 .execute(&f.auth.pool).await.unwrap();
             sqlx::query("UPDATE sessions SET user_id='other'")
                 .execute(&f.auth.pool)
@@ -731,7 +777,7 @@ async fn recovery_http_other_expired_pending_and_missing_sessions_wait() {
                 .unwrap();
         }
         let app = router(f.auth.clone());
-        let cookie = format!("__Host-infraternal={}", f.session);
+        let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
         let (status, _, body) = http_post_json_with_optional_cookie(
             &app,
             "recovery-start",
@@ -759,10 +805,10 @@ async fn recovery_live_session_revoked_during_verification_cannot_waive_delay() 
     *f.auth.recovery_pause.lock().await = Some(pause.clone());
     let auth = f.auth.clone();
     let user = f.user.clone();
-    let words = f.words.clone();
+    let verifier = recovery_verifier(&f.words);
     let session = f.session.clone();
     let request = tokio::spawn(async move {
-        auth.recovery_start_with_session(&user, words, Some(&session), NOW)
+        auth.recovery_start_with_session(&user, verifier, Some(&session), NOW)
             .await
     });
     pause.verified.notified().await;
@@ -770,7 +816,7 @@ async fn recovery_live_session_revoked_during_verification_cannot_waive_delay() 
     pause.resume.notify_one();
     let (token, ready) = request.await.unwrap().unwrap();
     assert_eq!(ready, NOW + DAY);
-    assert!(f.auth.legacy_ready(&token, NOW).await.is_err());
+    assert!(f.auth.ready_with_words(&token, NOW).await.is_err());
 }
 
 /// Recovery live session cannot accelerate an active delayed request.
@@ -779,23 +825,36 @@ async fn recovery_live_session_cannot_accelerate_an_active_delayed_request() {
     let f = fixture().await;
     let token = f
         .auth
-        .recovery_start(&f.user, f.words.clone(), NOW)
+        .recovery_start(&f.user, recovery_verifier(&f.words), NOW)
         .await
         .unwrap();
+    // The live session's repeat request keeps the delayed deadline; it only replaces the
+    // capability, so the first one no longer reaches the ready step.
+    let (again, ready) = f
+        .auth
+        .recovery_start_with_session(
+            &f.user,
+            recovery_verifier(&f.words),
+            Some(&f.session),
+            NOW + 1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready, NOW + DAY);
     assert!(
         f.auth
-            .recovery_start_with_session(&f.user, f.words.clone(), Some(&f.session), NOW + 1)
+            .ready_with_words(&again, NOW + DAY - 1)
             .await
             .is_err()
     );
-    assert!(f.auth.legacy_ready(&token, NOW + DAY - 1).await.is_err());
-    assert!(f.auth.legacy_ready(&token, NOW + DAY).await.is_ok());
+    assert!(f.auth.ready_with_words(&token, NOW + DAY).await.is_err());
+    assert!(f.auth.ready_with_words(&again, NOW + DAY).await.is_ok());
 }
 
 /// Recovery username identity is additive and ambiguous forms fail.
 #[tokio::test]
 async fn recovery_username_identity_is_additive_and_ambiguous_forms_fail() {
-    let f = fixture_v2().await;
+    let f = fixture().await;
     let app = router(f.auth.clone());
     for value in [
         json!({"verifier":recovery_verifier(&f.words)}),
@@ -855,7 +914,7 @@ async fn recovery_session_delay_latency_at_capacity() {
                 .auth
                 .recovery_start_with_session(
                     &f.user,
-                    f.words.clone(),
+                    recovery_verifier(&f.words),
                     live.then_some(f.session.as_str()),
                     now,
                 )
@@ -1110,7 +1169,10 @@ async fn device_join_request_inspects_as_a_key_and_mode_bound_machine_join() {
                 .uri("/auth/device-inspect")
                 .header("content-type", "application/json")
                 .header("origin", ORIGIN)
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={}", f.session),
+                )
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&json!({"code": approval["user_code"]})).unwrap(),
                 ))
@@ -1171,7 +1233,10 @@ async fn device_join_approval_refuses_a_member_session() {
                 .uri("/auth/device-inspect")
                 .header("content-type", "application/json")
                 .header("origin", ORIGIN)
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={}", f.session),
+                )
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&json!({"code": approval["user_code"]})).unwrap(),
                 ))
@@ -1195,7 +1260,10 @@ async fn device_join_approval_refuses_a_member_session() {
                 .uri("/auth/device-inspect")
                 .header("content-type", "application/json")
                 .header("origin", ORIGIN)
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={}", f.session),
+                )
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&json!({"code": approval["user_code"]})).unwrap(),
                 ))
@@ -1211,7 +1279,10 @@ async fn device_join_approval_refuses_a_member_session() {
                 .uri("/auth/device-approve-start")
                 .header("content-type", "application/json")
                 .header("origin", ORIGIN)
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .header(
+                    "cookie",
+                    format!("__Host-infraternal-session-0-1={}", f.session),
+                )
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&json!({"code": approval["user_code"]})).unwrap(),
                 ))
@@ -1265,7 +1336,10 @@ async fn device_join_code_allows_only_five_inspection_attempts() {
                     .uri("/auth/device-inspect")
                     .header("content-type", "application/json")
                     .header("origin", ORIGIN)
-                    .header("cookie", format!("__Host-infraternal={}", f.session))
+                    .header(
+                        "cookie",
+                        format!("__Host-infraternal-session-0-1={}", f.session),
+                    )
                     .body(axum::body::Body::from(
                         serde_json::to_vec(&json!({"code": approval["user_code"]})).unwrap(),
                     ))
@@ -1302,7 +1376,7 @@ async fn http_csrf_cookie_flags_body_limit_and_latency_evidence() {
             .clone()
             .oneshot(request(
                 "https://evil.example.test",
-                &format!("__Host-infraternal={}", f.session)
+                &format!("__Host-infraternal-session-0-1={}", f.session)
             ))
             .await
             .unwrap()
@@ -1391,7 +1465,10 @@ async fn http_csrf_cookie_flags_body_limit_and_latency_evidence() {
 
     // A response delayed from the older login may add its cookie back to the jar,
     // but the new login's higher sequence still selects the right device.
-    let combined = format!("__Host-infraternal={}; {current_cookie}", f.session);
+    let combined = format!(
+        "__Host-infraternal-session-0-1={}; {current_cookie}",
+        f.session
+    );
     let switched = axum::http::Request::builder()
         .method("POST")
         .uri("/auth/session")
@@ -1445,8 +1522,8 @@ async fn http_csrf_cookie_flags_body_limit_and_latency_evidence() {
     let start = Instant::now();
     f.auth
         .kdf
-        .verify_recovery(
-            f.words.clone(),
+        .verify_secret(
+            recovery_verifier(&f.words),
             sqlx::query_scalar("SELECT recovery_hash FROM users WHERE id=?")
                 .bind(&f.user)
                 .fetch_one(&f.auth.pool)
@@ -1467,8 +1544,8 @@ async fn http_csrf_cookie_flags_body_limit_and_latency_evidence() {
 async fn concurrent_owner_and_optional_passkey_enrollment_fail_closed() {
     let (auth, token) = empty().await;
     let (a, b) = tokio::join!(
-        auth.legacy_setup(&token, "owner", NOW),
-        auth.legacy_setup(&token, "owner", NOW)
+        auth.setup_with_words(&token, "owner", NOW),
+        auth.setup_with_words(&token, "owner", NOW)
     );
     let a = a.unwrap();
     let b = b.unwrap();
@@ -1481,16 +1558,17 @@ async fn concurrent_owner_and_optional_passkey_enrollment_fail_closed() {
             let user = str_field(&start, "user_id");
             let pw = browser_wrap(&software.prf(&start), &dek, user, "passkey");
             let rw = browser_wrap(
-                &recovery_ikm(str_field(&start, "recovery_words")),
+                &recovery_material(str_field(&start, "recovery_words"), "wrap"),
                 &dek,
                 user,
                 "recovery",
             );
-            auth.registration_finish(
+            auth.registration_finish_with_verifier(
                 str_field(&start, "ceremony"),
                 software.registration(&start, ORIGIN, true),
                 pw,
                 Some(rw),
+                Some(recovery_verifier(str_field(&start, "recovery_words"))),
                 NOW,
             )
             .await
@@ -1563,16 +1641,25 @@ async fn recovery_expiry_revocation_and_cross_user_isolation() {
         .unwrap();
     let token = f
         .auth
-        .recovery_start(&f.user, f.words.clone(), NOW)
+        .recovery_start(&f.user, recovery_verifier(&f.words), NOW)
         .await
         .unwrap();
-    assert!(f.auth.legacy_ready(&token, NOW + 2 * DAY).await.is_err());
+    assert!(
+        f.auth
+            .ready_with_words(&token, NOW + 2 * DAY)
+            .await
+            .is_err()
+    );
     let token = f
         .auth
-        .recovery_start(&f.user, f.words.clone(), NOW + 2 * DAY)
+        .recovery_start(&f.user, recovery_verifier(&f.words), NOW + 2 * DAY)
         .await
         .unwrap();
-    let start = f.auth.legacy_ready(&token, NOW + 3 * DAY).await.unwrap();
+    let start = f
+        .auth
+        .ready_with_words(&token, NOW + 3 * DAY)
+        .await
+        .unwrap();
     let replacement = Software::new();
     finish_replacement(&f, &start, &replacement, NOW + 3 * DAY).await;
     assert!(f.auth.api_authorize(&api_key, "hosts:read").await.is_err());
@@ -1589,7 +1676,7 @@ async fn recovery_expiry_revocation_and_cross_user_isolation() {
             .is_err()
     );
     let other = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused','other','Other')")
         .bind(&other)
         .execute(&f.auth.pool)
         .await
@@ -1664,32 +1751,33 @@ async fn review_old_words_race_rotation() {
     let f = fixture().await;
     let first = f
         .auth
-        .recovery_start(&f.user, f.words.clone(), NOW)
+        .recovery_start(&f.user, recovery_verifier(&f.words), NOW)
         .await
         .unwrap();
     let pause = Arc::new(RecoveryPause::default());
     *f.auth.recovery_pause.lock().await = Some(pause.clone());
     let auth = f.auth.clone();
     let user = f.user.clone();
-    let old_words = f.words.clone();
+    let old_verifier = recovery_verifier(&f.words);
     let request =
-        tokio::spawn(async move { auth.recovery_start(&user, old_words, NOW + DAY).await });
+        tokio::spawn(async move { auth.recovery_start(&user, old_verifier, NOW + DAY).await });
     // Pause after actual Argon2 verification, then commit the complete replacement.
     pause.verified.notified().await;
-    let start = f.auth.legacy_ready(&first, NOW + DAY).await.unwrap();
+    let start = f.auth.ready_with_words(&first, NOW + DAY).await.unwrap();
     let replacement = Software::new();
     let words = str_field(&start, "recovery_words").to_owned();
     f.auth
-        .registration_finish(
+        .registration_finish_with_verifier(
             str_field(&start, "ceremony"),
             replacement.registration(&start, ORIGIN, true),
             browser_wrap(&replacement.prf(&start), &f.dek, &f.user, "passkey"),
             Some(browser_wrap(
-                &recovery_ikm(&words),
+                &recovery_material(&words, "wrap"),
                 &f.dek,
                 &f.user,
                 "recovery",
             )),
+            Some(recovery_verifier(&words)),
             NOW + DAY,
         )
         .await
@@ -1707,7 +1795,7 @@ async fn review_old_words_race_rotation() {
     assert!(f.auth.session(&f.session, NOW + DAY).await.is_err());
     assert!(
         f.auth
-            .recovery_start(&f.user, words, NOW + DAY)
+            .recovery_start(&f.user, recovery_verifier(&words), NOW + DAY)
             .await
             .is_ok()
     );
@@ -1767,7 +1855,7 @@ async fn register_pending_over_http(app: &axum::Router, setup_token: &str) -> (S
     let (status, start_headers, start) = http_post_json(
         app,
         "setup-start",
-        json!({"token":setup_token,"name":"owner"}),
+        json!({"token":setup_token,"username":"owner"}),
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -2102,8 +2190,8 @@ async fn leg_b_send(socket: &mut UnixStream, stream_id: u32, frame: &Frame<'_>) 
 #[tokio::test]
 async fn enrollment_prf_input_matches_discoverable_login() {
     let (auth, token) = empty().await;
-    let a = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
-    let b = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    let a = auth.setup_with_words(&token, "owner", NOW).await.unwrap();
+    let b = auth.setup_with_words(&token, "owner", NOW).await.unwrap();
     assert_ne!(a["user_id"], b["user_id"]);
     assert_eq!(
         a["options"]["publicKey"]["extensions"]["prf"],
@@ -2187,9 +2275,11 @@ async fn discoverable_login_handle_credential_counter_and_replay() {
     );
 }
 
-/// Legacy ciphertext retains v1 while new credentials expose their exact constant input.
+/// Passkey wraps expose their stored constant input, and a passkey row cannot lose it: the
+/// schema refuses a NULL input, the shape only the retired v1 PRF enrollment wrote, so no
+/// substitute input is ever needed (D548, #1137).
 #[tokio::test]
-async fn authenticated_prf_metadata_preserves_legacy_envelopes() {
+async fn authenticated_prf_metadata_has_no_v1_input() {
     let f = fixture().await;
     let wraps = f.auth.wraps(&f.session, NOW).await.unwrap();
     let entries = wraps.as_array().unwrap();
@@ -2207,38 +2297,23 @@ async fn authenticated_prf_metadata_preserves_legacy_envelopes() {
             .unwrap()["prf_input"]
             .is_null()
     );
-    let legacy_start =
-        json!({"options":{"publicKey":{"extensions":{"prf":{"eval":{"first":prf_salt(None)}}}}}});
-    let old_wrap = browser_wrap(&f.software.prf(&legacy_start), &f.dek, &f.user, "passkey");
-    sqlx::query("UPDATE passkeys SET prf_input=NULL WHERE user_id=?")
-        .bind(&f.user)
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE wraps SET blob=? WHERE user_id=? AND kind='passkey'")
-        .bind(serde_json::to_string(&old_wrap).unwrap())
-        .bind(&f.user)
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
     let login = f.auth.login_start(&f.user, NOW).await.unwrap();
     assert_eq!(
         login["options"]["publicKey"]["extensions"]["prf"]["eval"]["first"],
-        prf_salt(None)
+        constant_prf_input()
     );
-    let wraps = f.auth.wraps(&f.session, NOW).await.unwrap();
-    let entry = wraps
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["kind"] == "passkey")
-        .unwrap();
-    assert_eq!(entry["prf_input"], prf_salt(None));
-    let wrap: Wrap = serde_json::from_value(entry["wrap"].clone()).unwrap();
+    let refused = sqlx::query("UPDATE passkeys SET prf_input=NULL WHERE user_id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(
-        unwrap_browser(&f.software.prf(&login), &wrap, &f.user, "passkey").unwrap() == f.dek,
-        "legacy envelope must unwrap the original key"
+        refused.contains("NOT NULL constraint failed: passkeys.prf_input"),
+        "{refused}"
     );
+    assert!(f.auth.login_start(&f.user, NOW).await.is_ok());
+    assert!(f.auth.wraps(&f.session, NOW).await.is_ok());
 }
 
 /// Public status reveals the first-run state and scope-correct local command.
@@ -2477,7 +2552,7 @@ async fn setup_identity_validation_and_uniqueness() {
     ));
 
     let other = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?, 'taken', 0, 'unused', 'taken', 'Taken')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?, 0, 'unused', 'taken', 'Taken')")
         .bind(other)
         .execute(&auth.pool)
         .await
@@ -2489,7 +2564,8 @@ async fn setup_identity_validation_and_uniqueness() {
     ));
 }
 
-/// The account identity migration adds persisted, unique usernames and display names.
+/// The schema keeps persisted, unique usernames and display names, and no longer has the
+/// retired free-form `name` column that predates them (#1137, D548).
 #[tokio::test]
 async fn account_identity_schema_has_unique_usernames_and_display_names() {
     let pool = SqlitePoolOptions::new()
@@ -2510,6 +2586,10 @@ async fn account_identity_schema_has_unique_usernames_and_display_names() {
         .collect();
     assert!(columns.iter().any(|column| column == "username"));
     assert!(columns.iter().any(|column| column == "display_name"));
+    assert!(
+        !columns.iter().any(|column| column == "name"),
+        "{columns:?}"
+    );
 
     let username_index: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_index_list('users') WHERE name='users_username_unique'",
@@ -2520,66 +2600,26 @@ async fn account_identity_schema_has_unique_usernames_and_display_names() {
     assert_eq!(username_index, 1);
 }
 
-/// Existing labels stay visible while invalid and duplicate names receive stable identities.
+/// Recovery has one format, so accounts no longer record which one they use: the
+/// `recovery_version` and `recovery_wrap_version` columns, whose default named the retired
+/// format 1, are gone (#1137, D548).
 #[tokio::test]
-async fn account_identity_migration_backfills_legacy_users() {
+async fn users_keep_no_recovery_format_columns() {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::raw_sql(
-        "CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, owner INTEGER NOT NULL, recovery_hash TEXT NOT NULL)",
+    let _auth = Auth::new(pool.clone(), "auth.example.test", ORIGIN)
+        .await
+        .unwrap();
+    let retired: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_table_info('users') WHERE name IN ('recovery_version','recovery_wrap_version')",
     )
-    .execute(&pool)
+    .fetch_all(&pool)
     .await
     .unwrap();
-    let legacy = [
-        ("11111111-1111-4111-8111-111111111111", "Ada".to_owned()),
-        ("22222222-2222-4222-8222-222222222222", "ADA".to_owned()),
-        (
-            "33333333-3333-4333-8333-333333333333",
-            "bad name!".to_owned(),
-        ),
-        ("44444444-4444-4444-8444-444444444444", "x".repeat(70)),
-    ];
-    for (id, name) in &legacy {
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES (?, ?, 0, 'unused')")
-            .bind(id)
-            .bind(name)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-
-    sqlx::raw_sql(include_str!("../../migrations/0006_user_identity.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    let rows = sqlx::query("SELECT id,username,display_name FROM users ORDER BY id")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    let usernames: Vec<String> = rows.iter().map(|row| row.get("username")).collect();
-    assert_eq!(usernames.len(), 4);
-    assert_eq!(
-        usernames
-            .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .len(),
-        4
-    );
-    assert!(
-        usernames
-            .iter()
-            .all(|username| (2..=32).contains(&username.len())
-                && username.bytes().all(|byte| byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || matches!(byte, b'_' | b'-')))
-    );
-    assert_eq!(rows[0].get::<String, _>("display_name"), "Ada");
-    assert_eq!(rows[1].get::<String, _>("display_name"), "ADA");
-    assert_eq!(rows[3].get::<String, _>("display_name").chars().count(), 64);
+    assert_eq!(retired, [] as [String; 0]);
 }
 
 /// Release-only scale evidence; no authenticator signing cost is included in server finish latency.
@@ -2768,7 +2808,7 @@ async fn audit_logout_survives_admission_exhaustion() {
         .header(axum::http::header::ORIGIN, ORIGIN)
         .header(
             axum::http::header::COOKIE,
-            format!("__Host-infraternal={}", f.session),
+            format!("__Host-infraternal-session-0-1={}", f.session),
         )
         .body(axum::body::Body::from("{}"))
         .unwrap();
@@ -2895,7 +2935,7 @@ async fn assert_native_console_revocation(f: &Fixture, token: &str) {
     // Keep the browser refresh on the same clock as the direct passkey ceremony.
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (status, _, sessions) =
         http_post_json_with_cookie(&app, "native-sessions", json!({}), &cookie).await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -2910,12 +2950,12 @@ async fn assert_native_console_revocation(f: &Fixture, token: &str) {
     .await
     .unwrap();
     assert_eq!(audit, [(f.user.clone(), id.to_owned(), "{}".into())]);
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('other',0,'unused','other','Other')")
         .execute(&f.auth.pool).await.unwrap();
     let intruder = random();
     sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'other','Browser',?,0,1)")
         .bind(hash(&intruder)).bind(NOW + 60).execute(&f.auth.pool).await.unwrap();
-    let other_cookie = format!("__Host-infraternal={intruder}");
+    let other_cookie = format!("__Host-infraternal-session-0-1={intruder}");
     let (status, _, others) =
         http_post_json_with_cookie(&app, "native-sessions", json!({}), &other_cookie).await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -2941,7 +2981,7 @@ async fn native_sign_in_security_invariants() {
     let mut f = fixture().await;
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
 
     // 1. native-revoke must refuse an ordinary browser session (native_console=0).
     let browser_seq: i64 =
@@ -3178,22 +3218,23 @@ mod setup_pending_tests;
 #[tokio::test]
 async fn registration_aaguid_survives_none_attestation_and_binds_session_provider() {
     let (auth, token) = empty().await;
-    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    let start = auth.setup_with_words(&token, "owner", NOW).await.unwrap();
     let user = str_field(&start, "user_id");
     let mut software = Software::new();
     software.aaguid = Uuid::parse_str("bada5566-a7aa-401f-bd96-45619a55120d").unwrap();
     let dek = [7; 32];
     let session = auth
-        .registration_finish(
+        .registration_finish_with_verifier(
             str_field(&start, "ceremony"),
             software.registration(&start, ORIGIN, true),
             browser_wrap(&software.prf(&start), &dek, user, "passkey"),
             Some(browser_wrap(
-                &recovery_ikm(str_field(&start, "recovery_words")),
+                &recovery_material(str_field(&start, "recovery_words"), "wrap"),
                 &dek,
                 user,
                 "recovery",
             )),
+            Some(recovery_verifier(str_field(&start, "recovery_words"))),
             NOW,
         )
         .await
@@ -3291,40 +3332,6 @@ async fn redacted_unknown_and_failed_registrations_do_not_claim_a_provider() {
         .await
         .unwrap();
     assert_eq!(count, 1);
-}
-
-#[tokio::test]
-async fn aaguid_migration_preserves_legacy_credentials_and_sessions() {
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    // Build an actual v8 database with its recorded migration checksums, then upgrade.
-    let mut old = sqlx::migrate!("./migrations");
-    old.migrations
-        .to_mut()
-        .retain(|migration| migration.version <= 8);
-    old.run(&pool).await.unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('legacy','Legacy',1,'fixture','legacy','Legacy')").execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES ('key','legacy','{}','fixture-input')").execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh) VALUES ('hash','legacy','desktop',?,?)").bind(NOW + DAY).bind(NOW).execute(&pool).await.unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    let row = sqlx::query("SELECT credential,prf_input,aaguid FROM passkeys WHERE id='key'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(row.get::<String, _>("credential"), "{}");
-    assert_eq!(row.get::<String, _>("prf_input"), "fixture-input");
-    assert!(row.get::<Option<String>, _>("aaguid").is_none());
-    let row =
-        sqlx::query("SELECT device,unlocked,passkey_id FROM sessions WHERE token_hash='hash'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(row.get::<String, _>("device"), "desktop");
-    assert_eq!(row.get::<i64, _>("unlocked"), 1);
-    assert!(row.get::<Option<String>, _>("passkey_id").is_none());
 }
 
 /// Times the session list, with passkey provider names, for 50 signed-in devices.
@@ -3428,7 +3435,7 @@ fn provider_labels_cover_the_cited_registry_without_guessing() {
 // Defensive recovery probes; fixture secrets remain in memory and diagnostics contain only outcomes.
 #[tokio::test]
 async fn audit_recovery_session_expiring_during_verification_keeps_delay() {
-    let f = fixture_v2().await;
+    let f = fixture().await;
     let now = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3444,7 +3451,7 @@ async fn audit_recovery_session_expiring_during_verification_keeps_delay() {
     let pause = Arc::new(RecoveryPause::default());
     *f.auth.recovery_pause.lock().await = Some(pause.clone());
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let body = json!({"username":"owner","verifier":recovery_verifier(&f.words)});
     let request = tokio::spawn(async move {
         http_post_json_with_cookie(&app, "recovery-start", body, &cookie).await
@@ -3466,19 +3473,19 @@ async fn audit_recovery_after_page_discard_can_resume_at_original_deadline() {
     let f = fixture().await;
     let original = f
         .auth
-        .recovery_start(&f.user, f.words.clone(), NOW)
+        .recovery_start(&f.user, recovery_verifier(&f.words), NOW)
         .await
         .unwrap();
     // Model page discard by dropping the only clear capability. The unchanged words survive offline.
     drop(original);
     let resumed = f
         .auth
-        .recovery_resume(&f.user, f.words.clone(), NOW + DAY)
+        .recovery_resume(&f.user, recovery_verifier(&f.words), NOW + DAY)
         .await;
     let denied_at_day = resumed.is_err();
     let (_, ready) = f
         .auth
-        .recovery_resume(&f.user, f.words.clone(), NOW + 2 * DAY)
+        .recovery_resume(&f.user, recovery_verifier(&f.words), NOW + 2 * DAY)
         .await
         .unwrap();
     println!(
@@ -3498,11 +3505,11 @@ async fn audit_recovery_pending_is_visible_to_signed_in_device() {
     let f = fixture().await;
     let _capability = f
         .auth
-        .recovery_start(&f.user, f.words.clone(), NOW)
+        .recovery_start(&f.user, recovery_verifier(&f.words), NOW)
         .await
         .unwrap();
     let app = router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (status, _, body) = http_post_json_with_cookie(&app, "session", json!({}), &cookie).await;
     assert_eq!(status, axum::http::StatusCode::OK);
     let disclosed = body
@@ -3522,25 +3529,29 @@ async fn recovery_audit_commits_once_with_start_cancel_and_complete() {
     let f = fixture().await;
     let (token, ready) = f
         .auth
-        .recovery_resume(&f.user, f.words.clone(), NOW)
+        .recovery_resume(&f.user, recovery_verifier(&f.words), NOW)
         .await
         .unwrap();
     let (next, again) = f
         .auth
-        .recovery_resume(&f.user, f.words.clone(), NOW + 1)
+        .recovery_resume(&f.user, recovery_verifier(&f.words), NOW + 1)
         .await
         .unwrap();
     assert_eq!(ready, again);
-    assert!(f.auth.legacy_ready(&token, NOW + 1).await.is_err());
+    assert!(f.auth.ready_with_words(&token, NOW + 1).await.is_err());
     f.auth.recovery_cancel(&f.session, NOW + 2).await.unwrap();
     f.auth.recovery_cancel(&f.session, NOW + 3).await.unwrap();
-    assert!(f.auth.legacy_ready(&next, NOW + 3).await.is_err());
+    assert!(f.auth.ready_with_words(&next, NOW + 3).await.is_err());
     let (token, _) = f
         .auth
-        .recovery_resume(&f.user, f.words.clone(), NOW + 4)
+        .recovery_resume(&f.user, recovery_verifier(&f.words), NOW + 4)
         .await
         .unwrap();
-    let start = f.auth.legacy_ready(&token, NOW + DAY + 4).await.unwrap();
+    let start = f
+        .auth
+        .ready_with_words(&token, NOW + DAY + 4)
+        .await
+        .unwrap();
     finish_replacement(&f, &start, &Software::new(), NOW + DAY + 4).await;
     let events: Vec<String> = sqlx::query_scalar("SELECT event FROM recovery_audit ORDER BY id")
         .fetch_all(&f.auth.pool)
@@ -3549,35 +3560,30 @@ async fn recovery_audit_commits_once_with_start_cancel_and_complete() {
     assert_eq!(events, ["start", "cancel", "start", "complete"]);
 }
 
-// Explicit legacy-enrollment fixtures keep old PHC/envelope migration coverage.
-// Production ceremonies never generate mnemonic entropy or retain a phrase hash.
+// The browser generates the recovery phrase and sends only purpose-separated material: the
+// verifier for the server and a wrap made with the wrap key (v2). These fixtures play that
+// browser, so each ceremony start carries the phrase under `recovery_words` for the test alone.
 impl Auth {
-    /// Create the legacy enrollment fixture with a complete 24-word recovery phrase.
-    async fn legacy_enrollment(&self, mut start: Value) -> Value {
-        let words = bip39::Mnemonic::generate(bip39::WordCount::Words24)
+    /// Start setup with `name` as username and display name, with a browser-made phrase attached.
+    async fn setup_with_words(&self, token: &str, name: &str, now: i64) -> Result<Value> {
+        Ok(with_words(
+            self.setup_start_with_identity(token, name, Some(name), now)
+                .await?,
+        ))
+    }
+    /// Start the replacement ceremony of a ready recovery, with a browser-made phrase attached.
+    async fn ready_with_words(&self, token: &str, now: i64) -> Result<Value> {
+        Ok(with_words(self.recovery_ready(token, now).await?))
+    }
+}
+/// Attach a fresh 24-word phrase, as the browser would generate it, to a ceremony start.
+fn with_words(mut start: Value) -> Value {
+    start["recovery_words"] = json!(
+        bip39::Mnemonic::generate(bip39::WordCount::Words24)
             .unwrap()
-            .to_string();
-        let stored = self.kdf.recovery_hash_fixture(words.clone()).await.unwrap();
-        self.pending
-            .lock()
-            .await
-            .registrations
-            .get_mut(str_field(&start, "ceremony"))
-            .unwrap()
-            .recovery_hash = Some(stored);
-        start["recovery_words"] = json!(words);
-        start
-    }
-    async fn legacy_setup(&self, token: &str, name: &str, now: i64) -> Result<Value> {
-        Ok(self
-            .legacy_enrollment(self.setup_start(token, name, now).await?)
-            .await)
-    }
-    async fn legacy_ready(&self, token: &str, now: i64) -> Result<Value> {
-        Ok(self
-            .legacy_enrollment(self.recovery_ready(token, now).await?)
-            .await)
-    }
+            .to_string()
+    );
+    start
 }
 /// Derive the purpose-separated recovery fixture bytes from the phrase entropy.
 fn recovery_material(words: &str, kind: &str) -> [u8; 32] {
@@ -3594,30 +3600,12 @@ fn recovery_material(words: &str, kind: &str) -> [u8; 32] {
 fn recovery_verifier(words: &str) -> String {
     B64.encode(recovery_material(words, "auth"))
 }
-/// The standard fixture, with its recovery verifier upgraded to the v2 browser secret.
-async fn fixture_v2() -> Fixture {
-    let f = fixture().await;
-    sqlx::query("UPDATE users SET recovery_hash=?,recovery_version=2 WHERE id=?")
-        .bind(
-            f.auth
-                .kdf
-                .recovery_hash_fixture(recovery_verifier(&f.words))
-                .await
-                .unwrap(),
-        )
-        .bind(&f.user)
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
-    f
-}
-
 /// Times the three recovery verifier paths (delayed start, live start, resume) with 50 stored sessions.
 #[tokio::test]
 #[ignore = "release-only v2 diagnostic at 50 live session rows; record host load separately"]
 async fn recovery_verifier_latency_at_capacity() {
     let _guard = SERIAL.lock_for_measurement().await;
-    let f = fixture_v2().await;
+    let f = fixture().await;
     let verifier = recovery_verifier(&f.words);
     sqlx::query("UPDATE sessions SET expires=?")
         .bind(NOW + 200 * DAY)
@@ -3638,13 +3626,7 @@ async fn recovery_verifier_latency_at_capacity() {
                 .await
                 .unwrap();
             f.auth
-                .recovery_start_clock(
-                    &f.user,
-                    super::recovery::RecoveryCredential::Verifier(verifier.clone()),
-                    None,
-                    || Ok(NOW),
-                    true,
-                )
+                .recovery_start_clock(&f.user, verifier.clone(), None, || Ok(NOW))
                 .await
                 .unwrap();
         }
@@ -3663,10 +3645,9 @@ async fn recovery_verifier_latency_at_capacity() {
                 .auth
                 .recovery_start_clock(
                     &f.user,
-                    super::recovery::RecoveryCredential::Verifier(verifier.clone()),
+                    verifier.clone(),
                     (mode == "live-start").then_some(f.session.as_str()),
                     || Ok(if resume { NOW + DAY } else { NOW }),
-                    true,
                 )
                 .await
                 .unwrap();
@@ -3711,21 +3692,15 @@ async fn recovery_unknown_identity_pays_the_same_database_and_verifier_work() {
     let auth = Auth::new(pool, "auth.example.test", ORIGIN).await.unwrap();
     let user = uuid::Uuid::new_v4().to_string();
     let stored = auth.kdf.recovery_hash_fixture(random()).await.unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name,recovery_version) VALUES (?,'owner',1,?,'owner','Owner',2)")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,1,?,'owner','Owner')")
         .bind(&user).bind(stored).execute(&auth.pool).await.unwrap();
     let wrong_secret = random();
     let mut attempts = Vec::new();
     for identity in [&user, "missing"] {
         reads.store(0, Ordering::Relaxed);
         assert!(matches!(
-            auth.recovery_start_clock(
-                identity,
-                super::recovery::RecoveryCredential::Verifier(wrong_secret.clone()),
-                None,
-                || Ok(NOW),
-                true
-            )
-            .await,
+            auth.recovery_start_clock(identity, wrong_secret.clone(), None, || Ok(NOW),)
+                .await,
             Err(Error::Denied)
         ));
         attempts.push(reads.load(Ordering::Relaxed));
@@ -3739,9 +3714,6 @@ async fn recovery_unknown_identity_pays_the_same_database_and_verifier_work() {
 
 #[path = "reviewer_tests.rs"]
 mod reviewer_tests;
-
-#[path = "rotation_tests.rs"]
-mod rotation_tests;
 
 #[path = "recovery_restart_tests.rs"]
 mod recovery_restart_tests;
@@ -4317,18 +4289,24 @@ async fn a_parent_pin_from_an_earlier_build_keeps_signing_in_and_refuses_sibling
     let auth = Auth::new(pool.clone(), "example.test", A).await.unwrap();
     *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
     let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
-    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    let start = auth.setup_with_words(&token, "owner", NOW).await.unwrap();
     assert_eq!(start["options"]["publicKey"]["rp"]["id"], "example.test");
     let user = str_field(&start, "user_id").to_owned();
     let words = str_field(&start, "recovery_words").to_owned();
     let mut software = Software::new();
     software.rp_id = "example.test";
     let dek = rand::random::<[u8; 32]>();
-    auth.registration_finish(
+    auth.registration_finish_with_verifier(
         str_field(&start, "ceremony"),
         software.registration(&start, A, true),
         browser_wrap(&software.prf(&start), &dek, &user, "passkey"),
-        Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
+        Some(browser_wrap(
+            &recovery_material(&words, "wrap"),
+            &dek,
+            &user,
+            "recovery",
+        )),
+        Some(recovery_verifier(&words)),
         NOW,
     )
     .await
@@ -4389,7 +4367,7 @@ async fn unsettled_setup(origin: &str) -> (Auth, SqlitePool, Value) {
     let auth = Auth::for_server(pool.clone(), origin, None).await.unwrap();
     *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
     let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
-    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    let start = auth.setup_with_words(&token, "owner", NOW).await.unwrap();
     (auth, pool, start)
 }
 
@@ -4406,11 +4384,17 @@ async fn finish_owner(
     let words = str_field(start, "recovery_words").to_owned();
     let dek = rand::random::<[u8; 32]>();
     let session = auth
-        .registration_finish(
+        .registration_finish_with_verifier(
             str_field(start, "ceremony"),
             software.registration(ceremony, origin, true),
             browser_wrap(&software.prf(ceremony), &dek, &user, "passkey"),
-            Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
+            Some(browser_wrap(
+                &recovery_material(&words, "wrap"),
+                &dek,
+                &user,
+                "recovery",
+            )),
+            Some(recovery_verifier(&words)),
             NOW,
         )
         .await?;
@@ -4441,11 +4425,17 @@ async fn an_unfinished_setup_leaves_no_passkey_domain_pin() {
         let dek = rand::random::<[u8; 32]>();
         let mut software = Software::new();
         software.rp_id = host;
-        auth.registration_finish(
+        auth.registration_finish_with_verifier(
             str_field(start, "ceremony"),
             software.registration(start, origin, true),
             browser_wrap(&software.prf(start), &dek, &user, "passkey"),
-            Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
+            Some(browser_wrap(
+                &recovery_material(&words, "wrap"),
+                &dek,
+                &user,
+                "recovery",
+            )),
+            Some(recovery_verifier(&words)),
             NOW,
         )
         .await
@@ -4463,7 +4453,7 @@ async fn an_unfinished_setup_leaves_no_passkey_domain_pin() {
     assert_eq!(stored_pin(&pool).await, None);
 
     let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
-    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    let start = auth.setup_with_words(&token, "owner", NOW).await.unwrap();
     register(&auth, &start, SECOND, "new.example.org").await;
     assert_eq!(stored_pin(&pool).await.as_deref(), Some("new.example.org"));
     auth.issue_setup_token(NOW + 1).await.unwrap();

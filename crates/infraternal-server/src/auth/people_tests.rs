@@ -394,7 +394,7 @@ async fn people_removal_only_revokes_the_target_account() {
 async fn people_only_admins_can_approve_devices() {
     let f = fixture().await;
     let person = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,'asha',0,'x','asha','Asha')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES(?,0,'x','asha','Asha')")
         .bind(&person).execute(&f.auth.pool).await.unwrap();
     assert!(
         !can_approve_devices(&f.auth.pool, &person, Some("device"))
@@ -595,7 +595,7 @@ async fn every_people_action_requires_one_bound_browser_tap_on_the_bearer_route(
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, format!("Bearer {bearer}").parse().unwrap());
         headers.insert(SURFACE_HEADER, surface.label().parse().unwrap());
-        let cookie = format!("__Host-infraternal={}", f.session);
+        let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
         let (agent, _peer) = UnixStream::pair().unwrap();
         let app = super::super::http::runtime_router(
             f.auth.clone(),
@@ -924,7 +924,10 @@ async fn review_people_http_errors_have_stable_codes() {
                     .uri(format!("/auth/{action}"))
                     .header("origin", ORIGIN)
                     .header("content-type", "application/json")
-                    .header("cookie", format!("__Host-infraternal={}", f.session))
+                    .header(
+                        "cookie",
+                        format!("__Host-infraternal-session-0-1={}", f.session),
+                    )
                     .body(axum::body::Body::from(body.to_string()))
                     .unwrap(),
             )
@@ -969,8 +972,11 @@ fn review_removal(
 async fn review_owned_host(f: &Fixture, mode: &str, uid: Option<i64>) -> (String, Uuid) {
     let person = Uuid::new_v4().to_string();
     let host = Uuid::new_v4();
-    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES(?,'member','member',0,'test')")
-        .bind(&person).execute(&f.auth.pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES(?,'member',0,'test')")
+        .bind(&person)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,?,?,?,1)",
     )
@@ -1048,15 +1054,12 @@ async fn review_people_invalid_invite_precedes_seat_limit() {
     let live = f.auth.people_invite_start(token, None, NOW).await.unwrap();
     for i in 0..6 {
         let name = format!("member{i}");
-        sqlx::query(
-            "INSERT INTO users(id,name,owner,username,recovery_hash) VALUES(?,?,0,?,'test')",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(&name)
-        .bind(&name)
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO users(id,owner,username,recovery_hash) VALUES(?,0,?,'test')")
+            .bind(Uuid::new_v4().to_string())
+            .bind(&name)
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
     }
     assert!(matches!(
         enroll_member(&f.auth, &live).await,
@@ -1551,7 +1554,10 @@ async fn j1474_reserved_name_at_tap_start_has_a_typed_code() {
                     .uri("/auth/login-start")
                     .header("origin", ORIGIN)
                     .header("content-type", "application/json")
-                    .header("cookie", format!("__Host-infraternal={}", f.session))
+                    .header(
+                        "cookie",
+                        format!("__Host-infraternal-session-0-1={}", f.session),
+                    )
                     .body(axum::body::Body::from(body.to_string()))
                     .unwrap(),
             )
@@ -1608,9 +1614,10 @@ async fn people_cli_browser_approval_reports_taken_name() {
         ) {
             request.header("authorization", format!("Bearer {key}"))
         } else {
-            request
-                .header("origin", ORIGIN)
-                .header("cookie", format!("__Host-infraternal={}", f.session))
+            request.header("origin", ORIGIN).header(
+                "cookie",
+                format!("__Host-infraternal-session-0-1={}", f.session),
+            )
         };
         router
             .clone()

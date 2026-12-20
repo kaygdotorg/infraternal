@@ -3,7 +3,7 @@ use super::{
     Auth, Authority, B64, CEREMONY, Engine, Error, Login, LoginState, Passkey, Pending,
     PublicKeyCredential, RegisterPublicKeyCredential, Registration, Result, Row, TapAction, Uuid,
     Value, Wrap, action_tap, constant_prf_input, hash, insert_session, json, passkey_domain,
-    prf_salt, put_wrap, random, require_tap_tx, setup::valid_username,
+    put_wrap, random, require_tap_tx, setup::valid_username,
 };
 use std::sync::Arc;
 use webauthn_rs::prelude::Webauthn;
@@ -55,8 +55,8 @@ impl Auth {
         options["publicKey"]["authenticatorSelection"]["residentKey"] = json!("required");
         options["publicKey"]["authenticatorSelection"]["requireResidentKey"] = json!(true);
         options["publicKey"]["extensions"]["prf"] = json!({"eval":{"first":constant_prf_input()}});
-        // Recovery entropy is generated only by the browser. Legacy fixtures inject
-        // an old hash explicitly in tests; no production ceremony creates words.
+        // Recovery entropy is generated only by the browser; the finish installs the hash of
+        // its verifier. No ceremony creates words.
         let recovery_hash = None;
         let id = random();
         let mut pending = self.pending.lock().await;
@@ -84,9 +84,7 @@ impl Auth {
                 order,
             },
         );
-        Ok(
-            json!({"ceremony":id,"user_id":user,"options":options,"recovery_words":null,"recovery_version":2}),
-        )
+        Ok(json!({"ceremony":id,"user_id":user,"options":options}))
     }
 
     /// Finish registration and atomically install mandatory passkey/recovery envelopes.
@@ -145,7 +143,7 @@ impl Auth {
             &passkey_wrap,
             recovery_wrap.as_ref(),
         )?;
-        let version = registration.install_verifier(&self.kdf, verifier).await?;
+        registration.install_verifier(&self.kdf, verifier).await?;
         // A move may have started or ended since this ceremony began (D478). Its passkey belongs
         // to the RP ID it was made for, and is stored as one of the current address only while
         // that is still the current RP ID. The read guard keeps the move's commit and its new
@@ -195,13 +193,11 @@ impl Auth {
                 }
                 // A plain account until the setup finishes: not owner, not admin, no owner
                 // defaults. The genesis finish promotes it (`setup::finish_setup_tx`).
-                sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name,recovery_version,recovery_wrap_version,joined_at) VALUES (?,?,0,?,?,?,?,?,?)")
+                sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name,joined_at) VALUES (?,0,?,?,?,?)")
                     .bind(&registration.user)
-                    .bind(&registration.display_name)
                     .bind(registration.recovery_hash.as_ref().ok_or(Error::Invalid)?)
                     .bind(&registration.username)
                     .bind(&registration.display_name)
-                    .bind(version).bind(version)
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
@@ -214,7 +210,7 @@ impl Auth {
                 .await?;
             }
             Authority::Invite(token) => {
-                super::people::redeem(&mut tx, &registration, token, version, now).await?;
+                super::people::redeem(&mut tx, &registration, token, now).await?;
             }
             Authority::Add(session) => {
                 // `add_start` spent this session's `passkey.add` tap; the new authenticator may
@@ -246,7 +242,6 @@ impl Auth {
                     &registration.user,
                     token,
                     registration.recovery_hash.as_ref().ok_or(Error::Invalid)?,
-                    version,
                     now,
                     registration.expires,
                 )
@@ -384,15 +379,18 @@ impl Auth {
             .start_passkey_authentication(&keys)
             .map_err(|_| Error::Denied)?;
         let mut options = serde_json::to_value(options)?;
+        // Every passkey stores the input it was made with; there is no older unstored form.
         let evaluations: serde_json::Map<String, Value> = inputs
             .iter()
             .map(|row| {
+                // sqlx decodes a NULL column into a String as "", so the input is read as an
+                // Option: a row without one is refused instead of offering an empty input.
                 let input = row
-                    .get::<Option<String>, _>("prf_input")
-                    .unwrap_or_else(|| prf_salt(None));
-                (row.get("id"), json!({"first":input}))
+                    .try_get::<Option<String>, _>("prf_input")?
+                    .ok_or(Error::Denied)?;
+                Ok((row.get("id"), json!({"first":input})))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let first = evaluations.values().next().ok_or(Error::Denied)?;
         let prf = if evaluations.values().all(|input| input == first) {
             json!({"eval":first})
@@ -618,7 +616,8 @@ impl Auth {
                 .to_string(),
         };
         let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE users SET name=name WHERE id=?")
+        // A same-value write takes the database writer lock before the checks below.
+        sqlx::query("UPDATE users SET recovery_hash=recovery_hash WHERE id=?")
             .bind(&user)
             .execute(&mut *tx)
             .await?;
@@ -986,27 +985,21 @@ pub(super) fn registration_aaguid(proof: &RegisterPublicKeyCredential) -> Result
 
 impl Registration {
     // Hash outside the writer lock; mandatory recovery envelopes require a verifier.
-    /// Hash the browser's recovery verifier on `kdf` (the server's Argon2 budget) and return the
-    /// recovery version the new account gets.
+    /// Hash the browser's recovery verifier on `kdf` (the server's Argon2 budget). A ceremony that
+    /// installs recovery (setup, invite, recovery) needs one; adding a passkey must send none.
     async fn install_verifier(
         &mut self,
         kdf: &super::crypto::KdfBudget,
         verifier: Option<String>,
-    ) -> Result<i64> {
-        if let Some(verifier) = verifier {
-            if !self.rotate_recovery {
-                return Err(Error::Invalid);
+    ) -> Result<()> {
+        match (self.rotate_recovery, verifier) {
+            (true, Some(verifier)) => {
+                super::crypto::valid_secret(&verifier)?;
+                self.recovery_hash = Some(kdf.recovery_hash(verifier).await?);
+                Ok(())
             }
-            super::crypto::valid_secret(&verifier)?;
-            self.recovery_hash = Some(kdf.recovery_hash(verifier).await?);
-            Ok(2)
-        } else {
-            // Explicit test-only legacy fixtures can inject an old PHC hash. Every
-            // production rotating ceremony instead requires the browser secret.
-            if self.rotate_recovery && self.recovery_hash.is_none() {
-                return Err(Error::Invalid);
-            }
-            Ok(1)
+            (false, None) => Ok(()),
+            _ => Err(Error::Invalid),
         }
     }
 }

@@ -20,7 +20,7 @@ async fn claude_review_watch_expires_host_made_visible_by_membership_edit() {
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

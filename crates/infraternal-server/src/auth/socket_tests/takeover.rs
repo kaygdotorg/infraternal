@@ -82,18 +82,18 @@ async fn a_full_account_takes_over_its_own_longest_hidden_tab() {
     let now = crate::websocket::now_seconds().unwrap();
     let other_user = uuid::Uuid::new_v4().to_string();
     let other_session = random();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused','other','Other')")
         .bind(&other_user).execute(&f.auth.pool).await.unwrap();
     let mut tx = f.auth.pool.begin().await.unwrap();
     insert_session(&mut tx, &other_session, &other_user, "other", now, None)
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let other_cookie = format!("__Host-infraternal={other_session}");
+    let other_cookie = format!("__Host-infraternal-session-0-1={other_session}");
     let mut other = welcomed_viewer(address, &other_cookie).await;
     report_visibility(&mut other, true, 1).await;
 
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let mut tabs = Vec::new();
     for _ in 0..16 {
         tabs.push(welcomed_viewer(address, &cookie).await);

@@ -91,8 +91,8 @@ def seed(state, openssl, host, app_port, remote_port):
     db_path = state / "data/infraternal.sqlite"
     assert db_path.is_file()
     with closing(sqlite3.connect(db_path)) as db, db:
-        db.execute("INSERT INTO users(id, name, owner, recovery_hash, username, display_name) "
-                   "VALUES (?, 'Idle fixture', 1, 'fixture', 'owner', 'Idle fixture')",
+        db.execute("INSERT INTO users(id, owner, recovery_hash, username, display_name) "
+                   "VALUES (?, 1, 'fixture', 'owner', 'Idle fixture')",
                    (str(uuid.uuid4()),))
         db.execute("INSERT INTO remote_hosts(id, owner_id, mode, execution_uid, created_at) "
                    "SELECT ?, id, ?, ?, ? FROM users WHERE owner=1",

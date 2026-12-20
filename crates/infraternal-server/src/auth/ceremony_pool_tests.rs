@@ -249,14 +249,15 @@ async fn the_anonymous_pool_never_holds_more_than_1024() {
 async fn person(f: &Fixture, index: usize) -> (String, String) {
     let user = Uuid::new_v4().to_string();
     let name = format!("person{index}");
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,?,0,'unused',?,?)")
-        .bind(&user)
-        .bind(&name)
-        .bind(&name)
-        .bind(&name)
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused',?,?)",
+    )
+    .bind(&user)
+    .bind(&name)
+    .bind(&name)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO passkeys(id,user_id,credential,prf_input) SELECT ?||id,?,credential,prf_input FROM passkeys WHERE user_id=?")
         .bind(format!("{index}-"))
         .bind(&user)
@@ -354,7 +355,7 @@ async fn a_persons_newest_approval_ceremony_survives_their_cap() {
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
     let code = sign_in_code(&f).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let mut starts = Vec::new();
     for _ in 0..6 {
         let (status, _, start) = call(

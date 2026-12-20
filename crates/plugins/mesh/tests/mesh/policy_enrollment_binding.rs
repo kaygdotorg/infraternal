@@ -12,6 +12,7 @@ use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
 
 const HOST: &str = "00000000-0000-4000-8000-000000000001";
 
+/// A migrated database with the owner and one host, and a Mesh service over it.
 async fn fixture() -> (SqlitePool, MeshService) {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -22,7 +23,7 @@ async fn fixture() -> (SqlitePool, MeshService) {
         .run(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner'),('viewer','viewer',0,'fixture','viewer','Viewer')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner'),('viewer',0,'fixture','viewer','Viewer')").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)").bind(uuid::Uuid::parse_str(HOST).unwrap().as_bytes().as_slice()).execute(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());
     (pool, service)

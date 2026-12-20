@@ -63,11 +63,11 @@ async fn fixture_on(pool: sqlx::SqlitePool) -> Auth {
     .unwrap();
     auth.set_test_http_time(NOW);
     for (user, owner, admin) in [(ADMIN, 1, 0), (OTHER_ADMIN, 0, 1), (MEMBER, 0, 0)] {
-        sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES (?,?,?,?,'unused',?,?)")
-            .bind(user).bind(&user[..8]).bind(owner).bind(admin).bind(&user[..8]).bind(&user[..8]).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users(id,owner,admin,recovery_hash,username,display_name) VALUES (?,?,?,'unused',?,?)")
+            .bind(user).bind(owner).bind(admin).bind(&user[..8]).bind(&user[..8]).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh) VALUES (?,?,'browser',?,?)")
             .bind(hash(&token(user))).bind(user).bind(NOW + 1_000).bind(NOW).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO passkeys(id,user_id,credential) VALUES (?,?,'{}')")
+        sqlx::query("INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES (?,?,'{}','fixture-prf-input')")
             .bind(format!("key-{}", &user[..8]))
             .bind(user)
             .execute(&pool)
@@ -103,7 +103,7 @@ fn signer_save(key_id: &str, sealed: String, signer_public: &str) -> SignerSave 
 
 /// Give `user` one more passkey, `key_id`.
 async fn add_passkey(auth: &Auth, user: &str, key_id: &str) {
-    sqlx::query("INSERT INTO passkeys(id,user_id,credential) VALUES (?,?,'{}')")
+    sqlx::query("INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES (?,?,'{}','fixture-prf-input')")
         .bind(key_id)
         .bind(user)
         .execute(&auth.pool)
@@ -1081,7 +1081,7 @@ async fn seed_pending_setup(auth: &Auth, wrapped: bool) {
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES (?,'owner',0,0,'unused','owner','owner')")
+    sqlx::query("INSERT INTO users(id,owner,admin,recovery_hash,username,display_name) VALUES (?,0,0,'unused','owner','owner')")
         .bind(ADMIN).execute(pool).await.unwrap();
     sqlx::query("INSERT INTO setup_pending(singleton,user_id,token_hash) VALUES (1,?,?)")
         .bind(ADMIN)
@@ -1092,7 +1092,7 @@ async fn seed_pending_setup(auth: &Auth, wrapped: bool) {
     sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,address) VALUES (?,?,'enrollment',?,?,?)")
         .bind(hash(&token(ADMIN))).bind(ADMIN).bind(NOW + 1_000).bind(NOW)
         .bind(super::super::setup::SETUP_ADDRESS).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO passkeys(id,user_id,credential) VALUES ('key-setup',?,'{}')")
+    sqlx::query("INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES ('key-setup',?,'{}','fixture-prf-input')")
         .bind(ADMIN)
         .execute(pool)
         .await

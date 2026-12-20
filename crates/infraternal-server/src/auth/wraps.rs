@@ -1,5 +1,5 @@
 //! Ciphertext envelope shape validation and user-bound persistence [23].
-use super::{Auth, B64, Deserialize, Engine, Error, Result, Row, Serialize, Value, json, prf_salt};
+use super::{Auth, B64, Deserialize, Engine, Error, Result, Row, Serialize, Value, json};
 
 /// Opaque browser-created ciphertext envelope; decoding validates dimensions, not plaintext.
 #[derive(Clone, Serialize, Deserialize)]
@@ -40,7 +40,7 @@ impl Auth {
             Err(Error::Denied) => self.setup_caller(token, now).await?.user_id,
             Err(error) => return Err(error),
         };
-        let rows = sqlx::query("SELECT wraps.kind,wraps.key_id,wraps.blob,passkeys.prf_input,users.recovery_wrap_version FROM wraps JOIN users ON users.id=wraps.user_id LEFT JOIN passkeys ON passkeys.id=wraps.key_id AND passkeys.user_id=wraps.user_id WHERE wraps.user_id=?")
+        let rows = sqlx::query("SELECT wraps.kind,wraps.key_id,wraps.blob,passkeys.prf_input FROM wraps JOIN users ON users.id=wraps.user_id LEFT JOIN passkeys ON passkeys.id=wraps.key_id AND passkeys.user_id=wraps.user_id WHERE wraps.user_id=?")
             .bind(user_id)
             .fetch_all(&self.pool)
             .await?;
@@ -48,18 +48,19 @@ impl Auth {
             .into_iter()
             .map(|row| {
                 let kind: String = row.get("kind");
-                // Only authenticated envelopes reveal credential IDs/inputs. Legacy NULL
-                // must retain the v1 input, or existing ciphertext becomes inaccessible.
+                // Only authenticated envelopes reveal credential IDs/inputs. Every passkey
+                // stores the input it was made with. sqlx decodes a NULL column into a String
+                // as "", so the input is read as an Option and a missing one is refused.
                 let input = if kind == "passkey" {
                     Some(
-                        row.get::<Option<String>, _>("prf_input")
-                            .unwrap_or_else(|| prf_salt(None)),
+                        row.try_get::<Option<String>, _>("prf_input")?
+                            .ok_or(Error::Denied)?,
                     )
                 } else {
                     None
                 };
                 Ok(json!({"kind":kind,"key_id":row.get::<String,_>("key_id"),
-                "wrap":serde_json::from_str::<Value>(row.get("blob"))?,"prf_input":input,"recovery_wrap_version":row.get::<i64,_>("recovery_wrap_version")}))
+                "wrap":serde_json::from_str::<Value>(row.get("blob"))?,"prf_input":input}))
             })
             .collect::<Result<_>>()?;
         Ok(json!(wraps))

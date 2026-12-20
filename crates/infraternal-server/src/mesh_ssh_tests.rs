@@ -15,8 +15,7 @@ async fn fixture() -> MeshSshPlugin {
         .unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     for (id, owner) in [("kayg", 1), ("bob", 0)] {
-        sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,?,?,?,'t')")
-            .bind(id)
+        sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES (?,?,?,'t')")
             .bind(id)
             .bind(id)
             .bind(owner)

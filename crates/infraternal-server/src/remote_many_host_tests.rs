@@ -88,7 +88,7 @@ async fn run_many_host_fixture() {
         .execute(&fixture.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'owner',1,'unused',?,'Owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,1,'unused',?,'Owner')")
         .bind(&owner)
         .bind(&account)
         .execute(&fixture.pool)

@@ -27,6 +27,7 @@ fn private_write(path: &std::path::Path, bytes: &[u8]) {
     file.write_all(bytes).unwrap();
     file.sync_all().unwrap();
 }
+/// POST `body` to the shipping listener over TLS trusting `root`, signed in with `cookie`.
 async fn shipping_post(root: &X509, cookie: &str, path: &str, body: Value) -> (StatusCode, Value) {
     let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
     connector.set_verify(SslVerifyMode::PEER);
@@ -55,7 +56,10 @@ async fn shipping_post(root: &X509, cookie: &str, path: &str, body: Value) -> (S
         .uri(path)
         .header(header::HOST, "localhost")
         .header(header::ORIGIN, ORIGIN)
-        .header(header::COOKIE, format!("__Host-infraternal={cookie}"))
+        .header(
+            header::COOKIE,
+            format!("__Host-infraternal-session-0-1={cookie}"),
+        )
         .header(header::CONTENT_TYPE, "application/json")
         .body(http_body_util::Full::new(bytes::Bytes::from(
             serde_json::to_vec(&body).unwrap(),

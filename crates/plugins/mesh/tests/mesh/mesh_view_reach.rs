@@ -13,6 +13,7 @@ const A: &str = "00000000-0000-4000-8000-00000000000a";
 const B: &str = "00000000-0000-4000-8000-00000000000b";
 const NOW: i64 = 1_800_000_000;
 
+/// A migrated in-memory database with the owner account.
 async fn pool() -> SqlitePool {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -23,7 +24,7 @@ async fn pool() -> SqlitePool {
         .run(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
     pool
 }
 
@@ -40,9 +41,15 @@ async fn add_host(pool: &SqlitePool, host: &str, address: &str) {
 
 /// A non-owner person holding `mesh.manage_nodes`, limited to `scope` (`None`: every node).
 async fn add_manager(pool: &SqlitePool, user: &str, scope: Option<&str>) {
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,?,0,'fixture',?,?)")
-        .bind(user).bind(user).bind(user).bind(user)
-        .execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES(?,0,'fixture',?,?)",
+    )
+    .bind(user)
+    .bind(user)
+    .bind(user)
+    .execute(pool)
+    .await
+    .unwrap();
     let role = format!("{user}-nodes");
     sqlx::query("INSERT INTO mesh_roles(name,created_at) VALUES(?,1)")
         .bind(&role)

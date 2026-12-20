@@ -26,7 +26,10 @@ async fn anchor_answer(
         request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
     }
     if let Some(cookie) = cookie {
-        request = request.header(header::COOKIE, format!("__Host-infraternal={cookie}"));
+        request = request.header(
+            header::COOKIE,
+            format!("__Host-infraternal-session-0-1={cookie}"),
+        );
     }
     let response = app
         .clone()
@@ -49,7 +52,7 @@ async fn anchor_answer(
 async fn anchor_auth(session: &str, key: &str) -> Auth {
     let auth = auth().await;
     auth.set_test_http_time(ANCHOR_NOW);
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'unused','owner','Owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('owner',1,'unused','owner','Owner')")
         .execute(auth.pool())
         .await
         .unwrap();

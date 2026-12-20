@@ -1849,8 +1849,8 @@ mod tests {
         let owner = Uuid::from_u128(20);
         let user = owner.to_string();
         sqlx::query(
-            "INSERT INTO users(id,name,owner,recovery_hash,username,display_name)
-             VALUES (?,'owner',1,'unused','owner','Owner')",
+            "INSERT INTO users(id,owner,recovery_hash,username,display_name)
+             VALUES (?,1,'unused','owner','Owner')",
         )
         .bind(&user)
         .execute(&auth.pool)

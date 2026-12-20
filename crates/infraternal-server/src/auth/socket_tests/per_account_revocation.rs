@@ -23,7 +23,7 @@ async fn account_isolation_at_capacity(recovery: bool) {
     // One account uses its 16-socket cap; 60 others use four sockets each.
     for index in 1..61 {
         let user = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'test',0,'unused',?,'Test')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused',?,'Test')")
             .bind(&user).bind(format!("account-{index}")).execute(&f.auth.pool).await.unwrap();
         let session = random();
         let mut tx = f.auth.pool.begin().await.unwrap();
@@ -38,7 +38,7 @@ async fn account_isolation_at_capacity(recovery: bool) {
         let mut devices = Vec::new();
         let count = if index == 0 { 16 } else { 4 };
         for _ in 0..count {
-            let cookie = format!("__Host-infraternal={session}");
+            let cookie = format!("__Host-infraternal-session-0-1={session}");
             let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
                 .await
                 .unwrap();
@@ -111,7 +111,12 @@ async fn account_isolation_at_capacity(recovery: bool) {
         let recovery_now = crate::websocket::now_seconds().unwrap();
         let (token, ready) = f
             .auth
-            .recovery_start_with_session(&f.user, f.words.clone(), Some(&f.session), recovery_now)
+            .recovery_start_with_session(
+                &f.user,
+                recovery_verifier(&f.words),
+                Some(&f.session),
+                recovery_now,
+            )
             .await
             .unwrap();
         assert!(ready < recovery_now + DAY);
@@ -123,7 +128,7 @@ async fn account_isolation_at_capacity(recovery: bool) {
                 Frame::Event { sub_id: 45, .. }
             ));
         }
-        let start = f.auth.legacy_ready(&token, ready).await.unwrap();
+        let start = f.auth.ready_with_words(&token, ready).await.unwrap();
         let second = Software::new();
         let _replacement = finish_replacement(&f, &start, &second, ready).await;
     } else {

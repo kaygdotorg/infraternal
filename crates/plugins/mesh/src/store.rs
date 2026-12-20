@@ -3346,7 +3346,7 @@ mod candidate_tests {
             .run(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username) VALUES('owner','owner',1,'fixture','owner')")
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username) VALUES('owner',1,'fixture','owner')")
             .execute(&pool).await.unwrap();
         let store = crate::api::MeshService::new(pool.clone()).dataplane();
         let mut ids = Vec::new();

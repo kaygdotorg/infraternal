@@ -2205,7 +2205,7 @@ async fn own_device_approval_of_a_revoked_or_foreign_host_is_refused() {
     join_host_with_own_device(&mut f, &mut approver, &first, true).await;
     let old_mark = Some(first.id.as_bytes().to_vec());
     assert_eq!(server_agent_host_id(&f.auth).await, old_mark);
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('other',0,'unused','other','Other')")
         .execute(&f.auth.pool)
         .await
         .unwrap();

@@ -1121,7 +1121,7 @@ async function authAction(
         },
         extensions: { prf: { eval: { first: prfInput } } },
       };
-      return sendJson(response, 200, { ceremony, user_id: userId, options: { publicKey }, recovery_words: null, recovery_version: 2 });
+      return sendJson(response, 200, { ceremony, user_id: userId, options: { publicKey } });
     }
     case "registration-finish": {
       const proof = asRecord(body.proof);

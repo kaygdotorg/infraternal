@@ -731,6 +731,34 @@ mod tests {
         assert!(missing.contains("ReferenceUnavailable"), "{missing}");
     }
 
+    /// The canvas objects of `sqlite_schema` (tables, their automatic indexes and
+    /// triggers), each as type, name, table and SQL text, in name order.
+    async fn canvas_objects(
+        pool: &sqlx::SqlitePool,
+    ) -> Vec<(String, String, String, Option<String>)> {
+        sqlx::query_as(
+            "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE tbl_name LIKE 'canvas\\_%' ESCAPE '\\' ORDER BY name",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// The canvas fixture the canvas tests share holds exactly the canvas objects the
+    /// schema file creates, with the same SQL text, so a schema change to canvas tables
+    /// cannot leave those tests running against an older shape.
+    #[tokio::test]
+    async fn canvas_fixture_matches_the_schema_file() {
+        let shipping = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&shipping).await.unwrap();
+        let store = fixture().await;
+        let expected = canvas_objects(&shipping).await;
+        assert_eq!(expected.len(), 13, "{expected:?}");
+        assert_eq!(canvas_objects(&store.pool).await, expected);
+    }
+
+    /// A store over stub `users` (accounts `a` and `b`) and `terminal_sessions`
+    /// tables plus the shared canvas fixture.
     async fn fixture() -> Store {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -738,11 +766,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::raw_sql("CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('a'),('b'); CREATE TABLE terminal_sessions(id BLOB PRIMARY KEY,user_id TEXT);").execute(&pool).await.unwrap();
-        sqlx::raw_sql(include_str!("../migrations/0028_canvas_layout.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("../migrations/0030_canvas_receipt_count.sql"))
+        sqlx::raw_sql(include_str!("../tests/fixtures/canvas-layout.sql"))
             .execute(&pool)
             .await
             .unwrap();

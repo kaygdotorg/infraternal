@@ -197,8 +197,8 @@ mod tests {
             .await
             .unwrap();
         for user in ["one", "two"] {
-            sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,?,0,'unused',?,?)")
-                .bind(user).bind(user).bind(user).bind(user).execute(&auth.pool).await.unwrap();
+            sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused',?,?)")
+                .bind(user).bind(user).bind(user).execute(&auth.pool).await.unwrap();
         }
         let now = 1_800_000_000;
         let mut tx = auth.pool.begin().await.unwrap();

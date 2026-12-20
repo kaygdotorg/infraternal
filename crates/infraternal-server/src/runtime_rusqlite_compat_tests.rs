@@ -6,8 +6,8 @@
 //! `infraternal_db::Database::open` plus `Database::migrate` with the list the
 //! build script generates from the same migration files.
 //!
-//! What must hold (#473, slice 1):
-//! - a copy-shaped database built by the sqlx path is accepted by the runner
+//! What must hold (#473, slice 1; one schema file since #1137):
+//! - a seeded database built by the sqlx path is accepted by the runner
 //!   unchanged: every history row validated, nothing applied, and the history,
 //!   schema and data byte-identical afterwards;
 //! - a fresh database built by the runner is schema-identical to a fresh one
@@ -20,7 +20,7 @@ use infraternal_db::{
     Database, MigrateError, Options,
     rusqlite::{Connection, types::Value},
 };
-use sqlx::migrate::{MigrateError as SqlxMigrateError, Migrator};
+use sqlx::migrate::MigrateError as SqlxMigrateError;
 use std::path::{Path, PathBuf};
 
 include!(concat!(env!("OUT_DIR"), "/compact_migrations.rs"));
@@ -51,54 +51,20 @@ impl Drop for DataDir {
     }
 }
 
-/// Build a database the way production databases were built: an older
-/// release applied the first `stage_one` migrations, a later release
-/// applied the rest at startup, then the server filled it with rows.
-async fn sqlx_built(stage_one: usize, seed: bool) -> DataDir {
+/// Build a fresh database with the independent sqlx implementation on the
+/// production pool settings, optionally filled with the shared seed rows.
+async fn sqlx_built(seed: bool) -> DataDir {
     let dir = DataDir::new();
-    let pool = sqlx_history(&dir, stage_one).await;
+    let pool = open_database(&dir.0).await.expect("production pool");
     MIGRATIONS
         .run(&pool)
         .await
-        .expect("legacy startup migrations");
+        .expect("sqlx startup migrations");
     if seed {
         sqlx::raw_sql(SEED).execute(&pool).await.expect("seed rows");
     }
     pool.close().await;
     dir
-}
-
-/// Build exactly the first migrations with the independent legacy implementation.
-async fn sqlx_history(dir: &DataDir, count: usize) -> sqlx::SqlitePool {
-    let pool = open_database(&dir.0).await.expect("production pool");
-    let older = Migrator {
-        migrations: std::borrow::Cow::Borrowed(&MIGRATIONS.migrations[..count]),
-        ..Migrator::DEFAULT
-    };
-    older.run(&pool).await.expect("older release migrations");
-    pool
-}
-
-/// The measured startup path upgrades a copy of a previously shipped file.
-#[tokio::test]
-async fn auth_upgrades_a_copy_of_an_older_sqlx_database() {
-    let earlier = DataDir::new();
-    sqlx_history(&earlier, 27).await.close().await;
-    let copied = DataDir::new();
-    open_database(&copied.0).await.unwrap().close().await;
-    std::fs::copy(earlier.file(), copied.file()).unwrap();
-    let pool = open_database(&copied.0).await.unwrap();
-    let auth = crate::auth::Auth::new(pool.clone(), "localhost", "https://localhost")
-        .await
-        .unwrap();
-    auth.close_database().await;
-    pool.close().await;
-    let legacy = sqlx_built(27, false).await;
-    assert_eq!(
-        snapshot(&copied.file(), true),
-        snapshot(&legacy.file(), true)
-    );
-    assert_eq!(snapshot(&earlier.file(), false).history.len(), 27);
 }
 
 /// Build a fresh database with the rusqlite runner only (no seeded rows).
@@ -229,12 +195,12 @@ fn runner_list_matches_the_sqlx_list() {
     }
 }
 
-/// A copy-shaped database built by today's sqlx path opens under the runner
+/// A seeded database built by today's sqlx path opens under the runner
 /// with every history row validated, nothing applied and nothing changed;
 /// afterwards today's sqlx path still accepts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlx_built_database_is_accepted_unchanged() {
-    let dir = sqlx_built(27, true).await;
+    let dir = sqlx_built(true).await;
     let before = snapshot(&dir.file(), false);
     assert_eq!(before.history.len(), MIGRATIONS.migrations.len());
     assert!(
@@ -266,7 +232,7 @@ async fn sqlx_built_database_is_accepted_unchanged() {
 /// the runner's database without applying anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runner_built_database_is_identical_to_sqlx_built() {
-    let by_sqlx = sqlx_built(MIGRATIONS.migrations.len(), false).await;
+    let by_sqlx = sqlx_built(false).await;
     let by_runner = runner_built().await;
     let expected = snapshot(&by_sqlx.file(), true);
     let actual = snapshot(&by_runner.file(), true);
@@ -287,11 +253,11 @@ async fn runner_built_database_is_identical_to_sqlx_built() {
 /// sqlx-built database before both runners see it.
 #[derive(Clone, Copy, Debug)]
 enum Tamper {
-    /// Change the recorded checksum of migration 0028.
+    /// Change the recorded checksum of the first migration.
     Checksum,
     /// Record a version from a newer build.
     FutureVersion,
-    /// Mark migration 0030 as having broken half-way.
+    /// Mark the first migration as having broken half-way.
     Dirty,
 }
 
@@ -300,21 +266,17 @@ enum Tamper {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_runners_refuse_the_same_histories() {
     for tamper in [Tamper::Checksum, Tamper::FutureVersion, Tamper::Dirty] {
-        let dir = sqlx_built(39, false).await;
+        let dir = sqlx_built(false).await;
         {
             let conn = Connection::open(dir.file()).unwrap();
-            // Forget 0040 so a migration is pending: the runner must refuse
-            // without applying it (sqlx would apply pending ones before a
-            // later mismatch; here the mismatch, 0028, comes first for both).
-            conn.execute("DELETE FROM _sqlx_migrations WHERE version = 40", [])
-                .unwrap();
+            let first = MIGRATIONS.migrations[0].version;
             match tamper {
-                Tamper::Checksum => conn.execute("UPDATE _sqlx_migrations SET checksum = zeroblob(48) WHERE version = 28", []),
+                Tamper::Checksum => conn.execute("UPDATE _sqlx_migrations SET checksum = zeroblob(48) WHERE version = ?1", [first]),
                 Tamper::FutureVersion => conn.execute(
                     "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (99991231235959, 'from the future', 1, zeroblob(48), 0)",
                     [],
                 ),
-                Tamper::Dirty => conn.execute("UPDATE _sqlx_migrations SET success = 0 WHERE version = 30", []),
+                Tamper::Dirty => conn.execute("UPDATE _sqlx_migrations SET success = 0 WHERE version = ?1", [first]),
             }
             .unwrap();
         }

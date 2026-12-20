@@ -211,12 +211,6 @@ impl Auth {
         Ok(expires.map_or(0, |expires| expires.saturating_sub(now).max(0)))
     }
 
-    /// Preserve the original setup request by treating its name as both account labels.
-    pub async fn setup_start(&self, token: &str, name: &str, now: i64) -> Result<Value> {
-        self.setup_start_with_identity(token, name, Some(name), now)
-            .await
-    }
-
     /// Check the setup token without consuming or changing enrollment state.
     pub async fn setup_check(&self, token: &str, now: i64) -> Result<()> {
         if !self.setup_required().await? {

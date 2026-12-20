@@ -63,9 +63,8 @@ fn release_channel_reads_and_updates_existing_sqlite_settings() {
 
     let db = rusqlite::Connection::open(&path).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    db.execute_batch(concat!(
-        include_str!("../../infraternal-server/migrations/0014_plugin_settings.sql"),
-        include_str!("../../infraternal-server/migrations/0021_release_channel.sql"),
+    db.execute_batch(include_str!(
+        "../../infraternal-server/migrations/20260101000000_schema.sql"
     ))
     .unwrap();
     let channel = |extra: &[&str]| {

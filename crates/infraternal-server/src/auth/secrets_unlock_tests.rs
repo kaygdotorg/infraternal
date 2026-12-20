@@ -105,7 +105,7 @@ async fn call(app: &axum::Router, action: &str, cookie: &str, body: &Value) -> (
         action,
         &[
             ("origin", ORIGIN.to_owned()),
-            ("cookie", format!("__Host-infraternal={cookie}")),
+            ("cookie", format!("__Host-infraternal-session-0-1={cookie}")),
         ],
         body,
     )
@@ -176,7 +176,7 @@ async fn only_a_signed_in_browser_reaches_the_routes() {
     let b = browsers().await;
     let (_, record) = started(&b).await;
     let body = named(&record);
-    let cookie = format!("__Host-infraternal={}", b.phone);
+    let cookie = format!("__Host-infraternal-session-0-1={}", b.phone);
     let ended = session_for(&b.f.auth, &b.f.user).await;
     sqlx::query("DELETE FROM sessions WHERE token_hash=?")
         .bind(hash(&ended))
@@ -210,7 +210,7 @@ async fn only_a_signed_in_browser_reaches_the_routes() {
                 "ended session",
                 vec![
                     ("origin", ORIGIN.to_owned()),
-                    ("cookie", format!("__Host-infraternal={ended}")),
+                    ("cookie", format!("__Host-infraternal-session-0-1={ended}")),
                 ],
             ),
         ] {
@@ -231,7 +231,7 @@ async fn only_a_signed_in_browser_reaches_the_routes() {
 async fn another_account_sees_no_request() {
     let b = browsers().await;
     let (_, record) = started(&b).await;
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('other',0,'unused','other','Other')")
         .execute(&b.f.auth.pool)
         .await
         .unwrap();

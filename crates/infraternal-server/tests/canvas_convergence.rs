@@ -4,6 +4,8 @@
 use infraternal_plugin_canvas::model::Document;
 use serde_json::{Value, json};
 
+/// A store and its pool over stub `users` (accounts `a` and `b`) and
+/// `terminal_sessions` tables plus the shared canvas fixture.
 async fn fixture() -> (Store, sqlx::SqlitePool) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -11,11 +13,7 @@ async fn fixture() -> (Store, sqlx::SqlitePool) {
         .await
         .unwrap();
     sqlx::raw_sql("PRAGMA foreign_keys=ON; CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('a'),('b'); CREATE TABLE terminal_sessions(id BLOB PRIMARY KEY,user_id TEXT REFERENCES users(id));").execute(&pool).await.unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0028_canvas_layout.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0030_canvas_receipt_count.sql"))
+    sqlx::raw_sql(include_str!("fixtures/canvas-layout.sql"))
         .execute(&pool)
         .await
         .unwrap();

@@ -138,7 +138,7 @@ async fn review_account_scope_committed_logout_keeps_wake_when_waiter_is_cancell
         .unwrap();
     let events = f.auth.revocation_events(&f.user);
     let mut writer = observer.begin().await.unwrap();
-    sqlx::query("UPDATE users SET name=name")
+    sqlx::query("UPDATE users SET recovery_hash=recovery_hash")
         .execute(&mut *writer)
         .await
         .unwrap();

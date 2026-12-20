@@ -382,7 +382,7 @@ async fn invitation_with_mode(
         .uri("/remote/invitations")
         .header("host", format!("localhost:{}", address.port()))
         .header("origin", origin)
-        .header("cookie", format!("__Host-infraternal={cookie}"))
+        .header("cookie", format!("__Host-infraternal-session-0-1={cookie}"))
         .header("content-type", "application/json")
         .body(http_body_util::Full::new(bytes::Bytes::from(body)))
         .unwrap();
@@ -520,7 +520,7 @@ async fn fixture_at_with_options(
     let server_data = directory.0.join("server");
     let pool = open_database(&server_data).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'unused','owner','Owner')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('owner',1,'unused','owner','Owner')").execute(&pool).await.unwrap();
     let cookie = B64.encode(rand::random::<[u8; 32]>());
     let now = unix_seconds().unwrap();
     sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'owner','fixture',?,?,1)")
@@ -647,6 +647,7 @@ async fn fixture_at_with_options(
     }
 }
 
+/// Open a browser WebSocket over TLS trusting `root`, from `origin`, signed in with `cookie`.
 async fn browser(address: SocketAddr, root: &X509, origin: &str, cookie: &str) -> Browser {
     let websocket_url = format!("wss://localhost:{}/v1/ws", address.port());
     let mut request = websocket_url.into_client_request().unwrap();
@@ -655,7 +656,9 @@ async fn browser(address: SocketAddr, root: &X509, origin: &str, cookie: &str) -
         .insert("origin", origin.parse().unwrap());
     request.headers_mut().insert(
         "cookie",
-        format!("__Host-infraternal={cookie}").parse().unwrap(),
+        format!("__Host-infraternal-session-0-1={cookie}")
+            .parse()
+            .unwrap(),
     );
     let (mut browser, _) = tokio_tungstenite::client_async(request, tls(address, root).await)
         .await
@@ -1049,7 +1052,7 @@ async fn foreign_owner_cannot_open(fixture: &Fixture, host: uuid::Uuid, origin: 
         .fetch_one(&fixture.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('viewer','viewer',0,'unused','viewer','Viewer')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('viewer',0,'unused','viewer','Viewer')")
         .execute(&fixture.pool).await.unwrap();
     let cookie = B64.encode(rand::random::<[u8; 32]>());
     let now = unix_seconds().unwrap();
@@ -1316,7 +1319,7 @@ async fn remote_cli_enrollment_and_browser_terminal_at(
         .execute(&fixture.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'owner',1,'unused',?,'Owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,1,'unused',?,'Owner')")
         .bind(&owner)
         .bind(account)
         .execute(&fixture.pool)

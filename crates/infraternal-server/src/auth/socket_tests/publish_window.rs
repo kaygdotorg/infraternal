@@ -186,7 +186,7 @@ async fn publication_writer_contention_does_not_stall_terminal_echo() {
         client_info: "publish-contention-fixture",
     };
     leg_b_send(&mut peer, 0, &hello).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -292,7 +292,7 @@ async fn exercise_publication_removal(case: QueueCase) {
         client_info: "publish-window-fixture",
     };
     leg_b_send(&mut peer, 0, &hello).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -540,7 +540,7 @@ async fn native_console_publish_removal_refuses_without_renew_challenge() {
         client_info: "native-console-publish-fixture",
     };
     leg_b_send(&mut peer, 0, &hello).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

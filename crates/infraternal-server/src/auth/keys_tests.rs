@@ -73,7 +73,7 @@ async fn browser_key_revocation_needs_the_name_and_a_live_session() {
         .unwrap();
     f.auth.set_test_http_time(NOW);
     let app = crate::auth::http::router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (status, _, list) = http_post_json_with_cookie(&app, "api-list", json!({}), &cookie).await;
     assert_eq!(status, StatusCode::OK);
     let keys = list["keys"].as_array().unwrap();
@@ -110,7 +110,7 @@ async fn browser_key_revocation_needs_the_name_and_a_live_session() {
     };
     let same_person_other_session =
         tapped_session(&f.auth, &f.user, json!({"kind":"passkey.add"}), NOW).await;
-    let other_cookie = format!("__Host-infraternal={same_person_other_session}");
+    let other_cookie = format!("__Host-infraternal-session-0-1={same_person_other_session}");
     for (target, session) in [(&other, &cookie), (&id, &other_cookie)] {
         let receipt = preview().await;
         let (status, _, _) = http_post_json_with_cookie(
@@ -216,7 +216,7 @@ async fn policy_inactive_key_ends_without_revocation_and_cannot_be_resurrected()
         .unwrap();
     f.auth.set_test_http_time(NOW);
     let app = crate::auth::http::router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (status, _, review) =
         http_post_json_with_cookie(&app, "api-revoke", json!({"id":id,"dry_run":true}), &cookie)
             .await;
@@ -1158,7 +1158,7 @@ async fn key_inventory_pages_filter_retained_rows_and_prune_old_activity() {
     audit_row(&f.auth.pool, &f.user, "mesh.node.name", "", NOW - 5).await;
     f.auth.set_test_http_time(NOW);
     let app = crate::auth::http::router(f.auth.clone());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (status, _, first) = http_post_json_with_cookie(&app, "api-list", json!({}), &cookie).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(first["keys"].as_array().unwrap().len(), 64);
@@ -1213,10 +1213,12 @@ async fn bearer_key_review_binds_actor_and_target_and_revocation_closes_authorit
         .await
         .unwrap();
     let now = crate::runtime::unix_seconds().unwrap();
-    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES('other','other','other',0,'fixture')")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO users(id,username,owner,recovery_hash) VALUES('other','other',0,'fixture')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let reader = insert_key(
         &pool,
         "reader",

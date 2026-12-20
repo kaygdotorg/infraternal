@@ -37,10 +37,6 @@ pub(crate) enum TapAction {
     /// Start enrolling one more passkey on this account.
     #[serde(rename = "passkey.add")]
     AddPasskey,
-    /// Replace this account's recovery key. The new key is made on the device after the tap,
-    /// so the tap binds the action and the account (the session's user), not the key material.
-    #[serde(rename = "recovery.rotate")]
-    RotateRecovery,
     /// Set the server-wide API key inactivity lifetime to this many days.
     #[serde(rename = "security.settings")]
     SecuritySettings { api_key_lifetime_days: i64 },
@@ -172,7 +168,6 @@ impl TapAction {
 pub(crate) fn digest(action: &TapAction) -> String {
     hash(&match action {
         TapAction::AddPasskey => "infraternal/tap/v1|passkey.add".to_owned(),
-        TapAction::RotateRecovery => "infraternal/tap/v1|recovery.rotate".to_owned(),
         TapAction::SecuritySettings {
             api_key_lifetime_days,
         } => format!("infraternal/tap/v1|security.settings|{api_key_lifetime_days}"),
@@ -263,32 +258,6 @@ pub(crate) async fn require_tap_tx(
         return Err(Error::Denied);
     }
     Ok(())
-}
-
-/// Read-only form of `require_tap_tx`, for refusing a caller before costly work (the recovery
-/// verifier's KDF). It grants nothing: the change still spends the tap in its transaction.
-pub(super) async fn tap_ready(
-    pool: &sqlx::SqlitePool,
-    token_hash: &str,
-    user: &str,
-    action: &TapAction,
-    now: i64,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar(concat!(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
-        crate::auth::primary_address!(),
-        " AND user_id=? AND unlocked=1 \
-         AND expires>? AND tap_spent=0 AND tap_action=? AND fresh>?-? AND fresh<=?)"
-    ))
-    .bind(token_hash)
-    .bind(user)
-    .bind(now)
-    .bind(digest(action))
-    .bind(now)
-    .bind(ACTION_TAP_SECONDS)
-    .bind(now)
-    .fetch_one(pool)
-    .await?)
 }
 
 /// The session spent a tap on `action`. Passkey add spends its tap when the registration

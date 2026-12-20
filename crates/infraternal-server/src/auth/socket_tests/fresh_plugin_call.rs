@@ -77,7 +77,7 @@ async fn the_generic_browser_call_never_forwards_a_fresh_action() {
         client_info: "fresh-plugin-call",
     };
     leg_b_send(&mut peer, 0, &hello).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

@@ -35,9 +35,6 @@
 //! while applying, so it could apply version N and only then refuse at a
 //! later changed version. This runner checks every recorded row first and
 //! applies nothing when any rule fails.
-//!
-//! The server's one-time production retag of version 20 to 22 (#169) is not
-//! part of this runner; the server runs it before calling [`run`].
 use rusqlite::{
     Batch, Connection, TransactionBehavior, fallible_iterator::FallibleIterator as _, params,
 };

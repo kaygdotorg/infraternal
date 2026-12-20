@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use infraternal_server::canvas_store::Store;
 use serde_json::json;
+/// Retiring a terminal the layout points at does not block an edit elsewhere in it.
 #[tokio::test]
 async fn retired_reference_does_not_block_an_unrelated_edit() {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -11,11 +12,7 @@ async fn retired_reference_does_not_block_an_unrelated_edit() {
         .await
         .unwrap();
     sqlx::raw_sql("CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('a'); CREATE TABLE terminal_sessions(id BLOB PRIMARY KEY,user_id TEXT);").execute(&pool).await.unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0028_canvas_layout.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0030_canvas_receipt_count.sql"))
+    sqlx::raw_sql(include_str!("fixtures/canvas-layout.sql"))
         .execute(&pool)
         .await
         .unwrap();
@@ -44,6 +41,8 @@ async fn retired_reference_does_not_block_an_unrelated_edit() {
     assert!(store.apply("a", &foreign).await.is_err());
 }
 
+/// Retargeting a window to another account's terminal is refused, even after the
+/// window was closed.
 #[tokio::test]
 async fn retarget_checks_account_ownership_even_after_close() {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -52,11 +51,7 @@ async fn retarget_checks_account_ownership_even_after_close() {
         .await
         .unwrap();
     sqlx::raw_sql("CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('a'),('b'); CREATE TABLE terminal_sessions(id BLOB PRIMARY KEY,user_id TEXT);").execute(&pool).await.unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0028_canvas_layout.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0030_canvas_receipt_count.sql"))
+    sqlx::raw_sql(include_str!("fixtures/canvas-layout.sql"))
         .execute(&pool)
         .await
         .unwrap();

@@ -9,6 +9,7 @@ fn text_uses_the_browser_utf16_bound() {
     assert!(text(&"😀".repeat(100)));
     assert!(!text(&"😀".repeat(101)));
 }
+/// An imported layout's names are held to the browser's UTF-16 length bound.
 #[tokio::test]
 async fn imported_name_respects_the_browser_utf16_bound() {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -17,11 +18,7 @@ async fn imported_name_respects_the_browser_utf16_bound() {
         .await
         .unwrap();
     sqlx::raw_sql("CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('a'); CREATE TABLE terminal_sessions(id BLOB PRIMARY KEY,user_id TEXT);").execute(&pool).await.unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0028_canvas_layout.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0030_canvas_receipt_count.sql"))
+    sqlx::raw_sql(include_str!("fixtures/canvas-layout.sql"))
         .execute(&pool)
         .await
         .unwrap();

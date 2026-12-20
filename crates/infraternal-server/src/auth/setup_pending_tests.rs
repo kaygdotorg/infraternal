@@ -148,21 +148,22 @@ async fn register_pending(
     name: &str,
     now: i64,
 ) -> (String, String, Software) {
-    let start = auth.legacy_setup(token, name, now).await.unwrap();
+    let start = auth.setup_with_words(token, name, now).await.unwrap();
     let user = str_field(&start, "user_id").to_owned();
     let software = Software::new();
     let dek = rand::random::<[u8; 32]>();
     let session = auth
-        .registration_finish(
+        .registration_finish_with_verifier(
             str_field(&start, "ceremony"),
             software.registration(&start, ORIGIN, true),
             browser_wrap(&software.prf(&start), &dek, &user, "passkey"),
             Some(browser_wrap(
-                &recovery_ikm(str_field(&start, "recovery_words")),
+                &recovery_material(str_field(&start, "recovery_words"), "wrap"),
                 &dek,
                 &user,
                 "recovery",
             )),
+            Some(recovery_verifier(str_field(&start, "recovery_words"))),
             now,
         )
         .await

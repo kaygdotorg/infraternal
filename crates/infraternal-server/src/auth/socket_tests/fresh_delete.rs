@@ -39,7 +39,7 @@ async fn mesh_delete_with_plugin_change(changes: &[bool]) {
     )
     .unwrap();
     assert!(f.auth.fresh_session(&f.session, now).await.is_err());
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

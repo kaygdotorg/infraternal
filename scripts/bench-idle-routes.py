@@ -205,7 +205,7 @@ class Browser:
         reader, writer = await asyncio.open_connection('127.0.0.1', port)
         key = base64.b64encode(os.urandom(16)).decode()
         writer.write((f'GET /v1/ws HTTP/1.1\r\nHost: localhost\r\n'
-                      f'Origin: https://localhost\r\nCookie: __Host-infraternal={token}\r\n'
+                      f'Origin: https://localhost\r\nCookie: __Host-infraternal-session-0-1={token}\r\n'
                       f'Upgrade: websocket\r\nConnection: Upgrade\r\n'
                       f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
         await writer.drain()
@@ -301,8 +301,8 @@ async def run(args):
         token = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip('=')
         digest = base64.urlsafe_b64encode(hashlib.sha256(token.encode()).digest()).decode().rstrip('=')
         with sqlite3.connect(root / 'data/infraternal.sqlite') as db:
-            db.execute("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES('idle-owner','Idle','root','Idle',1,'unused')")
-            db.execute("INSERT INTO passkeys(id,user_id,credential) VALUES('fixture-key','idle-owner','{}')")
+            db.execute("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES('idle-owner','root','Idle',1,'unused')")
+            db.execute("INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES('fixture-key','idle-owner','{}','fixture-prf-input')")
             db.execute("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked,passkey_id) VALUES(?,'idle-owner','fixture',unixepoch()+3600,unixepoch(),1,'fixture-key')", (digest,))
         creator = await Browser.connect(port, token)
         browsers.append(creator)

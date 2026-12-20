@@ -17,6 +17,7 @@ fn session_token(user: &str) -> String {
     format!("{user:_<43}")
 }
 
+/// An auth store with an owner and a member, each with a passkey, a session and wraps.
 async fn fixture() -> (Auth, SqlitePool) {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -28,14 +29,14 @@ async fn fixture() -> (Auth, SqlitePool) {
         .unwrap();
     auth.set_test_http_time(NOW);
     for (user, owner) in [("one", 1), ("two", 0)] {
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,?,?,'private-recovery-verifier',?,?)")
-            .bind(user).bind(user).bind(owner).bind(user).bind(user).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,?,'private-recovery-verifier',?,?)")
+            .bind(user).bind(owner).bind(user).bind(user).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh) VALUES (?,?,'browser',?,?)")
             .bind(hash(&session_token(user))).bind(user).bind(NOW+100).bind(NOW).execute(&pool).await.unwrap();
     }
     for (key, user) in [("first", "one"), ("second", "two"), ("third", "two")] {
         sqlx::query(
-            "INSERT INTO passkeys(id,user_id,credential) VALUES (?,?,'private-credential')",
+            "INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES (?,?,'private-credential','fixture-prf-input')",
         )
         .bind(key)
         .bind(user)
@@ -48,6 +49,7 @@ async fn fixture() -> (Auth, SqlitePool) {
     (auth, pool)
 }
 
+/// Send one account summary request with an optional session `token` from `origin`.
 async fn request(
     auth: &Auth,
     token: Option<&str>,
@@ -62,7 +64,7 @@ async fn request(
     if let Some(token) = token {
         request = request.header(
             "Cookie",
-            format!("__Host-infraternal={}", session_token(token)),
+            format!("__Host-infraternal-session-0-1={}", session_token(token)),
         );
     }
     let response = router(auth.clone())

@@ -9,7 +9,7 @@ async fn review_mesh_watch_reports_liveness_expiry_without_another_edit() {
         socket_fixture_from_fixture(fixture().await, Some(Duration::from_secs(2))).await;
     sqlx::query("INSERT INTO mesh_nodes(id,name,public_key,last_seen) VALUES (1,'observed-host',?,unixepoch()-20)")
         .bind([1_u8; 32].as_slice()).execute(&f.auth.pool).await.unwrap();
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

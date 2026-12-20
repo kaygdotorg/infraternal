@@ -9,7 +9,7 @@ use super::*;
 #[tokio::test]
 async fn feature_free_socket_discovers_no_plugins_and_keeps_pong() {
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

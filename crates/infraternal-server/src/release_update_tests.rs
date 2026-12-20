@@ -884,7 +884,7 @@ async fn owner_database() -> sqlx::SqlitePool {
         .await
         .unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::raw_sql("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'x','owner','Owner'); INSERT INTO plugin_settings(role,plugin,enabled,settings) VALUES('server','release',1,'{\"channel\":\"edge\"}');")
+    sqlx::raw_sql("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'x','owner','Owner'); INSERT INTO plugin_settings(role,plugin,enabled,settings) VALUES('server','release',1,'{\"channel\":\"edge\"}');")
         .execute(&pool)
         .await
         .unwrap();

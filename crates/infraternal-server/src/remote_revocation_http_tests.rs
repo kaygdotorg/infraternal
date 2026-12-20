@@ -241,7 +241,7 @@ async fn revocation_rechecks_session_liveness_and_host_ownership() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('other','Other',0,'test','other','Other')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('other',0,'test','other','Other')").execute(&pool).await.unwrap();
     sqlx::query("UPDATE remote_hosts SET owner_id='other'")
         .execute(&pool)
         .await

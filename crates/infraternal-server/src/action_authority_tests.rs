@@ -54,7 +54,7 @@ async fn fixture() -> (SqlitePool, Auth) {
     let auth = Auth::new(pool.clone(), "localhost", "https://localhost")
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'x','owner','Owner'),('member','member',0,'x','member','Member')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'x','owner','Owner'),('member',0,'x','member','Member')")
         .execute(&pool)
         .await
         .unwrap();
@@ -555,7 +555,7 @@ async fn measure_the_check_on_a_file_database() {
         .await
         .unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'x','owner','Owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'x','owner','Owner')")
         .execute(&pool)
         .await
         .unwrap();

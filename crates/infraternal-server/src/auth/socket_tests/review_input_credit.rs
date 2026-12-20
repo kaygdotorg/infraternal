@@ -154,7 +154,7 @@ async fn idle_probe_authority_refreshes_expiry_after_authorized_activity() {
 async fn idle_browser_probes_do_not_renew_or_poll_session_authority() {
     let (f, address, server) =
         socket_fixture_from_fixture(fixture().await, Some(Duration::from_secs(5))).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

@@ -78,7 +78,7 @@ try {
       response = JSON.parse((await lines.next()).value);
     }
     if (holdCompletion && path === '/auth/unlock-finish' && response.status === 200) {
-      acceptedCookie = request.headers().cookie.match(/__Host-infraternal=([^;]+)/)[1];
+      acceptedCookie = request.headers().cookie.match(/__Host-infraternal-session-\d+-\d+=([^;]+)/)[1];
       markCompletion();
       await new Promise(resolve => { releaseCompletion = resolve; });
     }
@@ -165,7 +165,7 @@ try {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
   })).status);
   const restoredA = (await context.cookies()).find(c => c.name === '__Host-infraternal')?.value === acceptedCookie;
-  child.stdin.write(JSON.stringify({ path:'/auth/session', headers:{origin:'https://auth.example.test',cookie:'__Host-infraternal='+pendingCookie}, body:{} })+'\n');
+  child.stdin.write(JSON.stringify({ path:'/auth/session', headers:{origin:'https://auth.example.test',cookie:'__Host-infraternal-session-0-1='+pendingCookie}, body:{} })+'\n');
   const originalBStatus = JSON.parse((await lines.next()).value).status;
   check(originalBStatus === 401, 'B server authority changed');
   check(after === 401 && !restoredA, 'delayed A completion replaced B cookie');

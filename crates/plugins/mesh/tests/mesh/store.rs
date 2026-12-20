@@ -30,7 +30,7 @@ fn key(id: u64) -> PublicKey {
 }
 /// Create the person who owns the server and the fixture's enrolled nodes.
 async fn insert_mesh_owner(pool: &SqlitePool) {
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')")
         .execute(pool).await.unwrap();
 }
 
@@ -279,7 +279,7 @@ async fn removed_host_cannot_restore_membership_without_authorized_enrollment() 
         .unwrap();
     let old = store.config(node).await.unwrap();
     // The server device fixture already added the owner; this keeps the test's own owner row.
-    sqlx::query("INSERT OR IGNORE INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT OR IGNORE INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());
     member_approval::remove_member(&service, "owner", node.0, 1_800_000_000)
         .await
@@ -393,7 +393,7 @@ async fn required_server_membership_cannot_be_deleted() {
         .await
         .unwrap();
     // The server device fixture already added the owner; this keeps the test's own owner row.
-    sqlx::query("INSERT OR IGNORE INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT OR IGNORE INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());
     assert!(matches!(
         member_approval::remove_member(&service, "owner", server.0, 1_800_000_000).await,

@@ -22,8 +22,8 @@ per browser, `infraternal-browser-extension-chromium.zip` and
 for upload to the browser stores. No server serves them: the extension
 comes only from the stores and infraternal.com (#952, #931 Q10, owner
 2026-12-13), because a hostile server admin could swap a served package
-for a fake. Servers answer `404` for everything under `/downloads/`, where
-#784 used to put them. The web app's install prompt opens the store
+for a fake. The release web archive refuses a build holding a
+`downloads/` folder, where #784 used to put them. The web app's install prompt opens the store
 listing for the browser, or the install steps on infraternal.com while
 there is none (`apps/tracer/src/browser-extension-install.ts`).
 

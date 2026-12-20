@@ -10,7 +10,7 @@ async fn parked_socket(
     short_session: bool,
 ) -> (Fixture, Browser, tokio::task::JoinHandle<()>, Option<i64>) {
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

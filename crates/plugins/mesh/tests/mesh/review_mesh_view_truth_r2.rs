@@ -36,8 +36,9 @@ async fn pool() -> SqlitePool {
     pool
 }
 
+/// Insert the owner account.
 async fn seed_owner(pool: &SqlitePool) {
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('owner',1,'fixture','owner','Owner')").execute(pool).await.unwrap();
 }
 
 async fn add_host(pool: &SqlitePool, host: &str, address: &str) {
@@ -53,7 +54,7 @@ async fn add_host(pool: &SqlitePool, host: &str, address: &str) {
 
 /// A non-owner Mesh manager (unscoped `mesh.manage_nodes`), the role a household member or a co-admin gets.
 async fn add_guest_manager(pool: &SqlitePool) {
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('guest','guest',0,'fixture','guest','Guest')").execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('guest',0,'fixture','guest','Guest')").execute(pool).await.unwrap();
     sqlx::query("INSERT INTO mesh_roles(name,created_at) VALUES('nodes',1)")
         .execute(pool)
         .await
@@ -79,13 +80,6 @@ async fn names(service: &MeshService, actor: &str) -> Vec<(u64, String)> {
         .collect()
 }
 
-async fn name_rows(pool: &SqlitePool) -> Vec<(String, String, Option<String>)> {
-    sqlx::query_as("SELECT name,name_source,dataplane_host FROM mesh_nodes ORDER BY id")
-        .fetch_all(pool)
-        .await
-        .unwrap()
-}
-
 async fn automatic_renames(pool: &SqlitePool) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM mesh_audit WHERE action='mesh.node.name'")
         .fetch_one(pool)
@@ -93,6 +87,8 @@ async fn automatic_renames(pool: &SqlitePool) -> i64 {
         .unwrap()
 }
 
+/// Rename `node` to `name` as `actor` through the Mesh action, with a refusal
+/// returned as its debug text.
 async fn rename(
     service: &MeshService,
     actor: &str,
@@ -108,177 +104,6 @@ async fn rename(
         )
         .await
         .map_err(|error| format!("{error:?}"))
-}
-
-/// A production-shaped database at version 25 (before name provenance), as dev's attach left it: the server node
-/// still `server`, two remote nodes under `mesh-<host id>`, and one node the owner renamed by hand. The owner's
-/// hand-set name is the name another host's record claims, so the upgrade must suffix the record, not the person.
-async fn version_25_database() -> SqlitePool {
-    let pool = memory().await;
-    let mut old = sqlx::migrate!("../../infraternal-server/migrations");
-    old.migrations
-        .to_mut()
-        .retain(|migration| migration.version <= 25);
-    old.run(&pool).await.unwrap();
-    seed_owner(&pool).await;
-    add_host(&pool, A, "root@minipc01").await;
-    add_host(&pool, B, "root@10.69.69.5").await;
-    add_host(&pool, C, "kayg@lab07.lan:2222").await;
-    for (id, name, key, host) in [
-        (1_i64, "server".to_owned(), 1_u8, "server"),
-        (2, format!("mesh-{A}"), 10, A),
-        (3, "minipc01".to_owned(), 11, B),
-        (4, format!("mesh-{C}"), 12, C),
-    ] {
-        sqlx::query("INSERT INTO mesh_nodes(id,name,public_key,dataplane_host) VALUES(?,?,?,?)")
-            .bind(id)
-            .bind(name)
-            .bind([key; 32].as_slice())
-            .bind(host)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-    sqlx::query("UPDATE mesh_state SET node_id_high_water=4,revision=7")
-        .execute(&pool)
-        .await
-        .unwrap();
-    pool
-}
-
-/// Upgrade of a realistic database (placeholders end as D339 fallbacks, the shared id prefix suffixed): placeholders are marked as such, the owner's hand-set name survives, the
-/// first round of attaches (in an unlucky order: the host whose record collides first, the server last) names
-/// every machine, and a second round in the opposite order renames nothing and audits nothing.
-#[tokio::test]
-async fn evidence_migrations_0026_and_0029_upgrade_a_realistic_database_without_churn() {
-    let pool = version_25_database().await;
-    sqlx::migrate!("../../infraternal-server/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        name_rows(&pool).await,
-        [
-            ("server".into(), "placeholder".into(), Some("server".into())),
-            ("host-000000".into(), "placeholder".into(), Some(A.into())),
-            ("minipc01".into(), "hand".into(), Some(B.into())),
-            ("host-000000-2".into(), "placeholder".into(), Some(C.into())),
-        ]
-    );
-    let migration_revision: i64 =
-        sqlx::query_scalar("SELECT revision FROM mesh_state WHERE singleton=1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let migration_audits = automatic_renames(&pool).await;
-    sqlx::migrate!("../../infraternal-server/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        name_rows(&pool).await,
-        [
-            ("server".into(), "placeholder".into(), Some("server".into())),
-            ("host-000000".into(), "placeholder".into(), Some(A.into())),
-            ("minipc01".into(), "hand".into(), Some(B.into())),
-            ("host-000000-2".into(), "placeholder".into(), Some(C.into())),
-        ]
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT revision FROM mesh_state WHERE singleton=1")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        migration_revision
-    );
-    assert_eq!(automatic_renames(&pool).await, migration_audits);
-    // D548, #1116: an old embedded `server` row is not migrated; the server's node is the marked
-    // own device. Re-point the old row at that device, so this keeps checking naming churn.
-    sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE dataplane_host='server'")
-        .bind(crate::server_device::SERVER_DEVICE)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let service = MeshService::new(pool.clone());
-    let store = service.dataplane();
-    let round = |order: [(&'static str, u8, Option<&'static str>); 4]| {
-        let store = store.clone();
-        async move {
-            for (host, key, reported) in order {
-                if host == "server" {
-                    crate::server_device::attach(&store, PublicKey([key; 32]), None, reported)
-                        .await
-                        .unwrap();
-                } else {
-                    store
-                        .attach_named(host, PublicKey([key; 32]), None, false, reported)
-                        .await
-                        .unwrap();
-                }
-            }
-        }
-    };
-    round([
-        (A, 10, Some("minipc01")),
-        (C, 12, Some("lab07")),
-        (B, 11, Some("raspberrypi")),
-        ("server", 1, Some("monitor01")),
-    ])
-    .await;
-    let named: Vec<String> = name_rows(&pool)
-        .await
-        .into_iter()
-        .map(|row| row.0)
-        .collect();
-    assert_eq!(named, ["monitor01", "minipc01-2", "minipc01", "lab07"]);
-    let audited = automatic_renames(&pool).await;
-    // Two from migration 0029, two from 0049, three from the first round of attaches.
-    assert_eq!(audited, 7);
-    round([
-        ("server", 1, Some("monitor01")),
-        (B, 11, Some("raspberrypi")),
-        (C, 12, Some("lab07")),
-        (A, 10, Some("minipc01")),
-    ])
-    .await;
-    let again: Vec<String> = name_rows(&pool)
-        .await
-        .into_iter()
-        .map(|row| row.0)
-        .collect();
-    assert_eq!(again, named);
-    assert_eq!(automatic_renames(&pool).await, audited);
-}
-
-/// Rollback without the database copy. D295 promises that a failed update brings back the previous binary *and*
-/// the copy of the database taken before the switch. The deploy path on this base (`scripts/release/deploy_remote.py`,
-/// identical to dev) restarts the previous binary on the live database instead ("Never overwrite a running SQLite
-/// database ... automatic rollback keeps its data"); the copy-restoring implementation is #211 and is not in dev.
-/// The previous release's migrator refuses a database that carries 0026 (`VersionMissing(26)`), so a health
-/// failure after 0026 ran leaves no server running. Not a defect of this branch's code: a deploy gate.
-///
-/// Resolution (#236): production deploys run through the owner's deploy script, which copies the whole
-/// `/var/lib/infraternal` before the switch and restores that copy on a failed health check, so the previous binary
-/// starts on its own database. Migration 0029 rewrites old UUID-shaped placeholder labels; rollback restores the
-/// pre-switch database copy. The test stays as a record of the rule and runs with `--ignored`.
-#[tokio::test]
-#[ignore = "deploy gate, not code: production rollback restores the database copy (#236)"]
-async fn the_previous_release_starts_on_a_database_this_release_migrated() {
-    let pool = version_25_database().await;
-    sqlx::migrate!("../../infraternal-server/migrations")
-        .run(&pool)
-        .await
-        .unwrap();
-    let mut previous = sqlx::migrate!("../../infraternal-server/migrations");
-    previous
-        .migrations
-        .to_mut()
-        .retain(|migration| migration.version <= 25);
-    let started = previous.run(&pool).await;
-    assert!(
-        started.is_ok(),
-        "the previous release refuses the migrated database: {started:?}"
-    );
 }
 
 /// A node moved aside takes a suffix of the *claimant's* name, not of its own claim, so it renames again on its

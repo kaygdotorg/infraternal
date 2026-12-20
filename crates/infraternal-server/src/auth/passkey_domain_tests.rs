@@ -208,10 +208,10 @@ async fn pinned(pool: &SqlitePool) -> Option<String> {
 
 /// Give the deployment one owner with one passkey.
 async fn add_passkey(pool: &SqlitePool) {
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'private-recovery-verifier','owner','owner')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('owner',1,'private-recovery-verifier','owner','owner')")
         .execute(pool).await.unwrap();
     sqlx::query(
-        "INSERT INTO passkeys(id,user_id,credential) VALUES ('first','owner','private-credential')",
+        "INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES ('first','owner','private-credential','fixture-prf-input')",
     )
     .execute(pool)
     .await

@@ -15,11 +15,6 @@
 //! A path under `/docs/` that has no page is a `404` that carries the docs' own "not found" page (`docs/404.html`,
 //! written by the docs build), because the app shell cannot render a docs address and shows a blank page (#527).
 //!
-//! One place is never served at all: `/downloads/`. Releases before #931 Q10 put the browser extension's packages
-//! there, and an older web payload kept on disk can still hold them. The extension now comes only from the browser
-//! stores and infraternal.com (owner, 2026-12-13): a server's admin could swap a package the server hands out for a
-//! fake one. So every path under `/downloads/` is a bare `404`, whatever the folder holds ([`no_extension_downloads`]).
-//!
 //! **Where the files are read (D436, #892).** [`fallback`] picks one of two ways from what `--web-root` names:
 //! - a folder: this process reads it ([`router`]), as every build always has;
 //! - with the `web-forward` feature, a Unix socket: the app file server (`infraternal __web-files`, see `web_files`)
@@ -145,57 +140,7 @@ pub(crate) fn router(root: PathBuf) -> Router {
                 .append_index_html_on_directories(true)
                 .fallback(index),
         )
-        .layer(from_fn(no_extension_downloads))
         .layer(from_fn_with_state(fingerprint, headers))
-}
-
-/// The folder older releases served the browser extension's packages from (#784), refused since #931 Q10.
-const DOWNLOADS: &str = "downloads";
-
-/// Answers `404` for every path whose first folder is `/downloads/`, so no server hands out an extension package
-/// (#931 Q10). It looks at the path the way the file service will: percent escapes decoded and empty or `.` segments
-/// skipped, so `/download%73/`, `//downloads/` and `/./downloads/` are refused too, not only the plain spelling.
-async fn no_extension_downloads(request: Request, next: Next) -> Response {
-    if first_folder(request.uri().path()).is_some_and(|first| first == DOWNLOADS.as_bytes()) {
-        let mut response = Response::new(Body::empty());
-        *response.status_mut() = StatusCode::NOT_FOUND;
-        return response;
-    }
-    next.run(request).await
-}
-
-/// The first real segment of a request path, percent-decoded, as the file service would resolve it: empty segments
-/// (from `//`) and `.` segments are skipped. `None` for the root. A `%` not followed by two hex digits stays as it is.
-fn first_folder(path: &str) -> Option<Vec<u8>> {
-    let hex = |byte: u8| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    };
-    let mut decoded = Vec::with_capacity(path.len());
-    let bytes = path.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        match (
-            bytes[at],
-            bytes.get(at + 1).copied().and_then(hex),
-            bytes.get(at + 2).copied().and_then(hex),
-        ) {
-            (b'%', Some(high), Some(low)) => {
-                decoded.push(high * 16 + low);
-                at += 3;
-            }
-            (byte, _, _) => {
-                decoded.push(byte);
-                at += 1;
-            }
-        }
-    }
-    decoded
-        .split(|&byte| byte == b'/')
-        .find(|segment| !segment.is_empty() && *segment != b".")
-        .map(<[u8]>::to_vec)
 }
 
 /// Turns the answer of a docs "not found" page into a `404`, and keeps a `Range` request from cutting it short. The

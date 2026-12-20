@@ -1032,7 +1032,8 @@ impl Auth {
             via,
         } = grant;
         let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE users SET name=name WHERE id=?")
+        // A same-value write takes the database writer lock before the checks below.
+        sqlx::query("UPDATE users SET recovery_hash=recovery_hash WHERE id=?")
             .bind(user)
             .execute(&mut *tx)
             .await?;
@@ -1204,7 +1205,7 @@ impl Auth {
                 // joins, and approves only a device they are setting up.
                 if request.mode == "device" {
                     let account: String = sqlx::query_scalar(
-                        "SELECT COALESCE(NULLIF(display_name,''),name) FROM users WHERE id=?",
+                        "SELECT COALESCE(NULLIF(display_name,''),username) FROM users WHERE id=?",
                     )
                     .bind(&session.user_id)
                     .fetch_one(&mut *tx)

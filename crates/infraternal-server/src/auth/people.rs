@@ -756,7 +756,6 @@ pub(super) async fn redeem(
     tx: &mut Transaction<'_, Sqlite>,
     registration: &Registration,
     token: &str,
-    version: i64,
     now: i64,
 ) -> Result<()> {
     let admin: bool = sqlx::query_scalar(
@@ -777,15 +776,12 @@ pub(super) async fn redeem(
         return Err(Error::PeopleFull);
     }
     sqlx::query(
-        "INSERT INTO users(id,name,owner,recovery_hash,username,display_name,         recovery_version,recovery_wrap_version,admin,joined_at) VALUES (?,?,0,?,?,?,?,?,?,?)",
+        "INSERT INTO users(id,owner,recovery_hash,username,display_name,admin,joined_at) VALUES (?,0,?,?,?,?,?)",
     )
     .bind(&registration.user)
-    .bind(&registration.display_name)
     .bind(registration.recovery_hash.as_ref().ok_or(Error::Invalid)?)
     .bind(&registration.username)
     .bind(&registration.display_name)
-    .bind(version)
-    .bind(version)
     .bind(admin)
     .bind(now)
     .execute(&mut **tx)

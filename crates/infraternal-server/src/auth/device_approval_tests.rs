@@ -125,12 +125,13 @@ async fn a_waiting_phone_is_listed_without_words() {
     }
     assert_eq!(inspections(&f.auth, &waiting.code).await, 0);
 
-    let account: String =
-        sqlx::query_scalar("SELECT COALESCE(NULLIF(display_name,''),name) FROM users WHERE id=?")
-            .bind(&f.user)
-            .fetch_one(&f.auth.pool)
-            .await
-            .unwrap();
+    let account: String = sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(display_name,''),username) FROM users WHERE id=?",
+    )
+    .bind(&f.user)
+    .fetch_one(&f.auth.pool)
+    .await
+    .unwrap();
     let review = f
         .auth
         .device_inspect(&f.session, waiting.code.as_str(), NOW)
@@ -422,7 +423,7 @@ async fn the_http_routes_take_one_name_and_a_browser_session() {
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
     let waiting = phone(&f).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let send = |action: &'static str, origin: &'static str, cookie: String, body: Value| {
         let app = app.clone();
         async move {

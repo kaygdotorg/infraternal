@@ -21,8 +21,7 @@ fn cleaned() -> (Target, Check) {
 /// A person account, as production owners are.
 async fn person(f: &Fixture) -> String {
     let person = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,?,?,0,'test')")
-        .bind(&person)
+    sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES (?,?,0,'test')")
         .bind(&person)
         .bind(&person)
         .execute(&f.pool)

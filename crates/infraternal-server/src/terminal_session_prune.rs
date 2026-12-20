@@ -188,8 +188,8 @@ mod tests {
         .unwrap();
         let user = uuid::Uuid::new_v4().to_string();
         sqlx::query(
-            "INSERT INTO users(id,name,username,display_name,owner,recovery_hash) \
-             VALUES(?,'owner','owner','Owner',1,'test')",
+            "INSERT INTO users(id,username,display_name,owner,recovery_hash) \
+             VALUES(?,'owner','Owner',1,'test')",
         )
         .bind(&user)
         .execute(&pool)

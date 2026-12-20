@@ -16,14 +16,6 @@ pub(crate) fn session_incarnation(token: &str) -> String {
     digest.update(token.as_bytes());
     B64.encode(digest.finalize())
 }
-pub(super) fn prf_salt(user: Option<&str>) -> String {
-    // Stored v1/v2 envelopes keep their original input; never relabel ciphertext.
-    let context = user.map_or_else(
-        || "infraternal/keywrap/prf/v1".to_owned(),
-        |user| format!("infraternal/keywrap/prf/v2|{user}"),
-    );
-    B64.encode(Sha256::digest(context.as_bytes()))
-}
 /// Stable public input [D108]: credential PRF secrets remain distinct; envelope AAD is unchanged.
 pub(super) fn constant_prf_input() -> String {
     B64.encode(Sha256::digest(b"infraternal/keywrap/prf/v3"))
@@ -97,30 +89,6 @@ impl KdfBudget {
             .await
             .map_err(|_| Error::Invalid)?;
         hash_with_permit(words, permit).await
-    }
-
-    /// Check a legacy 24-word phrase against its stored hash (test fixtures for old accounts only).
-    #[cfg(test)]
-    pub(super) async fn verify_recovery(&self, words: String, stored: String) -> Result<()> {
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Throttled)?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let mnemonic = bip39::Mnemonic::parse_in(bip39::Language::English, &words)
-                .map_err(|_| Error::Denied)?;
-            if mnemonic.word_count() != 24 {
-                return Err(Error::Denied);
-            }
-            let hash = PasswordHash::new(&stored).map_err(|_| Error::Denied)?;
-            Argon2::default()
-                .verify_password(mnemonic.to_string().as_bytes(), &hash)
-                .map_err(|_| Error::Denied)
-        })
-        .await
-        .map_err(|_| Error::Denied)?
     }
 
     /// Verify the domain-separated browser authentication secret, never a mnemonic or wrap key.
@@ -210,24 +178,6 @@ mod verifier_tests {
         ));
         drop(slots);
         assert!(fixture.await.unwrap().is_ok());
-    }
-
-    /// Previously persisted 0.5 PHC verifiers remain valid after the library upgrade.
-    #[tokio::test]
-    async fn legacy_phc_verifier_accepts_only_its_original_secret() {
-        let budget = KdfBudget::new();
-        // Public all-zero bytes and a public salt exercise persistence without real credentials.
-        let stored = "$argon2id$v=19$m=19456,t=2,p=1$cHVibGljIHRlc3Qgc2FsdA$RJzrBDHss/p8ABiDXO8jxIfUSvRAPW1Hdm9yclCypDE".to_owned();
-        assert!(
-            budget
-                .verify_secret(B64.encode([0u8; 32]), stored.clone())
-                .await
-                .is_ok()
-        );
-        assert!(matches!(
-            budget.verify_secret(B64.encode([1u8; 32]), stored).await,
-            Err(Error::Denied)
-        ));
     }
 
     /// A hash verifies its own secret only, and a non-canonical secret is refused before hashing.

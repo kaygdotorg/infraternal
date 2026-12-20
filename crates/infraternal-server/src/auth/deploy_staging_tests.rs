@@ -121,6 +121,7 @@ impl Drop for Unit {
     }
 }
 
+/// POST `body` to `path` on the staging listener at `address`, signed in with `cookie`.
 async fn post(address: SocketAddr, cookie: &str, path: &str, body: Value) -> Value {
     let socket = tokio::net::TcpStream::connect(address).await.unwrap();
     let (mut sender, connection) =
@@ -133,7 +134,10 @@ async fn post(address: SocketAddr, cookie: &str, path: &str, body: Value) -> Val
         .uri(path)
         .header(header::HOST, "localhost")
         .header(header::ORIGIN, ORIGIN)
-        .header(header::COOKIE, format!("__Host-infraternal={cookie}"))
+        .header(
+            header::COOKIE,
+            format!("__Host-infraternal-session-0-1={cookie}"),
+        )
         .header(header::CONTENT_TYPE, "application/json")
         .body(http_body_util::Full::new(bytes::Bytes::from(
             serde_json::to_vec(&body).unwrap(),
@@ -178,6 +182,7 @@ async fn driver(root: &std::path::Path, config: Value) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// On the perf VM, a signed deploy keeps passkeys, the CA and live sessions working.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "exclusive perf VM staging proof; requires signed run artifacts and systemd"]
 async fn signed_deploy_preserves_passkey_ca_and_live_sessions() {
@@ -343,7 +348,7 @@ async fn signed_deploy_preserves_passkey_ca_and_live_sessions() {
     );
     let mut transaction = f.auth.auth.pool.begin().await.unwrap();
     for index in 0..49 {
-        sqlx::query("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES(?,'Fixture',?,'Fixture',0,'unused')")
+        sqlx::query("INSERT INTO users(id,username,display_name,owner,recovery_hash) VALUES(?,?,'Fixture',0,'unused')")
             .bind(format!("fixture-{index}")).bind(format!("fixture-{index}")).execute(&mut *transaction).await.unwrap();
     }
     for _ in 0..10000 {

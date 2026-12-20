@@ -1954,13 +1954,13 @@ impl AsyncWrite for WsByteStream {
     }
 }
 
-/// Unit tests for embedded-host refusal, fail-closed lease gating, update freeze, real `Auth::logout`
-/// live revocation, and account/session-bound relay admission (#580).
 /// The lease's device step after the server stopped relaying terminals (#893).
 #[cfg(all(test, feature = "remote", feature = "mesh"))]
 #[path = "browser_mesh_lease_tests.rs"]
 mod lease_tests;
 
+/// Unit tests for embedded-host refusal, fail-closed lease gating, update freeze, real `Auth::logout`
+/// live revocation, and account/session-bound relay admission (#580).
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1993,11 +1993,10 @@ mod tests {
         let now = unix_seconds().unwrap();
         let user_id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
-            "INSERT INTO users(id,name,owner,recovery_hash,username,display_name) \
-             VALUES (?,?,1,'fixture-recovery-verifier','owner','owner')",
+            "INSERT INTO users(id,owner,recovery_hash,username,display_name) \
+             VALUES (?,1,'fixture-recovery-verifier','owner','owner')",
         )
         .bind(&user_id)
-        .bind("owner")
         .execute(&pool)
         .await
         .unwrap();
@@ -2015,7 +2014,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let cookie = format!("__Host-infraternal={token}");
+        let cookie = format!("__Host-infraternal-session-0-1={token}");
         (auth, user_id, token, cookie)
     }
 

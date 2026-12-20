@@ -5,8 +5,6 @@
 //! because the bearer value is still checked against the live session row before use.
 use axum::http::{HeaderMap, header};
 
-/// The single cookie name sessions used before versioned names; still read when no versioned cookie is present.
-const LEGACY_SESSION_NAME: &str = "__Host-infraternal";
 /// Versioned session cookies are named `<prefix><login sequence>-<absolute expiry>`.
 const SESSION_NAME_PREFIX: &str = "__Host-infraternal-session-";
 
@@ -43,27 +41,13 @@ pub(crate) fn capability<'a>(headers: &'a HeaderMap, prefix: &str) -> Option<&'a
 }
 
 /// Select the newest versioned session cookie without depending on Cookie field order.
-/// A legacy fixed-name cookie is accepted only when no versioned cookie is present.
 pub(crate) fn session(headers: &HeaderMap) -> Option<SessionCookie<'_>> {
     let mut selected: Option<SessionCookie<'_>> = None;
-    let mut legacy: Option<SessionCookie<'_>> = None;
     for field in headers.get_all(header::COOKIE) {
         for pair in field.to_str().ok()?.split(';') {
             let Some((name, value)) = pair.trim().split_once('=') else {
                 continue;
             };
-            if name == LEGACY_SESSION_NAME {
-                if !valid_token(value) || legacy.is_some() {
-                    return None;
-                }
-                legacy = Some(SessionCookie {
-                    name,
-                    token: value,
-                    login_sequence: 0,
-                    expires: 0,
-                });
-                continue;
-            }
             if !name.starts_with(SESSION_NAME_PREFIX) {
                 continue;
             }
@@ -97,7 +81,7 @@ pub(crate) fn session(headers: &HeaderMap) -> Option<SessionCookie<'_>> {
             }
         }
     }
-    selected.or(legacy)
+    selected
 }
 
 /// Return valid session cookie names observed in this request for safe retirement.
@@ -111,12 +95,7 @@ pub(crate) fn observed_session_names(headers: &HeaderMap) -> Vec<&str> {
             let Some((name, value)) = pair.trim().split_once('=') else {
                 continue;
             };
-            let valid_name = if name == LEGACY_SESSION_NAME {
-                true
-            } else {
-                parse_session_name(name).is_some()
-            };
-            if valid_name && valid_token(value) && !names.contains(&name) {
+            if parse_session_name(name).is_some() && valid_token(value) && !names.contains(&name) {
                 names.push(name);
             }
         }
@@ -151,9 +130,8 @@ pub(crate) fn session_tokens(headers: &HeaderMap) -> Option<Vec<&str>> {
             let Some((name, value)) = pair.trim().split_once('=') else {
                 continue;
             };
-            let session_name = name == LEGACY_SESSION_NAME
-                || (name.starts_with(SESSION_NAME_PREFIX) && parse_session_name(name).is_some());
-            if session_name && valid_token(value) && !tokens.contains(&value) {
+            if parse_session_name(name).is_some() && valid_token(value) && !tokens.contains(&value)
+            {
                 if tokens.len() == MAX_LOGOUT_SESSIONS {
                     return None;
                 }
@@ -193,7 +171,8 @@ fn valid_token(token: &str) -> bool {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
-    const PREFIX: &str = "__Host-infraternal=";
+    /// A capability cookie prefix, as the ceremony cookie uses it.
+    const PREFIX: &str = "__Host-infraternal-ceremony=";
     const TOKEN: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
     /// A bearer for an older login generation.
     const OLDER: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF1";
@@ -265,21 +244,26 @@ mod tests {
         }
     }
 
-    /// A legacy cookie is used only without versioned ones, and two cookies with the same newest key are refused.
+    /// The fixed name without a login sequence is not a session cookie, alone or beside a
+    /// versioned one, and two cookies with the same newest key are refused.
     #[test]
-    fn session_selection_migrates_legacy_and_rejects_ambiguous_latest() {
-        let mut legacy = HeaderMap::new();
-        legacy.append(header::COOKIE, format!("{PREFIX}{TOKEN}").parse().unwrap());
-        assert_eq!(session(&legacy).unwrap().token, TOKEN);
+    fn session_selection_ignores_the_unversioned_name_and_rejects_ambiguous_latest() {
+        let unversioned = format!("__Host-infraternal={TOKEN}");
+        let mut alone = HeaderMap::new();
+        alone.append(header::COOKIE, unversioned.parse().unwrap());
+        assert!(session(&alone).is_none());
+        assert_eq!(observed_session_names(&alone), [] as [&str; 0]);
+        assert_eq!(session_tokens(&alone), Some(Vec::new()));
 
         let mut mixed = HeaderMap::new();
         mixed.append(
             header::COOKIE,
-            format!("{PREFIX}{TOKEN}; {SESSION_NAME_PREFIX}1-1900000000={NEWER}")
+            format!("{unversioned}; {SESSION_NAME_PREFIX}1-1900000000={NEWER}")
                 .parse()
                 .unwrap(),
         );
         assert_eq!(session(&mixed).unwrap().token, NEWER);
+        assert_eq!(session_tokens(&mixed), Some(vec![NEWER]));
 
         let duplicated = format!("{SESSION_NAME_PREFIX}1-1900000000={NEWER}");
         let mut ambiguous = HeaderMap::new();
@@ -300,26 +284,25 @@ mod tests {
         headers.append(
             header::COOKIE,
             format!(
-                "{PREFIX}{TOKEN}; {SESSION_NAME_PREFIX}2-1900000000={NEWER}; {SESSION_NAME_PREFIX}bad={OLDER}"
+                "__Host-infraternal={TOKEN}; {SESSION_NAME_PREFIX}2-1900000000={NEWER}; {SESSION_NAME_PREFIX}bad={OLDER}"
             )
             .parse()
             .unwrap(),
         );
         assert_eq!(
             observed_session_names(&headers),
-            vec![
-                "__Host-infraternal",
-                "__Host-infraternal-session-2-1900000000"
-            ]
+            vec!["__Host-infraternal-session-2-1900000000"]
         );
     }
 }
 
+/// Local measurements of the cookie reader, ignored by default.
 #[cfg(test)]
 mod measurement {
     use super::*;
     use std::{hint::black_box, time::Instant};
 
+    /// Time the strict capability reader against a plain one at 50 browser sessions.
     #[test]
     #[ignore = "local optimized cookie reader measurement at 50 browser sessions"]
     #[allow(clippy::cast_precision_loss)]
@@ -327,7 +310,7 @@ mod measurement {
         let mut headers = HeaderMap::new();
         headers.append(
             header::COOKIE,
-            "ceremony=unrelated; __Host-infraternal=abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
+            "ceremony=unrelated; __Host-infraternal-ceremony=abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
                 .parse()
                 .unwrap(),
         );
@@ -338,7 +321,7 @@ mod measurement {
                 for _ in 0..50 {
                     let headers = black_box(&headers);
                     let token = if strict {
-                        capability(headers, "__Host-infraternal=")
+                        capability(headers, "__Host-infraternal-ceremony=")
                     } else {
                         // The old HTTP reader is the baseline, including its duplicate check.
                         let mut values = headers
@@ -347,7 +330,7 @@ mod measurement {
                             .to_str()
                             .unwrap()
                             .split(';')
-                            .filter_map(|c| c.trim().strip_prefix("__Host-infraternal="));
+                            .filter_map(|c| c.trim().strip_prefix("__Host-infraternal-ceremony="));
                         let value = values.next().unwrap();
                         (values.next().is_none() && value.len() == 43).then_some(value)
                     };

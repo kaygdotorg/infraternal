@@ -1,35 +1,22 @@
-//! Prove timestamp upgrades keep numbered history and strict `SQLx` validation [D347, #344].
-use super::migration_compat::MIGRATIONS;
+//! Prove timestamped migrations after the schema file keep strict `SQLx` validation [D347, #344].
+use super::migrations::MIGRATIONS;
 use sqlx::{
-    SqlStr, SqlitePool,
-    migrate::{MigrateError, Migration, MigrationType, Migrator},
+    SqlitePool,
+    migrate::{MigrateError, Migrator},
 };
 use std::borrow::Cow;
 
-/// Earlier and later independent branch versions, both beyond the numbered history.
+/// Earlier and later independent branch versions, both after the schema file.
 const EARLIER: i64 = 20_261_104_153_000;
 /// A branch may reach a database before another branch with an earlier timestamp.
 const LATER: i64 = 20_261_104_160_000;
 
-/// Copy the shipping configuration and history; fill not-yet-merged 0041–0048 with no-op fixtures.
-/// Once those files merge, their real SQL is exercised automatically instead.
-fn numbered_history() -> Migrator {
-    let mut migrations = MIGRATIONS
-        .iter()
-        .filter(|m| m.version <= 49)
-        .cloned()
-        .collect::<Vec<_>>();
-    for version in 41..=48 {
-        if !migrations.iter().any(|m| m.version == version) {
-            migrations.push(Migration::new(
-                version,
-                Cow::Borrowed("reserved fixture"),
-                MigrationType::Simple,
-                SqlStr::from_static("SELECT 1;"),
-                false,
-            ));
-        }
-    }
+/// The shipping migrations followed by the two fixture branches, with the shipping
+/// migrator's validation flags.
+fn with_branches() -> Migrator {
+    let fixtures = sqlx::migrate!("./tests/fixtures/migration-timestamps");
+    let mut migrations = MIGRATIONS.iter().cloned().collect::<Vec<_>>();
+    migrations.extend(fixtures.iter().cloned());
     migrations.sort_by_key(|m| m.version);
     Migrator {
         migrations: Cow::Owned(migrations),
@@ -41,16 +28,6 @@ fn numbered_history() -> Migrator {
     }
 }
 
-/// Append resolved fixture timestamps using the shipping migrator's validation flags.
-fn timestamps(mut history: Migrator) -> Migrator {
-    let fixtures = sqlx::migrate!("./tests/fixtures/migration-timestamps");
-    history
-        .migrations
-        .to_mut()
-        .extend(fixtures.iter().filter(|m| m.version > 49).cloned());
-    history
-}
-
 /// Use one real SQLite connection so the in-memory history survives each startup.
 async fn database() -> SqlitePool {
     sqlx::sqlite::SqlitePoolOptions::new()
@@ -60,7 +37,7 @@ async fn database() -> SqlitePool {
         .unwrap()
 }
 
-/// Read the complete stored checksums, including the numbered history, in numeric order.
+/// Read the complete stored checksums in numeric order.
 async fn checksums(pool: &SqlitePool) -> Vec<(i64, Vec<u8>)> {
     sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations ORDER BY version")
         .fetch_all(pool)
@@ -69,15 +46,18 @@ async fn checksums(pool: &SqlitePool) -> Vec<(i64, Vec<u8>)> {
 }
 
 #[tokio::test]
-/// Filename resolution sorts integer versions, then a fresh database executes that order.
-async fn timestamp_versions_sort_after_0049() {
-    let fixtures = sqlx::migrate!("./tests/fixtures/migration-timestamps");
+/// Every shipping migration sorts before the fixture branches, so a fresh database runs the
+/// schema file first and then the branches in timestamp order.
+async fn timestamps_run_after_the_schema_file_in_order() {
+    let merged = with_branches();
+    let shipping = MIGRATIONS.iter().map(|m| m.version).collect::<Vec<_>>();
+    assert!(shipping.iter().all(|version| *version < EARLIER));
     assert_eq!(
-        fixtures.iter().map(|m| m.version).collect::<Vec<_>>(),
-        [48, 49, EARLIER, LATER]
+        merged.iter().map(|m| m.version).collect::<Vec<_>>(),
+        [shipping, vec![EARLIER, LATER]].concat()
     );
     let pool = database().await;
-    fixtures.run(&pool).await.unwrap();
+    merged.run(&pool).await.unwrap();
     let events: Vec<String> =
         sqlx::query_scalar("SELECT name FROM timestamp_events ORDER BY rowid")
             .fetch_all(&pool)
@@ -87,49 +67,17 @@ async fn timestamp_versions_sort_after_0049() {
 }
 
 #[tokio::test]
-/// Upgrades from 0048 and 0049 execute new timestamps once and keep numbered checksums intact.
-async fn timestamp_upgrade_preserves_0001_through_0049() {
-    for previous in [48, 49] {
-        let pool = database().await;
-        let mut history = numbered_history();
-        history
-            .migrations
-            .to_mut()
-            .retain(|m| m.version <= previous);
-        history.run(&pool).await.unwrap();
-        let before = checksums(&pool).await;
-        assert_eq!(before.len(), usize::try_from(previous).unwrap());
-        let upgraded = timestamps(numbered_history());
-        upgraded.run(&pool).await.unwrap();
-        let once = checksums(&pool).await;
-        assert_eq!(&once[..before.len()], before);
-        assert_eq!(once.len(), 51);
-        for ((version, checksum), source) in once.iter().zip(upgraded.iter()) {
-            assert_eq!(*version, source.version);
-            assert_eq!(checksum.as_slice(), source.checksum.as_ref());
-        }
-        upgraded.run(&pool).await.unwrap();
-        assert_eq!(checksums(&pool).await, once);
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM timestamp_events")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(count, 2);
-    }
-}
-
-#[tokio::test]
 /// A merged earlier timestamp runs after a later one without ignoring missing files or altered SQL.
 async fn timestamp_out_of_order_keeps_missing_and_checksum_checks() {
     let pool = database().await;
-    let mut later_branch = timestamps(numbered_history());
+    let mut later_branch = with_branches();
     later_branch
         .migrations
         .to_mut()
         .retain(|m| m.version != EARLIER);
     later_branch.run(&pool).await.unwrap();
     let before = checksums(&pool).await;
-    let merged = timestamps(numbered_history());
+    let merged = with_branches();
     assert!(!merged.ignore_missing);
     merged.run(&pool).await.unwrap();
     let after = checksums(&pool).await;
@@ -148,7 +96,8 @@ async fn timestamp_out_of_order_keeps_missing_and_checksum_checks() {
         later_branch.run(&pool).await,
         Err(MigrateError::VersionMissing(EARLIER))
     ));
-    for version in [1, 48, 49, EARLIER, LATER] {
+    let first = MIGRATIONS.iter().next().unwrap().version;
+    for version in [first, EARLIER, LATER] {
         let original = checksums(&pool).await;
         sqlx::query("UPDATE _sqlx_migrations SET checksum=x'00' WHERE version=?")
             .bind(version)

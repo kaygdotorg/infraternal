@@ -118,7 +118,7 @@ async fn socket_fixture_with_tcp(
 async fn revoked_idle_socket_loses_all_authority() {
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -158,7 +158,7 @@ async fn revoked_idle_socket_loses_all_authority() {
 async fn socket_authority_latency_at_user_capacity() {
     let _guard = SERIAL.lock_for_measurement().await;
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let mut sockets = Vec::new();
     for _ in 0..16 {
         let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
@@ -209,7 +209,7 @@ async fn socket_authority_latency_at_user_capacity() {
 async fn half_open_sockets_obey_user_limit() {
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let mut sockets = Vec::new();
     for _ in 0..16 {
         let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
@@ -264,7 +264,7 @@ async fn assert_refused_over_limit(address: std::net::SocketAddr, cookie: &str) 
 async fn expired_handshake_releases_user_permits() {
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let mut held = Vec::new();
     for _ in 0..16 {
         let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
@@ -313,7 +313,7 @@ async fn expired_handshake_releases_user_permits() {
 async fn fragmented_wire_frame_has_a_completion_deadline() {
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -372,7 +372,7 @@ async fn fragmented_wire_frame_has_a_completion_deadline() {
 async fn clean_control_close_is_not_an_internal_error() {
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -414,7 +414,7 @@ async fn clean_control_close_is_not_an_internal_error() {
 async fn authenticated_idle_socket_survives_the_former_read_timeout() {
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -462,7 +462,7 @@ async fn incomplete_rfc_message_still_loses_authority_on_revocation() {
     };
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -508,7 +508,7 @@ async fn recovery_subscription_updates_every_signed_in_socket() {
     let now = crate::websocket::now_seconds().unwrap();
     let other_user = uuid::Uuid::new_v4().to_string();
     let other_session = random();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused','other','Other')")
         .bind(&other_user).execute(&f.auth.pool).await.unwrap();
     let mut tx = f.auth.pool.begin().await.unwrap();
     insert_session(&mut tx, &other_session, &other_user, "other", now, None)
@@ -523,7 +523,7 @@ async fn recovery_subscription_updates_every_signed_in_socket() {
         } else {
             &f.session
         };
-        let cookie = format!("__Host-infraternal={session}");
+        let cookie = format!("__Host-infraternal-session-0-1={session}");
         let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
             .await
             .unwrap();
@@ -563,7 +563,7 @@ async fn recovery_subscription_updates_every_signed_in_socket() {
     let mut other = devices.pop().unwrap();
     let (_, ready) = f
         .auth
-        .recovery_resume(&f.user, f.words.clone(), now)
+        .recovery_resume(&f.user, recovery_verifier(&f.words), now)
         .await
         .unwrap();
     assert!(ready >= now + DAY);
@@ -617,7 +617,7 @@ async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -899,7 +899,7 @@ async fn non_owner_without_host_configure_permission_is_refused_before_leg_b() {
         },
     )
     .await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -1021,7 +1021,7 @@ async fn recovery_completion_notice_precedes_signed_out_socket() {
         clock.progress();
         let (f, address, server) = socket_fixture().await;
         let now = crate::websocket::now_seconds().unwrap();
-        let cookie = format!("__Host-infraternal={}", f.session);
+        let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
         let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
             .await
             .unwrap();
@@ -1051,13 +1051,18 @@ async fn recovery_completion_notice_precedes_signed_out_socket() {
         }
         let (token, now) = f
             .auth
-            .recovery_start_with_session(&f.user, f.words.clone(), Some(&f.session), now)
+            .recovery_start_with_session(
+                &f.user,
+                recovery_verifier(&f.words),
+                Some(&f.session),
+                now,
+            )
             .await
             .unwrap();
         if subscribed {
             read_client_frame(&mut socket).await;
         }
-        let start = f.auth.legacy_ready(&token, now).await.unwrap();
+        let start = f.auth.ready_with_words(&token, now).await.unwrap();
         finish_replacement(&f, &start, &Software::new(), now).await;
         let close = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1092,7 +1097,7 @@ async fn inbox_waiting_devices_refresh_only_approvers_and_resync_on_reconnect() 
     let now = crate::websocket::now_seconds().unwrap();
     let member = Uuid::new_v4().to_string();
     let member_session = random();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'member',0,'unused','member','Member')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused','member','Member')")
         .bind(&member).execute(&f.auth.pool).await.unwrap();
     let mut tx = f.auth.pool.begin().await.unwrap();
     insert_session(&mut tx, &member_session, &member, "member", now, None)
@@ -1101,7 +1106,7 @@ async fn inbox_waiting_devices_refresh_only_approvers_and_resync_on_reconnect() 
     tx.commit().await.unwrap();
 
     let subscribe = |token: String| async move {
-        let cookie = format!("__Host-infraternal={token}");
+        let cookie = format!("__Host-infraternal-session-0-1={token}");
         let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
             .await
             .unwrap();

@@ -173,7 +173,7 @@ try {
   const after = await second.evaluate(async () => (await fetch('/auth/session', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
   })).status);
-  child.stdin.write(JSON.stringify({path:'/auth/session',headers:{origin:'https://auth.example.test',cookie:'__Host-infraternal='+pendingCookie},body:{}})+'\n');
+  child.stdin.write(JSON.stringify({path:'/auth/session',headers:{origin:'https://auth.example.test',cookie:'__Host-infraternal-session-0-1='+pendingCookie},body:{}})+'\n');
   const originalBStatus=JSON.parse((await lines.next()).value).status;
   check(originalBStatus===200, 'B server authority changed');
   check(after === 200, 'delayed A cleanup cleared B cookie');

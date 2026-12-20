@@ -95,8 +95,11 @@ async fn removed_with(roster: bool) -> Removed {
         .await
         .unwrap();
     let person = Uuid::new_v4();
-    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'cleanup','cleanup',0,'test')")
-        .bind(person.to_string()).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,username,owner,recovery_hash) VALUES (?,'cleanup',0,'test')")
+        .bind(person.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE remote_hosts SET owner_id=? WHERE id=?")
         .bind(person.to_string())
         .bind(host.as_bytes().as_slice())

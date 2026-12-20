@@ -14,9 +14,10 @@ async fn state(f: &Fixture) -> WebSocketState {
     .unwrap()
 }
 
+/// A second, non-owner account with one session; returns its id and session token.
 async fn another_account(f: &Fixture) -> (String, String) {
     let user = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'test',0,'unused',?,'Test')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES (?,0,'unused',?,'Test')")
         .bind(&user).bind(&user).execute(&f.auth.pool).await.unwrap();
     let token = random();
     let mut tx = f.auth.pool.begin().await.unwrap();
@@ -113,8 +114,12 @@ async fn simultaneous_recovery_a_and_logout_b_preserve_both_scopes() {
     let mut a = Lease::new(&state, &f.user, &f.session).await.unwrap();
     let mut b_lease = Lease::new(&state, &b, &token_b).await.unwrap();
     let (recovery, logout) = tokio::join!(
-        f.auth
-            .recovery_start_with_session(&f.user, f.words.clone(), Some(&f.session), NOW),
+        f.auth.recovery_start_with_session(
+            &f.user,
+            recovery_verifier(&f.words),
+            Some(&f.session),
+            NOW
+        ),
         f.auth.logout(&token_b)
     );
     let (token, ready) = recovery.unwrap();
@@ -126,7 +131,7 @@ async fn simultaneous_recovery_a_and_logout_b_preserve_both_scopes() {
     assert!(logout_b.has_changed().unwrap());
     assert!(!logout_c.has_changed().unwrap());
     refuses(&mut b_lease, &state, &b, &token_b).await;
-    let start = f.auth.legacy_ready(&token, ready).await.unwrap();
+    let start = f.auth.ready_with_words(&token, ready).await.unwrap();
     finish_replacement(&f, &start, &Software::new(), ready).await;
     assert!(logout_a.has_changed().unwrap());
     assert!(!logout_c.has_changed().unwrap());
@@ -167,7 +172,7 @@ async fn account_deletion_retires_open_sockets_without_affecting_other_accounts(
     let (f, address, server) = socket_fixture().await;
     let (b, _) = another_account(&f).await;
     let other = f.auth.revocation_events(&b);
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();
@@ -211,7 +216,7 @@ async fn account_deletion_retires_open_sockets_without_affecting_other_accounts(
 async fn lost_account_source(recovery: bool) -> (Vec<u16>, bool) {
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
         .await
         .unwrap();

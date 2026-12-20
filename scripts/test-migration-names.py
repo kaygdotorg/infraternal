@@ -22,24 +22,23 @@ def load(name, path):
 
 
 class MigrationNames(unittest.TestCase):
-    """Catch legacy exemptions that admit new numbers and timestamp collisions."""
+    """Catch names that would run out of order or collide."""
 
-    def test_guard_rejects_new_numbers_and_duplicate_integer_versions(self):
-        """Old names stay valid; new numbers, renamed old files and aliases fail."""
+    def test_guard_requires_timestamps_after_the_schema_file(self):
+        """Only the schema file plus later UTC timestamps pass; numbers, aliases and early names fail."""
         guard = load("migration_names", ROOT / "scripts/verify.d/migration-names.py")
-        legacy = guard.legacy_names()
-        self.assertEqual(guard.check_names(legacy), [])
-        for name in ("0050_new.sql", "0049_other.sql", "0041_other.sql", "1_renamed.sql", "0001_renamed.sql"):
+        self.assertEqual(guard.check_names([guard.SCHEMA]), [])
+        self.assertEqual(guard.check_names([guard.SCHEMA, "20261104153000_new.sql"]), [])
+        self.assertTrue(guard.check_names(["20261104153000_new.sql"]))
+        for name in ("0050_new.sql", "0001_auth.sql", "1_renamed.sql", "20251231235959_early.sql",
+                     "20260230153000_bad.sql", "202611041530_bad.sql", "oops.sql"):
             with self.subTest(name=name):
-                self.assertTrue(guard.check_names([name]))
+                self.assertTrue(guard.check_names([guard.SCHEMA, name]))
         for names in (
-            ["20261104153000_one.sql", "20261104153000_two.sql"],
-            ["0001_auth.sql", "1_other.sql"],
+            [guard.SCHEMA, "20261104153000_one.sql", "20261104153000_two.sql"],
+            [guard.SCHEMA, "20260101000000_other.sql"],
         ):
             self.assertTrue(any("duplicate" in error for error in guard.check_names(names)))
-        self.assertEqual(guard.check_names([*legacy, "20261104153000_new.sql"]), [])
-        for name in ("20260230153000_bad.sql", "202611041530_bad.sql", "oops.sql"):
-            self.assertTrue(guard.check_names([name]))
 
     def test_helper_uses_utc_and_refuses_collision_without_overwriting(self):
         """Two calls in one second must not silently create duplicate versions."""

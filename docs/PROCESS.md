@@ -164,28 +164,35 @@ Reviews and fixes run at the same time as the next lane's build.
 
 ### Database migrations [347]
 
+The server's schema starts from one file,
+`crates/infraternal-server/migrations/20260101000000_schema.sql`. Before the
+first numbered release the history may be squashed into that file again: asked
+whether to squash the migration files, kayg said "agreed, simplify, remove old
+rcap" (D347 as amended 2026-12-17, D548). Nothing is deployed, so no database
+needs the old files, and a database made by an earlier build is not migrated:
+start it fresh. From the first numbered release on, every file that shipped
+stays as it is.
+
 Create new migrations with `scripts/new-migration add_foo`. The helper writes
 `crates/infraternal-server/migrations/YYYYMMDDHHMMSS_add_foo.sql`, using UTC
 to the second. Use lowercase words joined by underscores. If that second is
 already occupied, retry in the next second. `verify quick` and `verify fast`
-reject duplicate numeric versions and new sequential filenames, including
-untracked files. A collision between branches caught on integration needs a
-fresh timestamp before the migration has been applied anywhere.
+reject duplicate versions, names that are not timestamps, and files that sort
+before the schema file, including untracked files. A collision between
+branches caught on integration needs a fresh timestamp before the migration
+has been applied anywhere. Never rename or edit a migration already applied to
+a database: its version and source checksum identify its history.
 
-Existing numbered files remain unchanged. The fixed legacy-name list also
-reserves the already allocated 0041–0048 names and the merged 0049 name;
-do not extend that list for new work. Never rename or edit a migration already applied to a database:
-its version and original source checksum identify its history.
-
-SQLx sorts numeric versions, so timestamps follow 0049. It applies every
-unapplied version, including an earlier timestamp merged after a later one.
-Keep `ignore_missing = false` and checksum validation enabled. A merged build
-must contain every applied migration; running an older branch missing an
-applied file fails deliberately. Timestamp order does not resolve schema
-dependencies: dependent migrations must merge with their prerequisites and
-use a later timestamp. Independent branch changes must work in either arrival
-order. Regression tests exercise real SQLite with the shipping migrator flags,
-numbered history, both timestamp arrival orders and altered checksums.
+SQLx sorts numeric versions, so every timestamp follows the schema file. It
+applies every unapplied version, including an earlier timestamp merged after a
+later one. Keep `ignore_missing = false` and checksum validation enabled. A
+merged build must contain every applied migration; running a build that lacks
+an applied file fails deliberately, and so does a database whose history names
+a file this build does not have (`VersionMissing`). Timestamp order does not
+resolve schema dependencies: dependent migrations must merge with their
+prerequisites and use a later timestamp. Independent branch changes must work
+in either arrival order. Regression tests exercise real SQLite with the
+shipping migrator flags, both timestamp arrival orders and altered checksums.
 
 A migration that edits `sqlite_schema` must preserve every column's storage
 position. Capture the old column names and ordinals before the edit. After
@@ -193,10 +200,8 @@ position. Capture the old column names and ordinals before the edit. After
 and check the SQLite storage class of each existing column using `typeof()`
 and a table scan (`NOT INDEXED`). Put both checks in the migration transaction,
 with named failing constraints so the error identifies the table or layout
-problem without exposing row values. Exercise the production-schema fixture
-and the other column order in a separate synthetic fixture. The guard for
-`20261125055624_device_host_mode.sql` is added by the embedder for both runners
-because the original file and its checksum are already in deployment history.
+problem without exposing row values, and test it against a database with real
+rows in both column orders.
 
 ## 4. Integrate all the time, and dogfood at once
 

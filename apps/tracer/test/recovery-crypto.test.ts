@@ -5,7 +5,7 @@ import { recoveryAuth as auth } from '../src/auth';
 const words = Array(23).fill('abandon').concat('art').join(' ');
 const user = '00000000-0000-0000-0000-000000000001';
 const other = '00000000-0000-0000-0000-000000000002';
-test('HKDF siblings match independent implementation and bind unwrap to domain, account, kind and version', async () => {
+test('HKDF siblings match independent implementation and bind unwrap to domain, account and kind', async () => {
   const derived = await auth.recoverySecrets(words);
   const expectedAuth = Buffer.from(hkdfSync('sha256', new Uint8Array(32), new Uint8Array(0), 'infraternal/recovery/auth/v2', 32));
   const expectedWrap = Buffer.from(hkdfSync('sha256', new Uint8Array(32), new Uint8Array(0), 'infraternal/recovery/wrap/v2', 32));
@@ -14,13 +14,11 @@ test('HKDF siblings match independent implementation and bind unwrap to domain, 
   expect(expectedAuth.equals(expectedWrap)).toBe(false);
   const dek = new Uint8Array(32).fill(9);
   const wrap = await auth.wrapDek(derived.wrap, dek, user, 'recovery');
-  expect(Buffer.from(await auth.unwrapRecoveryDek(words, wrap, user, 2)).equals(Buffer.from(dek))).toBe(true);
+  expect(Buffer.from(await auth.unwrapRecoveryDek(words, wrap, user)).equals(Buffer.from(dek))).toBe(true);
   for (const action of [
     () => auth.unwrapDek(expectedAuth, wrap, user, 'recovery'),
     () => auth.unwrapDek(derived.wrap, wrap, other, 'recovery'),
     () => auth.unwrapDek(derived.wrap, wrap, user, 'passkey'),
-    () => auth.unwrapRecoveryDek(words, wrap, user, 1),
-    () => auth.unwrapRecoveryDek(words, wrap, user, 3),
     () => auth.unwrapDek(derived.wrap, {...wrap, ciphertext: Buffer.alloc(48).toString('base64url')}, user, 'recovery'),
   ]) {
     let rejected = false;

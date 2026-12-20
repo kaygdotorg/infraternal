@@ -553,7 +553,7 @@ async fn host_facts_keys_use_scopes_and_refuse_foreign_host_ids() {
     let f = fixture().await;
     let pool = f.auth.pool.clone();
     let now = crate::runtime::unix_seconds().unwrap().max(NOW);
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+    sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES ('other',0,'unused','other','Other')")
         .execute(&pool).await.unwrap();
     let own = Uuid::from_u128(41);
     let foreign = Uuid::from_u128(42);

@@ -171,7 +171,7 @@ async fn review3_socket_with_authority_read_timeout(
 async fn review3_revoked_handshake_must_not_welcome() {
     let _clock = FrozenSocketTime::new().await;
     let (f, addr, server, _peer) = review3_socket().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(addr, &cookie)).await.unwrap();
     assert_server_hello(&mut socket).await;
     f.auth.logout(&f.session).await.unwrap();
@@ -266,7 +266,7 @@ async fn review3_pending_routes_and_idle_expiry_recovery() {
         "pending cookie: eight protected HTTP actions and WebSocket upgrade denied; identity/wrap reads allowed"
     );
     // Upgrade slides expiry. Install a future deadline, then cross it explicitly.
-    let active = format!("__Host-infraternal={}", f.session);
+    let active = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(addr, &active)).await.unwrap();
     assert_server_hello(&mut socket).await;
     let now = crate::websocket::now_seconds().unwrap();
@@ -319,7 +319,7 @@ async fn review3_pending_routes_and_idle_expiry_recovery() {
         )
         .await
         .unwrap();
-    let active = format!("__Host-infraternal={live}");
+    let active = format!("__Host-infraternal-session-0-1={live}");
     let (mut socket, _) = connect_async(test_ws_request(addr, &active)).await.unwrap();
     assert_server_hello(&mut socket).await;
     client_ws_send(
@@ -335,10 +335,10 @@ async fn review3_pending_routes_and_idle_expiry_recovery() {
     read_welcome(&mut socket).await;
     let request = f
         .auth
-        .recovery_start(&f.user, f.words.clone(), NOW)
+        .recovery_start(&f.user, recovery_verifier(&f.words), NOW)
         .await
         .unwrap();
-    let replacement = f.auth.legacy_ready(&request, NOW + DAY).await.unwrap();
+    let replacement = f.auth.ready_with_words(&request, NOW + DAY).await.unwrap();
     let second = Software::new();
     finish_replacement(&f, &replacement, &second, NOW + DAY).await;
     let start = Instant::now();
@@ -506,7 +506,7 @@ async fn review3_revoked_resume_must_not_welcome() {
     let clock = FrozenSocketTime::new().await;
     let (f, addr, server, _peer) =
         review3_socket_with_authority_read_timeout(Duration::from_millis(25)).await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut first, _) = connect_async(test_ws_request(addr, &cookie)).await.unwrap();
     assert_server_hello(&mut first).await;
     client_ws_send(
@@ -600,7 +600,7 @@ async fn review3_revoked_resume_must_not_welcome() {
 async fn review3_waiting_handshake_loses_authority() {
     let _clock = FrozenSocketTime::new().await;
     let (f, addr, server, _peer) = review3_socket().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(addr, &cookie)).await.unwrap();
     assert_server_hello(&mut socket).await;
     f.auth.logout(&f.session).await.unwrap();
@@ -620,7 +620,7 @@ async fn review3_waiting_handshake_loses_authority() {
 async fn review3_expired_handshake_must_not_welcome() {
     let _clock = FrozenSocketTime::new().await;
     let (f, addr, server, _peer) = review3_socket().await;
-    let cookie = format!("__Host-infraternal={}", f.session);
+    let cookie = format!("__Host-infraternal-session-0-1={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(addr, &cookie)).await.unwrap();
     assert_server_hello(&mut socket).await;
     let now = crate::websocket::now_seconds().unwrap();
@@ -664,7 +664,7 @@ async fn failed_unwrap_preserves_the_previous_browser_cookie() {
     let _clock = FrozenSocketTime::new().await;
     let (mut f, addr, server, _peer) = review3_socket().await;
     let app = router(f.auth.clone());
-    let old = format!("__Host-infraternal={}", f.session);
+    let old = format!("__Host-infraternal-session-0-1={}", f.session);
     let (_, headers, start) = http_post_json(&app, "login-start", json!({})).await;
     let binding = headers[SET_COOKIE]
         .to_str()
