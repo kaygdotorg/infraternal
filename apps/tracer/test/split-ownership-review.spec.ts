@@ -171,7 +171,7 @@ test("Retry keeps typing when the same shell has not finished its first replay",
   expect(shot.input).toEqual([{ streamId: shot.attachments[2], seq: 0n, text: "before-replay" }]);
 });
 
-for (const reason of ["no_login", "permission", "host_upgrading", "unavailable"]) {
+for (const reason of ["no_login", "permission", "resource_unavailable", "unavailable"]) {
   test(`Retry after ${reason} requires consent before sending old typing`, async ({ page }) => {
     const shot = await scenario(page, true);
     const target = await shot.split();
@@ -200,7 +200,7 @@ test("a refused replacement keeps the earlier saved batch through the next Retry
   const target = await shot.split();
   await expect.poll(() => shot.opens.length).toBe(1);
   await page.keyboard.type("first");
-  shot.opens[0]!({ reason: "host_upgrading" });
+  shot.opens[0]!({ reason: "resource_unavailable" });
   const retry = target.getByRole("button", { name: "Try again" });
   await retry.click();
   await expect.poll(() => shot.opens.length).toBe(2);

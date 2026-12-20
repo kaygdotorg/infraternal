@@ -43,8 +43,6 @@ pub(crate) fn router_with_invitation_issuer(
         invitation_issuer,
         people_removal: None,
         host_removal: None,
-        #[cfg(all(feature = "ssh", feature = "remote"))]
-        host_promotion: None,
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -59,9 +57,6 @@ pub(crate) fn runtime_router(
     agent: crate::embedded::EmbeddedAgent,
     hosts: crate::remote_runtime::RemoteHosts,
     host_removal: Option<crate::remote_removal::Removal>,
-    #[cfg(all(feature = "ssh", feature = "remote"))] host_promotion: Option<
-        crate::host_promotion_cli::CliPromotions,
-    >,
 ) -> Router {
     router_with_state(HttpState {
         auth,
@@ -70,8 +65,6 @@ pub(crate) fn runtime_router(
             store, agent, hosts,
         )),
         host_removal,
-        #[cfg(all(feature = "ssh", feature = "remote"))]
-        host_promotion,
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -88,9 +81,6 @@ struct HttpState {
     /// Executes the exact host removal claimed during the shared approval finish.
     #[cfg(feature = "remote")]
     host_removal: Option<crate::remote_removal::Removal>,
-    /// Begins and finishes the promotions a host's terminal asked for (#795).
-    #[cfg(all(feature = "ssh", feature = "remote"))]
-    host_promotion: Option<crate::host_promotion_cli::CliPromotions>,
     /// Open QR unlock requests (#609).
     #[cfg(feature = "secrets")]
     unlock: SecretsUnlock,
@@ -107,8 +97,6 @@ impl HttpState {
             people_removal: None,
             #[cfg(feature = "remote")]
             host_removal: None,
-            #[cfg(all(feature = "ssh", feature = "remote"))]
-            host_promotion: None,
             #[cfg(feature = "secrets")]
             unlock: SecretsUnlock::default(),
         }
@@ -261,26 +249,6 @@ struct ApprovalPoll {
     token: String,
     #[serde(default)]
     wait: bool,
-}
-
-/// The host a terminal asks to move to the system service (#795).
-#[cfg(all(feature = "ssh", feature = "remote"))]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostPromoteStart {
-    host_id: uuid::Uuid,
-}
-
-/// The terminal's next step of an approved move: the request and, for `finish`, the password
-/// sealed to the attempt's one-use key (absent for passwordless sudo). Deliberately without
-/// Debug, so the sealed bytes cannot be logged by accident (#795).
-#[cfg(all(feature = "ssh", feature = "remote"))]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostPromoteStep {
-    token: String,
-    #[serde(default)]
-    sealed: Option<String>,
 }
 
 /// Passkey proof for the shared ceremony started for one action request.
@@ -1040,41 +1008,6 @@ async fn execute(
                 .await?;
             return Ok((StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response());
         }
-        #[cfg(all(feature = "ssh", feature = "remote"))]
-        "host-promote-start" => {
-            let b: HostPromoteStart = body(value)?;
-            let key = command_bearer(headers)?;
-            let challenge = auth
-                .action_approvals
-                .start_host_promote(auth, key, b.host_id, approval_source(headers, source), now)
-                .await?;
-            return Ok((StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response());
-        }
-        #[cfg(all(feature = "ssh", feature = "remote"))]
-        "host-promote-finish" | "host-promote-status" => {
-            let cli = state
-                .host_promotion
-                .as_ref()
-                .ok_or(Error::RemoteUnavailable)?;
-            let key = super::hash(command_bearer(headers)?);
-            let (person, _) = auth.api_authorize_context(&key, "hosts:write").await?;
-            let b: HostPromoteStep = body(value)?;
-            // The same bound as the browser's finish: a seal is far smaller.
-            if b.sealed.as_ref().is_some_and(|sealed| sealed.len() > 4096) {
-                return Err(Error::Invalid);
-            }
-            let request = super::hash(&b.token);
-            let step = if action == "host-promote-finish" {
-                cli.finish(&request, &key, &person, b.sealed, now).await
-            } else {
-                cli.status(&request, &key, &person, now).await
-            };
-            step.map_err(|refused| match refused {
-                crate::host_promotion::Refused::Forbidden => Error::Denied,
-                crate::host_promotion::Refused::Busy => Error::Conflict,
-                crate::host_promotion::Refused::Unavailable => Error::RemoteUnavailable,
-            })?
-        }
         #[cfg(feature = "remote")]
         "people-command-result" => {
             let key = command_bearer(headers)?;
@@ -1161,8 +1094,6 @@ async fn execute(
                     auth,
                     removal,
                     state.host_removal.as_ref(),
-                    #[cfg(all(feature = "ssh", feature = "remote"))]
-                    state.host_promotion.as_ref(),
                     cookie(headers)?,
                     &b.token,
                     &b.ceremony,
@@ -1725,19 +1656,12 @@ async fn execute(
                 auth.wait_for_device_join(&b.token, now, std::time::Duration::from_secs(10))
                     .await?;
                 // Approval, session validity and receipt lifetime are all checked at wake.
-                return redeem_machine_join(
-                    auth,
-                    invitation_issuer,
-                    &b.token,
-                    current_time(auth)?,
-                    preference,
-                )
-                .await;
+                return redeem_machine_join(auth, invitation_issuer, &b.token, current_time(auth)?)
+                    .await;
             }
             #[cfg(feature = "remote")]
             if auth.device_join_approved(&b.token, now).await? {
-                return redeem_machine_join(auth, invitation_issuer, &b.token, now, preference)
-                    .await;
+                return redeem_machine_join(auth, invitation_issuer, &b.token, now).await;
             }
             serde_json::to_value(infraternal_sign_in::DeviceRedeemResponse {
                 api_key: zeroize::Zeroizing::new(auth.device_redeem(&b.token, now).await?),
@@ -2046,7 +1970,6 @@ async fn redeem_machine_join(
     issuer: Option<&crate::remote_http::InvitationIssuer>,
     token: &str,
     now: i64,
-    preference: &str,
 ) -> super::Result<Response> {
     let approval = auth.approved_device_join(token, now).await?;
     let Some(issuer) = issuer else {
@@ -2066,19 +1989,6 @@ async fn redeem_machine_join(
             Json(json!({"error":"enrollment unavailable"})),
         )
             .into_response());
-    };
-    // The old host's owner is the person who approved this join with a passkey.
-    // The hint grants no deletion authority on the server and no host details.
-    let allow_retirement = if approval.request.mode == "system"
-        && let Some((host, uid, digest)) = retirement_hint(preference)
-    {
-        issuer
-            .store()
-            .retired_bootstrap_matches(&approval.user_id, host, uid, &digest)
-            .await
-            .unwrap_or(false)
-    } else {
-        false
     };
     let invitation = match issuer
         .issue_approved_machine_join(token, approval, now)
@@ -2104,44 +2014,7 @@ async fn redeem_machine_join(
     // The host has its certificate: its join-link relay, if it joined by link, keeps only the
     // outcome for the approver's next read.
     auth.link_forget(token, now).await;
-    let mut response = Json(invitation).into_response();
-    if allow_retirement {
-        response.headers_mut().insert(
-            "infraternal-retired-install",
-            HeaderValue::from_static("yes"),
-        );
-    }
-    Ok(response)
-}
-
-/// Decode the optional old user install hint from a machine approval poll.
-#[cfg(feature = "remote")]
-fn retirement_hint(preference: &str) -> Option<(uuid::Uuid, u32, [u8; 32])> {
-    use base64::Engine;
-
-    let mut values = preference.split(',').filter_map(|field| {
-        field
-            .trim()
-            .strip_prefix("old-install=\"")?
-            .strip_suffix('"')
-    });
-    let mut fields = values.next()?.split('/');
-    let (Some(host), Some(uid), Some(digest), None) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
-    else {
-        return None;
-    };
-    if values.next().is_some() || host.len() != 32 || digest.len() != 43 {
-        return None;
-    }
-    let uid = uid.parse::<u32>().ok().filter(|uid| *uid != 0)?;
-    let host = uuid::Uuid::parse_str(host).ok()?;
-    let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(digest)
-        .ok()?
-        .try_into()
-        .ok()?;
-    Some((host, uid, digest))
+    Ok(Json(invitation).into_response())
 }
 
 /// Check the pinned browser Origin and apply the enclosing-network budget to public requests.
@@ -2178,9 +2051,6 @@ async fn ingress(
                 | "admin-window-cli-read"
                 | "admin-window-cli-update"
                 | "admin-window-cli-result"
-                | "host-promote-start"
-                | "host-promote-finish"
-                | "host-promote-status"
         )
         || auth.is_origin(origin_header(headers))
         // The two public reads change nothing and use no cookie. They also answer the old

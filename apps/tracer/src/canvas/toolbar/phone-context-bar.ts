@@ -177,14 +177,13 @@ export function createPhoneContextBar(
     else selectView("console");
   }, "Back");
   const section = el("span", "phone-context-section");
-  const addHost = button("add-host", "Add devices", ICONS.plus, () => cx.adapters.addHost?.(), "Add devices");
   const fitMesh = button("fit", "Fit Mesh", ICONS.overview, () => cx.nav.flyView("mesh"), "Fit");
   const hosts = button("hosts", "Show devices", ICONS.sidebar, () => stage.querySelector<HTMLButtonElement>("#sidebar-toggle")?.click());
   const compactFull = button("keyboard-fullscreen", "Full screen", ICONS.expandPage, toggleFullscreen);
   const compactSplit = button("keyboard-split", "Split terminal", ICONS.splitDown, split);
   const hide = button("hide-keyboard", "Hide keyboard", DOWN, hideKeyboard);
   closeControls.append(compactFull, compactSplit, hide);
-  actions.append(host, splitButton, full, keyboard, close, add, arrangeButton, previous, next, back, section, addHost, fitMesh, hosts, closeControls);
+  actions.append(host, splitButton, full, keyboard, close, add, arrangeButton, previous, next, back, section, fitMesh, hosts, closeControls);
 
   /** View tabs fly directly to their view. A second Console tap alternates between the window and Canvas. */
   const selectView = (id: ViewId): void => {
@@ -249,7 +248,6 @@ export function createPhoneContextBar(
       label(back, first && first.model.id !== windowId ? `Back to ${parent}` : "Back to Console");
       section.textContent = win?.model.host ?? views.get("settings")?.wins.get(windowId ?? "")?.model.host ?? "Settings";
     }
-    addHost.hidden = !mesh || !cx.adapters.addHost;
     fitMesh.hidden = !mesh;
     hosts.hidden = !mesh && !canvas;
     for (const [id, tab] of tabs) {

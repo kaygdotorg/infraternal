@@ -176,7 +176,6 @@ async fn every_fresh_session_route_answers_428_when_the_window_has_closed() {
             f.auth.pool.clone(),
             crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
             crate::remote_runtime::RemoteHosts::default(),
-            PathBuf::new(),
         ),
     );
     let web = crate::auth::http::router(f.auth.clone());
@@ -441,8 +440,6 @@ async fn cli_change_issues_a_bound_link_without_changing_the_window() {
             &f.auth,
             &removal,
             None,
-            #[cfg(all(feature = "ssh", feature = "remote"))]
-            None,
             &f.session,
             request,
             str_field(&start, "ceremony"),
@@ -561,37 +558,4 @@ async fn concurrent_edits_publish_in_commit_order() {
     assert_eq!(records[0].0, 60);
     assert_eq!(records[0].1, records[1].0);
     assert_eq!(f.auth.admin_window.seconds(), records[1].1 * 60);
-}
-
-/// The shared passkey engine binds a promotion proof to one attempt and refuses replay.
-#[cfg(feature = "ssh")]
-#[tokio::test]
-async fn root_promotion_tap_is_bound_to_one_attempt() {
-    let mut f = fixture().await;
-    let attempt = Uuid::new_v4();
-    let start = f
-        .auth
-        .start_promotion_approval(&f.session, attempt, NOW)
-        .await
-        .unwrap();
-    let ceremony = str_field(&start, "ceremony");
-    let proof = f.software.login(&start, ORIGIN, true);
-    assert!(
-        f.auth
-            .verify_promotion_approval(&f.session, Uuid::new_v4(), ceremony, proof.clone(), NOW,)
-            .await
-            .is_err()
-    );
-    let approved = f
-        .auth
-        .verify_promotion_approval(&f.session, attempt, ceremony, proof.clone(), NOW)
-        .await
-        .unwrap();
-    assert_eq!(approved.attempt(), attempt);
-    assert!(
-        f.auth
-            .verify_promotion_approval(&f.session, attempt, ceremony, proof, NOW)
-            .await
-            .is_err()
-    );
 }

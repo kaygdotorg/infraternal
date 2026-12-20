@@ -16,7 +16,7 @@
 //! owner with a fresh session, through the applier seam.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
-use crate::release_payload::tests::{Bucket, Release};
+use crate::release_fixture::{Bucket, Release};
 use infraternal_plugin_release::update::{
     Admission, NOTHING_STAGED, Outcome, REMOVED_UNVERIFIED, REMOVED_WITHDRAWN, UPDATES_OFF,
     UpdateState, Updater, status,

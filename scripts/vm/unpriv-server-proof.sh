@@ -3,8 +3,8 @@
 #
 #   scripts/vm/unpriv-server-proof.sh <inputs folder> <evidence folder>
 #
-# Run it as root inside a fresh, disposable VM with systemd as init (the Debian 13 cloud image
-# that scripts/move-to-system-vm uses is the reference). It changes the whole VM: accounts,
+# Run it as root inside a fresh, disposable VM with systemd as init (a Debian 13 cloud image is
+# the reference). It changes the whole VM: accounts,
 # /var/lib/infraternal, /etc/systemd/system, /usr/local, a dummy network link. Never run it on a
 # device that matters.
 #

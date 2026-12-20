@@ -758,11 +758,8 @@ struct Handoff {
     admin_rules: Vec<String>,
 }
 
-/// The approved join, carrying its optional prior-install proof separately from the invitation.
-struct ApprovedInvitation(
-    JoinInvitation,
-    #[cfg(all(target_os = "linux", feature = "plugin-ssh"))] bool,
-);
+/// The approved join's invitation, whose token is wiped as soon as it has been handed on.
+struct ApprovedInvitation(JoinInvitation);
 
 impl ApprovedInvitation {
     fn wipe(&mut self) {
@@ -803,11 +800,6 @@ pub(crate) fn with_cancellation<F: std::future::Future<Output = Result<ExitCode,
         Err(_) => fail(json_output, Failure::Runtime),
     }
 }
-
-/// Offer local retirement for a previous user installation after machine approval.
-#[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
-#[path = "up_retire_previous.rs"]
-mod retire_previous;
 
 /// What `up` and its root helper look at on this machine before they install.
 ///
@@ -1107,12 +1099,6 @@ pub(crate) async fn run(
         link_flow::Begun::Aborted => return Ok(link_flow::nothing_to_abort(json_output)),
     };
     let host_id = link.host_id();
-    #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
-    let old = retire_previous::inspect(json_output);
-    #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
-    let retirement_hint = old.as_ref().map(retire_previous::preference);
-    #[cfg(not(all(target_os = "linux", feature = "plugin-ssh")))]
-    let retirement_hint: Option<String> = None;
     let approval = async {
         let (key_pkcs8, key_digest) = crate::remote::prepare_machine_join_key(&origin)
             .await
@@ -1136,15 +1122,8 @@ pub(crate) async fn run(
         // first; the server approves the request only once the roster took this device.
         link.wait(&server, &approval.poll_token, approval.lifetime)
             .await?;
-        let invitation = wait_for_approval(
-            &server,
-            &approval,
-            host_id,
-            &origin,
-            JoinMode::System,
-            retirement_hint.as_deref(),
-        )
-        .await?;
+        let invitation =
+            wait_for_approval(&server, &approval, host_id, &origin, JoinMode::System).await?;
         drop(progress);
         Ok::<_, Failure>((invitation, key_pkcs8, key_digest, fingerprint, short_key))
     };
@@ -1155,13 +1134,6 @@ pub(crate) async fn run(
     let (mut invitation, key_pkcs8, key_digest, fingerprint, short_key) =
         approved.inspect_err(|_| eprintln!("{}", nothing_installed()))?;
     let payload = encode_handoff(&invitation.0, &key_pkcs8, &key_digest, &admin_rules)?;
-    #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
-    let retire = match old {
-        Some(plan) if invitation.1 && retire_previous::confirm(&plan, cancelled).await => {
-            Some(plan)
-        }
-        _ => None,
-    };
     invitation.wipe();
     let installed = link.install(&payload).await;
     if cancelled.received().is_some() {
@@ -1177,10 +1149,6 @@ pub(crate) async fn run(
         return Err(Failure::Failed);
     }
     installed?;
-    #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
-    if let Some(plan) = retire {
-        retire_previous::finish(&plan);
-    }
     #[cfg(all(
         target_os = "linux",
         any(feature = "plugin-mesh", feature = "plugin-server")
@@ -1503,8 +1471,6 @@ fn install_handoff(
     let mut invitation = ApprovedInvitation(
         serde_json::from_slice(&handoff.invitation)
             .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?,
-        #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
-        false,
     );
     validate_invitation(&invitation.0, origin, None, JoinMode::System)?;
     if crate::remote::key_digest_from_pkcs8(&handoff.key_pkcs8).ok() != Some(handoff.key_digest) {
@@ -2019,7 +1985,6 @@ async fn wait_for_approval(
     host_id: uuid::Uuid,
     origin: &str,
     join: JoinMode,
-    retirement_hint: Option<&str>,
 ) -> Result<ApprovedInvitation, Failure> {
     let deadline = Instant::now() + approval.lifetime;
     let body = Zeroizing::new(
@@ -2043,7 +2008,7 @@ async fn wait_for_approval(
             server,
             "/auth/device-redeem",
             &body,
-            Some(retirement_hint.unwrap_or("wait=10")),
+            Some("wait=10"),
             remaining.min(POLL_INTERVAL + REQUEST_TIMEOUT),
         )
         .await
@@ -2056,8 +2021,6 @@ async fn wait_for_approval(
             StatusCode::OK => {
                 let invitation = ApprovedInvitation(
                     serde_json::from_slice(&response.body).map_err(|_| Failure::Failed)?,
-                    #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
-                    response.retirement_authorized,
                 );
                 validate_invitation(&invitation.0, origin, Some(host_id), join)?;
                 return Ok(invitation);
@@ -2089,6 +2052,20 @@ async fn wait_for_approval(
     }
 }
 
+/// Tests only: a stand-in server for [`post_json`]. It gets each request's path, body and
+/// `Prefer` value, in the order `up` sends them, and gives back the answer.
+#[cfg(test)]
+type TestExchange =
+    Box<dyn FnMut(&'static str, &[u8], Option<&str>) -> crate::remote::ClientResponse>;
+
+#[cfg(test)]
+thread_local! {
+    /// The stand-in server [`post_json`] asks on this thread instead of the network, so a
+    /// test drives `up`'s own requests and its handling of the answers without TLS (#1140).
+    static TEST_EXCHANGE: std::cell::RefCell<Option<TestExchange>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Apply the caller's timeout to the shared, bounded JSON transport.
 async fn post_json(
     server: &Url,
@@ -2097,6 +2074,14 @@ async fn post_json(
     preference: Option<&str>,
     timeout: Duration,
 ) -> Result<crate::remote::ClientResponse, Failure> {
+    #[cfg(test)]
+    if let Some(response) = TEST_EXCHANGE.with_borrow_mut(|exchange| {
+        exchange
+            .as_mut()
+            .map(|answer| answer(path, body, preference))
+    }) {
+        return Ok(response);
+    }
     let mut request_started = false;
     match tokio::time::timeout(
         timeout,
@@ -2514,7 +2499,7 @@ pub(in crate::up) fn chained<S: AsRef<str>>(commands: &[S]) -> String {
 /// refusal of a finished install). The installer's `--output` gives a copy only on x86-64
 /// Linux (`scripts/release/install.sh`, #1014), so on any other device the commands would stop
 /// at the installer with nothing to run, and each way out says what works there instead:
-/// [`ADD_DEVICE_INSTEAD`], after an uninstall with the device's own program when an install
+/// [`NO_FRESH_COPY`], after an uninstall with the device's own program when an install
 /// is there.
 #[cfg(target_os = "linux")]
 pub(in crate::up) fn fresh_copy_commands() -> Option<[&'static str; 5]> {
@@ -2535,26 +2520,26 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// What to do instead of getting a fresh copy where the installer gives none
-/// ([`fresh_copy_commands`]): the app's Add device installs the build for the device's own
-/// architecture over SSH (`infraternal_plugin_ssh::release_check::direct_download`).
+/// What `up` says where the installer gives no fresh copy ([`fresh_copy_commands`]): only
+/// that there is none here. It names no other way in, because no other way exists today
+/// (#1140); a later way in adds its own pointer.
 #[cfg(target_os = "linux")]
-pub(in crate::up) const ADD_DEVICE_INSTEAD: &str = "Add this device from Devices in the app instead, which installs the build for this device: up can get a fresh copy of infraternal only on x86-64 Linux.";
+pub(in crate::up) const NO_FRESH_COPY: &str = "up can get a fresh copy of infraternal only on x86-64 Linux, so it has no fresh copy to offer on this device.";
 
 /// The way out for an installed device where the installer gives no fresh copy
-/// ([`fresh_copy_commands`]): the uninstall with the device's own program, which is still on
-/// `PATH` when it runs, then Add device in the app.
+/// ([`fresh_copy_commands`]): only the uninstall with the device's own program, which is still
+/// on `PATH` when it runs. `up` cannot install the device again there (#1140).
 #[cfg(target_os = "linux")]
-const UNINSTALL_THEN_ADD_DEVICE: &str = "up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --agent --system";
+const UNINSTALL_WITHOUT_FRESH_COPY: &str = "up can get a fresh copy of infraternal only on x86-64 Linux, so it cannot install this device again. To remove this install, run this command, which uninstalls it with its own program:\n  sudo infraternal uninstall --agent --system";
 
 /// The way out [`trusted_image`] prints: [`FRESH_COPY_COMMANDS`], then [`fresh_copy_run`], or
-/// [`ADD_DEVICE_INSTEAD`] where the installer gives no copy ([`fresh_copy_commands`]).
+/// [`NO_FRESH_COPY`] where the installer gives no copy ([`fresh_copy_commands`]).
 /// Not `/usr/local/bin`: the install's preflight refuses an `infraternal` there that isn't its
 /// own link, so that step would be refused again when followed (D545).
 #[cfg(target_os = "linux")]
 fn fresh_copy_step() -> String {
     let Some(fresh) = fresh_copy_commands() else {
-        return ADD_DEVICE_INSTEAD.to_owned();
+        return NO_FRESH_COPY.to_owned();
     };
     let mut commands = fresh.to_vec();
     commands.push(fresh_copy_run(false));
@@ -2584,7 +2569,7 @@ const INSTALLED_STEPS_NEXT: &str =
 #[cfg(target_os = "linux")]
 fn installed_start_over_steps(address: &str) -> String {
     if fresh_copy_commands().is_none() {
-        return UNINSTALL_THEN_ADD_DEVICE.to_owned();
+        return UNINSTALL_WITHOUT_FRESH_COPY.to_owned();
     }
     let mut commands = Vec::from(TRUSTED_COPY_COMMANDS.map(str::to_owned));
     commands.push(r#"sudo "$copy" uninstall --agent --system"#.to_owned());
@@ -2607,7 +2592,7 @@ fn installed_start_over_steps(address: &str) -> String {
 pub(in crate::up) fn installed_preflight_steps() -> String {
     if fresh_copy_commands().is_none() {
         return format!(
-            "This device already has a finished infraternal up install, so up changed nothing. {UNINSTALL_THEN_ADD_DEVICE}"
+            "This device already has a finished infraternal up install, so up changed nothing. {UNINSTALL_WITHOUT_FRESH_COPY}"
         );
     }
     let mut commands = Vec::from(TRUSTED_COPY_COMMANDS.map(str::to_owned));
@@ -3219,6 +3204,11 @@ mod entry_tests;
 #[path = "up_data_folder_tests.rs"]
 mod data_folder_tests;
 
+/// The approval redeem `up` sends on Linux and on a Mac, with no retirement step (#1140, #1141).
+#[cfg(test)]
+#[path = "up_invitation_tests.rs"]
+mod invitation_tests;
+
 /// Local enrollment, privilege, and transactional installation regressions.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -3398,18 +3388,18 @@ mod tests {
     }
 
     /// Where the installer gives no fresh copy (any Linux but x86-64, #1014), no way out
-    /// prints the fresh-copy commands (#801 L1): the untrusted program's step names Add device,
-    /// and an installed device's start-over and the preflight's refusal print the uninstall with
-    /// the device's own program, then Add device. On x86-64 the commands are there.
+    /// prints the fresh-copy commands (#801 L1): the untrusted program's step says there is no
+    /// fresh copy here, and an installed device's start-over and the preflight's refusal print
+    /// only the uninstall with the device's own program. On x86-64 the commands are there.
     #[test]
     fn without_a_fresh_copy_every_way_out_says_what_works() {
         super::TEST_ARCH.set(Some("aarch64"));
         assert_eq!(super::fresh_copy_commands(), None);
         assert_eq!(
             super::fresh_copy_step(),
-            "Add this device from Devices in the app instead, which installs the build for this device: up can get a fresh copy of infraternal only on x86-64 Linux."
+            "up can get a fresh copy of infraternal only on x86-64 Linux, so it has no fresh copy to offer on this device."
         );
-        let uninstall = "up can get a fresh copy of infraternal only on x86-64 Linux, so to join this device again as a new device, run this command, which uninstalls this install with its own program, then add the device from Devices in the app:\n  sudo infraternal uninstall --agent --system";
+        let uninstall = "up can get a fresh copy of infraternal only on x86-64 Linux, so it cannot install this device again. To remove this install, run this command, which uninstalls it with its own program:\n  sudo infraternal uninstall --agent --system";
         let installed = Failure::Link(crate::up_link::LinkRefusal::InstalledStartOver);
         assert_eq!(
             super::printed_steps(installed, "https://infra.example.org").as_deref(),

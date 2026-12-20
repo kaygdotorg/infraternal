@@ -1,38 +1,32 @@
-//! Bounds bootstrap child input/output, deadlines and cancellation; arbitrary helper bytes never become diagnostics.
+//! Bounds SSH helper child input/output, deadlines and cancellation; arbitrary helper bytes never become diagnostics.
 
-use crate::{
-    model::Failure,
-    prompt::PromptParent,
-    transport::{Input, PayloadInput, TransferChoice},
-};
+use crate::{model::Failure, prompt::PromptParent, transport::Input};
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
 use std::{os::unix::process::CommandExt, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
     signal::unix::{Signal as ExitEvents, SignalKind, signal},
-    sync::watch,
-    time::Instant,
 };
 
 /// Process data is bounded even when a compromised SSH endpoint streams endlessly.
 pub struct Output {
+    /// The helper's stdout, at most the caller's limit.
     pub stdout: Vec<u8>,
+    /// The helper's stderr, at most 8 KiB.
     pub stderr: Vec<u8>,
+    /// Whether the helper exited with status 0.
     pub success: bool,
     /// Exit code without any process text; signals have no numeric code.
     pub exit_status: Option<u8>,
+    /// Exit status 255: the SSH client itself failed, not the remote command.
     pub ssh_failure: bool,
 }
 
-/// Run one trusted helper with bounded pipes and a progress deadline.
-/// Only validated remote byte acknowledgements renew `timeout`. The last byte
-/// starts a separate completion/exit interval. Local pipe writes, banners and
-/// diagnostics cannot renew it. Unacknowledged commands keep a total deadline.
-/// Production SSH uses a 30-second interval.
+/// Run one trusted helper with bounded pipes and a total deadline of `timeout`.
 /// # Errors
 /// Reports helper startup, bounded I/O or active timeout without printing process data.
 pub async fn execute(
@@ -55,6 +49,7 @@ pub async fn execute_bounded(
     execute_inner(command, input, timeout, stdout_limit, None).await
 }
 
+/// Run a helper that may ask for a secret: `parent` admits exactly this child to the prompt socket.
 pub(crate) async fn execute_prompt(
     command: &mut Command,
     input: Input<'_>,
@@ -64,7 +59,7 @@ pub(crate) async fn execute_prompt(
     execute_inner(command, input, timeout, 4096, Some(parent)).await
 }
 
-/// Keep process ownership and bounded diagnostics intact across progress expiry.
+/// Keep process ownership and bounded diagnostics intact across expiry.
 async fn execute_inner(
     command: &mut Command,
     input: Input<'_>,
@@ -114,55 +109,11 @@ async fn execute_inner(
         .stderr
         .take()
         .ok_or_else(|| Failure::install("The SSH diagnostic pipe is unavailable."))?;
-    // Only the remote receipt parser can renew this bounded latest timestamp.
-    let (progress, mut moved) = watch::channel(Instant::now());
-    let total = match &input {
-        Input::Transfer(payload) => Some(payload.size()),
-        _ => None,
-    };
-    let sizes = match &input {
-        Input::Negotiated {
-            raw, gzip, zstd, ..
-        } => (
-            raw.size(),
-            gzip.map(|bytes| bytes.len() as u64),
-            zstd.map(|bytes| bytes.len() as u64),
-        ),
-        _ => (0, None, None),
-    };
-    let (negotiated, payload_ack, declared) = transfer_options(&input);
-    let (choice, selected) = tokio::sync::oneshot::channel();
-    let (ready, received) = tokio::sync::oneshot::channel();
     let result = {
         let operation = async {
-            let write = write_input(stdin, input, selected, received);
-            let read = async {
-                let (stdout, stderr) = tokio::try_join!(
-                    async {
-                        if negotiated {
-                            negotiated_output(
-                                stdout,
-                                stdout_limit,
-                                choice,
-                                ready,
-                                payload_ack,
-                                declared,
-                                sizes,
-                                &progress,
-                            )
-                            .await
-                        } else if let Some(total) = total {
-                            progress_output(stdout, stdout_limit, total, &progress).await
-                        } else {
-                            bounded(stdout, stdout_limit)
-                                .await
-                                .map(|bytes| (bytes, true))
-                        }
-                    },
-                    bounded(stderr, 8192)
-                )?;
-                Ok::<_, Failure>((stdout, stderr))
-            };
+            let write = write_input(stdin, input);
+            let read =
+                async { tokio::try_join!(bounded(stdout, stdout_limit), bounded(stderr, 8192)) };
             // Retain the unreaped leader identity while inherited pipes are pending.
             // A descendant can leave the group but keep a pipe open; reaping first
             // would let cancellation signal a subsequently reused group id.
@@ -175,20 +126,9 @@ async fn execute_inner(
             let status = child.wait().await;
             let status =
                 status.map_err(|_| Failure::install("The SSH helper did not exit cleanly."))?;
-            let ((stdout, acknowledged), stderr) = read?;
-            // A negotiated setup may refuse a stage without consuming invitation
-            // stdin. Keep only a complete canonical refusal for the caller's typed
-            // decoder; successful or malformed receipts still require input delivery.
-            let refused = negotiated
-                && crate::install::parse_transfer_setup(&stdout)
-                    .is_err_and(|failure| failure.exit_status.is_some());
-            if status.success() && !refused {
+            let (stdout, stderr) = read?;
+            if status.success() {
                 write?;
-                if !acknowledged {
-                    return Err(Failure::install(
-                        "The SSH upload ended before its byte acknowledgement.",
-                    ));
-                }
             }
             Ok(Output {
                 stdout,
@@ -198,21 +138,9 @@ async fn execute_inner(
                 ssh_failure: status.code() == Some(255),
             })
         };
-        tokio::pin!(operation);
-        let expiry = tokio::time::sleep(timeout);
-        tokio::pin!(expiry);
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut operation => break Some(result),
-                Ok(()) = moved.changed() => {
-                    expiry.as_mut().reset(*moved.borrow_and_update() + timeout);
-                },
-                () = &mut expiry => break None,
-            }
-        }
+        tokio::time::timeout(timeout, operation).await
     };
-    if let Some(result) = result {
+    if let Ok(result) = result {
         // Normal completion retired the group before reaping. Early errors still
         // own the leader identity and must also retire descendants.
         group.retire();
@@ -242,6 +170,7 @@ async fn observe_exit(pid: Pid, exits: &mut ExitEvents) -> Result<(), Failure> {
     }
 }
 
+/// A helper's process group, killed as a whole on retirement or drop.
 pub(crate) struct Group {
     id: Pid,
     armed: bool,
@@ -259,6 +188,7 @@ impl Group {
         Ok(Self { id, armed: true })
     }
 
+    /// Kill the whole group once; later calls do nothing.
     pub(crate) fn retire(&mut self) {
         if self.armed {
             let _ = killpg(self.id, Signal::SIGKILL);
@@ -272,6 +202,7 @@ impl Drop for Group {
     }
 }
 
+/// Read at most `limit` bytes; more is refused rather than truncated.
 async fn bounded(
     reader: impl tokio::io::AsyncRead + Unpin,
     limit: usize,
@@ -290,291 +221,17 @@ async fn bounded(
     Ok(bytes)
 }
 
-/// Declared public sources always require verified staging before private
-/// stdin, even if a caller omitted the older optional acknowledgment flag.
-fn transfer_options(input: &Input<'_>) -> (bool, bool, Option<TransferChoice>) {
+/// Write the whole input under the same bounded child lifecycle, then close stdin.
+async fn write_input(mut stdin: impl AsyncWrite + Unpin, input: Input<'_>) -> Result<(), Failure> {
     match input {
-        Input::Negotiated {
-            payload_ack,
-            declared,
-            ..
-        } => (true, *payload_ack || declared.is_some(), *declared),
-        _ => (false, false, None),
-    }
-}
-
-/// Keep commit release and ordinary input under the same bounded child lifecycle.
-async fn write_input(
-    mut stdin: impl AsyncWrite + Unpin,
-    input: Input<'_>,
-    selected: tokio::sync::oneshot::Receiver<Option<TransferChoice>>,
-    received: tokio::sync::oneshot::Receiver<()>,
-) -> Result<(), Failure> {
-    match input {
-        Input::Transfer(payload) => write_payload(&mut stdin, payload).await?,
-        Input::Negotiated {
-            raw,
-            gzip,
-            zstd,
-            invitation,
-            payload_ack,
-            declared,
-        } => {
-            // Only public content can flow before the fixed selection receipt.
-            // The reader independently checks that it names this exact source.
-            let selection = if declared.is_some() {
-                declared
-            } else {
-                selected.await.ok().flatten()
-            };
-            let payload = match selection {
-                Some(TransferChoice::Raw) => Some(raw),
-                Some(TransferChoice::Gzip) => Some(PayloadInput::Bytes(gzip.ok_or_else(|| {
-                    Failure::install("The requested payload encoding is unavailable.")
-                })?)),
-                Some(TransferChoice::Zstd) => Some(PayloadInput::Bytes(zstd.ok_or_else(|| {
-                    Failure::install("The requested payload encoding is unavailable.")
-                })?)),
-                Some(TransferChoice::Reuse) => None,
-                None => return Ok(()), // Early fixed refusal retains its numeric command status.
-            };
-            if let Some(payload) = payload {
-                write_payload(&mut stdin, payload).await?;
-            }
-            // A stdio-based bounded reader can discard bytes beyond the payload.
-            // Its verified receipt proves that reader exited before private input.
-            if (payload_ack || declared.is_some()) && received.await.is_err() {
-                return Ok(());
-            }
-            stdin
-                .write_all(invitation)
-                .await
-                .map_err(|_| Failure::install("The SSH input pipe closed."))?;
-        }
-        Input::PayloadAndInvitation {
-            payload,
-            invitation,
-        } => {
-            write_payload(&mut stdin, payload).await?;
-            stdin
-                .write_all(invitation)
-                .await
-                .map_err(|_| Failure::install("The SSH input pipe closed."))?;
-        }
-        Input::Signal(release) => {
-            release.await.map_err(|_| {
-                Failure::install("Host setup stopped before the terminal could be checked.")
-            })?;
-            stdin
-                .write_all(b"\n")
-                .await
-                .map_err(|_| Failure::install("The SSH input pipe closed."))?;
-        }
         Input::Empty => {}
         Input::Bytes(bytes) => stdin
             .write_all(bytes)
             .await
             .map_err(|_| Failure::install("The SSH upload was interrupted."))?,
-        Input::File(path) => {
-            let mut file = tokio::fs::File::open(path)
-                .await
-                .map_err(|_| Failure::install("The matching infraternal binary is unavailable."))?;
-            tokio::io::copy(&mut file, &mut stdin)
-                .await
-                .map_err(|_| Failure::install("The SSH upload was interrupted."))?;
-        }
     }
     // Broken pipe is expected on pre-command authentication/host-key refusal;
     // retain the child's bounded diagnostics to classify the real failure.
     let _ = stdin.shutdown().await;
     Ok::<(), Failure>(())
-}
-
-/// Decode exactly two bounded public lines; retain all other bytes for failure classification.
-async fn negotiated_output(
-    mut stdout: tokio::process::ChildStdout,
-    limit: usize,
-    choice: tokio::sync::oneshot::Sender<Option<TransferChoice>>,
-    ready: tokio::sync::oneshot::Sender<()>,
-    payload_ack: bool,
-    declared: Option<TransferChoice>,
-    sizes: (u64, Option<u64>, Option<u64>),
-    progress: &watch::Sender<Instant>,
-) -> Result<(Vec<u8>, bool), Failure> {
-    let mut prefix = Vec::new();
-    let mut lines = 0;
-    for _ in 0..limit.min(64) {
-        let mut byte = [0_u8; 1];
-        if stdout
-            .read(&mut byte)
-            .await
-            .map_err(|_| Failure::install("The SSH output pipe closed."))?
-            == 0
-        {
-            break;
-        }
-        prefix.push(byte[0]);
-        lines += usize::from(byte[0] == b'\n');
-        if lines == 2 {
-            break;
-        }
-    }
-    let selected = prefix
-        .strip_prefix(b"STEP upload\n")
-        .and_then(TransferChoice::parse);
-    if let (Some(expected), Some(selected)) = (declared, selected)
-        && expected.word() != selected.word()
-    {
-        // Dropping readiness closes the private-input barrier. A remote's
-        // different encoder cannot reinterpret bytes already sent publicly.
-        return Err(Failure::install(
-            "The payload transfer selection was invalid.",
-        ));
-    }
-    let _ = choice.send(selected);
-    let mut acknowledged = true;
-    if payload_ack && selected.is_some() {
-        let total = match selected {
-            Some(TransferChoice::Raw) => sizes.0,
-            Some(TransferChoice::Gzip) => sizes
-                .1
-                .ok_or_else(|| Failure::install("The payload encoding is unavailable."))?,
-            Some(TransferChoice::Zstd) => sizes
-                .2
-                .ok_or_else(|| Failure::install("The payload encoding is unavailable."))?,
-            _ => 0,
-        };
-        let (mut refusal, complete) = consume_progress(&mut stdout, total, progress).await?;
-        acknowledged = complete;
-        prefix.append(&mut refusal);
-        // Read only the public readiness receipt; leave final setup output in
-        // its existing canonical shape for the shared refusal decoder.
-        let mut line = Vec::new();
-        loop {
-            let mut byte = [0];
-            if prefix.len() + line.len() >= limit
-                || stdout
-                    .read(&mut byte)
-                    .await
-                    .map_err(|_| Failure::install("The SSH output pipe closed."))?
-                    == 0
-            {
-                break;
-            }
-            line.push(byte[0]);
-            if byte[0] == b'\n' {
-                if line == b"PAYLOAD ready\n" && acknowledged {
-                    line.clear();
-                    let _ = ready.send(());
-                    break;
-                }
-                prefix.append(&mut line);
-            }
-        }
-        prefix.append(&mut line);
-    }
-    let mut rest = bounded(stdout, limit.saturating_sub(prefix.len())).await?;
-    prefix.append(&mut rest);
-    Ok((prefix, acknowledged))
-}
-
-/// Consume a single bounded line without reading into later private protocol data.
-async fn progress_line(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, Failure> {
-    let mut line = Vec::new();
-    while line.len() < 32 {
-        let mut byte = [0];
-        if reader
-            .read(&mut byte)
-            .await
-            .map_err(|_| Failure::install("The SSH progress pipe closed."))?
-            == 0
-        {
-            return Ok(line);
-        }
-        line.push(byte[0]);
-        if byte[0] == b'\n' {
-            return Ok(line);
-        }
-    }
-    Err(Failure::install(
-        "The SSH progress receipt exceeded its safety limit.",
-    ))
-}
-
-/// Strip strictly increasing remote counters; retain a refusal for the existing decoder.
-async fn consume_progress(
-    reader: &mut (impl AsyncRead + Unpin),
-    total: u64,
-    progress: &watch::Sender<Instant>,
-) -> Result<(Vec<u8>, bool), Failure> {
-    let mut counter = crate::transfer_progress::Progress::new(total);
-    while !counter.complete() {
-        let line = progress_line(reader).await?;
-        if !line.starts_with(b"PROGRESS ") {
-            return Ok((line, false));
-        }
-        counter.accept(&line)?;
-        progress.send_replace(Instant::now());
-    }
-    Ok((Vec::new(), true))
-}
-
-/// Public acknowledgements are not command output and do not consume its fixed cap.
-async fn progress_output(
-    mut stdout: tokio::process::ChildStdout,
-    limit: usize,
-    total: u64,
-    progress: &watch::Sender<Instant>,
-) -> Result<(Vec<u8>, bool), Failure> {
-    let (mut prefix, complete) = consume_progress(&mut stdout, total, progress).await?;
-    let mut rest = bounded(stdout, limit.saturating_sub(prefix.len())).await?;
-    prefix.append(&mut rest);
-    Ok((prefix, complete))
-}
-
-/// Public file framing is shared by both fixed and negotiated input paths.
-async fn write_payload(
-    stdin: &mut (impl AsyncWrite + Unpin),
-    payload: PayloadInput<'_>,
-) -> Result<(), Failure> {
-    match payload {
-        PayloadInput::Bytes(bytes) => stdin
-            .write_all(bytes)
-            .await
-            .map_err(|_| Failure::install("The SSH upload was interrupted."))?,
-        PayloadInput::File { path, size } => {
-            let file = tokio::fs::File::open(path)
-                .await
-                .map_err(|_| Failure::install("The matching infraternal binary is unavailable."))?;
-            if file
-                .metadata()
-                .await
-                .map_err(|_| Failure::install("The payload metadata is unavailable."))?
-                .len()
-                != size
-            {
-                return Err(Failure::install(
-                    "The static payload changed before transfer.",
-                ));
-            }
-            let mut frame = file.take(size);
-            let copied = tokio::io::copy(&mut frame, &mut *stdin)
-                .await
-                .map_err(|_| Failure::install("The SSH upload was interrupted."))?;
-            if copied != size
-                || frame
-                    .get_ref()
-                    .metadata()
-                    .await
-                    .map_err(|_| Failure::install("The payload metadata is unavailable."))?
-                    .len()
-                    != size
-            {
-                return Err(Failure::install(
-                    "The static payload changed during transfer.",
-                ));
-            }
-        }
-    }
-    Ok(())
 }

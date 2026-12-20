@@ -18,7 +18,7 @@ import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, request, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "../test/evidence-path";
-import { enrolOwner } from "./addhost-flow";
+import { enrolOwner } from "./owner-enrol";
 import { startRealServer } from "./server";
 
 /** Fail at the step that is stuck, not at the end of the test. */

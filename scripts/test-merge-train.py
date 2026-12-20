@@ -557,7 +557,10 @@ class DocsOnlyTests(unittest.TestCase):
         # A comment that points a reader at a design note reads nothing; `#!`/`#[` are code.
         comment = re.compile(r"\s*(//|\*|/\*|<!--|--|#(?![!\[]))")
         # The size gate names DECISIONS.md only to exempt it, so no edit to it can fail the gate.
-        exempt = {("scripts/verify.d/evidence-size.py", "DECISIONS.md")}
+        # The removed-names check's test writes its own DECISIONS.md into a scratch repository
+        # to prove the check skips it; it never reads the real file (#1140).
+        exempt = {("scripts/verify.d/evidence-size.py", "DECISIONS.md"),
+                  ("scripts/check-b78-removed_test.py", "DECISIONS.md")}
         offenders = []
         for name in sorted(tracked):
             if name.endswith(".md") or name in ("scripts/merge-train", "scripts/test-merge-train.py"):

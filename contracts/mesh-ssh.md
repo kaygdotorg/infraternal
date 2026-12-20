@@ -17,7 +17,7 @@ mesh SSH.
 - If either one-off shell drops, print a recovery handle and an explicit resume
   command. `--json` returns a finite JSON result; reject interactive TTY
   streaming with a useful message instead of wrapping it in a JSON envelope.
-- Approved add-host/up and visible per-host Login access are standing consent.
+- An approved `up` and visible per-host Login access are standing consent.
   An unattended target does not need to approve each connection. A machine's
   ownership does not grant access to arbitrary target accounts.
 - Every new shell or file open must pass Network access for the source machine
@@ -110,7 +110,7 @@ and runtime doubles prove adapter behavior only, not production integration.
 | Issue | Owner and current path | SSH boundary |
 | --- | --- | --- |
 | #186 | The production all-shell Login access evaluator is absent from current `dev`; the existing server auth modules in `crates/infraternal-server/src/auth/` do not provide it. The recovered adapter seam is `crates/plugins/ssh/src/mesh_login.rs` (`LoginAuthority`, `LoginGuard`) with certificate/network admission in `mesh_admission.rs`. | Implement one shared server evaluator for all shell and file opens, then supply its current authority and guard through the adapter seam. SSH adds no evaluator, access list, or second source of truth. Q14 requires every shell and file path to use the shared implementation. |
-| #172 | Person/account login lifetime and OS session creation: `crates/infraternal-agent/src/{daemon.rs,lib.rs,login_auth.rs,login_binary.rs,login_records.rs,logins.rs,rootless_sessions.rs,sessions.rs}`; `crates/infraternal-shim/src/{child.rs,cleanup.rs,lib.rs,login.rs,login_handoff.rs,login_ready.rs,pty.rs,readiness.rs,session.rs,shell_startup.rs}`; server account selection/revocation in `crates/infraternal-server/src/{bootstrap_remote.rs,embedded.rs,lib.rs,plugins.rs,preferred_accounts.rs,remote_guard.rs,websocket.rs,websocket/login_preparation.rs}` and `crates/infraternal-server/migrations/0032_preferred_accounts.sql`; SSH account selection in `crates/plugins/ssh/src/accounts.rs`; command wiring in `crates/infraternal/src/{cli/actions.rs,main.rs}`. Migration 0032 follows current `0031_terminal_startup_hints.sql`. | Supply the target-account shell/file runtime. It does not decide Login access. The rootless real-binary regressions live in `crates/infraternal/tests/agent_daemon.rs`, `scripts/test-rootless-*.py` and shared fixture support in `scripts/agent_fixture.py`; they exercise this runtime and do not implement SSH. |
+| #172 | Person/account login lifetime and OS session creation: `crates/infraternal-agent/src/{daemon.rs,lib.rs,login_auth.rs,login_binary.rs,login_records.rs,logins.rs,rootless_sessions.rs,sessions.rs}`; `crates/infraternal-shim/src/{child.rs,cleanup.rs,lib.rs,login.rs,login_handoff.rs,login_ready.rs,pty.rs,readiness.rs,session.rs,shell_startup.rs}`; server account selection/revocation in `crates/infraternal-server/src/{embedded.rs,lib.rs,plugins.rs,preferred_accounts.rs,remote_guard.rs,websocket.rs,websocket/login_preparation.rs}` and `crates/infraternal-server/migrations/0032_preferred_accounts.sql`; SSH account selection in `crates/plugins/ssh/src/accounts.rs`; command wiring in `crates/infraternal/src/{cli/actions.rs,main.rs}`. Migration 0032 follows current `0031_terminal_startup_hints.sql`. | Supply the target-account shell/file runtime. It does not decide Login access. The rootless real-binary regressions live in `crates/infraternal/tests/agent_daemon.rs`, `scripts/test-rootless-*.py` and shared fixture support in `scripts/agent_fixture.py`; they exercise this runtime and do not implement SSH. |
 | #205 | Optional `process-per-user` terminal-memory implementation in `crates/infraternal-shim/src/{terminal_memory.rs,terminal_native.rs,user_host.rs}`, consumed by `terminal.rs` and `ring.rs`; opt-in features are declared by the shim and CLI crate manifests. | This is a memory optimization, not identity, access control or the session spawner; it remains off by default and SSH correctness cannot depend on enabling it. |
 | #220 | Mesh path state is represented by `crates/infraternal-mesh/src/backend.rs` (`PathKind`); current mesh data and service-policy paths are owned by the existing mesh plugin under `crates/plugins/mesh/src/`, including `dataplane.rs`, `wireguard.rs`, `firewall.rs` and its `iptables.rs` fallback. | The SSH listener consumes a stream supplied by the existing mesh lifecycle. The current firewall enforces the original service port across destination translation. SSH adds no path selector, observer, or second mesh route. |
 
@@ -199,10 +199,11 @@ against.
 
 Decisions in slice 1:
 
-- **Who acts as the person (D235 Q2a, D344).** Only the local account the
-  machine was added with: the rootless execution account, or the user of a
-  rootful machine's add-host address (narrowed by D347). Other accounts and
-  root get no person identity.
+- **Who acts as the person (D235 Q2a, D344).** Only the rootless execution
+  account of a rootless device. A rootful device has no person identity: the
+  server sends no account for it and the node accepts an account only by uid,
+  never by name. Which account, if any, may act as the person on a rootful
+  device is open on #1141. Other accounts and root get no person identity.
 - **The server's own host never acts as a person (owner, #221).** The server
   is not a place to work from: infraternal is heading towards an untrusted
   server, with the canvas running entirely on the client.

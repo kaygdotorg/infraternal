@@ -779,7 +779,6 @@ async fn refused_removal_leaves_the_connected_host_untouched() {
             fixture.pool.clone(),
             fixture.store.clone(),
             fixture.listeners.diagnostic_hosts.clone(),
-            std::path::PathBuf::new(),
         );
         let result = if matches!(refusal, "session" | "expired_session" | "window") {
             let review = removal.start(token, fixture.host, true, now).await.unwrap();

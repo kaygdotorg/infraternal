@@ -50,7 +50,7 @@ export async function step<T>(name: string, page: Page | undefined, action: () =
   } catch (error) {
     // Keep Playwright's first line and app messages. Detailed call logs can include values filled into fields.
     const detail = String(error).split("\n")[0];
-    const visible = page ? await page.locator('[role="alert"]:visible, .ui-toast:visible, .ah-page[data-page="failure"]:visible h1')
+    const visible = page ? await page.locator('[role="alert"]:visible, .ui-toast:visible')
       .allTextContents().catch(() => []) : [];
     if (page) await screenshot(page, `${name}-failed.png`).catch(() => {});
     await record(name, "fail", [detail, ...visible].join(" | "), Date.now() - start);

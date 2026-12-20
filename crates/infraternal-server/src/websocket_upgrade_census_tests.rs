@@ -17,17 +17,6 @@ use std::path::Path;
 /// and the routes they serve. The routes are exactly the plan's allowlist.
 const REVIEWED: &[(&str, usize, &str)] = &[
     (
-        "bootstrap_api.rs",
-        2,
-        "/v1/bootstrap/ws: the authenticating handler and its admitted half",
-    ),
-    (
-        "bootstrap_direct_api.rs",
-        1,
-        "infraternal_plugin_ssh::direct_setup::PATH",
-    ),
-    ("bootstrap_setup_api.rs", 1, "/v1/bootstrap/setup/ws"),
-    (
         "browser_mesh.rs",
         2,
         "/v1/mesh/browser-relay: the tab's and the extension's entrance (ciphertext only)",

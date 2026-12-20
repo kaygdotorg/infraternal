@@ -236,26 +236,23 @@ impl MeshSshPlugin {
     }
 
     /// The local account this machine was added with (J181 M3): the only
-    /// account whose processes act as the person. Rootless hosts run as it;
-    /// rootful hosts were added over SSH as the user in their bootstrap
-    /// address. Root, a missing user part or the server's own host give
-    /// `None`, which leaves the client side off.
+    /// account whose processes act as the person. Rootless hosts run as it.
+    /// A rootful host or the server's own host gives `None`, which leaves the
+    /// client side off.
     async fn added_with(&self, host: Option<uuid::Uuid>) -> Option<Value> {
         let host = host?;
-        let (mode, uid, address): (String, i64, Option<String>) = sqlx::query_as(
-            "SELECT h.mode, h.execution_uid, b.address FROM remote_hosts h \
-             LEFT JOIN remote_host_bootstrap b ON b.host_id = h.id \
+        let (mode, uid): (String, i64) = sqlx::query_as(
+            "SELECT h.mode, h.execution_uid FROM remote_hosts h \
              WHERE h.id = ? AND h.revoked_at IS NULL AND h.mode IN ('rootless', 'rootful')",
         )
         .bind(host.as_bytes().as_slice())
         .fetch_optional(&self.pool)
         .await
         .ok()??;
-        if mode == "rootless" {
-            return u32::try_from(uid).ok().map(|uid| json!({ "uid": uid }));
+        if mode != "rootless" {
+            return None;
         }
-        let user = address?.split_once('@')?.0.to_owned();
-        (!user.is_empty() && user != "root").then(|| json!({ "name": user }))
+        u32::try_from(uid).ok().map(|uid| json!({ "uid": uid }))
     }
 
     /// The client's mesh peers by name, so plain `ssh <name>.<suffix>` works

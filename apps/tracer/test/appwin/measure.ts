@@ -207,7 +207,7 @@ try{
    }
    if(row.kind==='host'){
     const db=new Database(server!.dataDir+'/infraternal.sqlite');
-    db.query('INSERT INTO remote_host_bootstrap(host_id,address,os) VALUES(?,?,?)').run(Buffer.from(row.host_id.replaceAll('-',''),'hex'),'window-measurement@MacBook','macOS');db.close();
+    db.query("UPDATE remote_hosts SET hostname='MacBook',reported_os='macOS' WHERE id=?").run(Buffer.from(row.host_id.replaceAll('-',''),'hex'));db.close();
    }
    console.log(JSON.stringify(row));
   }catch{console.log(JSON.stringify({kind:'fixture_line_refused'}));}

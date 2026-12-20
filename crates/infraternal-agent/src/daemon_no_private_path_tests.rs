@@ -419,59 +419,6 @@ async fn a_link_without_an_identity_home_claims_no_browser_peers() {
     }
 }
 
-/// The device-side readiness check (#893) is claimed in the Hello exactly where the loop
-/// answers it: every link with a node registry (the embedded agent, an enrolled device's leg
-/// B), not the registry-less reattach. Where it is answered, an account the link may not use
-/// and any extra field are refused with one fixed word, and nothing is started.
-#[tokio::test]
-async fn the_readiness_check_is_claimed_where_answered_and_refuses_bad_requests() {
-    use infraternal_plugin_api::channel::{DEVICE_READINESS_ACTION, DEVICE_READINESS_CAPABILITY};
-    let uid = nix::unistd::Uid::effective().as_raw();
-    let other = serde_json::to_vec(&serde_json::json!({"uid": uid.wrapping_add(1)})).unwrap();
-    let extra = serde_json::to_vec(&serde_json::json!({"uid": uid, "command": "id"})).unwrap();
-    for shape in SHAPES {
-        let mut link = Link::start(shape).await;
-        let claimed = link.caps & DEVICE_READINESS_CAPABILITY != 0;
-        assert_eq!(claimed, !matches!(shape, Shape::Reattach), "{shape:?}");
-        let seen = link.call(31, DEVICE_READINESS_ACTION, &extra).await;
-        if claimed {
-            assert_eq!(
-                seen,
-                Seen::Result(0, 31, true, r#"{"ok":false,"reason":"invalid"}"#.to_owned()),
-                "{shape:?}"
-            );
-        } else {
-            assert!(
-                matches!(seen, Seen::Result(0, 31, false, _)),
-                "{shape:?}: {seen:?}"
-            );
-        }
-        // The enrolled link names its own account only. (The embedded agent has none; a
-        // root test run could legitimately name another account there.)
-        if matches!(shape, Shape::Authenticated) {
-            assert_eq!(
-                link.call(32, DEVICE_READINESS_ACTION, &other).await,
-                Seen::Result(
-                    0,
-                    32,
-                    true,
-                    r#"{"ok":false,"reason":"permission"}"#.to_owned()
-                ),
-            );
-        }
-        link.fence(9).await;
-        let sockets = std::fs::read_dir(infraternal_shim::runtime_dir::session_dir(&link.state))
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "sock"))
-            .count();
-        assert_eq!(
-            sockets, 0,
-            "{shape:?}: a refused readiness check started a command"
-        );
-    }
-}
-
 /// A channel bound to one native writer, as a native stream is.
 #[cfg(feature = "remote")]
 struct Bound {

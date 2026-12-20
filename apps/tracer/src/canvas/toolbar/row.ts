@@ -1,7 +1,7 @@
 /**
  * The toolbar's canvas row (touch) and the desktop buttons beside the top pill: the same canvas actions in both
  * places (D177). Row items: search, views, previous and next window, canvas lock, overview, input lock, split
- * right and down, new window right and below (D212), sessions (only with an inventory), add host (only when the flow exists), sidebar. Items disable while the input lock is on, and
+ * right and down, new window right and below (D212), sessions (only with an inventory), sidebar. Items disable while the input lock is on, and
  * the window actions when the active window is not a terminal.
  */
 import { ICONS, withLockBadge } from "../../../../../packages/ui/src/icons";
@@ -78,7 +78,6 @@ export function createToolbar(cx: Ctx, phoneContext?: typeof createPhoneContextB
     { id: "new-window-right", label: "New window right", icon: ICONS.newRight, onSelect: () => windowAction((w) => cx.win.newWindow(w, "right")) },
     { id: "new-window-below", label: "New window below", icon: ICONS.newBelow, onSelect: () => windowAction((w) => cx.win.newWindow(w, "below")) },
     ...(cx.adapters.inventory ? [{ id: "sessions", label: "Sessions", icon: SESSION_ICON.sessions, onSelect: openSessions }] : []),
-    ...(cx.adapters.addHost ? [{ id: "add", label: "Add devices", icon: ICONS.plus, onSelect: () => cx.adapters.addHost?.() }] : []),
     { id: "sidebar", label: "Sidebar", icon: ICONS.sidebar, onSelect: () => stage.querySelector<HTMLButtonElement>("#sidebar-toggle")?.click() },
   ];
   const row: ToolbarRow = core.setCanvasRow(items);

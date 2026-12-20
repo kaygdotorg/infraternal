@@ -25,8 +25,7 @@ A failed identity, CSR or mode check must not consume the token.
 capability and trusted server CA pin from stdin or inherited descriptors,
 never URL parameters, argv, logs or plaintext repository files. Authenticate
 the enrollment server before sending the capability; do not use TOFU or a
-TLS verification bypass. Generate the Ed25519 host key locally as already
-specified by bootstrap §2 step 6. Validate the CSR signature and algorithm;
+TLS verification bypass. Generate the Ed25519 host key locally. Validate the CSR signature and algorithm;
 construct identity, usages and validity on the server instead of copying
 CSR extensions. The private host key never leaves the host.
 Admission accepts one canonical PKCS10 DER request of at most 4096 bytes,
@@ -146,7 +145,7 @@ Exercise connection loss, process/server restart, 300 ms RTT, renewal during
 the expected count; retained transport pairs are not whole-daemon memory.
 Local primitive measurements are diagnostic, not pinned performance gates.
 
-## Operator and bootstrap enrollment API (#78, #87)
+## Operator enrollment API (#78)
 
 The configured HTTPS API exposes `POST /remote/invitations` and
 `POST /remote/join`. Both accept one JSON body of at most 8192 bytes, reject
@@ -157,13 +156,13 @@ Invitation issuance requires an unlocked live browser session cookie, exact
 Origin and current core owner permission. This host-creation permission is
 separate from administrator CA-unlock permission. Its body is
 `{host_id: UUID, mode: "rootless"|"rootful", execution_uid: u32}`; the uid
-comes from the bootstrap probe, or the authorized operator for tests. Issuance
+comes from the authorized operator. Issuance
 creates an immutable host record or requires an existing record to match.
 A replacement invitation invalidates the previous token. Its response is
 `{host_id, mode, execution_uid, token, ca_der, endpoint, server_name}`:
 `ca_der` is canonical unpadded base64url public DER trust, `endpoint` is the
 server-selected socket address for QUIC and TCP, and `server_name` is verified
-against the configured TLS certificate. The bootstrap adapter passes this
+against the configured TLS certificate. The operator passes this
 response privately through stdin to `infraternal agent join <url>`.
 
 Join requires server-authenticated pinned HTTPS before sending a capability;
@@ -409,8 +408,7 @@ and derives a 32-byte key locally using HKDF-SHA256, account DEK as input,
 `ca.salt` as salt and `infraternal/ca-wrap/v1|<member>|<generation>` as info.
 It sends `POST /remote/ca/bootstrap/finish` with exactly
 `{"ceremony":...,"proof":...,"scoped_key":[32 bytes]}`. Success returns only
-`{"locked":false}`. The add-host flow calls these two endpoints before
-`POST /remote/invitations`. A retained cold CA uses its existing copy and the
+`{"locked":false}`. A retained cold CA uses its existing copy and the
 same two calls to unlock; setup never replaces retained trust.
 
 First setup publishes a complete private `active/` directory atomically under
@@ -480,9 +478,7 @@ HTTP disconnect. SQLite's writer transaction serializes final authorization and
 public revocation; no network call runs inside it (#409). For a person's host it
 records the removal intent: the login cleanup row, plus a removal row whose
 `host_cleanup` is `pending` when the agent is to be uninstalled (`retained` when
-not). It forgets the application-owned SSH pin (unless another retained host uses
-that pin) and keeps the bootstrap inventory until the host's receipt. External SSH
-trust is untouched. The existing revocation fence cuts the live QUIC/TLS channel
+not). The existing revocation fence cuts the live QUIC/TLS channel
 when the tombstone commits. Public certificate denial tombstones remain so a
 removed certificate stays denied.
 
@@ -491,8 +487,8 @@ after the cut for a connected host, on its return for an offline one. In order:
 `terminal.login.revoke` and its durable receipt (D352); then, if the removal asked
 for it and the host has not accepted yet, `remote.host.uninstall`; then one
 transaction records the acceptance (`host_cleanup` `requested`; `retained`, the
-server-known kernel objects the host left in place), confirms the receipt,
-retires the host and deletes its bootstrap inventory. An answer that never
+server-known kernel objects the host left in place), confirms the receipt and
+retires the host. An answer that never
 arrives confirms nothing, and the next reconnect asks again. A refusal confirms
 nothing either (#715). The host stays
 listed as removal pending and is asked again until it accepts or the owner uses
@@ -506,9 +502,8 @@ ownership-checked manual command. Legacy non-person owners have no outbox and ge
 one immediate attempt inside the removal instead.
 
 The internal `remote.host.uninstall` action is absent from the browser action
-catalogue. Only a checked managed remote installation registers its handler: an
-SSH-installed service, a Mac install, or the root service `infraternal up`
-installed on Linux (#715). The `up` handler checks the committed install journal
+catalogue. Only a checked managed remote installation registers its handler: a
+Mac install or the root service `infraternal up` installed on Linux (#715). The `up` handler checks the committed install journal
 and the host id, and installs `infraternal-uninstall.service`: enabled at boot,
 restarted after every failure without a start limit, and run from a second link to
 the installed program (a private copy where a link cannot cross filesystems).

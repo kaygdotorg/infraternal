@@ -302,39 +302,6 @@ fn renewal_publication_replaces_only_certificate_and_preserves_private_metadata(
     assert_eq!(std::fs::read(target).unwrap(), b"unchanged");
 }
 
-/// Keep the SSH-proved key stable until bootstrap can retire its private file.
-#[test]
-fn prepared_join_key_digest_is_stable_across_bootstrap_steps() {
-    let directory = Directory::new();
-    let data = directory.0.join("data");
-
-    let first = prepared_key_digest(&data).unwrap();
-    let second = prepared_key_digest(&data).unwrap();
-    let pkcs8 = prepared_key(&data).unwrap().private_key_to_pkcs8().unwrap();
-
-    assert_eq!(first, second, "the CSR must use the SSH-proved key");
-    assert_eq!(key_digest_from_pkcs8(&pkcs8).unwrap(), first);
-    assert!(data.join("join-key.pk8").exists());
-    retire_pending_key(&data).unwrap();
-    assert!(!data.join("join-key.pk8").exists());
-}
-
-#[tokio::test]
-async fn public_origin_preflight_fails_before_preparing_a_host_key() {
-    let directory = Directory::new();
-    let data = directory.0.join("data");
-
-    assert!(
-        prepare_join_key("https://127.0.0.1:1", &data)
-            .await
-            .is_err()
-    );
-    assert!(
-        !data.exists(),
-        "unreachable origins must fail before key creation"
-    );
-}
-
 /// Re-enrolling through the public origin keeps the legacy D168 server name.
 #[test]
 fn public_origin_reenrollment_keeps_the_legacy_d168_server_name() {
@@ -618,7 +585,7 @@ fn bootstrap_identity(uid: u32) -> StoredIdentity {
 /// Alias either side of the installed layout and keep both paths subject to the owner guard.
 #[cfg(target_os = "linux")]
 #[test]
-fn bootstrap_runtime_aliases_keep_managed_binding() {
+fn installed_runtime_aliases_keep_managed_binding() {
     use std::os::unix::fs::symlink;
 
     let home = Directory::new();
@@ -684,7 +651,7 @@ fn bootstrap_runtime_aliases_keep_managed_binding() {
 /// the setup guard has a real directory to sit in.
 #[cfg(target_os = "linux")]
 #[test]
-fn bootstrap_runtime_keeps_the_installed_spelling_of_a_linked_home() {
+fn installed_runtime_keeps_the_installed_spelling_of_a_linked_home() {
     let root = Directory::new();
     let identity = bootstrap_identity(12345);
     let real = root.0.join("var-home");
@@ -1025,7 +992,7 @@ fn explicit_runtime_checks_path_and_exact_private_modes() {
 /// Relative paths still bind to the reserved layout when they name its directories.
 #[cfg(target_os = "linux")]
 #[test]
-fn bootstrap_runtime_resolves_relative_arguments() {
+fn installed_runtime_resolves_relative_arguments() {
     let home = Directory::new();
     let identity = bootstrap_identity(12345);
     let plan = infraternal_plugin_remote::uninstall::installation(

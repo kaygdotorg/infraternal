@@ -122,20 +122,6 @@ mod api_actions;
 pub mod browser_mesh;
 #[cfg(feature = "remote")]
 pub mod enrollment;
-/// The host activity log and the root upgrade's wait rule (D376, #399).
-pub mod host_activity;
-/// The server's side of a root upgrade over the rootless infraternal agent (D376, #399).
-#[cfg(all(feature = "ssh", feature = "remote"))]
-mod host_privilege;
-/// The browser's endpoints for a root upgrade (D376, #399).
-#[cfg(all(feature = "ssh", feature = "remote"))]
-mod host_privilege_http;
-/// Drives one root upgrade from begin to handover (D376, #399).
-#[cfg(all(feature = "ssh", feature = "remote"))]
-mod host_promotion;
-/// The terminal's side of a root upgrade: `infraternal agent move-to-system` (#795).
-#[cfg(all(feature = "ssh", feature = "remote"))]
-mod host_promotion_cli;
 #[cfg(feature = "remote")]
 /// The identity key algorithms (Ed25519 for hosts, P-256 for devices) and their stored form (#580).
 pub mod identity_key;
@@ -224,9 +210,6 @@ mod remote_standby;
 pub mod remote_standby_request;
 #[cfg(feature = "remote")]
 mod remote_startup;
-/// A root upgrade's successor lane and its outboxes (D376, #399).
-#[cfg(feature = "remote")]
-mod remote_successor;
 /// `infraternal server roster regenesis`: a deliberate roster re-genesis (#801 U5, R1 (a)).
 #[cfg(feature = "remote")]
 pub mod roster_regenesis;
@@ -302,13 +285,6 @@ pub use runtime::{
 pub use runtime::{serve_with_enrollment, serve_with_remote};
 pub use tls_problem::{PRIVATE_FILE_LIMIT, TlsFault, TlsPart, TlsProblem, check_pem_pair};
 
-#[cfg(feature = "ssh")]
-pub mod bootstrap_api;
-#[cfg(feature = "ssh")]
-pub mod bootstrap_runtime;
-#[cfg(feature = "ssh")]
-pub mod ssh_key;
-
 /// Inspect every compiled server component without starting it [198].
 #[must_use]
 pub fn compiled_plugins() -> &'static [&'static infraternal_plugin_api::PluginDescriptor] {
@@ -320,8 +296,6 @@ pub fn compiled_plugins() -> &'static [&'static infraternal_plugin_api::PluginDe
 /// The screen-sharing relay's descriptor is absent in every build (#893, D422 as amended), so
 /// the server never advertises its leg-B capability and no device opens a screen lane to it.
 static COMPILED_PLUGINS: &[&infraternal_plugin_api::PluginDescriptor] = &[
-    #[cfg(feature = "ssh")]
-    &infraternal_plugin_ssh::manifest::DESCRIPTOR,
     #[cfg(feature = "remote")]
     &infraternal_plugin_remote::DESCRIPTOR,
     #[cfg(feature = "remote")]
@@ -348,8 +322,10 @@ pub(crate) mod test_sqlite;
 #[cfg(test)]
 mod websocket_upgrade_census_tests;
 
-#[cfg(feature = "ssh")]
-mod release_payload;
+/// Signed release fixtures and a loopback release bucket for the update tests.
+#[cfg(all(test, feature = "ssh"))]
+#[path = "release_fixture_tests.rs"]
+mod release_fixture;
 
 #[cfg(all(test, feature = "remote"))]
 mod ca_update_audit_tests;

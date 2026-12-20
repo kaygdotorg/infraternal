@@ -216,11 +216,6 @@ async fn retire_host(
     person: &str,
     now: i64,
 ) -> Result<bool> {
-    sqlx::query(crate::enrollment::promotion::ABANDON_WHERE_HOST)
-        .bind(now)
-        .bind(host)
-        .execute(&mut **tx)
-        .await?;
     let host_uuid = Uuid::from_slice(host).map_err(|_| Error::Invalid)?;
     let device = sqlx::query(
         "UPDATE remote_hosts SET revoked_at=MAX(created_at,?,unixepoch()) WHERE id=? AND mode='device'",

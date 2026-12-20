@@ -211,15 +211,13 @@ pub struct RemoteService {
     pub clock_health: Arc<crate::clock_health::ClockHealth>,
 }
 
-/// Coordinate terminal opens and device promotion.
-#[cfg(any(feature = "mesh", feature = "ssh", test))]
+/// Count terminal opens.
+#[cfg(any(feature = "mesh", test))]
 mod admission;
 #[cfg(any(feature = "mesh", test))]
 pub(crate) use admission::AdmissionRefused;
 #[cfg(feature = "mesh")]
 pub(crate) use admission::TerminalOpenGuard;
-#[cfg(feature = "ssh")]
-pub(crate) use admission::TerminalPromotionGuard;
 
 /// One durable host actor survives transport replacement; every new peer is readmitted.
 #[derive(Clone, Default)]
@@ -231,15 +229,13 @@ pub(crate) struct RemoteHosts(
     bool,
     pub(crate) crate::remote_inventory::InventoryChanges,
     pub(crate) Arc<std::sync::Mutex<crate::terminal_queries::Registry>>,
-    /// Root upgrades' successors waiting for their promotion's driver (D376).
-    pub(crate) Arc<crate::remote_successor::Successors>,
     /// The grant key that signs node permissions (D416).
     crate::grant_key::GrantKeys,
     /// The keeper's signed chain, offered to each host as it links and after every commit (U5
     /// S3, #801); `None` without a roster keeper. See [`follow_host_roster`].
     Option<crate::auth::RosterFeed>,
     /// Keep optional fields last so feature selection never shifts the shared indexes.
-    #[cfg(any(feature = "mesh", feature = "ssh", test))]
+    #[cfg(any(feature = "mesh", test))]
     Arc<std::sync::Mutex<HashMap<Uuid, std::sync::Weak<admission::TerminalAdmission>>>>,
 );
 
@@ -484,7 +480,7 @@ impl RemoteHosts {
 
     /// The handle that signs node permissions; empty until a grant key is kept.
     pub(crate) fn grant_keys(&self) -> &crate::grant_key::GrantKeys {
-        &self.8
+        &self.7
     }
     /// An empty registry whose enrollment signs with `source` (none: no CA yet).
     pub(crate) fn from_source(source: Option<Arc<dyn crate::ca::CaKeySource>>) -> Self {
@@ -496,17 +492,16 @@ impl RemoteHosts {
             false,
             crate::remote_inventory::InventoryChanges::default(),
             Arc::default(),
-            Arc::default(),
             crate::grant_key::GrantKeys::default(),
             None,
-            #[cfg(any(feature = "mesh", feature = "ssh", test))]
+            #[cfg(any(feature = "mesh", test))]
             Arc::default(),
         )
     }
     /// The same registry, offering `feed` to each host as it links (U5 S3, #801).
     #[must_use]
     pub(crate) fn with_roster_feed(mut self, feed: Option<crate::auth::RosterFeed>) -> Self {
-        self.9 = feed;
+        self.8 = feed;
         self
     }
     /// This handle without a strong hold on the host registry, for node channels (#1116).
@@ -584,11 +579,10 @@ impl RemoteHosts {
     pub(crate) fn ca_source(&self) -> Option<Arc<dyn crate::ca::CaKeySource>> {
         self.1.clone()
     }
-    /// The live link of host `id`, which a root upgrade binds itself to
-    /// (D376, J415 R7): its actor, its uid, the exact certificate it was
-    /// admitted with, and its generation (which changes when another link
-    /// replaces it). `None` when the host has no live link.
-    #[cfg(any(feature = "ssh", test))]
+    /// The live link of device `id`: its actor, its uid, the exact certificate
+    /// it was admitted with, and its generation (which changes when another
+    /// link replaces it). `None` when the device has no live link.
+    #[cfg(test)]
     pub(crate) async fn binding(&self, id: Uuid) -> Option<(EmbeddedAgent, u32, [u8; 32], Uuid)> {
         let hosts = self.0.lock().await;
         let host = hosts.get(&id)?;
@@ -602,22 +596,6 @@ impl RemoteHosts {
         })
     }
 
-    /// The current link generation of host `id`, if it has a live link.
-    #[cfg(any(feature = "ssh", test))]
-    pub(crate) async fn generation(&self, id: Uuid) -> Option<Uuid> {
-        let hosts = self.0.lock().await;
-        hosts
-            .get(&id)
-            .filter(|host| host.authority.permits())
-            .map(|host| host.generation)
-    }
-
-    /// Root upgrades' successors waiting for their driver.
-    #[cfg(any(feature = "ssh", test))]
-    pub(crate) fn successors(&self) -> &crate::remote_successor::Successors {
-        &self.7
-    }
-
     /// Snapshot active, installed host actors. The generation prevents
     /// retaining logs producer configuration across admission replacement.
     #[cfg(feature = "mesh")]
@@ -626,7 +604,7 @@ impl RemoteHosts {
             .lock()
             .await
             .iter()
-            .filter(|(_, host)| host.authority.permits() && host.authority.installed())
+            .filter(|(_, host)| host.authority.permits())
             .map(|(&id, host)| (id, host.generation, host.actor.clone()))
             .collect()
     }
@@ -643,6 +621,7 @@ impl RemoteHosts {
             .collect()
     }
 
+    /// The live link of device `id`, if it has one.
     pub(crate) async fn actor(&self, id: Uuid) -> Option<EmbeddedAgent> {
         self.0
             .lock()
@@ -650,64 +629,6 @@ impl RemoteHosts {
             .get(&id)
             .filter(|host| host.authority.permits())
             .map(|host| host.actor.clone())
-    }
-    #[cfg(feature = "ssh")]
-    pub(crate) async fn cancelled(&self, id: Uuid) {
-        let Some(mut changed) = self
-            .0
-            .lock()
-            .await
-            .get(&id)
-            .map(|host| host.changed.subscribe())
-        else {
-            return;
-        };
-        loop {
-            let Some(authority) = self
-                .0
-                .lock()
-                .await
-                .get(&id)
-                .map(|host| host.authority.clone())
-            else {
-                return;
-            };
-            if !authority.permits() {
-                return;
-            }
-            tokio::select! {
-                () = authority.cancelled() => {},
-                result = changed.changed() => { if result.is_err() { return; } },
-            }
-        }
-    }
-    #[cfg(feature = "ssh")]
-    pub(crate) async fn stop_provisioning(&self) -> io::Result<()> {
-        let actors = {
-            let mut hosts = self.0.lock().await;
-            hosts.retain(|_, host| host.authority.installed());
-            hosts
-                .values()
-                .map(|host| host.actor.clone())
-                .collect::<Vec<_>>()
-        };
-        // Installed admission can coexist briefly with an unacknowledged SSH
-        // fallback. Retire that fallback without stopping its installed role.
-        for actor in actors {
-            actor
-                .retire_ssh()
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        }
-        Ok(())
-    }
-    #[cfg(feature = "ssh")]
-    pub(crate) async fn installed(&self, id: Uuid) -> bool {
-        self.0
-            .lock()
-            .await
-            .get(&id)
-            .is_some_and(|host| host.authority.permits() && host.authority.installed())
     }
     #[cfg(test)]
     pub(crate) async fn admission_for_test(&self, id: Uuid) -> Option<AuthorityGuard> {
@@ -751,7 +672,7 @@ impl RemoteHosts {
                 peer_routes: Some(self.peer_capability()),
                 #[cfg(all(feature = "mesh", target_os = "linux"))]
                 roster_rotation: self
-                    .9
+                    .8
                     .clone()
                     .map(|feed| crate::roster_rotation::Channel::new(feed, id)),
             });
@@ -809,11 +730,7 @@ impl RemoteHosts {
         observed_ip: Option<std::net::IpAddr>,
     ) -> io::Result<()> {
         if let Some(person) = authority.cleanup_person() {
-            return deliver_login_cleanup(authority, link, person, self.9.clone()).await;
-        }
-        // A root upgrade's successor never enters the registry (J415 R2).
-        if authority.successor_authority().is_some() {
-            return crate::remote_successor::deliver(&self.7, authority, link).await;
+            return deliver_login_cleanup(authority, link, person, self.8.clone()).await;
         }
         if link.primed() {
             return self.admit_primed(authority, link).await;
@@ -873,7 +790,6 @@ impl RemoteHosts {
                 runtime.detach_node_if(&channel).await;
             }
         }
-        let rootful = authority.identity.mode == crate::enrollment::Mode::Rootful;
         if let Some(host) = hosts.get_mut(&id) {
             if host.uid != uid {
                 return Err(io::ErrorKind::PermissionDenied.into());
@@ -923,7 +839,7 @@ impl RemoteHosts {
             // The roster follower starts with the entry, before anything below can fail or be
             // cancelled: a later link reuses this entry and never starts one. It
             // ends when the entry is dropped.
-            if let Some(feed) = &self.9 {
+            if let Some(feed) = &self.8 {
                 tokio::spawn(follow_host_roster(
                     actor.downgrade(),
                     feed.clone(),
@@ -958,15 +874,6 @@ impl RemoteHosts {
         }
         if let Some(host) = hosts.get(&id) {
             host.authority.bind_login_actor(&host.actor);
-            // A promoted host's new root agent retires the rootless install
-            // and leaves standby, from the durable outbox (J415 R5).
-            if rootful {
-                tokio::spawn(crate::remote_successor::retire_predecessor(
-                    host.authority.store(),
-                    host.actor.clone(),
-                    id,
-                ));
-            }
         }
         if let Some(runtime) = runtime
             && let Some(host) = hosts.get_mut(&id)
@@ -1061,7 +968,7 @@ impl RemoteHosts {
         Retirement(tokio::spawn(async move {
             // Healthy idle has only its certificate expiry deadline, never a
             // heartbeat. Ordinary socket loss keeps the actor for offset resume.
-            if let Some(source) = source.filter(|_| authority.installed()) {
+            if let Some(source) = source {
                 tokio::select! {
                     biased;
                     () = authority.cancelled() => {},

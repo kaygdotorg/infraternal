@@ -1,0 +1,65 @@
+# path<TAB>reason<TAB>line text. Each record is one line the checker must find; see scripts/check-b78-removed.sh.
+crates/infraternal-agent/src/daemon.rs	#1147: registry-less refusal wording, reworded there	                            reply(&control, Message::Result(0, call_id, false, b"{\"error\":\"This action is unavailable during host provisioning.\"}".to_vec()))?;
+crates/infraternal-agent/src/daemon_remote_tests.rs	negative test: the seven privilege actions are refused (#1141)	    (101, "privilege.probe", "{}"),
+crates/infraternal-agent/src/daemon_remote_tests.rs	negative test: the seven privilege actions are refused (#1141)	        "privilege.key",
+crates/infraternal-agent/src/daemon_remote_tests.rs	negative test: the seven privilege actions are refused (#1141)	        "privilege.elevate",
+crates/infraternal-agent/src/daemon_remote_tests.rs	negative test: the seven privilege actions are refused (#1141)	        "privilege.pump",
+crates/infraternal-agent/src/daemon_remote_tests.rs	negative test: the seven privilege actions are refused (#1141)	        "privilege.end",
+crates/infraternal-agent/src/daemon_remote_tests.rs	negative test: the seven privilege actions are refused (#1141)	        "privilege.take_over",
+crates/infraternal-agent/src/daemon_remote_tests.rs	negative test: the seven privilege actions are refused (#1141)	        "privilege.abandon",
+crates/infraternal-agent/src/daemon_remote_tests.rs	negative test: the seven privilege actions are refused (#1141)	                br#"{"error":"This action is unavailable during host provisioning."}"#
+crates/infraternal-server/src/auth/migration_data_tests.rs	negative test: fresh_schema_has_no_tables_or_columns_of_the_removed_flows	        "SELECT name FROM sqlite_master WHERE name IN ('server_ssh_key','remote_host_bootstrap',\
+crates/infraternal-server/src/auth/migration_data_tests.rs	negative test: fresh_schema_has_no_tables_or_columns_of_the_removed_flows	         'remote_bootstrap_retirement_intents','remote_host_promotions','host_activity') ORDER BY name",
+crates/infraternal-server/src/remote_http_tests.rs	negative test: join_has_no_retirement_header	/// A system join redeemed with an old-install preference gets its invitation and nothing
+crates/infraternal-server/src/remote_http_tests.rs	negative test: join_has_no_retirement_header	/// more: the retired-install answer of the removed root upgrade is gone (#1141).
+crates/infraternal-server/src/remote_http_tests.rs	negative test: join_has_no_retirement_header	        "old-install=\"{}/1002/{}\"",
+crates/infraternal-server/src/remote_http_tests.rs	negative test: join_has_no_retirement_header	            .get("infraternal-retired-install")
+crates/infraternal-server/src/runtime.rs	negative test: no_server_route_for_the_removed_flows	            "/v1/bootstrap/ssh-key",
+crates/infraternal-server/src/runtime.rs	negative test: no_server_route_for_the_removed_flows	            "/v1/bootstrap/ws",
+crates/infraternal-server/src/runtime.rs	negative test: no_server_route_for_the_removed_flows	            "/v1/bootstrap/setup/ws",
+crates/infraternal-server/src/runtime.rs	negative test: no_server_route_for_the_removed_flows	            "/v1/bootstrap/direct/ws",
+crates/infraternal-server/src/runtime.rs	negative test: no_server_route_for_the_removed_flows	            "/auth/host-promote-start",
+crates/infraternal-server/src/runtime.rs	negative test: no_server_route_for_the_removed_flows	            "/auth/host-promote-finish",
+crates/infraternal-server/src/runtime.rs	negative test: no_server_route_for_the_removed_flows	            "/auth/host-promote-status",
+crates/infraternal/tests/cli_envelope.rs	negative test: hosts_add_and_move_to_system_are_unknown_commands (orch: the one move-to-system exception)	/// `hosts add`, `agent move-to-system` and `agent nixos-module` are gone (#1140, #1141; NixOS
+crates/infraternal/tests/cli_envelope.rs	negative test: hosts_add_and_move_to_system_are_unknown_commands (orch: the one move-to-system exception)	/// upgrade's private entry points that were matched before the parser (`__privilege-relay`,
+crates/infraternal/tests/cli_envelope.rs	negative test: hosts_add_and_move_to_system_are_unknown_commands (orch: the one move-to-system exception)	/// `__privilege-channel`, `--promotion-retire`, `--promotion-abandon`). Each is refused
+crates/infraternal/tests/cli_envelope.rs	negative test: hosts_add_and_move_to_system_are_unknown_commands (orch: the one move-to-system exception)	fn hosts_add_and_move_to_system_are_unknown_commands() {
+crates/infraternal/tests/cli_envelope.rs	negative test: hosts_add_and_move_to_system_are_unknown_commands (orch: the one move-to-system exception)	            &["agent", "move-to-system", "--json"][..],
+crates/infraternal/tests/cli_envelope.rs	negative test: hosts_add_and_move_to_system_are_unknown_commands (orch: the one move-to-system exception)	            &["agent", "move-to-system", "--dry-run", "--json"][..],
+crates/infraternal/tests/cli_envelope.rs	negative test: hosts_add_and_move_to_system_are_unknown_commands (orch: the one move-to-system exception)	            &["agent", "nixos-module", "--json"][..],
+crates/infraternal/tests/cli_envelope.rs	negative test: hosts_add_and_move_to_system_are_unknown_commands (orch: the one move-to-system exception)	            &["__privilege-relay", "--json"][..],
+crates/infraternal/tests/cli_envelope.rs	negative test: hosts_add_and_move_to_system_are_unknown_commands (orch: the one move-to-system exception)	            &["__privilege-channel", "--json"][..],
+crates/infraternal/tests/cli_envelope.rs	negative test: hosts_add_and_move_to_system_are_unknown_commands (orch: the one move-to-system exception)	            &["--promotion-retire", host, "1000", "--json"][..],
+crates/infraternal/tests/cli_envelope.rs	negative test: hosts_add_and_move_to_system_are_unknown_commands (orch: the one move-to-system exception)	            &["--promotion-abandon", uuid, uuid, "--json"][..],
+apps/tracer/test/removed-entries.spec.ts	negative test: the tracer walks the removed entries and sees zero requests to these routes	 * Every route the removed flows used. The whole `/v1/bootstrap/` prefix was the server-driven add-device surface (ssh-key,
+apps/tracer/test/removed-entries.spec.ts	negative test: the tracer walks the removed entries and sees zero requests to these routes	 * discovery, credential, host-key, direct and the setup and provisioning sockets), and the three `host-promote` calls were the
+apps/tracer/test/removed-entries.spec.ts	negative test: the tracer walks the removed entries and sees zero requests to these routes	  return pathname.startsWith("/v1/bootstrap/")
+apps/tracer/test/removed-entries.spec.ts	negative test: the tracer walks the removed entries and sees zero requests to these routes	    || ["/auth/host-promote-start", "/auth/host-promote-finish", "/auth/host-promote-status"].includes(pathname);
+apps/tracer/real/removed-entries-census.spec.ts	negative test #1140: the tracer census counts requests to the removed add-device routes	const BOOTSTRAP = "/v1/bootstrap";
+apps/tracer/real/removed-entries-census.spec.ts	negative test #1141: the tracer census counts requests to the removed upgrade relay routes	const PRIVILEGE = "/remote/hosts/privilege";
+apps/tracer/real/removed-entries-census.spec.ts	negative test #1141: the tracer census counts requests to the removed upgrade approval routes	const PROMOTE = ["/auth/host-promote-start", "/auth/host-promote-finish", "/auth/host-promote-status"] as const;
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.start",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.start-fresh",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.retry",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.confirm-host-key",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.replay",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.setup-watch",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    "ssh.setup-retry",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "remote.host.promote",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.probe",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.key",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.elevate",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.pump",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.end",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.take_over",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	    "privilege.abandon",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	        "/v1/bootstrap/ssh-key",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	        "/v1/bootstrap/ws",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	        "/v1/bootstrap/setup/ws",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	        "/v1/bootstrap/direct/ws",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    for path in ["/v1/bootstrap/ws", "/v1/bootstrap/setup/ws"] {
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1140	    for path in ["/v1/bootstrap/ws", "/v1/bootstrap/direct/ws"] {
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	        ("/auth/host-promote-start", json!({"host_id": host})),
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	            "/auth/host-promote-finish",
+crates/infraternal-server/src/removed_surfaces_tests.rs	negative test #1141	        ("/auth/host-promote-status", json!({"token": random()})),

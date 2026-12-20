@@ -204,7 +204,7 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
   const query = new URLSearchParams(location.search);
   const prototype = query.get("proto");
   const requestedUiFont = query.get("ui");
-  const previewUiFont = prototype === "windows" || prototype === "addhost" || prototype === "clusters"
+  const previewUiFont = prototype === "windows" || prototype === "clusters"
     ? "mono"
     : requestedUiFont === "mono" || requestedUiFont === "sans" ? requestedUiFont : undefined;
   let uiFont = cachedLook?.uiFont ?? readLegacyUiFont(accountId, cachedLook?.uiFont) ?? "mono";

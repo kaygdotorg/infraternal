@@ -3,31 +3,23 @@
 import type { SessionRecord } from "../../canvas/sessions/inventory";
 import { createGroupedList, type ListGroup, type ListItem } from "../../../../../packages/ui/src/grouped-list";
 import { hostIconMarkup } from "../../../../../packages/ui/src/host-icons";
-import { ICON_KEY, ICONS } from "../../../../../packages/ui/src/icons";
-import { canRaise } from "../../canvas/sessions/privilege-hosts";
-import { hostAccessTarget, registerHostAccess } from "./host-access";
+import { ICONS } from "../../../../../packages/ui/src/icons";
 import type { RowAction } from "../../../../../packages/ui/src/row-menu";
-import type { AuthorityControl } from "../../canvas/addhost/authority-unlock";
+import type { AuthorityControl } from "../../canvas/authority/authority-unlock";
 import type { AppWindowsAdapter } from "../../canvas/appwin/adapter";
 import { hostNote } from "../../canvas/host-note";
 import { ICON, lineIcon, SESSION_ICON } from "../../canvas/views/icons";
-import type { SetupPill } from "../../canvas/addhost/setup-pill.on-demand";
-import { onDemand } from "../../on-demand";
 import type { NavigationTarget } from "../index";
 import type { MountedView, ViewContext, WindowRegistry } from "../registry";
 import { suffixRoute } from "../route";
 import { consoleTarget, isConsoleHostId, newTerminalItem, newTerminalTarget, terminalIdentity, terminalRoute, terminalTarget } from "./console-targets";
 import { consoleHosts, mountTerminal, type TerminalServices } from "./console-terminal";
 import { registerDesktopWindows } from "./desktop-windows";
-import type { HostSetupHandoffs } from "./add-host.on-demand";
 
 /** Signed-in services shared with the existing product, scoped to the account. */
 export interface ConsoleServices extends TerminalServices {
   readonly authority?: AuthorityControl;
   readonly appWindows?: AppWindowsAdapter;
-  readonly setupHandoffs?: HostSetupHandoffs;
-  /** The account manages hosts, so a rootless host is offered "Allow full access" (#824). Absent: never offered. */
-  readonly canManageHosts?: () => boolean;
   /** Read-only lookup for the server-recorded infraternal agent on your server (#901). */
   readonly ownDevice?: { readonly get: () => string | undefined; readonly ready?: () => boolean };
 }
@@ -57,8 +49,6 @@ export function registerConsole(registry: WindowRegistry, services: ConsoleServi
     mount: (context) => mountTerminalWindow(context, services),
   });
   if (services.appWindows) registerDesktopWindows(registry, services.sessions, services.appWindows);
-  const canManageHosts = services.canManageHosts;
-  if (canManageHosts) registerHostAccess(registry, { sessions: services.sessions, canManageHosts });
 }
 
 /** Supplies existing shell sessions to the sidebar and Search from the live census. */
@@ -92,7 +82,7 @@ interface ConsoleRow {
 }
 
 /** Shows every admitted terminal host, with its real sessions and only the actions it supports. */
-function mountInventory(context: ViewContext, { sessions, inventory, authority, canManageHosts }: ConsoleServices): MountedView {
+function mountInventory(context: ViewContext, { sessions, inventory, authority }: ConsoleServices): MountedView {
   const notice = document.createElement("p");
   notice.setAttribute("role", "status");
   let rows = new Map<string, ConsoleRow>();
@@ -125,10 +115,6 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority, 
         const target = newTerminalTarget(host.id);
         const item = newTerminalItem(host);
         add({ item, run: () => { if (!item.disabled) context.open(target, "beside"); } });
-      }
-      // A rootless host can be raised to full access with a password (#824, D376); the window does the rest.
-      if (canManageHosts && canRaise(host, canManageHosts())) {
-        add({ item: { id: `access:${host.id}`, title: "Allow full access", icon: ICON_KEY }, run: () => context.open(hostAccessTarget(host.id), "beside") });
       }
       for (const session of records) {
         const target = terminalTarget(host.id, session.id);
@@ -167,7 +153,6 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
   let active = false;
   let visible = true;
   let attachment: ReturnType<typeof mountTerminal>;
-  const setup = mountSetupStatus(context, services.setupHandoffs);
   /**
    * The device this window opens on. The built-in row's route (`embedded`, a window or link saved before the server
    * marked its infraternal agent on your server, #901 Q10) goes to the server-recorded `serverAgent` host's ID while there is
@@ -201,7 +186,6 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
       ...(target ? { sessionId: target.sessionId } : {}),
       setTitle: (name, host) => context.setTitle(host, undefined, name),
       setStatus: (status) => context.setStatus(status),
-      setupPending: setup.pending,
       adopt: (sessionId) => context.replaceTarget(terminalTarget(hostId, sessionId)),
       openSessions: () => context.open(consoleTarget),
       close: () => context.close(),
@@ -219,28 +203,6 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
     },
     setVisible(on) { visible = on; attachment?.binding.setVisible(on); },
     setCapture(on) { if (on) attachment?.binding.focus(); },
-    dispose() { off(); setup.dispose(); attachment?.dispose(); },
+    dispose() { off(); attachment?.dispose(); },
   };
-}
-
-/** Retains install progress in the resulting terminal's existing setup pill. */
-function mountSetupStatus(context: ViewContext, handoffs: HostSetupHandoffs | undefined) {
-  const info = context.target.kind === "terminal" ? handoffs?.get(context.target.ref) : undefined;
-  if (!info) return { pending: () => false, dispose() {} };
-  handoffs?.delete(context.target.ref);
-  let setup: SetupPill | undefined;
-  let loading = true;
-  void onDemand(() => import("../../canvas/addhost/setup-pill.on-demand")).then(({ bindSetupPill, createSetupFeed }) => {
-    if (context.signal.aborted) return;
-    const root = context.pill.closest<HTMLElement>(".ui-window");
-    if (!root) return;
-    setup = bindSetupPill({ ...info, card: { root, pill: context.pill }, source: createSetupFeed({ windowId: context.id }) });
-    context.pill.addEventListener("click", (event) => {
-      if (!setup?.handlePill(event.detail ? "pointer" : "keyboard")) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    }, { capture: true, signal: context.signal });
-  }).catch(() => { /* The terminal still works if the optional setup status fails to load. */ })
-    .finally(() => { loading = false; });
-  return { pending: () => loading || setup?.isPending() === true, dispose() { setup?.dispose(); } };
 }

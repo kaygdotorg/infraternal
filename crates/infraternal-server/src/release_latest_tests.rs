@@ -2,7 +2,7 @@
 //! [224,226]: composite manifest signatures (#823) and OpenSSH channel pointer signatures.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
-use crate::release_payload::tests::{Bucket, Release};
+use crate::release_fixture::{Bucket, Release};
 use infraternal_plugin_release::descriptor::{EDGE_OPT_IN, STABLE_EMPTY};
 use infraternal_plugin_release::service::ReleaseLookup;
 use std::sync::atomic::Ordering;

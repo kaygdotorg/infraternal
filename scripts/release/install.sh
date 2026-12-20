@@ -573,7 +573,7 @@ main() {
       # awk in the C locale, so a letter range never follows the user's collation.
       if ! printf '%s\n' "$apple_team" |
         LC_ALL=C awk 'length($0) == 10 && $0 !~ /[^A-Z0-9]/ { ok = 1 } END { exit(!ok) }'; then
-        printf 'This installer cannot check who signed the Mac programs. Use the command from the Add devices screen.\n' >&2
+        printf 'This installer cannot check who signed the Mac programs. Use the join command from the user guide.\n' >&2
         exit 1
       fi
       server="${server%/}"

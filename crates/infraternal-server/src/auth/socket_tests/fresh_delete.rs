@@ -196,8 +196,6 @@ async fn mesh_delete_with_plugin_change(changes: &[bool]) {
             &f.auth,
             &people,
             None,
-            #[cfg(all(feature = "ssh", feature = "remote"))]
-            None,
             &f.session,
             request,
             str_field(&start, "ceremony"),
@@ -310,8 +308,6 @@ async fn mesh_disable_preserves_an_accepted_deletion_commit() {
             .approval_finish(
                 &auth,
                 &removal,
-                None,
-                #[cfg(all(feature = "ssh", feature = "remote"))]
                 None,
                 &session,
                 &request,

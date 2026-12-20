@@ -42,15 +42,13 @@ use tokio::sync::oneshot;
 /// The pre-sent QUIC greeting and daemon greeting must serialize identically:
 /// the control adapter consumes the daemon's greeting only after exact comparison.
 ///
-/// The pre-sent greeting is always an enrolled device's leg B, which answers the device-side
-/// readiness check, so [`DEVICE_READINESS`] is set here. [`BROWSER_PEER`] is set too, wherever
-/// this build has browser mesh peers; the QUIC client clears it again when its loop will have
-/// no identity home and so serve none (#801 U5). The daemon's own greeting keeps each bit only
-/// when its channel loop really serves it (see [`writer`]), so the embedded agent never claims
-/// browser peers and the first-prompt image claims neither.
+/// The pre-sent greeting is always an enrolled device's leg B, so [`BROWSER_PEER`] is set here
+/// wherever this build has browser mesh peers; the QUIC client clears it again when its loop
+/// will have no identity home and so serve none (#801 U5). The daemon's own greeting keeps the
+/// bit only when its channel loop really serves it (see [`writer`]), so neither the embedded
+/// agent nor the first-prompt image claims browser peers.
 pub(crate) fn hello_capabilities(native: bool, renewal: bool, identity_rotation: bool) -> u64 {
     BROWSER_PEER
-        | DEVICE_READINESS
         | infraternal_plugin_api::channel::SERVER_PATH_PROPOSALS
         | if native {
             infraternal_plugin_api::channel::REMOTE_WRITER_BINDING
@@ -80,16 +78,6 @@ pub(crate) const BROWSER_PEER: u64 = infraternal_plugin_api::channel::BROWSER_PE
 /// No browser mesh peers in this build: the bit is never set.
 #[cfg(not(all(feature = "remote", target_os = "linux")))]
 pub(crate) const BROWSER_PEER: u64 = 0;
-
-/// [`infraternal_plugin_api::channel::DEVICE_READINESS_CAPABILITY`] where this build's channel
-/// loop answers the device-side readiness check (Linux and macOS, #893), and 0 on platforms
-/// whose portable dispatcher does not, so they never claim it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) const DEVICE_READINESS: u64 =
-    infraternal_plugin_api::channel::DEVICE_READINESS_CAPABILITY;
-/// No device-side readiness check in this build: the bit is never set.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) const DEVICE_READINESS: u64 = 0;
 
 /// Process-wide count of approximate repaints written to the leg-B socket.
 /// Constant-space and content-free; metrics adapters can export this value.
@@ -351,7 +339,7 @@ pub(crate) const fn supports_identity_rotation(_: Option<&()>) -> bool {
 /// The Hello bits a channel loop sets from its own `wire_caps`, never from
 /// [`hello_capabilities`]: each is claimed only where that loop serves it.
 const LOOP_CAPABILITIES: u64 =
-    infraternal_plugin_api::channel::SERVER_PATH_PROPOSALS | BROWSER_PEER | DEVICE_READINESS;
+    infraternal_plugin_api::channel::SERVER_PATH_PROPOSALS | BROWSER_PEER;
 
 /// Write the Hello, then every queued message to `socket`, control replies first, until the queues close.
 pub(crate) async fn writer(
@@ -371,8 +359,8 @@ pub(crate) async fn writer(
             0,
             &Frame::Hello {
                 version: 1,
-                // Server-path proposals, the browser-peer bit and the readiness bit come from
-                // this loop's own `wire_caps`: only a loop that serves each one sets it.
+                // Server-path proposals and the browser-peer bit come from this loop's own
+                // `wire_caps`: only a loop that serves each one sets it.
                 caps: crate::daemon::hello_capabilities(
                     socket.native_stream_id().is_some(),
                     renewal,

@@ -731,13 +731,13 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
   const next = (): void => { if (current()) void showOwnDeviceStep(displayName, true, undefined, { instant: false }); };
   // Whether the server has no device connections yet, so a refusal says "set up" rather than "unlock".
   let settingUp = false;
-  let modules: [typeof import("./device-connections-step.on-demand"), typeof import("./canvas/addhost/authority.on-demand"), typeof import("./canvas/addhost/authority-run.on-demand"), typeof import("./canvas/addhost/service")];
+  let modules: [typeof import("./device-connections-step.on-demand"), typeof import("./canvas/authority/authority.on-demand"), typeof import("./canvas/authority/authority-run.on-demand"), typeof import("./canvas/authority/authority-service")];
   try {
     modules = await Promise.all([
       onDemand(() => import("./device-connections-step.on-demand")),
-      onDemand(() => import("./canvas/addhost/authority.on-demand")),
-      onDemand(() => import("./canvas/addhost/authority-run.on-demand")),
-      onDemand(() => import("./canvas/addhost/service")),
+      onDemand(() => import("./canvas/authority/authority.on-demand")),
+      onDemand(() => import("./canvas/authority/authority-run.on-demand")),
+      onDemand(() => import("./canvas/authority/authority-service")),
     ] as const);
   } catch {
     // Without its code the card can't be drawn: it is an offer, not a gate. The terminal says what is missing if the
@@ -766,7 +766,7 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
   const hooks: import("./device-connections-step.on-demand").DeviceConnectionsStepHooks = {
     // The same ceremony and failure words as the palette row, Settings and the add-device card (authority-run).
     confirm: async () => {
-      const result = await run.runUnlock({ unlockAuthority: ceremony.unlockAuthority } as import("./canvas/addhost/service").ProvisioningService);
+      const result = await run.runUnlock({ unlockAuthority: ceremony.unlockAuthority } as import("./canvas/authority/authority-service").AuthorityService);
       return !result.ok && settingUp ? { ok: false, message: ceremony.inSetUpWords(result.message) } : result;
     },
     done: () => {
@@ -797,7 +797,7 @@ async function showDeviceConnectionsStep(displayName: string, instant: boolean):
   const check = async (): Promise<void> => {
     const mine = ++attempt;
     const slow = window.setTimeout(() => { if (live && mine === attempt && current()) mount({ kind: "checking" }); }, CHECKING_SHOWN_MS);
-    let answer: import("./canvas/addhost/service").AuthorityStatus | "none" | "no-answer";
+    let answer: import("./canvas/authority/authority-service").AuthorityStatus | "none" | "no-answer";
     try {
       answer = await ceremony.authorityStatus(AbortSignal.timeout(STATUS_WAIT_MS));
     } catch (error: unknown) {

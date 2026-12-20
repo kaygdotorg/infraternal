@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use sqlx::{FromRow, Row, SqlitePool};
 use uuid::Uuid;
 
-/// Name a host from its bootstrap address, retained hostname or OS fallback, in that order.
+/// Name a host from its address, retained hostname or OS fallback, in that order. The host
+/// list passes an empty address: no host is added over SSH any more, so none has one.
 pub(crate) fn host_display_name(
     id: Uuid,
     address: &str,
@@ -69,10 +70,11 @@ impl Source {
         let mut skipped = 0;
         let has_more = loop {
             // Same authority predicate as websocket::terminal_actor. Require a
-            // binary UUID so every admitted row has a canonical cursor.
+            // binary UUID so every admitted row has a canonical cursor. The
+            // second column, the address, is always empty: no host has one.
             let after = cursor.as_ref().map(<[u8; 16]>::as_slice);
             let rows = sqlx::query(
-                "SELECT h.id,COALESCE(b.address,''),COALESCE(b.os,h.reported_os,h.device_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END,h.created_at,(SELECT MAX(s.last_seen) FROM terminal_sessions s WHERE s.remote_host_id=h.id),COALESCE(h.id=(SELECT server_agent_host_id FROM server_settings WHERE id=1),0) FROM remote_hosts h LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.owner_id=? AND h.revoked_at IS NULL AND typeof(h.id)='blob' AND length(h.id)=16 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129")
+                "SELECT h.id,'',COALESCE(h.reported_os,h.device_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END,h.created_at,(SELECT MAX(s.last_seen) FROM terminal_sessions s WHERE s.remote_host_id=h.id),COALESCE(h.id=(SELECT server_agent_host_id FROM server_settings WHERE id=1),0) FROM remote_hosts h WHERE h.owner_id=? AND h.revoked_at IS NULL AND typeof(h.id)='blob' AND length(h.id)=16 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129")
                 .bind(account).bind(after).bind(after).fetch_all(&self.pool).await
                 .map_err(|error| tracing::warn!(%error, "host inventory query failed"))?;
             let remaining = 128 - decoded.len();
@@ -134,16 +136,6 @@ impl Source {
         {
             changed.any |= result.rows_affected() > 0;
         }
-        if let Some(os) = os
-            && let Ok(result) = sqlx::query("UPDATE remote_host_bootstrap SET os=? WHERE host_id=? AND os IS NOT ? AND EXISTS(SELECT 1 FROM remote_hosts WHERE id=host_id AND revoked_at IS NULL)")
-                .bind(os)
-                .bind(id.as_bytes().as_slice())
-                .bind(os)
-                .execute(&mut *tx)
-                .await
-        {
-            changed.any |= result.rows_affected() > 0;
-        }
         if tx.commit().await.is_err() {
             return FactChanges::default();
         }
@@ -152,9 +144,7 @@ impl Source {
 
     /// Records the OS the host's infraternal agent named in its Hello (#146, D349).
     ///
-    /// A host that joined by invitation has no SSH bootstrap row, so this is the
-    /// only place its OS is known; the host list prefers the bootstrap's richer
-    /// name when both exist. `os` is one of the fixed names from
+    /// This is the only place a host's OS is known. `os` is one of the fixed names from
     /// `infraternal_agent::host_os::reported_os`, never free text from the host.
     /// A storage failure only leaves the old value; the next link tries again.
     async fn save_reported_os(&self, id: Uuid, os: &'static str) {
@@ -416,7 +406,13 @@ mod tests {
     #[tokio::test]
     async fn admitted_hosts_are_account_scoped_offline_and_revocation_filtered() {
         let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
-        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,os) VALUES(?,'operator@worker','Debian GNU/Linux')").bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
+        sqlx::query(
+            "UPDATE remote_hosts SET hostname='worker',reported_os='Debian GNU/Linux' WHERE id=?",
+        )
+        .bind(host.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('other',0,'fixture','other','Other')").execute(&pool).await.unwrap();
         let foreign = Uuid::from_u128(43);
         sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'other','rootless',1002,100)").bind(foreign.as_bytes().as_slice()).execute(&pool).await.unwrap();
@@ -431,7 +427,7 @@ mod tests {
         let owner = source.list("owner", None).await.unwrap();
         assert_eq!(owner["hosts"][0]["id"], host.to_string());
         assert_eq!(owner["hosts"][0]["name"], "worker");
-        assert_eq!(owner["hosts"][0]["user"], "operator");
+        assert_eq!(owner["hosts"][0]["user"], Value::Null);
         assert_eq!(owner["hosts"][0]["os"], "Debian GNU/Linux");
         assert_eq!(owner["hosts"][0]["online"], false);
         assert_eq!(
@@ -445,8 +441,7 @@ mod tests {
             json!([])
         );
     }
-    /// An invitation host has no SSH bootstrap row; the OS its agent named in
-    /// the Hello is what the canvas sees, and a bootstrap name still wins (#146).
+    /// The OS a host's agent named in the Hello is what the canvas sees (#146).
     #[tokio::test]
     async fn invitation_hosts_list_the_os_their_agent_reported() {
         let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
@@ -466,11 +461,39 @@ mod tests {
             source.list("owner", None).await.unwrap()["hosts"][0]["os"],
             "macOS"
         );
-        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,os) VALUES(?,'operator@worker','Debian GNU/Linux')").bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
-        assert_eq!(
-            source.list("owner", None).await.unwrap()["hosts"][0]["os"],
-            "Debian GNU/Linux"
-        );
+    }
+    /// A host is named from the facts it reported (#1140): its hostname when it has one,
+    /// else the family of its reported OS with the start of its id, else `host` with it.
+    #[tokio::test]
+    async fn inventory_names_from_reported_facts() {
+        let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+        let source = Source {
+            pool: pool.clone(),
+            hosts: RemoteHosts::default(),
+            push: None,
+            #[cfg(feature = "mesh")]
+            mesh: None,
+        };
+        let six: String = host.simple().to_string().chars().take(6).collect();
+        let first = |page: Value| page["hosts"][0].clone();
+        let named = first(source.list("owner", None).await.unwrap());
+        assert_eq!(named["name"], format!("host-{six}"));
+        sqlx::query("UPDATE remote_hosts SET reported_os='Debian GNU/Linux' WHERE id=?")
+            .bind(host.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let named = first(source.list("owner", None).await.unwrap());
+        assert_eq!(named["name"], format!("linux-{six}"));
+        assert_eq!(named["os"], "Debian GNU/Linux");
+        sqlx::query("UPDATE remote_hosts SET hostname='build-01' WHERE id=?")
+            .bind(host.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let named = first(source.list("owner", None).await.unwrap());
+        assert_eq!(named["name"], "build-01");
+        assert_eq!(named["address"], Value::Null);
     }
     /// #337 (D339): an agent that reports no hostname still gets a name from the OS it reported, `<os>-<6 id
     /// characters>`, and `host-<id>` only when no OS was reported at all (an old agent).
@@ -654,7 +677,7 @@ mod tests {
     #[tokio::test]
     async fn host_list_last_seen_uses_covering_index_without_scanning_sessions() {
         let (_, pool, _) = crate::enrollment::authority::tests::enrolled().await;
-        let query = "EXPLAIN QUERY PLAN SELECT h.id,COALESCE(b.address,''),COALESCE(b.os,h.reported_os,h.device_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END,h.created_at,(SELECT MAX(s.last_seen) FROM terminal_sessions s WHERE s.remote_host_id=h.id) FROM remote_hosts h LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.owner_id=? AND h.revoked_at IS NULL AND typeof(h.id)='blob' AND length(h.id)=16 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129";
+        let query = "EXPLAIN QUERY PLAN SELECT h.id,'',COALESCE(h.reported_os,h.device_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END,h.created_at,(SELECT MAX(s.last_seen) FROM terminal_sessions s WHERE s.remote_host_id=h.id) FROM remote_hosts h WHERE h.owner_id=? AND h.revoked_at IS NULL AND typeof(h.id)='blob' AND length(h.id)=16 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129";
         let plan_rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(query)
             .bind("owner")
             .bind(Option::<&[u8]>::None)
@@ -725,7 +748,7 @@ mod tests {
             #[cfg(feature = "mesh")]
             mesh: None,
         };
-        let eqp_sql = "EXPLAIN QUERY PLAN SELECT h.id,COALESCE(b.address,''),COALESCE(b.os,h.reported_os,h.device_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END,h.created_at,(SELECT MAX(s.last_seen) FROM terminal_sessions s WHERE s.remote_host_id=h.id) FROM remote_hosts h LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.owner_id=? AND h.revoked_at IS NULL AND typeof(h.id)='blob' AND length(h.id)=16 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129";
+        let eqp_sql = "EXPLAIN QUERY PLAN SELECT h.id,'',COALESCE(h.reported_os,h.device_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END,h.created_at,(SELECT MAX(s.last_seen) FROM terminal_sessions s WHERE s.remote_host_id=h.id) FROM remote_hosts h WHERE h.owner_id=? AND h.revoked_at IS NULL AND typeof(h.id)='blob' AND length(h.id)=16 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129";
 
         for (label, drop_first) in [("BEFORE (no index)", true), ("AFTER (with index)", false)] {
             if drop_first {
@@ -810,9 +833,9 @@ mod pagination_tests {
         assert!(page["next"].is_null());
     }
 
-    /// Every host appears on exactly one page, however long its address.
+    /// Every host appears on exactly one page, however long its reported OS.
     #[tokio::test]
-    async fn long_destinations_stay_bounded_and_all_pages_are_complete() {
+    async fn long_host_facts_stay_bounded_and_all_pages_are_complete() {
         let (_, pool, _) = crate::enrollment::authority::tests::enrolled().await;
         let mut tx = pool.begin().await.unwrap();
         for serial in 100_u128..1100 {
@@ -821,9 +844,9 @@ mod pagination_tests {
             fingerprint[..16].copy_from_slice(id.as_bytes());
             sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootless',1002,100)").bind(id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
             sqlx::query("INSERT INTO remote_certificates(fingerprint,host_id,issuer_fingerprint,public_key,not_before,not_after,execution_uid) VALUES(?1,?2,zeroblob(32),zeroblob(32),100,604900,(SELECT execution_uid FROM remote_hosts WHERE id=?2))").bind(fingerprint).bind(id.as_bytes().as_slice()).execute(&mut *tx).await.unwrap();
-            sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,?)")
+            sqlx::query("UPDATE remote_hosts SET reported_os=? WHERE id=?")
+                .bind("x".repeat(1000))
                 .bind(id.as_bytes().as_slice())
-                .bind(format!("user@{}", "x".repeat(1000)))
                 .execute(&mut *tx)
                 .await
                 .unwrap();

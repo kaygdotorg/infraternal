@@ -8,10 +8,8 @@ import { CLOSE_SESSION_GONE, encodeMuxedFrame, WebSocketFrameDecoder, type WireF
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { QueryReplies } from "./query-replies-double";
 import { terminalFixtures } from "./terminal-fixtures";
-import { handleBootstrapHttp, serveProvisioning } from "./provisioning-double";
-import { serveSetup } from "./setup-double";
 import { DOUBLE_HOSTNAME } from "./double-hostname";
-import { addHostFixtures, prototypeHosts } from "./prototype-fixtures";
+import { prototypeHosts } from "./prototype-fixtures";
 import { sessionDevices, sessionHosts } from "./session-fixtures";
 import { docsStartupReply, docsTerminalOutput } from "./docs-fixtures";
 import { forDocs, renameDataset } from "../docs-dataset";
@@ -252,23 +250,6 @@ let socketCloseCount = 0;
 
 server.on("upgrade", (request, socket, head) => {
   const path = new URL(request.url ?? "/", `http://${request.headers.host ?? `${HOST}:${PORT}`}`).pathname;
-  if (path === "/v1/bootstrap/ws" || path === "/v1/bootstrap/setup/ws") {
-    // Same admission as the real route: exact Origin (403), then the unlocked owner session (401).
-    const status = !sameOrigin(request) ? "403 Forbidden" : !isAuthenticated(request) ? "401 Unauthorized" : undefined;
-    if (status) {
-      socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-      socket.destroy();
-      return;
-    }
-    webSockets.handleUpgrade(request, socket, head, (webSocket) => {
-      if (path === "/v1/bootstrap/setup/ws") serveSetup(webSocket);
-      else serveProvisioning(webSocket, request, () => {
-        session = createSession(); earlySessions.set(session.sessionIdText, session);
-        return session.sessionIdText;
-      });
-    });
-    return;
-  }
   if (path === "/__mock/private-relay") {
     // The fake device's end of a private tunnel (private-path-double.ts): it states its device and key, then speaks the
     // same terminal wire as /v1/ws. One relay connection per lease, for the signed-in owner only.
@@ -512,7 +493,6 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
     return sendJson(response, 503, {});
   }
   if (await appwinHttp(request, response, url.pathname, readJson, sendJson)) return;
-  if (await handleBootstrapHttp(request, response, url.pathname, sameOrigin(request) || request.method === "GET" ? isAuthenticated(request) : false)) return;
   if (request.method === "GET" && url.pathname === "/__mock/proto/windows") {
     return sendJson(response, 200, { hosts: prototypeHosts });
   }
@@ -522,9 +502,6 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
     if (delay) await new Promise((done) => setTimeout(done, delay));
     if (url.searchParams.get("fail") === "1") return sendJson(response, 503, { error: "session list unavailable" });
     return sendJson(response, 200, { hosts: sessionHosts, devices: sessionDevices });
-  }
-  if (request.method === "GET" && url.pathname === "/__mock/proto/addhost") {
-    return sendJson(response, 200, { hosts: addHostFixtures });
   }
   // The account's toolbar layout (account default, shared by every device). The real server stores it per account.
   if (url.pathname === "/__mock/account/toolbar") {
@@ -1021,7 +998,7 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
   if (request.method !== "GET" && request.method !== "HEAD") {
     return sendJson(response, 404, { error: "not found" });
   }
-  if ((url.pathname === "/" || url.pathname === "/index.html") && ["windows", "addhost", "clusters", "product"].includes(url.searchParams.get("proto") ?? "") && (!previewSignedOut || url.searchParams.has("fresh"))) {
+  if ((url.pathname === "/" || url.pathname === "/index.html") && ["windows", "clusters", "product"].includes(url.searchParams.get("proto") ?? "") && (!previewSignedOut || url.searchParams.has("fresh"))) {
     previewSignedOut = false;
     if (!owner) owner = makeMockOwner();
     const token = newToken();

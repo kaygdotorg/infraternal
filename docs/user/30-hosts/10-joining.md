@@ -1,11 +1,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Role: user guide for joining a Linux device with `infraternal up` (passkey approval, installed files and services, Linux firewall unit), and how Macs will join from the next release (D544). Published at /docs/hosts/joining/. -->
+<!-- Role: user guide for joining a Linux device with `infraternal up` (passkey approval, installed files and services, Linux firewall unit), how Macs will join from the next release (D544), and that a device cannot be added over SSH or moved to the system service today (#1140, #1141). Published at /docs/hosts/joining/. -->
 # Joining a device
 
 Run `infraternal up` on a Linux device to add it to your server with a single passkey approval in your browser.
 
 > [!NOTE] What works today
-> **Works:** joining Linux devices (systemd) with `infraternal up`.
+> **Works:** joining Linux devices (systemd) with `infraternal up`, run on the device itself. This is the only way to add a device.
+> **Not available:** adding a device over SSH from the app or the server.
 > **Next release:** joining Macs. The macOS sections below describe how that will work.
 > **Planned:** joining Windows devices as a Windows service.
 
@@ -79,7 +80,7 @@ infraternal up --system https://infra.example.org
 
 Root mode asks for `sudo` once and installs a system `LaunchDaemon` instead of a per-user `LaunchAgent`.
 
-A Mac in root mode stays on the mesh, but infraternal opens no shells on it: a root infraternal agent opens logins only where systemd can prove that a revoked login is gone, and macOS has no systemd. To open shells on a Mac, use user mode. The web install wizard always joins a Mac in user mode.
+A Mac in root mode stays on the mesh, but infraternal opens no shells on it: a root infraternal agent opens logins only where systemd can prove that a revoked login is gone, and macOS has no systemd. To open shells on a Mac, use user mode.
 
 Without `sudo`, `infraternal status` shows the root-mode service as running but can't read its details. Run `sudo infraternal status` to see them.
 
@@ -99,16 +100,12 @@ The approval page shows the device's name, its type, the account it joins and th
 
 After the approval the phone keeps its join, also across restarts. **Disconnect** and **Connect** turn the VPN off and on without a new approval. **Forget this device** erases the phone's key; joining again adds a new device, so remove the old one on the web. The phone says **Connected** only when another device has answered recently; otherwise it shows **Signed in, no peer path yet** and lists the address and last handshake of each device. The phone's certificate lasts 7 days. After that, join again.
 
-## Giving a device full access
+## Moving a device to the system service
 
-A device added without root runs its infraternal agent as your user. To move it to the system service, open **Console**, choose **Allow full access** under the device (or search for "Allow full access on" and its name), and confirm.
+> [!NOTE] What works today
+> **Not available:** moving a device whose infraternal agent runs as your user to the system service. Neither the app, the server nor another device can do it.
 
-The device decides what it asks for: your own password when you may use `sudo` or `doas` there, or the root password when you may not. With passwordless `sudo` you only confirm. Either way you also confirm with your passkey. The password is sealed in your browser to a one-use key of that device's infraternal agent; the server only passes on bytes it can't read, and nothing stores or logs it.
-
-- Close the open terminals on the device first; the upgrade refuses while any are open.
-- After two wrong passwords the device waits before the next try, so its account is never locked.
-- If the install fails halfway, the device is put back as it was.
-- A Mac keeps its user-mode infraternal agent; see [What gets installed on macOS](#what-gets-installed-on-macos).
+On Linux this never comes up: `infraternal up` always installs the system service. A Mac joined in user mode stays in user mode; see [What gets installed on macOS](#what-gets-installed-on-macos).
 
 ## Uninstall from this device
 

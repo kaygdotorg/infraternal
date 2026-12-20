@@ -45,18 +45,6 @@ type EnrollmentService = ();
 type RemoteService = ();
 #[cfg(not(feature = "remote"))]
 type RemoteListeners = ();
-#[cfg(feature = "ssh")]
-type BootstrapFactory = crate::bootstrap_runtime::BootstrapFactory;
-#[cfg(not(feature = "ssh"))]
-type BootstrapFactory = ();
-#[cfg(feature = "ssh")]
-type PayloadWarmup = infraternal_plugin_ssh::bootstrap::Bootstrap;
-#[cfg(not(feature = "ssh"))]
-type PayloadWarmup = ();
-#[cfg(feature = "ssh")]
-type KeyInitialization = crate::bootstrap_runtime::KeyInitialization;
-#[cfg(not(feature = "ssh"))]
-type KeyInitialization = ();
 
 /// How the embedded infraternal agent starts in each install scope (D436, #892).
 #[cfg(any(target_os = "linux", test))]
@@ -292,7 +280,7 @@ async fn bind_listener_with_retry(
 ///
 /// Returns a sanitized startup, storage, migration, TLS, or listener error.
 pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
-    serve_inner(config, None, None, None, None, None).await
+    serve_inner(config, None, None, None).await
 }
 
 /// Start with the caller's compiled infraternal agent action catalog, preserving the production adapter.
@@ -302,7 +290,7 @@ pub async fn serve_with_plugin_descriptors(
     config: ServerConfig,
     catalog: &'static [&'static PluginDescriptor],
 ) -> Result<(), ServerError> {
-    serve_inner(config, None, None, None, None, Some(catalog)).await
+    serve_inner(config, None, None, Some(catalog)).await
 }
 
 /// Mount host enrollment using the trusted runtime's D168 signing source.
@@ -313,7 +301,7 @@ pub async fn serve_with_enrollment(
     config: ServerConfig,
     enrollment: Option<EnrollmentService>,
 ) -> Result<(), ServerError> {
-    serve_inner(config, enrollment, None, None, None, None).await
+    serve_inner(config, enrollment, None, None).await
 }
 
 /// Serve enrollment, host transports and browser routing using trusted D168 sources.
@@ -324,33 +312,7 @@ pub async fn serve_with_remote(
     config: ServerConfig,
     remote: crate::remote_runtime::RemoteService,
 ) -> Result<(), ServerError> {
-    serve_inner(
-        config,
-        Some(remote.enrollment.clone()),
-        Some(remote),
-        None,
-        None,
-        None,
-    )
-    .await
-}
-
-/// Preserve one startup path for independent remote and SSH components.
-#[cfg(feature = "ssh")]
-pub(crate) async fn serve_with_bootstrap(
-    config: ServerConfig,
-    factory: Option<BootstrapFactory>,
-) -> Result<(), ServerError> {
-    serve_with_key_setup(config, factory, None).await
-}
-
-#[cfg(feature = "ssh")]
-pub(crate) async fn serve_with_key_setup(
-    config: ServerConfig,
-    factory: Option<BootstrapFactory>,
-    key_setup: Option<KeyInitialization>,
-) -> Result<(), ServerError> {
-    serve_inner(config, None, None, factory, key_setup, None).await
+    serve_inner(config, Some(remote.enrollment.clone()), Some(remote), None).await
 }
 
 /// The server's whole life: open the database and auth, build the router,
@@ -361,23 +323,13 @@ async fn serve_inner(
     config: ServerConfig,
     enrollment: Option<EnrollmentService>,
     remote: Option<RemoteService>,
-    factory: Option<BootstrapFactory>,
-    key_setup: Option<KeyInitialization>,
     catalog: Option<&'static [&'static PluginDescriptor]>,
 ) -> Result<(), ServerError> {
     configure_logging(false);
     #[cfg(feature = "remote")]
     crate::ca_memory::initialize_private_key_memory_for(&config.data_dir)?;
-    let (app, _listeners, warmup, auth) = build_router_core(
-        config.clone(),
-        None,
-        enrollment,
-        remote,
-        factory,
-        key_setup,
-        catalog,
-    )
-    .await?;
+    let (app, _listeners, auth) =
+        build_router_core(config.clone(), None, enrollment, remote, catalog).await?;
     let setup_socket = start_setup_token_socket(&config.data_dir, &auth).await?;
     tracing::info!(
         listen = %config.listen,
@@ -403,7 +355,6 @@ async fn serve_inner(
             listener
                 .set_nonblocking(true)
                 .map_err(ServerError::Listener)?;
-            warm_payloads(warmup);
             axum_server::from_tcp(listener)
                 .map_err(ServerError::Listener)?
                 .acceptor(crate::server_tls::acceptor(tls_config))
@@ -412,7 +363,7 @@ async fn serve_inner(
                 .map_err(ServerError::Listener)
         } else {
             let listener = https_listener(&config.inherited, config.listen).await?;
-            serve_plain(listener, app, || warm_payloads(warmup))
+            serve_plain(listener, app)
                 .await
                 .map_err(ServerError::Listener)
         }
@@ -470,17 +421,6 @@ async fn shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-// Binding the public listener precedes optional codec work. Tests composing a
-// router alone deliberately do not launch background payload preparation.
-fn warm_payloads(warmup: Option<PayloadWarmup>) {
-    #[cfg(feature = "ssh")]
-    if let Some(bootstrap) = warmup {
-        bootstrap.warm_payloads();
-    }
-    #[cfg(not(feature = "ssh"))]
-    let _ = warmup;
-}
-
 /// Build an injected test server and request a setup token for its enrollment fixture.
 #[cfg(test)]
 pub(crate) async fn router_with_agent(
@@ -501,8 +441,7 @@ async fn build_router(
     config: ServerConfig,
     supplied_agent: Option<EmbeddedAgent>,
 ) -> Result<(Router, Auth), ServerError> {
-    let (app, _, _, auth) =
-        build_router_core(config, supplied_agent, None, None, None, None, None).await?;
+    let (app, _, auth) = build_router_core(config, supplied_agent, None, None, None).await?;
     Ok((app, auth))
 }
 
@@ -543,7 +482,6 @@ async fn remote_router(
     pool: SqlitePool,
     mut enrollment: Option<EnrollmentService>,
     remote: Option<RemoteService>,
-    trust: std::path::PathBuf,
     inherited: &crate::InheritedListeners,
     #[cfg(all(feature = "mesh", target_os = "linux"))] relay_socket: Option<std::path::PathBuf>,
 ) -> Result<
@@ -566,22 +504,6 @@ async fn remote_router(
     enrollment_store.2 = hosts.5.clone();
     enrollment_store.set_auth(auth.clone());
     crate::remote_runtime::install_move_push(&auth, &hosts);
-    // No provisioning batch survives a process restart. Consume its durable
-    // retirement intent before any listener can admit the abandoned identity.
-    enrollment_store
-        .retire_unfinished_bootstraps()
-        .await
-        .map_err(ServerError::Storage)?;
-    // No promotion driver survives a restart either: abandon every live
-    // promotion, which bars its handover; the host's relay has rolled back
-    // by itself, and a joined successor uninstalls itself (D376, R4, R5).
-    enrollment_store
-        .sweep_promotions(
-            unix_seconds().map_err(|_| ServerError::InvalidConfiguration)?,
-            true,
-        )
-        .await
-        .map_err(|_| ServerError::InvalidConfiguration)?;
     // The service manager's `remote-tcp` and `remote-udp` sockets (D436),
     // checked against the configured address; `None` binds it. They are
     // claimed here, before either kind of start, so a missing or wrong socket
@@ -716,7 +638,6 @@ async fn remote_router(
         pool.clone(),
         enrollment_store.clone(),
         hosts.clone(),
-        trust,
     );
     Ok((
         ca_api,
@@ -731,19 +652,6 @@ async fn remote_router(
     ))
 }
 
-/// Build an injected test server with custom key custody and no issued setup token.
-#[cfg(all(test, feature = "ssh"))]
-async fn build_router_with_key_setup(
-    config: ServerConfig,
-    supplied_agent: Option<EmbeddedAgent>,
-    factory: Option<BootstrapFactory>,
-    key_setup: Option<KeyInitialization>,
-) -> Result<(Router, Auth), ServerError> {
-    let (app, _, _, auth) =
-        build_router_core(config, supplied_agent, None, None, factory, key_setup, None).await?;
-    Ok((app, auth))
-}
-
 /// Keep startup ordering visible: persisted switches load before node workers
 /// attach, and admitted transports exist before their dependent server features.
 async fn build_router_core(
@@ -751,14 +659,10 @@ async fn build_router_core(
     supplied_agent: Option<EmbeddedAgent>,
     enrollment: Option<EnrollmentService>,
     remote: Option<RemoteService>,
-    factory: Option<BootstrapFactory>,
-    key_setup: Option<KeyInitialization>,
     catalog: Option<&'static [&'static PluginDescriptor]>,
-) -> Result<(Router, Option<RemoteListeners>, Option<PayloadWarmup>, Auth), ServerError> {
+) -> Result<(Router, Option<RemoteListeners>, Auth), ServerError> {
     #[cfg(not(feature = "remote"))]
     let _ = (enrollment, remote);
-    #[cfg(not(feature = "ssh"))]
-    let _ = (factory, key_setup);
     validate_config(&config)?;
     if config
         .web_root
@@ -952,7 +856,6 @@ async fn build_router_core(
         pool.clone(),
         enrollment,
         remote,
-        config.data_dir.join("ssh-trust"),
         &config.inherited,
         #[cfg(all(feature = "mesh", target_os = "linux"))]
         relay_socket,
@@ -985,48 +888,6 @@ async fn build_router_core(
             &agent, feed, host,
         ));
     }
-    #[cfg(feature = "remote")]
-    let auth_api_issuer = issuer.clone();
-    // A root upgrade's endpoints (D376, #399) share the issuer, the host
-    // registry and the promotion ledger.
-    // The terminal's `move-to-system` drives the same promotions through the auth routes (#795).
-    #[cfg(all(feature = "ssh", feature = "remote"))]
-    let promotions = match issuer.clone() {
-        Some(issuer) => Some(
-            crate::host_promotion::Promotions::new(
-                enrollment_store.clone(),
-                pool.clone(),
-                hosts.clone(),
-                issuer,
-                crate::bootstrap_runtime::promotion_payload(&config.data_dir)?,
-                "/proc/self/exe".into(),
-                config.data_dir.join("privilege"),
-            )
-            .map_err(|_| ServerError::InvalidConfiguration)?,
-        ),
-        None => None,
-    };
-    #[cfg(all(feature = "ssh", feature = "remote"))]
-    let privilege_api = promotions
-        .clone()
-        .map(|promotions| crate::host_privilege_http::router(auth.clone(), promotions));
-    #[cfg(all(feature = "ssh", feature = "remote"))]
-    let integration = issuer.map(|issuer| (issuer, hosts.clone()));
-    #[cfg(all(feature = "ssh", not(feature = "remote")))]
-    let integration = None;
-    #[cfg(all(feature = "remote", not(feature = "ssh")))]
-    let _ = issuer;
-    // Compose SSH only after the shared CA ledger and admitted transport exist.
-    #[cfg(feature = "ssh")]
-    let (bootstrap, ssh_key) = crate::bootstrap_runtime::initialize(
-        &config.data_dir,
-        &auth,
-        &pool,
-        factory,
-        key_setup,
-        integration,
-    )
-    .await?;
     let local_node = agent.clone();
     #[cfg(feature = "remote")]
     let ws_state = WebSocketState::new_with_hosts_and_public_origin(
@@ -1097,8 +958,6 @@ async fn build_router_core(
         auth.clone(),
         crate::auth::server_move::moved_to_header,
     ));
-    #[cfg(feature = "ssh")]
-    bootstrap.session_notifications(ws_state.session_notifications());
     #[cfg(not(feature = "remote"))]
     let listeners = None;
     if owns_node_workers {
@@ -1135,13 +994,11 @@ async fn build_router_core(
     #[cfg(feature = "remote")]
     let auth_api = auth::runtime_router(
         auth.clone(),
-        auth_api_issuer,
+        issuer,
         enrollment_store.clone(),
         local_node,
         hosts.clone(),
         Some(removal.clone()),
-        #[cfg(all(feature = "ssh", feature = "remote"))]
-        promotions.map(crate::host_promotion_cli::CliPromotions::new),
     );
     #[cfg(not(feature = "remote"))]
     let auth_api = auth::router(auth.clone());
@@ -1163,26 +1020,6 @@ async fn build_router_core(
     let app = app.merge(browser_mesh);
     #[cfg(feature = "remote")]
     let app = app.merge(remote_api).merge(action_api);
-    #[cfg(all(feature = "ssh", feature = "remote"))]
-    let app = match privilege_api {
-        Some(privilege_api) => app.merge(privilege_api),
-        None => app,
-    };
-    #[cfg(feature = "ssh")]
-    let warmup = Some(bootstrap.clone());
-    #[cfg(not(feature = "ssh"))]
-    let warmup = None;
-    #[cfg(all(feature = "ssh", feature = "remote"))]
-    let app = app.merge(crate::bootstrap_api::router_with_ssh_key_and_action_guard(
-        auth.clone(),
-        bootstrap,
-        ssh_key,
-        action_guard,
-    ));
-    #[cfg(all(feature = "ssh", not(feature = "remote")))]
-    let app = app.merge(crate::bootstrap_api::router_with_ssh_key(
-        &auth, bootstrap, ssh_key,
-    ));
     let app = app.layer(from_fn_with_state(auth.clone(), auth::refresh_api_cookie));
     let app = if let Some(web_root) = config.web_root {
         app.fallback_service(crate::web_assets::fallback(web_root))
@@ -1193,7 +1030,6 @@ async fn build_router_core(
     Ok((
         app.layer(from_fn_with_state(admission, source_admission)),
         listeners,
-        warmup,
         auth,
     ))
 }
@@ -2697,13 +2533,15 @@ mod tests {
         assert!(!logging_color(false, None));
     }
 
-    /// The ordinary runtime, rather than a standalone plugin router, must expose admission.
-    #[cfg(feature = "ssh")]
+    /// The routes of the removed add-a-device-over-SSH and root upgrade flows (#1140,
+    /// #1141) answer exactly as a path that never existed does, on the ordinary runtime
+    /// router, while a live route on the same router still answers. The answers are
+    /// compared whole, status and body, so a route that came back would show.
     #[tokio::test]
-    async fn production_router_exposes_bootstrap_owner_admission() {
-        use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
-        let data_dir =
-            PathBuf::from("target").join(format!("bootstrap-route-{}", uuid::Uuid::new_v4()));
+    async fn no_server_route_for_the_removed_flows() {
+        use http_body_util::BodyExt;
+
+        let data_dir = temp_dir();
         let (socket, _peer) = tokio::net::UnixStream::pair().expect("fixture socket");
         let (app, _) = router_with_agent(
             config(data_dir.clone()),
@@ -2711,28 +2549,56 @@ mod tests {
         )
         .await
         .expect("ordinary runtime router");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("fixture listener");
-        let address = listener.local_addr().expect("fixture address");
-        let serving = tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("fixture serving");
-        });
-        let mut request = format!("ws://{address}/v1/bootstrap/ws")
-            .into_client_request()
-            .expect("WebSocket handshake");
-        request.headers_mut().insert(
-            axum::http::header::ORIGIN,
-            "https://localhost:47361".parse().expect("fixture Origin"),
-        );
-        let result = connect_async(request).await;
-        serving.abort();
-        let _ = serving.await;
-        std::fs::remove_dir_all(data_dir).expect("remove fixture storage");
-        let Err(tokio_tungstenite::tungstenite::Error::Http(response)) = result else {
-            panic!("unauthenticated bootstrap must be refused");
+        let answer = |method: &'static str, path: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .header(axum::http::header::ORIGIN, "https://localhost:47361")
+                            .header(axum::http::header::CONTENT_TYPE, "application/json")
+                            .body(Body::from("{}"))
+                            .expect("fixture request"),
+                    )
+                    .await
+                    .expect("router answer");
+                let status = response.status();
+                let body = response
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("answer body")
+                    .to_bytes();
+                (status, body)
+            }
         };
-        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        let unknown_get = answer("GET", "/v1/never-existed").await;
+        let unknown_post = answer("POST", "/v1/never-existed").await;
+        for path in [
+            "/v1/bootstrap/ssh-key",
+            "/v1/bootstrap/ws",
+            "/v1/bootstrap/setup/ws",
+            "/v1/bootstrap/direct/ws",
+        ] {
+            assert_eq!(answer("GET", path).await, unknown_get, "GET {path}");
+            assert_eq!(answer("POST", path).await, unknown_post, "POST {path}");
+        }
+        let unknown_action = answer("POST", "/auth/never-existed").await;
+        for path in [
+            "/auth/host-promote-start",
+            "/auth/host-promote-finish",
+            "/auth/host-promote-status",
+        ] {
+            assert_eq!(answer("POST", path).await, unknown_action, "POST {path}");
+        }
+        let (live, _) = answer("GET", "/healthz").await;
+        assert_eq!(
+            live,
+            axum::http::StatusCode::OK,
+            "a live route still answers"
+        );
     }
 
     #[tokio::test]
@@ -3226,7 +3092,6 @@ mod tests {
             pool.clone(),
             crate::enrollment::EnrollmentStore::new(pool.clone()),
             crate::remote_runtime::RemoteHosts::default(),
-            data.join("trust"),
         );
         let app = crate::api_actions::router(
             pool.clone(),
@@ -4758,9 +4623,6 @@ mod device_code_admission_tests {
 #[path = "remote_demo_tests.rs"]
 pub(crate) mod remote_demo_tests;
 
-#[cfg(all(test, feature = "ssh"))]
-#[path = "key_runtime_tests.rs"]
-mod key_runtime_tests;
 /// Exercises the reused bounded auth window independently of HTTP clock timing.
 #[cfg(test)]
 mod temporal_admission_tests {

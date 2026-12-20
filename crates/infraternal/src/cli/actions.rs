@@ -169,7 +169,7 @@ fn cli_plugin() -> PluginDefinition {
                 "access",
                 "Explain and preview who may reach what on your server.",
             )
-            .with_group("hosts", "List, add and remove the hosts on your server.")
+            .with_group("hosts", "List and remove the devices on your server.")
             .with_group("security", "See and change your server's sign-in security.")
             .with_group("keys", "List and revoke the API keys of your account.");
     }
@@ -382,27 +382,6 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
                 [],
             ),
         ),
-        #[cfg(feature = "ssh")]
-        hosted_action(
-            infraternal_plugin_ssh::manifest::START,
-            &["hosts", "add"],
-            JsonSchema::object(
-                [
-                    (
-                        "address".to_owned(),
-                        JsonSchema::string("SSH address as user@host[:port]."),
-                    ),
-                    (
-                        "root".to_owned(),
-                        JsonSchema::boolean(
-                            "Install the infraternal agent as root; this is explicit consent.",
-                        ),
-                    ),
-                ],
-                ["address".to_owned()],
-            ),
-        )
-        .with_cli_positionals(["address"]),
         hosted_action(
             infraternal_plugin_remote::REMOVE,
             &["hosts", "remove"],
@@ -1068,15 +1047,6 @@ fn cli_guidance(id: &str) -> CliGuidance {
                 "Use a host's name or ID with `infraternal hosts remove` or `infraternal hosts forget`.",
             ]),
             ..guidance("Use this to see every host on your server, offline ones included.")
-        },
-        "ssh.start" => CliGuidance {
-            summary: Some("Install the infraternal agent on a machine over SSH."),
-            steps: Some(&[
-                "Give the machine's SSH address as user@host[:port]. This machine connects to it with your SSH setup.",
-                "The infraternal agent runs as that user. Add --root to install it as root instead.",
-                "Follow the progress until the host joins your server.",
-            ]),
-            ..guidance("Use this to add a machine you can reach over SSH to your server.")
         },
         "remote.host.remove" => CliGuidance {
             steps: Some(&[

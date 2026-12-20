@@ -1,32 +1,14 @@
-//! Exercises bounded production SSH check, config, destination, policy and diagnostic decoders [40][156], #87.
+//! Exercises bounded production SSH destination, method-receipt and diagnostic decoders [40][156], #87.
 #![no_main]
 
 use infraternal_plugin_ssh::{
     auth_evidence::MethodReceipt,
-    install::{
-        interrupted_setup_step, interrupted_transfer_step, parse_linger, parse_refusal,
-        parse_setup, parse_transfer_setup,
-    },
     model::{Destination, FailureKind, MeshEvidence},
     openssh::{classify, scan_destination},
-    previous_attempt::parse_check,
-    probe::Check,
 };
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|bytes: &[u8]| {
-    let _ = infraternal_plugin_ssh::transport::TransferChoice::parse(bytes);
-    let _ = parse_setup(bytes);
-    let _ = parse_transfer_setup(bytes);
-    for step in [
-        infraternal_plugin_ssh::model::InstallStep::Connect,
-        infraternal_plugin_ssh::model::InstallStep::Upload,
-        infraternal_plugin_ssh::model::InstallStep::Start,
-    ] {
-        let _ = parse_refusal(bytes, step);
-    }
-    let _ = interrupted_transfer_step(bytes);
-    let _ = interrupted_setup_step(bytes);
     let mut whole = MethodReceipt::default();
     whole.feed(bytes);
     let mut split = MethodReceipt::default();
@@ -61,9 +43,6 @@ fuzz_target!(|bytes: &[u8]| {
             }
         }
     }
-    if let Ok(enabled) = parse_linger(bytes) {
-        assert_eq!(bytes, if enabled { &b"yes\n"[..] } else { &b"no\n"[..] });
-    }
     let original = Destination::parse("user@fixture").unwrap();
     if let Some(endpoint) = scan_destination(&original, bytes) {
         assert!(bytes.len() <= 65536);
@@ -76,25 +55,5 @@ fuzz_target!(|bytes: &[u8]| {
     {
         assert!(text.len() <= 320);
         assert!(!endpoint.host().starts_with('-'));
-    }
-    if parse_check(bytes).is_ok() {
-        assert!(bytes.len() <= 512);
-        let mut suffix = bytes.to_vec();
-        suffix.push(b'!');
-        assert!(parse_check(&suffix).is_err());
-    }
-    if let Ok(check) = Check::parse(bytes) {
-        assert!(bytes.len() <= 256);
-        assert!(bytes.ends_with(b"\n"));
-        let mut suffix = bytes.to_vec();
-        suffix.push(b'!');
-        assert!(Check::parse(&suffix).is_err());
-        if check.uid == 0 {
-            assert!(
-                check
-                    .authorize_mode(infraternal_plugin_ssh::model::InstallMode::Rootless)
-                    .is_err()
-            );
-        }
     }
 });

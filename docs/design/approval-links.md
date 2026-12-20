@@ -37,10 +37,7 @@ host-access confirmation are separate from passkey proof.
 | `remote.host.join`, `remote.host.run`, `remote.server.serve`, `remote.host.uninstall`, `remote.server.restart` | Local or enrolled control; see machine enrollment below | Node or server operator paths | Enrolled uninstall control is internal | — | — | Local setup and uninstall bridge | Keep target-side identity and privilege checks. |
 | `remote.ca.bootstrap` | Each, CA setup or unlock ceremony | — | — | Unscoped; generic action route excludes it | — | — | Use a link to the existing browser ceremony, including client-local key derivation. |
 | `remote.ca.administrators` | Each, exact membership ceremony, despite the false descriptor flag | — | — | Unscoped | — | — | Correct the descriptor when wiring its existing proof to the shared request. |
-| `ssh.start`, rootless SSH setup | Live bootstrap session | Local `up` is separate | `hosts add` through bootstrap stream | `hosts:write` through that stream; generic action endpoint is separate | — | — | No additional tap for routine rootless setup. |
-| `ssh.start`, root install | Explicit root consent at bootstrap. D339 requires one owner tap for a root install through MCP. | Local root `up` has device approval | Hosted flag provides root consent; source has no D339 passkey gate at this admission | Scope and live authority checked; consent is a request field | — | Local setup has device approval | Bind an owner approval before remote root work starts. Reuse the exact host and intent when the stream resumes. |
-| `ssh.confirm-host-key`, `ssh.start-fresh`, `ssh.retry`, `ssh.replay`, `ssh.setup-watch`, `ssh.setup-retry` | Session-bound bootstrap controls. D319 separately requires Each for a direct connection with doubtful identity. | Separate OpenSSH client policy | Starts via bootstrap; the key caller cannot use the browser confirm route | No general dispatch; bootstrap key path does not expose browser confirmation | — | — | Audit D319 at the direct-session boundary. A host-key confirmation prompt alone is a different check. |
-| `ssh.up`, `ssh.down`, `ssh.status`, `ssh-accounts.get`, `ssh-accounts.set` | Live or feature/control boundary | Component placeholders and local settings | — | — | — | — | No fresh passkey predicate on these descriptors. |
+| `ssh-accounts.get`, `ssh-accounts.set` | Live or feature/control boundary | Local settings | — | — | — | — | No fresh passkey predicate on these descriptors. |
 | `release.update.status`, `release.update.history` | Live | `server update`, private socket | `server update --server`, saved key | `settings:read` | Listed | — | No approval link. |
 | `release.update.check`, `release.update.apply`, `release.update.rollback`, `release.update.cancel`, `release.update.settings` | Window on governed writes | D400 local operator | `server update --server`, saved key | `settings:write` and live grant | Listed | — | Ordinary admin writes under D410. Keep existing preflight and rollback checks. |
 | `release.channel.get`, `release.latest`, `release.latest.cancel` | Live scoped view/control | Local release controls | — | — | — | — | No approval link. |
@@ -79,12 +76,11 @@ action's row above.
 | Existing entry point | Browser proof today | Local CLI | Remote CLI | API key | MCP | Native | D425 gap |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Sign in, request or widen an API key | Each approval, shows exact scopes and lifetime | — | `sign-in` uses shared code, link and QR | Public request with separate poll token; existing key cannot mint authority directly | No issuance tool | Platform sign-in or device link where supported | Keep the existing grant path. Bind a scoped request to its parent actor when one asks. |
-| Join a machine, including local root install | Each device-code approval | `up` shows code/QR or opens browser | Local device asks server; SSH bootstrap is separate above | Explicit join-scoped provisioning follows D337/D342/D343 | — | macOS setup opens server approval | Reuse existing enrollment. Keep the explicit join-key provisioning policy. |
+| Join a machine, including local root install | Each device-code approval | `up` shows code/QR or opens browser | Local device asks server | Explicit join-scoped provisioning follows D337/D342/D343 | — | macOS setup opens server approval | Reuse existing enrollment. Keep the explicit join-key provisioning policy. |
 | `people-invite-rotate` | Each, exact invite | — | No rotate command in the People request list | — | — | — | Missing request adapter. |
 | Add a passkey; rotate recovery key | Each, exact D336 tap. The browser also derives and wraps key material. | — | — | — | — | — | Link to the existing browser flow. Keep derived material in the component that owns it. |
 | Security settings, API key inactivity lifetime | Each in `TapAction::SecuritySettings` | — | — | — | — | — | Missing request adapter. |
 | Delete own account; turn off security checks | Each by D333 | — | — | — | — | — | No shared action or complete management route found on the pin. Do not add a new operation in this slice. |
-| Root promotion for an enrolled user-mode host | Window in the promotion route, followed by target-side authorization | Local privileged setup is separate | — | — | — | — | D339 covers root installs as written. Promotion keeps its window pending an owner decision. |
 | Direct login with doubtful identity | Each by D319 | OS-direct login has its own transport | No general approval-link path traced | — | — | — | Carry the exact account, host and identity evidence for the D319 flow. |
 
 ### Evidence and adjacent heads
@@ -116,13 +112,6 @@ action's row above.
   finished entry before the requester can confirm delivery. The page
   yields the key's device label, which is a label supplied when the key was
   approved, rather than a verified device identity.
-- [SSH setup admission](../../crates/infraternal-server/src/bootstrap_api.rs)
-  and [runner](../../crates/plugins/ssh/src/bootstrap.rs) bind a live scoped
-  actor to the SSH operation. Their API-key start path has no separate
-  passkey approval for selecting root. Root mode also requires explicit user
-  consent in the [target model](../../crates/plugins/ssh/src/model.rs).
-  The source finding concerns the approval check. Install success, host
-  trust and target-side privilege were not exercised.
 - J1607 `bc8eb976a62f87b9cc91799eaf70548dcd989a38` adds `keys.list`
   (Live) and `keys.revoke` (Live plus named confirmation and bearer dry
   run). It keeps key issuance on device approval. Both new descriptors
@@ -193,22 +182,6 @@ server owns the proof and its consumption; the requester sees the result.
    approval page on test in desktop and Mobile Safari after the mockup
    approval.
 
-### Proposed fix for scoped root SSH admission
-
-Apply the request at the authenticated bootstrap boundary before queueing
-remote root work. Start one D339 request for one resolved target and its
-root install intent. Keep the original requester's scoped identity. The
-owner approves the stored target and intent with the existing passkey
-ceremony. A resumed caller can collect the receipt and continue only
-under the same live key and current host grant. The bootstrap runner
-also verifies the consumed request against the target before privileged
-work. Keep explicit root consent and the target's OS privilege checks.
-
-Exercise pending approval without runner admission, changed target,
-revoked key and replay after a lost reply. Use the existing runner's
-stable attempt identity for completion and retry. Root promotion is a
-separate window action on this head. Its tap policy is an owner question.
-
 ## Owner questions
 
 - **Forget.** D427 covers managed host deletion, including its cleanup
@@ -221,10 +194,8 @@ separate window action on this head. Its tap policy is an owner question.
   Recommend same-account approval first, with current admin checks.
 - **Data wipe.** The registry has no distinct hosted wipe action. When one
   is exposed, bind the exact data, target and expected loss to its D427 tap.
-- **Remote root and login identity.** J1615 binds the exact target for
-  a first remote root install under D339. J1576 owns the later promotion
-  action under D430 and will use the same request store. Keep D319 as a
-  separate identity proof for a direct connection with doubtful identity.
+- **Login identity.** Keep D319 as a separate identity proof for a direct
+  connection with doubtful identity.
 - **Receipt after a server restart.** An external action can finish while
   the server is restarting or returning the result. The orchestrator
   confirmed that non-secret receipts survive until request expiry plus
@@ -268,15 +239,6 @@ audit logs.
 | HTTP API | HTTP 428 and the same event | JSON containing the challenge and its continuation |
 | MCP | Same event in the tool result | Structured `approval_needed` with the link and result ID |
 
-Scoped root SSH uses `ssh.start` with one validated root target. Legacy
-host setup goes straight from a scoped WebSocket request to
-`Bootstrap::start_api_key`. The bearer HTTP action filter cannot decide
-proof for an argument it never sees. Send this intent through the common
-gate before creating any SSH work. Attach the J1615 link to that challenge
-and let the stream resume only the exact claimed request. The stream does
-the target and OS work once the gate admits it. The connection needs no
-poll timer. The exact approval change, revocation, or deadline wakes it.
-
 ### Required conformance cases
 
 Run the generated matrix through the real adapter entry points. Build
@@ -291,7 +253,7 @@ Use the real handlers for representative integration checks.
    their existing results. A browser window can expire or renew without
    widening the rules for keys. Document existing explicit local
    exceptions such as D400. Inputs with conditional proof cover both
-   branches, including rootless and root `ssh.start`.
+   branches.
 2. For every exact-tap action, check that an authorized request returns
    the same action and challenge type in all adapters and produces no
    write before proof. Check host deletion, person removal and data wipe
@@ -317,8 +279,8 @@ The pinned action registry has no standalone hosted data-wipe action.
 D432 keeps the admin window for published service deletion and the D410
 rule for release rollback. Keep the rollback plan that explains data loss.
 D430 keeps uninstall on the target machine available without a passkey.
-J1576 adds the promotion and admin-window duration actions after J1615.
-Both actions use the same typed challenge and approval store.
+J1576 adds the admin-window duration action after J1615. It uses the
+same typed challenge and approval store.
 
 ### Host deletion cut-over inventory
 
@@ -364,16 +326,7 @@ fall through to the embedded node's descriptor list.
 | `terminal.open`, `ssh.session.open`, `terminal.startup`, `terminal.end` | Dedicated browser terminal dispatch. | Live session and the existing target and login checks. |
 
 The local `unpublish` command uses node authority. It does not go through
-this browser route. The generic socket does not reach the SSH bootstrap
-runner or the People, passkey, recovery or CA approval writers.
+this browser route. The generic socket does not reach the People, passkey,
+recovery or CA approval writers.
 
-### Scoped root follow-up
-
-The approval fixes land with the J1613 scoped root stop before the SSH
-runner. A scoped root call creates no approval link and has no runnable
-claim on this branch. Machine-local recovery and browser SSH setup keep
-their existing paths. The scoped root follow-up is `j1615-root-readiness`.
-It owns dedicated key readiness, the live owner proof at the runner and
-invitation writer, restart recovery using the exact setup attempt, the
-MCP tool, and the disposable-guest walk. OIDC continuation still has no
-entry point.
+OIDC continuation still has no entry point.

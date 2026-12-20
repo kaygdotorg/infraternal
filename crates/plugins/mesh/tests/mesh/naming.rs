@@ -27,15 +27,10 @@ async fn pool() -> SqlitePool {
     pool
 }
 
-async fn add_host(pool: &SqlitePool, host: &str, address: &str) {
+/// Add `host` (a hyphenated host id) as an admitted rootful host of the owner.
+async fn add_host(pool: &SqlitePool, host: &str) {
     let id = uuid::Uuid::parse_str(host).unwrap();
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)").bind(id.as_bytes().as_slice()).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,?)")
-        .bind(id.as_bytes().as_slice())
-        .bind(address)
-        .execute(pool)
-        .await
-        .unwrap();
 }
 
 async fn names(service: &MeshService, actor: &str) -> Vec<String> {
@@ -58,57 +53,6 @@ async fn audits(pool: &SqlitePool) -> Vec<(String, String)> {
     .unwrap()
 }
 
-/// A machine that squats a name before the owner adds the host of that name yields when that host attaches, and
-/// both automatic renames are audited.
-#[tokio::test]
-async fn a_squatter_yields_to_a_host_added_later_and_the_renames_are_audited() {
-    let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
-    let service = MeshService::new(pool.clone());
-    let store = service.dataplane();
-    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
-        .await
-        .unwrap();
-    store
-        .attach_named(A, PublicKey([10; 32]), None, false, Some("minipc01"))
-        .await
-        .unwrap();
-    assert_eq!(names(&service, "owner").await, ["monitor01", "minipc01"]);
-    // The owner adds the real minipc01 afterwards.
-    add_host(&pool, B, "root@minipc01").await;
-    store
-        .attach_named(B, PublicKey([11; 32]), None, false, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        names(&service, "owner").await,
-        ["monitor01", "minipc01-2", "minipc01"]
-    );
-    let audits = audits(&pool).await;
-    let details: Vec<serde_json::Value> = audits
-        .iter()
-        .map(|(_, detail)| serde_json::from_str(detail).unwrap())
-        .collect();
-    assert!(audits.iter().all(|(actor, _)| actor == "owner"));
-    assert_eq!(
-        details
-            .iter()
-            .map(|detail| (
-                detail["previous"].as_str().unwrap(),
-                detail["name"].as_str().unwrap()
-            ))
-            .collect::<Vec<_>>(),
-        [("minipc01", "minipc01-2")]
-    );
-    assert!(details.iter().all(|detail| detail["automatic"] == true));
-    // Reattaching changes nothing and writes nothing.
-    store
-        .attach_named(A, PublicKey([10; 32]), None, false, Some("minipc01"))
-        .await
-        .unwrap();
-    assert_eq!(audits_len(&pool).await, 1);
-}
-
 async fn audits_len(pool: &SqlitePool) -> usize {
     audits(pool).await.len()
 }
@@ -118,8 +62,8 @@ async fn audits_len(pool: &SqlitePool) -> usize {
 #[tokio::test]
 async fn a_manager_who_may_see_a_machine_reads_its_real_name() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
-    add_host(&pool, B, "root@minipc01").await;
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
     sqlx::query("INSERT INTO users(id,owner,recovery_hash,username,display_name) VALUES('guest',0,'fixture','guest','Guest')").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO mesh_roles(name,created_at) VALUES('nodes',1)")
         .execute(&pool)
@@ -143,7 +87,7 @@ async fn a_manager_who_may_see_a_machine_reads_its_real_name() {
         .await
         .unwrap();
     store
-        .attach_named(B, PublicKey([11; 32]), None, false, Some("ignored"))
+        .attach_named(B, PublicKey([11; 32]), None, false, Some("minipc01"))
         .await
         .unwrap();
     assert_eq!(
@@ -176,7 +120,7 @@ async fn rename(service: &MeshService, node: u64, name: &str) -> Result<(), Mesh
 #[tokio::test]
 async fn the_servers_names_are_kept_for_the_server() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
+    add_host(&pool, A).await;
     let service = MeshService::new(pool);
     let store = service.dataplane();
     let (server, _) =
@@ -202,20 +146,20 @@ async fn the_servers_names_are_kept_for_the_server() {
     assert_eq!(names(&service, "owner").await, ["server", "monitor01"]);
 }
 
-/// A person outranks every automatic name: renaming a node to a name another host's record gave it moves that
+/// A person outranks every automatic name: renaming a node to the hostname another device reported moves that
 /// node aside (audited as automatic), and only another person's name refuses.
 #[tokio::test]
 async fn a_person_takes_an_automatic_name_and_the_machine_moves_aside() {
     let pool = pool().await;
-    add_host(&pool, A, "root@minipc01").await;
-    add_host(&pool, B, "root@10.69.69.6").await;
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     store
-        .attach_named(A, PublicKey([10; 32]), None, false, None)
+        .attach_named(A, PublicKey([10; 32]), None, false, Some("minipc01"))
         .await
         .unwrap();
     let (b, _) = store
@@ -229,9 +173,9 @@ async fn a_person_takes_an_automatic_name_and_the_machine_moves_aside() {
         ["monitor01", "minipc01-2", "minipc01"]
     );
     assert_eq!(audits_len(&pool).await, before + 1);
-    // The record's machine restarts: it keeps its suffix, and the person's name stays.
+    // The reporting device restarts: it keeps its suffix, and the person's name stays.
     store
-        .attach_named(A, PublicKey([10; 32]), None, false, None)
+        .attach_named(A, PublicKey([10; 32]), None, false, Some("minipc01"))
         .await
         .unwrap();
     assert_eq!(
@@ -258,8 +202,8 @@ async fn node_names(pool: &SqlitePool) -> Vec<(String, String)> {
 #[tokio::test]
 async fn the_reported_hostname_is_the_name_and_a_collision_suffix_is_stable() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
-    add_host(&pool, B, "root@10.69.69.6").await;
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     for (host, key) in [(A, 10), (B, 11)] {
@@ -292,9 +236,9 @@ async fn the_reported_hostname_is_the_name_and_a_collision_suffix_is_stable() {
 #[tokio::test]
 async fn an_empty_or_localhost_name_falls_back_to_os_and_id() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
-    add_host(&pool, B, "root@10.69.69.6").await;
-    sqlx::query("UPDATE remote_host_bootstrap SET os='macOS 26.5' WHERE host_id=?")
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
+    sqlx::query("UPDATE remote_hosts SET reported_os='macOS 26.5' WHERE id=?")
         .bind(uuid::Uuid::parse_str(A).unwrap().as_bytes().as_slice())
         .execute(&pool)
         .await
@@ -315,7 +259,7 @@ async fn an_empty_or_localhost_name_falls_back_to_os_and_id() {
     );
     // Two unknown-OS machines whose ids share the first six characters.
     let c = "00000000-0000-4000-8000-00000000000c";
-    add_host(&pool, c, "root@10.69.69.7").await;
+    add_host(&pool, c).await;
     store
         .attach_named(c, PublicKey([12; 32]), None, false, Some("localhost"))
         .await
@@ -342,12 +286,12 @@ async fn an_empty_or_localhost_name_falls_back_to_os_and_id() {
     );
 }
 
-/// D339: a machine gets its real name (and with it its DNS name, which only `reported`/`record` names have) as
+/// D339: a machine gets its real name (and with it its DNS name, which a placeholder does not have) as
 /// soon as it reports one, and a later empty report never takes it back to the fallback.
 #[tokio::test]
 async fn a_machine_leaves_its_fallback_as_soon_as_it_has_a_real_name() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
+    add_host(&pool, A).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     store
@@ -381,7 +325,7 @@ async fn a_machine_leaves_its_fallback_as_soon_as_it_has_a_real_name() {
 #[tokio::test]
 async fn a_hand_picked_name_always_wins() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
+    add_host(&pool, A).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     let (a, _) = store
@@ -406,8 +350,8 @@ async fn a_hand_picked_name_always_wins() {
 #[tokio::test]
 async fn legacy_unnamed_labels_are_replaced_and_a_real_unnamed_hostname_is_kept() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
-    add_host(&pool, B, "root@10.69.69.6").await;
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     for (host, key) in [(A, 10), (B, 11)] {
@@ -438,41 +382,12 @@ async fn legacy_unnamed_labels_are_replaced_and_a_real_unnamed_hostname_is_kept(
     );
 }
 
-/// Cleanup-only bootstrap history must not force a replacement machine to take a suffix.
-#[tokio::test]
-async fn pending_removal_releases_its_typed_machine_name() {
-    let pool = pool().await;
-    add_host(&pool, A, "root@minipc01").await;
-    let old = uuid::Uuid::parse_str(A).unwrap();
-    sqlx::query("INSERT INTO remote_host_removals(host_id,owner_id,requested_at,uninstall,host_cleanup) VALUES(?,'owner',100,1,'unreachable')")
-        .bind(old.as_bytes().as_slice()).execute(&pool).await.unwrap();
-    add_host(&pool, B, "root@10.69.69.6").await;
-    let service = MeshService::new(pool.clone());
-    let store = service.dataplane();
-    crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
-        .await
-        .unwrap();
-    store
-        .attach_named(B, PublicKey([11; 32]), None, false, Some("minipc01"))
-        .await
-        .unwrap();
-    assert_eq!(names(&service, "owner").await, ["monitor01", "minipc01"]);
-    let retained: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM remote_host_bootstrap WHERE host_id=?")
-            .bind(old.as_bytes().as_slice())
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(retained, 1);
-}
-
-/// D339 (#337): a host that joined by invitation has no SSH probe row, so its fallback name uses the OS its agent
-/// reported in the Hello, not `host`. The probe's OS still wins when both exist.
+/// D339 (#337): a host that joined by invitation and reports no usable hostname takes its fallback name from the
+/// OS its agent reported in the Hello, not `host`.
 #[tokio::test]
 async fn an_invited_host_with_no_name_falls_back_to_the_os_its_agent_reported() {
     let pool = pool().await;
     let c = "00000000-0000-4000-8000-00000000000c";
-    // An invitation host: a remote_hosts row, no bootstrap row.
     let id = uuid::Uuid::parse_str(c).unwrap();
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,reported_os) VALUES(?,'owner','rootful',0,1,'Linux')")
         .bind(id.as_bytes().as_slice())

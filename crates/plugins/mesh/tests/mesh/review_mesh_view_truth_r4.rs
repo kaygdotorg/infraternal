@@ -26,15 +26,10 @@ async fn pool() -> SqlitePool {
     pool
 }
 
-async fn add_host(pool: &SqlitePool, host: &str, address: &str) {
+/// Add `host` (a hyphenated host id) as an admitted rootful host of the owner.
+async fn add_host(pool: &SqlitePool, host: &str) {
     let id = uuid::Uuid::parse_str(host).unwrap();
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)").bind(id.as_bytes().as_slice()).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,?)")
-        .bind(id.as_bytes().as_slice())
-        .bind(address)
-        .execute(pool)
-        .await
-        .unwrap();
 }
 
 /// A non-owner person holding `mesh.manage_nodes`, limited to `scope` (`None`: every node).
@@ -121,8 +116,8 @@ async fn name_of(pool: &SqlitePool, node: NodeId) -> String {
 #[tokio::test]
 async fn a_scoped_manager_cannot_confirm_a_hidden_reported_hostname() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
-    add_host(&pool, B, "root@10.69.69.6").await;
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
     add_manager(&pool, "dev-admin", Some("dev")).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
@@ -154,13 +149,13 @@ async fn a_scoped_manager_cannot_confirm_a_hidden_reported_hostname() {
 #[tokio::test]
 async fn evidence_a_refused_move_rolls_back_inventory_audit_and_revision() {
     let pool = pool().await;
-    add_host(&pool, A, "root@minipc01").await;
-    add_host(&pool, B, "root@10.69.69.6").await;
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
     add_manager(&pool, "dev-admin", Some("dev")).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     let (hidden, _) = store
-        .attach_named(A, PublicKey([10; 32]), None, false, None)
+        .attach_named(A, PublicKey([10; 32]), None, false, Some("minipc01"))
         .await
         .unwrap();
     let (own, _) = store
@@ -210,7 +205,7 @@ async fn evidence_a_refused_move_rolls_back_inventory_audit_and_revision() {
 #[tokio::test]
 async fn evidence_server_hostname_moves_only_with_server_rename_authority() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
+    add_host(&pool, A).await;
     add_manager(&pool, "dev-admin", Some("dev")).await;
     add_manager(&pool, "global-admin", None).await;
     let service = MeshService::new(pool.clone());
@@ -249,19 +244,10 @@ async fn evidence_server_hostname_moves_only_with_server_rename_authority() {
 /// Global authority for another action and the union of scoped node roles cannot become global naming authority.
 #[tokio::test]
 async fn hidden_names_are_indistinguishable_for_every_non_global_node_manager() {
-    for source in ["record", "reported", "hand", "server"] {
+    for source in ["reported", "hand", "server"] {
         let pool = pool().await;
-        add_host(
-            &pool,
-            A,
-            if source == "record" {
-                "root@private-machine"
-            } else {
-                "root@10.69.69.5"
-            },
-        )
-        .await;
-        add_host(&pool, B, "root@10.69.69.6").await;
+        add_host(&pool, A).await;
+        add_host(&pool, B).await;
         add_manager(&pool, "scoped", Some("dev")).await;
         add_manager(&pool, "other-global", None).await;
         sqlx::query("UPDATE mesh_role_actions SET action='mesh.manage_tags' WHERE role_name='other-global-nodes'").execute(&pool).await.unwrap();
@@ -315,8 +301,8 @@ async fn hidden_names_are_indistinguishable_for_every_non_global_node_manager() 
 #[tokio::test]
 async fn exhausting_move_aside_names_does_not_make_a_reported_name_conflict() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
-    add_host(&pool, B, "root@10.69.69.6").await;
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
     add_manager(&pool, "global-admin", None).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();

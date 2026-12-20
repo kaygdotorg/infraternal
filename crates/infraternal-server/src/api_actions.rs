@@ -89,9 +89,8 @@ fn bearer_only(headers: &HeaderMap) -> Option<&str> {
 /// actions keep the same rules in their own table ([`crate::action_authority`]).
 pub(crate) use crate::action_authority::AUDIT_RETENTION_SECONDS;
 const READ_AUDIT_MAX_ROWS: i64 = 100_000;
-/// No key action stays open this long: HTTP actions time out after 15 s, the bootstrap
-/// stream finishes its row as soon as the batch starts, and a removal request expires after
-/// 300 s. A row still `pending` after this never finished (an unpolled removal, or a server
+/// No key action stays open this long: HTTP actions time out after 15 s and a removal
+/// request expires after 300 s. A row still `pending` after this never finished (an unpolled removal, or a server
 /// restart mid-action) and is resolved as an expired denial.
 const PENDING_AUDIT_SECONDS: i64 = 3600;
 /// Retention runs at most this often, piggybacked on an audit write; there is no idle task.
@@ -127,7 +126,7 @@ pub(crate) async fn prune_audit(pool: &SqlitePool, now: i64) -> Result<(), sqlx:
     tx.commit().await
 }
 
-/// Calls per key per minute, shared by the HTTP route and the bootstrap stream.
+/// Calls per key per minute on the HTTP action route.
 const KEY_CALLS_PER_WINDOW: u16 = 30;
 /// Calls per minute shared by every bearer that names no stored key. These are refused from
 /// a read, never take the writer and write no audit row; the bucket only bounds that read load.
@@ -286,7 +285,7 @@ pub(crate) struct ChargedKey {
     ended: Option<bool>,
 }
 
-/// Shared by HTTP actions and the existing bootstrap WebSocket action.
+/// The per-key admission, rate limit and audit guard for HTTP actions.
 #[derive(Clone)]
 pub(crate) struct ActionGuard {
     auth: Auth,
@@ -436,7 +435,8 @@ impl ActionGuard {
     }
 
     /// Check the API key's current liveness and the scope required by one known action.
-    #[cfg(any(feature = "ssh", test))]
+    /// Only tests call it directly; the routes admit and authorize in their own steps.
+    #[cfg(test)]
     pub(crate) async fn authorize_token(
         &self,
         token: &str,
@@ -452,29 +452,6 @@ impl ActionGuard {
             .api_authorize_key_hash(&identity.key_id, scope)
             .await
             .is_ok_and(|person_id| person_id == identity.person_id)
-    }
-
-    /// Charge an already authenticated streaming caller the same per-key limit as a one-shot
-    /// request, then revalidate it against this message's own action scope.
-    #[cfg(any(feature = "ssh", test))]
-    pub(crate) async fn authorize_identity(
-        &self,
-        identity: &AuthorizedKey,
-        action: &ActionDef,
-    ) -> Result<i64, StatusCode> {
-        let scope = action.api_scope.ok_or(StatusCode::NOT_FOUND)?;
-        let now = crate::runtime::unix_seconds().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if !self.admit(&identity.key_id, now).await {
-            self.audit_denied(&identity.key_id, &identity.person_id, action.id, now)
-                .await;
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
-        if !self.identity_is_live(identity, scope).await {
-            self.audit_denied(&identity.key_id, &identity.person_id, action.id, now)
-                .await;
-            return Err(StatusCode::FORBIDDEN);
-        }
-        Ok(now)
     }
 
     /// Record a key action without payloads or plaintext credentials.
@@ -1288,8 +1265,6 @@ async fn run_action(
         "remote.host.forget" if !action.fresh_passkey => {
             forget_host(api, &identity, &input, now, audit_id).await
         }
-        // ssh.start uses the existing bounded bootstrap WebSocket adapter.
-        "ssh.start" => Err(ActionFailure::Status(StatusCode::BAD_REQUEST)),
         _ if action.fresh_passkey => Err(ActionFailure::Status(StatusCode::NOT_FOUND)),
         _ => {
             let host: Arc<dyn SocketHost> = Arc::new(ApiActionHost {
@@ -1502,11 +1477,6 @@ mod tests {
                 false,
             ),
             (infraternal_plugin_remote::REMOVE, Some("hosts:write"), true),
-            (
-                infraternal_plugin_ssh::manifest::START,
-                Some("hosts:write"),
-                false,
-            ),
             (infraternal_plugin_remote::BOOTSTRAP_CA, None, true),
         ];
         for (action, scope, fresh_passkey) in actions {
@@ -1727,7 +1697,7 @@ mod tests {
         );
         for (key, action_id, bound, now) in [
             ("other-key", action, binding, 101),
-            ("key", "ssh.start", binding, 101),
+            ("key", "remote.host.forget", binding, 101),
             ("key", action, r#"{"host_id":"b"}"#, 101),
         ] {
             let token = reviews

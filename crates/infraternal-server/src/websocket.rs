@@ -3,18 +3,6 @@
 //! path" (#893, D422 as amended 2026-12-11, D491).
 
 use crate::embedded::{AgentError, EmbeddedAgent, SessionInventoryState};
-/// Public fixture clocks distinguish browser stalls from serialized backend work.
-#[cfg(test)]
-fn addhost_timeline(step: &'static str) {
-    if std::env::var_os("ADDHOST_BROWSER_TIMELINE").is_some()
-        && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-    {
-        eprintln!(
-            "{{\"source\":\"socket\",\"step\":\"{step}\",\"epoch_ms\":{}}}",
-            now.as_secs_f64() * 1000.0
-        );
-    }
-}
 use crate::{
     account_sockets::{AccountSlot, AccountSockets, TAKEOVER_WAIT, Viewer},
     action_authority::{Caller, Gate, OwnerGrant},
@@ -221,7 +209,7 @@ impl WebSocketState {
         )
         .await
     }
-    #[cfg(all(feature = "remote", test))]
+    #[cfg(all(feature = "remote", feature = "mesh", test))]
     pub(crate) async fn new_with_hosts(
         auth: Auth,
         pool: SqlitePool,
@@ -454,11 +442,6 @@ impl WebSocketState {
     ) -> Self {
         self.plugin_descriptors = plugin_descriptors;
         self
-    }
-
-    #[cfg(feature = "ssh")]
-    pub(crate) fn session_notifications(&self) -> watch::Sender<u64> {
-        self.session_changes.clone()
     }
 
     /// Start a due session renewal without waiting for it (#240). The read that
@@ -1951,8 +1934,6 @@ where
     // The surrounding watchdog authenticates every frame, including attach, input and credit.
     match decoded.frame {
         Frame::Ping { nonce, sent_us } if stream_id == CONTROL_STREAM => {
-            #[cfg(test)]
-            addhost_timeline("control_ping");
             send_frame(
                 sink,
                 CONTROL_STREAM,

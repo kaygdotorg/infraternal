@@ -285,7 +285,7 @@ export function createViews(cx: Ctx): ViewsModule {
 
   /**
    * The placeholder of a tiled view with no windows. It tells the truth about why and offers what can be done now: with no host
-   * at all it says so and offers Add host; with a host but no window (the last shell ended) it says no window is open and offers
+   * at all it says so (devices join with `infraternal up`); with a host but no window (the last shell ended) it says no window is open and offers
    * Open shell; a host that cannot connect only because the CA is locked is named, with the one tap that unlocks it.
    *
    * The server's own host is always one of `hosts` (an account with one added host has two), so Open shell is offered whenever a
@@ -313,7 +313,6 @@ export function createViews(cx: Ctx): ViewsModule {
     box.innerHTML = `<div class="cl-empty-slot" aria-hidden="true"></div><p class="cl-empty-title"></p><p class="cl-empty-hint"></p>`;
     box.querySelector(".cl-empty-title")!.textContent = title;
     box.querySelector(".cl-empty-hint")!.textContent = hint;
-    const addHost = cx.adapters.addHost;
     const pill = (label: string, icon: string, run: () => void): HTMLButtonElement => {
       const button = el("button", "ui-pill cl-empty-add");
       button.type = "button";
@@ -330,8 +329,6 @@ export function createViews(cx: Ctx): ViewsModule {
     }
     if (locked.length) {
       pill("Unlock device connections", '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/>', () => { void cx.adapters.authority?.unlock(); }).dataset.action = "unlock";
-    } else if (hosts.length === 0 && addHost) {
-      pill("Add devices", '<path d="M12 5v14M5 12h14"/>', () => addHost());
     }
     c.content.append(box);
     c.empty = box;

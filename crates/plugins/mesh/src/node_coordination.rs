@@ -2081,7 +2081,8 @@ mod tests {
 
         let service = service().await;
         let store = service.dataplane();
-        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment) SELECT id,'root@fixture',1 FROM remote_hosts")
+        // Publish needs Linux evidence: the device reports Linux.
+        sqlx::query("UPDATE remote_hosts SET reported_os='Linux'")
             .execute(&service.pool_for_tests())
             .await
             .unwrap();
@@ -2137,8 +2138,6 @@ mod tests {
             .execute(&service.pool_for_tests())
             .await
             .unwrap();
-        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment) SELECT id,'root@fixture',1 FROM remote_hosts")
-            .execute(&service.pool_for_tests()).await.unwrap();
         let channel = Channel::new();
         let worker = tokio::spawn(run(
             store.clone(),
@@ -2213,19 +2212,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(names(&service).await, ["server", "host-000000"]);
-        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,'root@minipc01')")
-            .bind(uuid::Uuid::parse_str(host).unwrap().as_bytes().as_slice())
-            .execute(&service.pool_for_tests())
-            .await
-            .unwrap();
-        // The host record wins over what the machine reports.
-        attach_once(&service, Channel::named(false, Some("other-name"))).await;
+        // Each placeholder heals to the hostname its device reports.
+        attach_once(&service, Channel::named(false, Some("minipc01"))).await;
         attach_once(&service, Channel::named(true, Some("monitor01"))).await;
         assert_eq!(names(&service).await, ["monitor01", "minipc01"]);
     }
-    /// A release-4-era host added by IP provides no usable name; a migrated UUID placeholder must become the D339 fallback name.
+    /// A release-4-era host daemon reports no hostname; a migrated UUID placeholder must become the D339 fallback name.
     #[tokio::test]
-    async fn legacy_host_daemon_and_ip_record_do_not_leave_a_uuid_mesh_name() {
+    async fn legacy_host_daemon_does_not_leave_a_uuid_mesh_name() {
         let service = service().await;
         let host = "00000000-0000-4000-8000-000000000001";
         service
@@ -2242,57 +2236,23 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,'root@10.69.69.217')",
-        )
-        .bind(uuid::Uuid::parse_str(host).unwrap().as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
 
         attach_once(&service, Channel::legacy()).await;
 
         assert_eq!(names(&service).await, ["server", "host-000000"]);
     }
-    #[tokio::test]
-    async fn a_reported_hostname_names_a_host_added_by_address() {
-        let service = service().await;
-        let host = "00000000-0000-4000-8000-000000000001";
-        sqlx::query(
-            "INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,'root@10.69.69.217')",
-        )
-        .bind(uuid::Uuid::parse_str(host).unwrap().as_bytes().as_slice())
-        .execute(&service.pool_for_tests())
-        .await
-        .unwrap();
-        attach_once(&service, Channel::named(false, Some("minipc01"))).await;
-        assert_eq!(names(&service).await, ["server", "minipc01"]);
-    }
+    /// Two devices that report one hostname get the name and a suffixed name, never the same one.
     #[tokio::test]
     async fn two_hosts_reporting_the_same_hostname_receive_distinct_names() {
         let service = service().await;
         let first = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
         let second = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000002").unwrap();
         let pool = service.pool_for_tests();
-        sqlx::query(
-            "INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,'root@10.69.69.217')",
-        )
-        .bind(first.as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
         sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)")
             .bind(second.as_bytes().as_slice())
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
-            "INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,'root@10.69.69.218')",
-        )
-        .bind(second.as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
 
         service
             .dataplane()

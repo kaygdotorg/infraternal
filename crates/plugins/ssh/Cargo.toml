@@ -1,4 +1,4 @@
-# The first-party SSH plugin crate for host access and SSH sessions.
+# The first-party SSH plugin crate: mesh SSH, the SSH session bridge and the OpenSSH client adapter.
 [package]
 name = "infraternal-plugin-ssh"
 version.workspace = true
@@ -10,7 +10,6 @@ license.workspace = true
 session-bridge = ["dep:infraternal-agent"]
 
 [dependencies]
-base16ct.workspace = true
 infraternal-agent = { path = "../../infraternal-agent", version = "0.1.0", default-features = false, optional = true }
 infraternal-plugin-api.workspace = true
 infraternal-mesh = { version = "0.1.0", path = "../../infraternal-mesh" }
@@ -23,11 +22,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["fs", "sync"] }
-url.workspace = true
 uuid.workspace = true
 zeroize = "1.9"
-# The root upgrade's relay frames (D376, #399); plain std without features.
-infraternal-plugin-remote = { path = "../remote", version = "0.1.0", default-features = false }
 
 # The unreaped exit check uses kqueue where waitid(WNOWAIT) is absent (child_exit.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -35,7 +31,6 @@ nix = { workspace = true, features = ["event"] }
 
 [dev-dependencies]
 infraternal-test-support.workspace = true
-infraternal-plugin-remote = { path = "../remote", version = "0.1.0", default-features = false, features = ["agent"] }
 futures-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

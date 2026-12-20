@@ -2,7 +2,7 @@
  * The guard for the style sheets that `index.html` loads without blocking the first paint (J1100, #573).
  *
  * The sign-in screen needs only the sheets in the page's render-blocking set. The five canvas sheets (`canvas`, `clusters`,
- * `mesh`, `sessions`, `addhost`) are fetched in the background; the page's inline script collects them in
+ * `mesh`, `sessions`, `invite-card`) are fetched in the background; the page's inline script collects them in
  * `window.__deferredStyles`. The signed-in screen calls {@link deferredStylesReady} before it mounts, so the canvas is never
  * drawn without its styles: on a slow link the sign-in screen appears sooner, and the canvas appears when its styles are there.
  */

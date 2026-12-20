@@ -19,7 +19,7 @@
  * Words say "device", never host or machine (D469), and name no keys or certificates (TASTE "Human words").
  */
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
-import { deviceConnectionsTitle } from "./canvas/addhost/authority-run.on-demand";
+import { deviceConnectionsTitle } from "./canvas/authority/authority-run.on-demand";
 import { DEVICE_CONNECTIONS_STEP, renderLaterSetupSteps, setupStepsMarkup, type SetupArrival } from "./setup-steps";
 
 /** The card's title: the same words the terminal sends the person to look for. */

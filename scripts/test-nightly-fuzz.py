@@ -273,7 +273,7 @@ class NightlyFuzz(unittest.TestCase):
         """#370: a host-load timeout that passes in isolation is set aside, not filed; crashes skip the re-check."""
         artifacts, timeout, crash = self.timeout_fixture()
         checked = []
-        unconfirmed = self.state / 'unconfirmed' / 'ssh_auth_once_decode'
+        unconfirmed = self.state / 'unconfirmed' / 'ssh_check_decode'
         kept = fuzz.confirmed_inputs(sorted(artifacts.iterdir()), unconfirmed,
                                      lambda path: checked.append(path.name) or False)
         self.assertEqual(kept, [crash])
@@ -340,14 +340,14 @@ class NightlyFuzz(unittest.TestCase):
         """#370 end to end: the fuzz run leaves a timeout and a crash; only the crash is filed."""
         fake = FakeLibFuzzer(writes={'timeout-da39a3ee': b'', 'crash-2ca3ce74': b'0X.A-1'}, recheck_exit=0)
         filed = []
-        entry = fuzz.run_target(self.fuzzer(fake), self.state, 'ssh_auth_once_decode', 5,
+        entry = fuzz.run_target(self.fuzzer(fake), self.state, 'ssh_check_decode', 5,
                                 lambda _name, crash: filed.append(crash.name))
         self.assertEqual(filed, ['crash-2ca3ce74'])
         self.assertEqual(entry['unconfirmed'], 1)
         # The set-aside timeout is not a new finding, but it did end the night's fuzzing for this target.
         self.assertEqual(entry['new_inputs'], 1)
         self.assertTrue(entry['cut_short_by_timeout'])
-        self.assertTrue((self.state / 'unconfirmed/ssh_auth_once_decode/timeout-da39a3ee').exists())
+        self.assertTrue((self.state / 'unconfirmed/ssh_check_decode/timeout-da39a3ee').exists())
         # One fuzz run plus one re-check, of the timeout only.
         self.assertEqual(len(fake.commands), 2)
 
@@ -355,14 +355,14 @@ class NightlyFuzz(unittest.TestCase):
         """A timeout that happens again alone is filed with the crash."""
         fake = FakeLibFuzzer(writes={'timeout-da39a3ee': b'', 'crash-2ca3ce74': b'0X.A-1'}, recheck_exit=70)
         filed = []
-        entry = fuzz.run_target(self.fuzzer(fake), self.state, 'ssh_auth_once_decode', 5,
+        entry = fuzz.run_target(self.fuzzer(fake), self.state, 'ssh_check_decode', 5,
                                 lambda _name, crash: filed.append(crash.name))
         self.assertEqual(filed, ['crash-2ca3ce74', 'timeout-da39a3ee'])
         self.assertEqual(entry['unconfirmed'], 0)
         self.assertEqual(entry['new_inputs'], 2)
         self.assertTrue(entry['cut_short_by_timeout'])
         # The re-check's own artifacts are removed with its directory.
-        self.assertFalse((self.state / 'recheck' / 'ssh_auth_once_decode').exists())
+        self.assertFalse((self.state / 'recheck' / 'ssh_check_decode').exists())
 
     def test_crash_only_run_is_not_cut_short_by_a_timeout(self):
         """A night that ends on a crash files it and is not reported as cut short by a timeout."""

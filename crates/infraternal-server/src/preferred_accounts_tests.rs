@@ -260,18 +260,13 @@ async fn enrolled_host(pool: &SqlitePool, mode: &str, uid: u32) -> uuid::Uuid {
 }
 
 /// User-mode hosts use the link's enrollment UID even when both stored
-/// preferences differ. An invitation join has no SSH bootstrap row.
+/// preferences differ.
 #[tokio::test]
 async fn rootless_hosts_delegate_login_to_the_enrolled_uid() {
     let pool = open(std::path::Path::new(":memory:")).await;
     person(&pool, "alice", "alice-token").await;
     let joined = enrolled_host(&pool, "rootless", 501).await;
     let added = enrolled_host(&pool, "rootless", 1000).await;
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES (?,'operator@worker')")
-        .bind(added.as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
 
     let service = AccountsPlugin::new(pool.clone());
     for host in [joined, added] {
@@ -302,11 +297,6 @@ async fn rootful_hosts_keep_the_named_preference_order() {
     let pool = open(std::path::Path::new(":memory:")).await;
     person(&pool, "alice", "alice-token").await;
     let host = enrolled_host(&pool, "rootful", 0).await;
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES (?,'root@worker')")
-        .bind(host.as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
 
     let service = AccountsPlugin::new(pool.clone());
     assert_eq!(

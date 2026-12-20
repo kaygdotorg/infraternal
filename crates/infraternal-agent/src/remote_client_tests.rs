@@ -936,12 +936,6 @@ async fn server_path_capability_is_advertised_on_native_and_fallback_transports(
             caps & infraternal_plugin_api::channel::BROWSER_PEER_CAPABILITY,
             0
         );
-        // It also checks a fresh install itself, so setup can prove it is ready (#893).
-        #[cfg(target_os = "linux")]
-        assert_ne!(
-            caps & infraternal_plugin_api::channel::DEVICE_READINESS_CAPABILITY,
-            0
-        );
     }
 }
 

@@ -1099,38 +1099,9 @@ test_nightly_browser_reporter() (
 # check (linkage, D244 key heap, D243 size) and the other final-only rows below.
 RUST_LANES=(tests host cross scripts)
 
-# Builds the SSH plugin's recovery helper the way its tests would, and hands them its path.
-#
-# The ssh tests (common::runtime_helper) otherwise run `cargo build --profile test --example
-# recovery-helper` themselves, in the middle of the test run: that waits on the target's
-# Cargo lock behind any other build, and recompiled the ssh crate with its default features
-# (150 s cold in recovery_support, #798 T798-plugins). This row used to build the `dev`
-# profile, so the tests still rebuilt it. Now it builds the same profile and features and
-# exports INFRATERNAL_TEST_RUNTIME_HELPER, which runtime_helper() uses as is, for the rows
-# that follow in this shell.
-rust_build_ssh_runtime_helper() {
-    local messages helper
-    messages="$(cargo build --locked --profile test --message-format=json-render-diagnostics \
-        -p infraternal-plugin-ssh --example recovery-helper)" || return
-    helper="$(python3 -c '
-import json, sys
-for line in sys.stdin:
-    message = json.loads(line)
-    if message.get("reason") == "compiler-artifact" and message["target"]["name"] == "recovery-helper" and message.get("executable"):
-        print(message["executable"])
-' <<<"$messages")"
-    if [[ ! -x "$helper" ]]; then
-        printf 'no recovery-helper executable in the Cargo output\n' >&2
-        return 1
-    fi
-    export INFRATERNAL_TEST_RUNTIME_HELPER="$helper"
-    printf 'INFRATERNAL_TEST_RUNTIME_HELPER=%s\n' "$helper"
-}
-
 # The tests lane; see above.
 rust_lane_tests() {
     rust_run_gate "clippy" cargo clippy --workspace --all-targets --locked -- -D warnings
-    rust_run_gate "SSH runtime test helper" rust_build_ssh_runtime_helper
     rust_run_gate "test" rust_test_workspace
 }
 
@@ -1163,7 +1134,6 @@ rust_lane_host_rest() {
     rust_run_gate "server default clippy" cargo clippy --locked --package infraternal-server --lib --tests -- -D warnings
     # This probe is opt-in and stays outside the release feature sets.
     rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
-    rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
     if [[ "$mode" == final ]]; then
         rust_run_gate_skippable "privileged integration" verify_privileged
         rust_run_gate "mesh carrier recovery" verify_mesh_carriers

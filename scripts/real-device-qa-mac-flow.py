@@ -7,8 +7,8 @@ Commands: owner-setup | signin | probe  (more are appended as the checklist grow
 
 The origin is a throwaway device-QA server. Safari cannot make a platform passkey under WebDriver, so a test-only
 in-page software authenticator (real-device-qa-sw-authenticator.js) is injected. Its state (one throwaway credential) is
-kept in /tmp/j509/sw-state.json (0600) so a later session can sign in. Secrets (setup token, host password) are read from
-0600 files in /tmp/j509 and typed into the page; nothing secret is printed or screenshotted by a step that shows it.
+kept in /tmp/j509/sw-state.json (0600) so a later session can sign in. The setup token is read from a
+0600 file in /tmp/j509 and typed into the page; nothing secret is printed or screenshotted by a step that shows it.
 Every step prints `MAC_RESULT <PASS|FAIL> <name> <detail>`.
 """
 import json
@@ -155,50 +155,6 @@ def unlock_hosts(s, out=None):
     return True
 
 
-def add_host(s, origin, out):
-    """Add host through the desktop UI to the throwaway dev-02 account, down to a live shell."""
-    # The empty state offers "Open shell" now (J528); Add host is a palette action.
-    if not s.click_text("Add host", timeout=3):
-        s.keys(["\ue03d", "k"]); time.sleep(1.5); type_text(s, "Add hosts"); time.sleep(1.5)
-        s.keys(["\ue007"])
-    result(bool(s.wait("document.querySelector(\"input[aria-label='Hosts to add']\")", 10)), "add-host-open")
-    time.sleep(2)
-    result(s.type_into("input[aria-label='Hosts to add']", "qa-device2@10.69.69.117:2222"), "host-typed")
-    s.keys(["\ue007"])  # Enter adds the typed host to the list
-    time.sleep(1)
-    result(s.click_text("Continue"), "continue")
-    time.sleep(6)
-    shot(s, out, "add-host-after-continue")
-    if "already added" in (s.js("return document.body.innerText") or ""):
-        # The server still has the host: the wizard offers to open a terminal instead of signing in again.
-        result(s.click_text("Open a terminal", timeout=10), "already-added-open-terminal")
-        result(s.wait("document.querySelector(\"button[aria-label*='Show details']\")", 60), "shell-opened")
-        time.sleep(3)
-        shot(s, out, "host-added")
-        return
-    # First host on a fresh server: the certificate authority for host logins is created with one passkey tap.
-    if s.click_text("Confirm with passkey", timeout=8):
-        result(True, "ca-confirm")
-        time.sleep(8)
-    if s.click_text("Trust and continue", timeout=15):
-        result(True, "host-key-trusted")
-        time.sleep(6)
-    shot(s, out, "add-host-signin-choices")
-    # The radios are 12 px custom controls under a label; a script click still fires the same change event.
-    s.js("const r = document.querySelectorAll('input[type=radio]')[1]; if (r) { r.click(); }")
-    result(bool(s.js("const r = document.querySelectorAll('input[type=radio]')[1]; return r && r.checked")), "password-option")
-    time.sleep(1)
-    result(fill(s, "input[aria-label^='Password for']", open("/tmp/j509/host-password.txt").read().strip()), "password-typed")
-    result(s.click_text("Sign in", timeout=10), "sign-in")
-    s.wait("document.body.innerText.includes('already added') || document.querySelector(\"button[aria-label*='Show details']\")", 60)
-    if "already added" in (s.js("return document.body.innerText") or ""):
-        result(s.click_text("Open a terminal", timeout=10), "already-added-open-terminal")
-    result(s.wait("document.querySelector('.xterm, [aria-label^=\"Terminal input\"]') && document.body.innerText.includes('qa-device2@')", 90), "shell-opened")
-    time.sleep(3)
-    shot(s, out, "host-added")
-    print("MAC_LABELS " + json.dumps(labels(s)))
-
-
 def type_text(s, text):
     """Types text into whatever has focus, one real key press per character (Enter is \\n)."""
     chords = [["\ue007"] if ch == "\n" else [ch] for ch in text]
@@ -217,10 +173,9 @@ for (const e of document.querySelectorAll('section[aria-label]')) {
 return {innerWidth, scrollWidth: document.documentElement.scrollWidth, windows: out};"""
 
 
-def ensure_window(s, out, tag, origin=None):
+def ensure_window(s, out, tag):
     """Makes sure the QA host has an open shell window. After a page load the host is listed in the sidebar only while its
-    agent is connected, so when it is not, the Add host wizard is the way back in: it says "already added" and offers
-    "Open a terminal" (or, for a host the server no longer has, walks through signing in and installing)."""
+    agent is connected, so a host that is not connected leaves no window and the check fails with a screenshot."""
     has = "return !!document.querySelector(\"button[aria-label*='Show details']\")"
     if s.js(has):
         return True
@@ -232,10 +187,6 @@ def ensure_window(s, out, tag, origin=None):
                 if s.js(has):
                     return True
         time.sleep(1)
-    if origin:
-        add_host(s, origin, out)
-        if s.js(has):
-            return True
     shot(s, out, tag + "-no-window")
     return False
 
@@ -266,7 +217,7 @@ def phase_shell_inner(s, out, tag):
 
 def phase_fit(s, origin, out, tag):
     signin(s, origin, out)
-    result(ensure_window(s, out, tag, origin), "shell-window-open")
+    result(ensure_window(s, out, tag), "shell-window-open")
     phase_fit_inner(s, out, tag)
 
 
@@ -292,7 +243,7 @@ panel.setAttribute('data-qa-scroll', '1'); return {sh: panel.scrollHeight, ch: p
 
 def phase_pill(s, origin, out, tag):
     signin(s, origin, out)
-    result(ensure_window(s, out, tag, origin), "shell-window-open")
+    result(ensure_window(s, out, tag), "shell-window-open")
     phase_pill_inner(s, out, tag)
 
 
@@ -414,7 +365,7 @@ def remove_via_swipe(s, out, tag):
 
 def readd(s, origin, out, tag, how):
     """Puts the host back after a removal (the wizard's password route installs a fresh agent)."""
-    ok = ensure_window(s, out, tag, origin)
+    ok = ensure_window(s, out, tag)
     result(ok, how + ": re-added")
     time.sleep(10)  # the fresh agent needs a moment to connect before its row shows in the sidebar
     return ok
@@ -444,7 +395,7 @@ requestAnimationFrame(sample);"""
 
 def phase_extras(s, origin, out, tag):
     signin(s, origin, out)
-    result(ensure_window(s, out, tag, origin), "shell-window-open")
+    result(ensure_window(s, out, tag), "shell-window-open")
     for width, height in ((1440, 900), (402, 840)):
         s.c("POST", "/window/rect", {"width": width, "height": height})
         time.sleep(3)
@@ -546,7 +497,7 @@ def phase_c392(s, origin, out, tag):
     print("MAC_METRIC " + json.dumps({"name": "tree-after-unlock", "text": unlocked.replace("\n", " | ")[:300]}))
     shot(s, out, tag + "-tree-unlocked")
     result("unlock to connect" not in unlocked.lower() and any(k in unlocked for k in ("10.69.69.117", "qa-device2", "infraternal-dev-02")), "host-connects-after-unlock", unlocked.replace("\n", " | ")[:120])
-    result(ensure_window(s, out, tag, origin), "shell-window-open")
+    result(ensure_window(s, out, tag), "shell-window-open")
     time.sleep(6)
     with_window = tree_text(s)
     print("MAC_METRIC " + json.dumps({"name": "tree-with-window-open", "text": with_window.replace("\n", " | ")[:300]}))
@@ -585,23 +536,7 @@ def phase_c392(s, origin, out, tag):
     result(inside(keep, pop) and inside(rem, pop), "remove-question-buttons-in-view", "keep=%s remove=%s panel=%s" % (keep and (round(keep["t"]), round(keep["b"])), rem and (round(rem["t"]), round(rem["b"])), pop and (round(pop["t"]), round(pop["b"]))))
     s.click_text("Keep", tag="button", timeout=4, exact=True); time.sleep(1)
     s.keys(["\ue00c"]); s.c("POST", "/window/rect", {"width": 1440, "height": 900}); time.sleep(2)
-    # 4. Add host sign-in footer: Back and Sign in on one row, at 1440 and at 402
-    for width in (1440, 402):
-        s.c("POST", "/window/rect", {"width": width, "height": 840 if width == 402 else 900}); time.sleep(2)
-        s.keys(["\ue03d", "k"]); time.sleep(1.5); type_text(s, "Add hosts"); time.sleep(1.5); s.keys(["\ue007"]); time.sleep(2)
-        s.type_into("input[aria-label='Hosts to add']", "qa-device2@infraternal-dev-02-std.vpn.kayg.org:2222"); s.keys(["\ue007"]); time.sleep(1)
-        s.click_text("Continue", timeout=6); time.sleep(8)
-        s.click_text("Trust and continue", timeout=4); time.sleep(4)
-        back = rect_of(s, "return [...document.querySelectorAll('section[aria-label=\"Add hosts\"] button')].find(b => b.textContent.trim() === 'Back');")
-        signin_b = rect_of(s, "return [...document.querySelectorAll('section[aria-label=\"Add hosts\"] button')].find(b => b.textContent.trim() === 'Sign in');")
-        shot(s, out, "%s-addhost-signin-%d" % (tag, width))
-        one_row = bool(back and signin_b and abs(back["t"] - signin_b["t"]) <= 3 and abs(back["b"] - signin_b["b"]) <= 3)
-        print("MAC_METRIC " + json.dumps({"name": "signin-footer-%d" % width, "back": back, "signin": signin_b}))
-        result(one_row, "signin-footer-one-row-%d" % width, "back top=%s sign-in top=%s" % (back and round(back["t"]), signin_b and round(signin_b["t"])))
-        s.click_text("Close", tag="button", timeout=3)
-        s.keys(["\ue00c"]); time.sleep(1)
-    s.c("POST", "/window/rect", {"width": 1440, "height": 900}); time.sleep(2)
-    # 5. empty state after the last window closes: "No windows open" and an Open shell button
+    # 4. empty state after the last window closes: "No windows open" and an Open shell button
     focus_terminal(s)
     type_text(s, "exit\n")
     time.sleep(5)
@@ -653,9 +588,6 @@ def main():
             signin(s, origin, out)
             shot(s, out, "signed-in")
             print("MAC_LABELS " + json.dumps(labels(s)))
-        elif cmd == "add-host":
-            signin(s, origin, out)
-            add_host(s, origin, out)
         elif cmd in ("shell", "fit", "pill"):
             tag = sys.argv[4] if len(sys.argv) > 4 else "latte"
             {"shell": phase_shell, "fit": phase_fit, "pill": phase_pill}[cmd](s, origin, out, tag)
@@ -670,11 +602,6 @@ def main():
             signin(s, origin, out)
             time.sleep(20)
             print("sidebar:", json.dumps(s.js("return [...document.querySelectorAll('#tree button')].map(e => (e.getAttribute('aria-label') || e.textContent).trim().slice(0, 60))")))
-            s.click_text("Add host"); time.sleep(3)
-            s.type_into("input[aria-label='Hosts to add']", "qa-device2@10.69.69.117:2222"); s.keys(["\ue007"]); time.sleep(2)
-            shot(s, out, "hostcheck-add")
-            print("add-labels:", json.dumps(labels(s)[:40]))
-            print("add-text:", (s.js("""const d = document.querySelector('section[aria-label="Add hosts"]'); return d ? d.innerText.slice(0, 500) : null""") or "").replace("\n", " | "))
         elif cmd == "newwindow":
             signin(s, origin, out)
             time.sleep(15)
@@ -685,22 +612,20 @@ def main():
         elif cmd == "all":
             tag = sys.argv[4] if len(sys.argv) > 4 else "latte"
             signin(s, origin, out)
-            if not s.js("return !!document.querySelector(\"button[aria-label*='Show details']\")"):
-                add_host(s, origin, out)
-            result(ensure_window(s, out, tag, origin), "shell-window-open")
+            result(ensure_window(s, out, tag), "shell-window-open")
             phase_fit_inner(s, out, tag)
             phase_pill_inner(s, out, tag)
             phase_shell_inner(s, out, tag)
         elif cmd == "remove-pill":
             tag = sys.argv[4] if len(sys.argv) > 4 else "latte"
             signin(s, origin, out)
-            result(ensure_window(s, out, tag, origin), "shell-window-open")
+            result(ensure_window(s, out, tag), "shell-window-open")
             remove_via_pill(s, out, tag)
             print("MAC_LABELS " + json.dumps(labels(s)[:40]))
         elif cmd == "remove-all":
             tag = sys.argv[4] if len(sys.argv) > 4 else "latte"
             signin(s, origin, out)
-            result(ensure_window(s, out, tag, origin), "shell-window-open")
+            result(ensure_window(s, out, tag), "shell-window-open")
             remove_via_pill(s, out, tag)
             readd(s, origin, out, tag, "after-pill")
             remove_via_palette(s, out, tag)
@@ -709,14 +634,14 @@ def main():
             readd(s, origin, out, tag, "after-swipe")
         elif cmd == "sidebar-watch":
             signin(s, origin, out)
-            ensure_window(s, out, "x", origin)
+            ensure_window(s, out, "x")
             for t in (0, 10, 20, 40, 60):
                 time.sleep(10 if t else 1)
                 print("t+%ds sidebar=%s pill=%s" % (t, json.dumps(s.js("return [...document.querySelectorAll('#tree button')].map(e => (e.getAttribute('aria-label') || e.textContent).trim().slice(0, 40))")),
                       json.dumps(s.js("const b = document.querySelector(\"button[aria-label*='Show details']\"); return b && b.getAttribute('aria-label')"))))
         elif cmd == "tree":
             signin(s, origin, out)
-            ensure_window(s, out, "x", origin)
+            ensure_window(s, out, "x")
             time.sleep(8)
             print("TREE-TEXT", json.dumps(s.js("const t = document.querySelector('#tree'); return t ? t.innerText : null")))
             print("TREE-HTML", json.dumps(s.js("const t = document.querySelector('#tree'); return t ? t.innerHTML.replace(/<svg.*?<\\/svg>/g, '').slice(0, 1800) : null")))
@@ -726,7 +651,7 @@ def main():
             phase_extras(s, origin, out, sys.argv[4] if len(sys.argv) > 4 else "latte")
         elif cmd == "dialogs":
             signin(s, origin, out)
-            ensure_window(s, out, "x", origin)
+            ensure_window(s, out, "x")
             s.click_text("Show details", timeout=10); time.sleep(2)
             print("DIALOGS", json.dumps(s.js("return [...document.querySelectorAll('[role=dialog], dialog, [class*=details], [class*=pop]')].slice(0, 12).map(e => e.tagName + '|' + (e.getAttribute('role') || '') + '|' + (e.getAttribute('aria-label') || '') + '|' + (e.className || '').toString().slice(0, 50) + '|' + Math.round(e.getBoundingClientRect().height))")))
         elif cmd == "set-dark":

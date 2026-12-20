@@ -66,8 +66,6 @@ export interface WinRec {
   binding?: SessionBinding;
   /** Releases what the body holds (a settings panel). */
   cleanup?: () => void;
-  /** Retained host setup status shown in the machine pill (addhost/setup-pill.on-demand.ts, D255). */
-  setup?: { handlePill(source: "pointer" | "keyboard"): boolean; isPending(): boolean; dispose(): void };
 }
 
 /** One view on the canvas: the elements that draw it, its position springs and its windows. */
@@ -118,8 +116,6 @@ export interface RemovalOutcome { state: "removed" | "pending" | "failed" | "ref
 
 /** The product services the canvas calls (sessions, inventory, host removal, and so on); the product and the test double each supply their own. */
 export interface Adapters {
-  /** Raises an agent's privileges after the person's consent (#215); absent, the machine details show no "Access level" row. */
-  privilege?: import("./sessions/privilege").PrivilegeService;
   /** Registry-labelled removal and forgetting, shared by the palette and machine popover. */
   hostRemoval?: {
     /** The registry's removal label, or undefined when the signed-in account cannot manage hosts. */
@@ -158,10 +154,8 @@ export interface Adapters {
   containers?: { /** The host whose containers these are. */ host: string; rows(): ContainerRow[] };
   /** Facts for the window details popover (a pill pressed without moving); absent, and the pill opens nothing. */
   details?: import("./windows/details-source").DetailsSourceLoader;
-  /** Starts the add-host flow (#78); absent until it exists, and the empty-state button is then not drawn. */
-  addHost?: () => void;
   /** The lock on device connections (D168, D217): its state, the palette row and Settings → Devices; absent when the server has none. */
-  authority?: import("./addhost/authority-unlock").AuthorityControl;
+  authority?: import("./authority/authority-unlock").AuthorityControl;
   /** Streams of app windows and screens from machines (D207, D208); absent in mockups, and the feature is then not offered at all. */
   appWindows?: AppWindowsAdapter;
   startupHints?: import("./sessions/startup-hints").StartupHints;

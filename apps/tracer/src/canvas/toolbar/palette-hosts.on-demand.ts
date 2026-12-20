@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * The palette rows that act on a host (#215, #259), built by an on-demand module (D188) the palette loads at idle: "Remove
- * host: <host>" where the instance offers removal, "Allow full access on <host>" where it has a privilege service, and
- * "Rename <host>" for the Mesh's hosts. An owner can Forget a revoked host on its existing row (D369, #591). Rows are computed each time the palette opens, like the rest.
+ * host: <host>" where the instance offers removal, and "Rename <host>" for the Mesh's hosts. An owner can Forget a revoked host on its existing row (D369, #591). Rows are computed each time the palette opens, like the rest.
  */
-import { ICON_KEY } from "../../../../../packages/ui/src/icons";
 import type { PaletteEntry } from "../../core-screen";
 import type { Ctx } from "../context";
 import { isFreeView } from "../layout/stops";
@@ -71,8 +69,6 @@ export function hostEntries(cx: Ctx): PaletteEntry[] {
         detail: true,
       });
     }
-    // The consent for full access: found by typing, like every action; it opens the machine's details on the row.
-    if (cx.adapters.privilege && !cx.adapters.privilege.isFull(host.name)) out.push({ group: "Devices", glyph: "✓", icon: ICON_KEY, label: `Allow full access on ${host.name}`, hint: "device, privileged access", action: `canvas:access:${encodeURIComponent(host.name)}`, queryOnly: true });
   }
   // A phone or tablet can be removed like a host, but it has no terminal and no uninstall, so that is the only row it gets (#580).
   for (const device of devices) {

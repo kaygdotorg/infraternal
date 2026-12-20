@@ -13,7 +13,7 @@
  *   (owner: "why is the refresh button there? refresh is anti-UX. anyways a lone butotn like that beolgs in a pill?");
  * - in the phone layout the sticky row's blur band ends 8 px under the words (#839), and the row is only as tall as its words need
  *   (owner: "i feel like at this width the progressive blur is too vertically long? can we reduce its length?").
- * Terminals, shared screens and the add-host flow are interactive and have no visible heading (D424); Docs draws its own document heading.
+ * Terminals and shared screens are interactive and have no visible heading (D424); Docs draws its own document heading.
  * `src/shell/page-rules.test.ts` holds the same rules in the source.
  */
 import { expect, test, type Browser, type Page } from "playwright/test";

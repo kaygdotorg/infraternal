@@ -3,8 +3,19 @@
 use std::{io, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
 
-/// The service name both SSH bootstrap and `infraternal up` install.
+/// The service name `infraternal up` installs.
 const UNIT: &str = "infraternal-agent.service";
+
+/// The `PATH` the privileged `systemctl` calls below run with.
+///
+/// Root steps never search the account's `PATH`. They get this fixed list of
+/// root-owned folders instead. The usual folders come first, so nothing changes
+/// on other distributions. NixOS has none of the usual tools there: its
+/// coreutils, util-linux and systemd sit behind `/run/current-system/sw/bin`, a
+/// link to the active system generation that only root can change. It comes
+/// last, so it is used only where the usual folders lack a tool. Elsewhere it
+/// does not exist, and only root could create it, because `/run` is root's.
+const ROOT_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin";
 
 /// Use a trusted systemctl binary regardless of which service manager owns us.
 pub(super) async fn disable(uid: u32) -> io::Result<bool> {
@@ -49,7 +60,7 @@ async fn call(manager: &Path, uid: u32, arguments: &[&str]) -> io::Result<String
     let mut command = Command::new(manager);
     command
         .env_clear()
-        .env("PATH", infraternal_agent::privilege_relay_host::ROOT_PATH)
+        .env("PATH", ROOT_PATH)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stderr(Stdio::null())

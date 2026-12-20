@@ -45,10 +45,10 @@ test.afterAll(async () => { await browser?.close(); });
 
 /**
  * Refusals the walk accepts, each the server's own answer to a probe of a feature this fixture does not run: the remote
- * certificate-authority status (the server runs without remote access) and the bootstrap SSH key (the fixture's person
- * is not the setup session). The browser prints each as one generic console line; the walk checks the paths instead.
+ * certificate-authority status (the server runs without remote access). The browser prints it as one generic console
+ * line; the walk checks the path instead.
  */
-const EXPECTED_REFUSALS = new Set(["405 POST /remote/ca/status", "403 GET /v1/bootstrap/ssh-key"]);
+const EXPECTED_REFUSALS = new Set(["405 POST /remote/ca/status"]);
 
 /** The two sizes of the walk. Firefox has no mobile emulation, so the phone form is a narrow viewport with touch there. */
 const forms = [
@@ -152,7 +152,6 @@ for (const form of forms) {
         ["mesh", "#/mesh"],
         ["mesh access rules", "#/mesh/access-rules"],
         ["settings access", "#/settings/access"],
-        ["add hosts", "#/mesh/add-host"],
         ["people", "#/settings/people"],
         ["invite", "#/settings/people/invite"],
         ["docs", "#/docs"],

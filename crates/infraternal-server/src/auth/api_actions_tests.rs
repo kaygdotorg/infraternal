@@ -437,44 +437,6 @@ async fn revocation_stamps_the_key_end_of_life() {
     assert!(!verifier_remains);
 }
 
-#[tokio::test]
-async fn streamed_actions_share_the_per_key_rate_limit_and_audit_rejection() {
-    use axum::http::StatusCode;
-
-    let f = fixture().await;
-    let token = "fixture-streamed-action-key-never-print";
-    let token_hash = hash(token);
-    let now = crate::runtime::unix_seconds().unwrap();
-    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'fixture-cli','[\"hosts:write\"]',?,?,0)")
-        .bind(&token_hash)
-        .bind(&f.user)
-        .bind(now)
-        .bind(now + 86_400)
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
-
-    let guard = crate::api_actions::ActionGuard::new(f.auth.clone(), f.auth.pool.clone());
-    let action = &infraternal_plugin_ssh::manifest::START;
-    let identity = guard.authorize_token(token, action).await.unwrap();
-    for _ in 0..29 {
-        guard.authorize_identity(&identity, action).await.unwrap();
-    }
-    assert_eq!(
-        guard.authorize_identity(&identity, action).await,
-        Err(StatusCode::TOO_MANY_REQUESTS)
-    );
-
-    let denied: (String, String, String) = sqlx::query_as(
-        "SELECT key_id,person_id,state FROM api_action_audit ORDER BY id DESC LIMIT 1",
-    )
-    .fetch_one(&f.auth.pool)
-    .await
-    .unwrap();
-    assert_eq!(denied, (token_hash, f.user, "denied".to_owned()));
-    assert!(!serde_json::to_string(&denied).unwrap().contains(token));
-}
-
 /// J137 P3-4: revoking a key wakes its owner's live streams, which recheck and close.
 #[tokio::test]
 async fn revoking_a_key_wakes_its_owner_streams() {
@@ -587,7 +549,6 @@ async fn host_facts_keys_use_scopes_and_refuse_foreign_host_ids() {
             pool.clone(),
             crate::enrollment::EnrollmentStore::new(pool.clone()),
             crate::remote_runtime::RemoteHosts::default(),
-            PathBuf::new(),
         ),
         state,
         crate::api_actions::ActionGuard::new(f.auth.clone(), pool),
@@ -683,7 +644,6 @@ async fn server_agent_removal_and_forget_dry_runs_answer_conflict_with_reason() 
             pool.clone(),
             crate::enrollment::EnrollmentStore::new(pool.clone()),
             crate::remote_runtime::RemoteHosts::default(),
-            PathBuf::new(),
         ),
         state,
         crate::api_actions::ActionGuard::new(f.auth.clone(), pool),

@@ -31,29 +31,12 @@ impl AsRef<std::ffi::OsStr> for ScratchRoot {
     }
 }
 
+/// A fresh scratch folder for one test, under this account's cache, removed when it drops.
 pub fn scratch() -> ScratchRoot {
     let home = PathBuf::from(std::env::var_os("HOME").expect("HOME for test scratch"));
     let process_id = format!("{:x}", std::process::id());
     let default_root = home.join(".cache").join(&process_id);
     let requested = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").map(PathBuf::from);
-    scratch_root(requested, default_root)
-}
-
-/// Gives the ownership fixtures a short runtime root while honoring their
-/// dedicated override before the workspace-wide test root.
-#[allow(
-    dead_code,
-    reason = "Used by the recovery-support integration fixture."
-)]
-pub fn recovery_scratch() -> ScratchRoot {
-    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME for test scratch"));
-    let process_id = format!("{:x}", std::process::id());
-    let default_root = home.join(".cache").join(&process_id);
-    let requested = std::env::var_os("INFRATERNAL_SSH_TEST_STATE_ROOT")
-        .or_else(|| std::env::var_os("INFRATERNAL_TEST_SOCKET_ROOT"))
-        .or_else(|| std::env::var_os("INFRATERNAL_TEST_STATE_ROOT"))
-        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))
-        .map(PathBuf::from);
     scratch_root(requested, default_root)
 }
 
@@ -129,57 +112,4 @@ while True:
     )
     .expect("write public-policy master fixture");
     path
-}
-
-/// Returns the shipping runtime guard used by the SSH fixtures.
-/// Build the example with the test profile and ask Cargo for its executable path.
-/// Cargo can run integration tests from its internal build directory, whose
-/// layout does not identify the example or the active profile.
-/// A caller that needs a specific prebuilt helper can supply an explicit override.
-#[allow(dead_code, clippy::unwrap_used)]
-pub fn runtime_helper() -> PathBuf {
-    static HELPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    HELPER
-        .get_or_init(|| {
-            if let Some(path) = std::env::var_os("INFRATERNAL_TEST_RUNTIME_HELPER") {
-                return PathBuf::from(path);
-            }
-            let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(3)
-                .unwrap();
-            let output = std::process::Command::new(env!("CARGO"))
-                .current_dir(workspace)
-                .args([
-                    "build",
-                    "--locked",
-                    "--offline",
-                    "--profile",
-                    "test",
-                    "--message-format=json",
-                    "-p",
-                    "infraternal-plugin-ssh",
-                    "--example",
-                    "recovery-helper",
-                ])
-                .output()
-                .expect("build the SSH runtime test helper");
-            assert!(
-                output.status.success(),
-                "SSH runtime test helper build failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                .find(|message| {
-                    message["reason"] == "compiler-artifact"
-                        && message["target"]["name"] == "recovery-helper"
-                        && message["target"]["kind"][0] == "example"
-                })
-                .and_then(|message| message["executable"].as_str().map(PathBuf::from))
-                .filter(|path| path.is_file())
-                .expect("Cargo reported the SSH runtime test helper executable")
-        })
-        .clone()
 }

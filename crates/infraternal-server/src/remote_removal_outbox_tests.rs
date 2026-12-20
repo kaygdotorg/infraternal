@@ -568,7 +568,6 @@ async fn owner_removal(
         removed.pool.clone(),
         removed.store.clone(),
         removed.hosts.clone(),
-        std::path::PathBuf::new(),
     );
     (service, token, now, person)
 }
@@ -609,6 +608,161 @@ async fn forget_stops_an_admitted_cleanup_before_its_next_step() {
         .await;
     let next = try_next_call(&mut socket, Duration::from_secs(3)).await;
     assert!(next.is_none(), "cleanup continued after Forget: {next:?}");
+}
+
+/// Forget waits for a cleanup write that is already out (#1140 preserved behaviour). The
+/// removed host's cleanup-only reconnect is admitted, and one of its writes holds the
+/// write permit every cleanup frame holds while it goes out (`RemoteLink::write`). Forget
+/// then cuts that transport at once but stays pending; once the write lets go, Forget
+/// commits and answers. The release is the control that the held write was all it
+/// waited for.
+#[tokio::test]
+async fn forget_waits_for_a_held_cleanup_write() {
+    let removed = removed().await;
+    let (service, token, now, person) = owner_removal(&removed).await;
+    let fingerprint = openssl::sha::sha256(&removed.identity.certificate.to_der().unwrap());
+    let cleanup =
+        crate::remote_guard::AuthorityGuard::admit_transport(removed.store.clone(), fingerprint)
+            .await
+            .unwrap();
+    assert_eq!(
+        cleanup.cleanup_person(),
+        Some(Uuid::parse_str(&person).unwrap())
+    );
+    let held = cleanup.write_permit().await.unwrap();
+    let host = removed.host;
+    let mut forgetting = tokio::spawn({
+        let service = service.clone();
+        async move { service.forget_browser(token, host, now).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), cleanup.cancelled())
+        .await
+        .expect("Forget cut the cleanup transport while its write was held");
+    assert!(cleanup.write_permit().await.is_err());
+    // At the moment the cut is observed with the write still held, Forget has not answered
+    // and has not committed. The fixture's pool has exactly one connection
+    // (`enrolled`), and Forget's writer transaction keeps it checked out until its commit,
+    // so a query here would wait for that commit and time out. The connection still being
+    // out is the proof that the transaction is open, so nothing is committed yet.
+    assert!(
+        !forgetting.is_finished(),
+        "Forget answered while a cleanup write was still out"
+    );
+    assert_eq!(
+        (removed.pool.size(), removed.pool.num_idle()),
+        (1, 0),
+        "Forget committed while a cleanup write was still out"
+    );
+    // sleep: a bounded window that gives a Forget which did not wait for the drain the time
+    // to commit (it commits in milliseconds once through); there is no event for "waiting on
+    // the drain", so only time can show it stays pending. 500 ms is two orders of magnitude
+    // above that commit.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut forgetting)
+            .await
+            .is_err(),
+        "Forget committed while a cleanup write was still out"
+    );
+    drop(held);
+    let result = tokio::time::timeout(Duration::from_secs(10), forgetting)
+        .await
+        .expect("Forget answered once the cleanup write let go")
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["state"], "forgotten");
+    let (revoked, cleanups): (bool, i64) = sqlx::query_as(
+        "SELECT h.revoked_at IS NOT NULL,(SELECT count(*) FROM remote_login_cleanup q WHERE q.host_id=h.id) FROM remote_hosts h WHERE h.id=?",
+    )
+    .bind(removed.host.as_bytes().as_slice())
+    .fetch_one(&removed.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (revoked, cleanups),
+        (true, 0),
+        "Forget's commit is not visible"
+    );
+    assert!(
+        removed
+            .store
+            .admit_cleanup(&fingerprint, now)
+            .await
+            .is_err()
+    );
+}
+
+/// One more host of `person` in the fixture's database, with an unrevoked certificate:
+/// its `mode`, the OS its device reported, and whether it joined through a
+/// device-approved invitation. Returns its id.
+async fn installed_host(
+    pool: &sqlx::SqlitePool,
+    person: &str,
+    mode: &str,
+    os: &str,
+    approved: bool,
+) -> Uuid {
+    let host = Uuid::new_v4();
+    let uid: i64 = if mode == "rootful" { 0 } else { 501 };
+    let now = crate::runtime::unix_seconds().unwrap();
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,hostname,device_approved,device_os) VALUES(?,?,?,?,1,'studio',?,?)")
+        .bind(host.as_bytes().as_slice())
+        .bind(person)
+        .bind(mode)
+        .bind(uid)
+        .bind(approved)
+        .bind(os)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO remote_certificates(fingerprint,host_id,issuer_fingerprint,public_key,not_before,not_after,execution_uid) VALUES(?,?,zeroblob(32),zeroblob(32),?,?,?)")
+        .bind(openssl::sha::sha256(host.as_bytes()).as_slice())
+        .bind(host.as_bytes().as_slice())
+        .bind(now - 3600)
+        .bind(now - 3600 + 604_800)
+        .bind(uid)
+        .execute(pool)
+        .await
+        .unwrap();
+    host
+}
+
+/// A removal names the installation from the host row (#1140 preserved behaviour): a
+/// device-approved system install on a Mac is the Mac installation, with its checked
+/// command to copy; any other device-approved install is an `up` install with no command
+/// (a rootless Mac included); a host that was never approved on the device is neither.
+#[tokio::test]
+async fn removal_tells_a_mac_install_from_an_up_install() {
+    let removed = removed().await;
+    let (service, token, now, person) = owner_removal(&removed).await;
+    for (mode, os, approved, up_install, manual) in [
+        (
+            "rootful",
+            "macOS",
+            true,
+            true,
+            Some("infraternal uninstall --agent --system"),
+        ),
+        ("rootful", "Linux", true, true, None),
+        ("rootless", "macOS", true, true, None),
+        ("rootful", "Linux", false, false, None),
+    ] {
+        let host = installed_host(&removed.pool, &person, mode, os, approved).await;
+        let start = service.start(token, host, true, now).await.unwrap();
+        let review = start["review"].as_str().unwrap().to_owned();
+        let result = service
+            .finish_host(token, host, &review, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                result["state"].as_str(),
+                result["up_install"].as_bool(),
+                result["manual"].as_str()
+            ),
+            (Some("pending"), Some(up_install), manual),
+            "{mode} {os} approved={approved}: {result}"
+        );
+    }
 }
 
 /// A connected removal must leave its receipt pending until the reconnect has

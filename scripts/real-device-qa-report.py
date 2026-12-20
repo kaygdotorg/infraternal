@@ -202,7 +202,7 @@ def check_theme(theme_dir: Path, facts: dict):
                 add("4b scroll holds 35 s", "PASS", f"swipe moved {moved:.0%} of the body; {drift:.1%} differs 35 s later (rule <= 3 %)")
 
     # 5 remove host
-    add("5 Remove host (pill, palette, sidebar swipe) + re-add", "NOT RUN", "destructive: do it by hand on the QA host, then `add-host` again (runbook step 5)")
+    add("5 Remove host (pill, palette, sidebar swipe) + re-add", "NOT RUN", "destructive: do it by hand on the QA device, then join it again with `infraternal up` (runbook step 5)")
 
     # 6 mesh cards
     mn = phase_lines(theme_dir, "menus")

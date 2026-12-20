@@ -100,22 +100,11 @@ server's effective uid, never browser supplied. The daemon returns a canonical
 hyphenated UUID; the server accepts that or its legacy lowercase 32-hex spelling.
 Pixel dimensions are carried by later Resize frames, not daemon-open input.
 
-For private bootstrap proof (#169), leg B accepts optional `readiness: true`.
-It selects a fixed non-login `/bin/sh` command that waits for a newline, prints
-`infraternal-ready` and exits. No executable or shell text is accepted. Enrolled
-uid checks and terminal.open plugin admission are unchanged; ordinary opens omit
-the field and continue to use the target login shell. The private probe has a
-10-second absolute shim lifetime. Bootstrap retains its session id before
-attachment and finishes its fixed read through a separate writer on every exit,
-waiting for terminal.exited or session-gone. Cancellation cleanup precedes SSH
-service rollback. A lost transport still reaches the shim deadline; ordinary
-user terminals acquire no deadline or cleanup behavior.
-
 ## 4. Frames
 
 Ranges: `0x00–0x0F` connection, `0x10–0x2F` terminal hot path, `0x30–0x3F`
 control (JSON bodies), `0xF0–0xFF` upgrade handshake (**frozen forever**,
-leg B only, contracts/bootstrap.md §4).
+leg B only, contracts/bootstrap.md).
 
 | type | name | body | notes |
 |-----:|------|------|-------|
@@ -235,19 +224,6 @@ by a device inside the end-to-end tunnel for `AttachTerm` on a link that has
 no verified `terminal.prove` statement, or on an open link before its own
 `ssh.session.open` succeeded. It is final for that link. The statement, the
 `terminal.prove` call and its reasons are in `contracts/signed-open.md`.
-
-Setup checks that a fresh install can run terminals without a server link
-reading one (#893). An infraternal agent that answers the check sets Hello caps
-bit 59 (`DEVICE_READINESS_CAPABILITY`) on its server link. The server then calls
-`terminal.readiness` on control stream 0 with exactly `{"uid": N}`, the account
-setup enrolled. The agent accepts it on the same account rules `terminal.open`
-had, runs the shim's fixed private readiness command, reads its output on the
-device and answers an `ok` Result of `{"ok":true}` or
-`{"ok":false,"reason":"<word>"}`. The word is one of `invalid`, `permission`,
-`no_login`, `no_systemd`, `host_memory_low`, `unavailable`, `spawn_failed`,
-`timeout` or `marker_mismatch`. No terminal bytes are ever in the reply. A
-server never calls the action on a link without the bit and never falls back to
-a terminal: setup fails at its readiness step.
 
 The embedded infraternal agent sends a complete `Event` on control stream 0
 with `sub_id: 0` and `{"type":"terminal.sessions.snapshot","session_ids":[UUID...]}`
@@ -493,7 +469,7 @@ frames are binary, because they carry each keystroke and each output chunk.
   certificate against the host record. The channel is the server's
   signature: an agent accepts `Call` frames only on this channel
   (DECISIONS 9). Upgrade binaries also carry their own Ed25519 signature
-  (contracts/bootstrap.md §4).
+  (contracts/bootstrap.md).
 
 ## 8. Versioning
 
@@ -836,8 +812,7 @@ checks at compile time that they are single, distinct bits at or above bit 56.
 | 62 | `BROWSER_PEER_CAPABILITY` | the agent ends browser mesh peers (#893) |
 | 61 | `SIGNED_OPENS` | device-signed opens (U12, `contracts/signed-open.md`) |
 | 60 | screens | private screen sharing (U9, #902) |
-| 59 | `DEVICE_READINESS_CAPABILITY` | answers `terminal.readiness` (#893) |
-| 56–58 | free | |
+| 56–59 | free | |
 
 ## 9. Desktop video extension [D104,D200,D208,D232; #146]
 

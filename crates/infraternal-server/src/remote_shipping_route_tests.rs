@@ -24,17 +24,10 @@ async fn review_default_server_must_register_remote_join() {
         trusted_proxies: Vec::new(),
         inherited: crate::InheritedListeners::default(),
     };
-    let (app, _, _, auth) = build_router_core(
-        config,
-        Some(EmbeddedAgent::unavailable()),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let (app, _, auth) =
+        build_router_core(config, Some(EmbeddedAgent::unavailable()), None, None, None)
+            .await
+            .unwrap();
     let response = app
         .clone()
         .oneshot(
@@ -139,13 +132,11 @@ async fn independent_review_configured_server_mounts_ca_unlock_routes() {
         roots: vec![issuer],
         clock_health: Arc::new(crate::clock_health::ClockHealth::default()),
     };
-    let (app, listeners, _, auth) = build_router_core(
+    let (app, listeners, auth) = build_router_core(
         config,
         Some(EmbeddedAgent::unavailable()),
         Some(remote.enrollment.clone()),
         Some(remote),
-        None,
-        None,
         None,
     )
     .await
@@ -230,13 +221,11 @@ async fn without_a_remote_listener_the_server_serves_devices_on_loopback() {
         roots: vec![issuer],
         clock_health: Arc::new(crate::clock_health::ClockHealth::default()),
     };
-    let (app, listeners, _, auth) = build_router_core(
+    let (app, listeners, auth) = build_router_core(
         config,
         Some(EmbeddedAgent::unavailable()),
         Some(remote.enrollment.clone()),
         Some(remote),
-        None,
-        None,
         None,
     )
     .await
@@ -264,8 +253,8 @@ async fn without_a_remote_listener_the_server_serves_devices_on_loopback() {
 /// remote router, the listeners and the production invitation issuer, which
 /// carry the endpoint the runtime advertises after its listener binds (Q15,
 /// Q16, #1053). The CA is unlocked, as after its administrator unlocks it, so
-/// device-code joins can be approved. `data` holds the CA administration and
-/// trust folders. The CA administration folder is created owner-only (0700),
+/// device-code joins can be approved. `data` holds the CA administration
+/// folder. The CA administration folder is created owner-only (0700),
 /// as a real server creates its CA folder: `CaCopies` refuses a folder that
 /// others can read, and `data` itself is made with the process umask.
 pub(crate) async fn production_remote(
@@ -308,7 +297,6 @@ pub(crate) async fn production_remote(
         pool,
         Some(remote.enrollment.clone()),
         Some(remote),
-        data.join("ssh-trust"),
         &crate::InheritedListeners::default(),
         #[cfg(all(feature = "mesh", target_os = "linux"))]
         None,

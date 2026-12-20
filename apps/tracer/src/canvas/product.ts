@@ -18,8 +18,8 @@ import { MuxConnection } from "../connection";
 import { isCanonicalUuid } from "../identifiers";
 import type { CoreScreen } from "../core-screen";
 import type { TerminalClient, TerminalHooks } from "../terminal";
-import { createAuthorityControl } from "./addhost/authority-unlock";
-import type { ProvisioningService } from "./addhost/service";
+import { createAuthorityControl } from "./authority/authority-unlock";
+import { createAuthorityService } from "./authority/authority-service";
 import { ServerCanvasStore, type RevokedWork } from "./model/server-store";
 import { lookBridge } from "./themes/controller";
 import { createLazyMeshApi } from "./mesh/lazy";
@@ -33,7 +33,6 @@ import { createProductRows } from "./settings-rows/product-source";
 import type { CanvasStore } from "./model/store";
 import { FORMAT, VERSION, type CanvasDocument } from "./model/schema";
 import type { ConnectionSnapshot } from "../shell/sections/connection";
-import type { HostSetupHandoffs } from "../shell/sections/add-host.on-demand";
 import type { LiveVaultSource } from "../shell/sections/secrets-vault-source";
 
 /** Set by the build: the vault module's files when this build carries one, else null (apps/tracer/secrets-assets.ts). */
@@ -204,8 +203,6 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
       return session?.gone ? (session.exit ? { status: session.exit.code } : {}) : undefined;
     },
   });
-  // Setup owns a shell before the account inventory admits its host; snapshots must not detach that window.
-  const setupPendingHostIds = new Set<string>();
   const offSessionInventory = connection.subscribe({ topic: "terminal.sessions" }, (event) => {
     if (event.type === "terminal.sessions.unavailable") {
       inventory.unavailable(options.host.name);
@@ -243,14 +240,8 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   });
   const offPending = store.onPending?.(() => pendingWatch.update()); pendingWatch.update();
 
-  // A ready result carries the admitted UUID; labels are only presentation.
-  // The real provisioning glue loads with the wizard on first use, then stays for the page (D188 deferred budget).
-  let provisioning: Promise<ProvisioningService> | undefined;
-  const loadProvisioning = (): Promise<ProvisioningService> =>
-    (provisioning ??= onDemand(() => import("./addhost/real.on-demand")).then((m) =>
-      m.createRealProvisioning()).catch((e: unknown) => { provisioning = undefined; throw e; }));
   const authority = createAuthorityControl(core, {
-    service: loadProvisioning,
+    service: async () => createAuthorityService(),
     // Hosts other than this server itself: only they have connections that a restart locks.
     hasRemoteHosts: () => sessions.hosts().some((entry) => entry.id !== "embedded"),
     onHostsChange: (listener) => sessions.onChange(listener),
@@ -312,7 +303,6 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   startupOver = true;
   // Registry metadata is optional chrome: load it once the layout and styles are in so it never delays the first terminal (#573).
   void onDemand(() => import("./host-removal.on-demand")).then((module) => module.createHostRemoval(core, (id) => {
-    setupPendingHostIds.delete(id);
     sessions.forgetHost(id);
   })).then((adapter) => { readyRemoval = adapter; core.refreshPalette(); });
   const offTakeoverWelcome = connection.onWelcome(() => takeover.welcomed());
@@ -419,7 +409,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
     offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose();
     disposeInbox(); startupHints.dispose();
     appWindows.dispose(); mesh.dispose(); inventory.dispose(); sessions.dispose(); connection.dispose();
-    linkListeners.clear(); setupPendingHostIds.clear();
+    linkListeners.clear();
   };
   startHosts = () => {
     if (disposed || hostsStarted) return;
@@ -427,8 +417,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
     void import("./sessions/hosts").then(({ syncAdmittedHosts }) => {
       if (disposed) return;
       offHosts = syncAdmittedHosts(connection, { replaceHosts(hosts) {
-        for (const host of hosts) setupPendingHostIds.delete(host.id);
-        sessions.replaceHosts(hosts, [...setupPendingHostIds]);
+        sessions.replaceHosts(hosts);
       } });
     }, () => { hostsStarted = false; });
   };
@@ -441,7 +430,6 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
     const { mountProductShell, loadShellStyles } = await shellModule;
     dropStyles = await loadShellStyles();
     if (options.isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
-    const setupHandoffs: HostSetupHandoffs = new Map();
     // The real Secrets source is built only where the vault module ships; its code and the module load on demand (#830).
     // The define is tested first: in a build without the module it is `null`, so the whole branch folds away at build time
     // and the on-demand chunk is never emitted; `options.secrets` (a preview or test source) is a run-time value.
@@ -462,10 +450,10 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
       ...(options.publish ? { publish: options.publish } : {}),
       ...(options.containers ? { containers: options.containers } : {}),
       console: {
-        sessions, inventory, authority, appWindows, setupHandoffs, canManageHosts: () => removal.label() !== undefined,
+        sessions, inventory, authority, appWindows,
         ownDevice: { get: () => sessions.ownDevice(), ready: () => sessions.hostsLoaded() },
       },
-      addHosts: { core, sessions, setupPendingHostIds, setupHandoffs, removal, authority },
+      hostList: { sessions, removal },
       settings: { settings, appWindows, startupHints, authority }, rows: productRows, refreshInbox,
       connectionSource: {
         read: () => shellLink,

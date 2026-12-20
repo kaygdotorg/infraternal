@@ -48,11 +48,11 @@ test("a rootless server says why it cannot open a shell and what to do (#327)", 
   const noLogin = terminalRefusal(await refusal({ error: "terminal unavailable", reason: "no_login" }), "test");
   expect(permission).toEqual({
     message: "This server runs without root, so it can't open shells as other accounts. Install the infraternal agent on this device, or add another device.",
-    sessionList: false, action: "add-host",
+    sessionList: false, action: "none",
   });
   expect(noLogin).toEqual({
     message: "This server runs without root, so it can't open shells as other accounts. Install the infraternal agent on this device, or add another device.",
-    sessionList: false, action: "add-host",
+    sessionList: false, action: "none",
   });
   // A genuinely malformed request keeps its own wording.
   expect(terminalRefusal(await refusal({ reason: "invalid" })).message).toBe("This terminal request is not valid. Try opening a new window.");
@@ -79,7 +79,7 @@ test("a root host without systemd says why it opens no logins and what works ins
   const { terminalRefusal } = await import("../../terminal-refusal");
   expect(terminalRefusal(await refusal({ error: "terminal unavailable", reason: "no_systemd" }), "build-01")).toEqual({
     message: "build-01 has no systemd, so infraternal can't open logins there as root. Reinstall infraternal there without root, or add a device with systemd.",
-    sessionList: false, action: "add-host",
+    sessionList: false, action: "none",
   });
 });
 
@@ -103,24 +103,11 @@ test("oversized refusal JSON is ignored before parsing", async () => {
   expect((await refusal({ reason: "host_memory_low", available_mib: 180, session_count: 212, extra: "x".repeat(32768) })).reason).toBeUndefined();
 });
 
-test("a host being upgraded to root says it will be back, with no address (D393)", async () => {
-  const { terminalRefusal } = await import("../../terminal-refusal");
-  const upgrading = terminalRefusal(await refusal({ error: "terminal unavailable", reason: "host_upgrading" }), "build-01");
-  expect(upgrading).toEqual({
-    message: "build-01 is being upgraded and will be back shortly.",
-    sessionList: false, action: "retry", calm: true,
-  });
-  // Only this self-clearing state is calm; an offline host is still a failure with the red cross.
-  expect((await import("../../terminal-refusal")).terminalRefusal(await refusal({ reason: "unavailable" }), "x").calm).toBeUndefined();
-  expect(upgrading.message).not.toContain("offline");
-  expect(terminalRefusal(await refusal({ reason: "host_upgrading" })).message).toStartWith("This device is being upgraded");
-});
-
-test("a host whose identity doesn't match names the host and offers adding it again, never a retry or approval (#580 JPIN B)", async () => {
+test("a host whose identity doesn't match names the host and offers no retry, approval or other button (#580 JPIN B)", async () => {
   const { identityChangedRefusal } = await import("../../terminal-refusal");
   expect(identityChangedRefusal("build-01")).toEqual({
     message: "Connection stopped: build-01's identity doesn't match. Reinstalled it?",
-    sessionList: false, action: "add-again",
+    sessionList: false, action: "none",
   });
   expect(identityChangedRefusal(" ").message).toBe("Connection stopped: this device's identity doesn't match. Reinstalled it?");
   // Outcome words only (COPY.md §2a): no mechanism in the sentence.

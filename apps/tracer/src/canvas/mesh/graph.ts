@@ -466,14 +466,6 @@ export function createGraph(cx: Ctx, c: ViewRec, source: MeshSource, layoutOf: (
       const mark = el("div", "cl-meshstate-mark");
       mark.innerHTML = lineIcon(ICON.node);
       box.append(mark, el("p", "cl-empty-title", "No devices in the mesh yet"), el("p", "cl-empty-hint", "Devices join the mesh as they are added."));
-      const addHost = cx.adapters.addHost;
-      if (addHost) {
-        const add = el("button", "ui-pill cl-empty-add");
-        add.type = "button";
-        add.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON.plus}</svg><span>Add devices</span>`;
-        add.addEventListener("click", () => addHost(), { signal: cx.signal });
-        box.append(add);
-      }
     }
     box.dataset.open = "false";
     c.content.append(box);

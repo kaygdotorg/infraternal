@@ -105,7 +105,7 @@ impl Cancellation {
     }
 
     /// Read consent through a foreground child that Ctrl-C can stop and reap.
-    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "plugin-ssh")))]
+    #[cfg(target_os = "macos")]
     pub(super) async fn confirm_on_terminal(&self) -> bool {
         use std::process::Stdio;
         use tokio::io::AsyncReadExt;

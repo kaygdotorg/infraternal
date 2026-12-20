@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Drives enrolled test fixtures through the owner-facing browser and CLI entry points. */
-import { readFile, stat } from "node:fs/promises";
 import type { Page } from "../../apps/tracer/node_modules/playwright";
 import { origin, palette, until } from "./browser";
 import type { shellJourney, signIn, skip, step } from "./run";
@@ -8,9 +7,6 @@ import type { shellJourney, signIn, skip, step } from "./run";
 /** One leased, disposable machine. The driver owns fixture isolation and executes the real CLI. */
 interface HostFixture {
   name: string;
-  ssh?: string;
-  fingerprint?: string;
-  keyFile?: string;
   driver: string;
 }
 
@@ -74,78 +70,6 @@ async function cli(executable: string, operation: string, ...args: string[]) {
   const message = run.output.trim();
   if (exit !== 0) throw new Error(`${operation} exited ${exit}: ${message.split("\n").at(-1) || "no message"}`);
   return message || `${operation} exited 0`;
-}
-
-/** Opens Add hosts as the owner would, entering only the predeclared fixture address. */
-async function addBySsh(page: Page, fixture: HostFixture, shot: () => Promise<void>) {
-  if (!fixture.ssh || !fixture.fingerprint) throw new Error("The fixture has no pinned SSH endpoint");
-  const action = await palette(page, "Add hosts");
-  await action.filter({ has: page.getByText("Add hosts", { exact: true }) }).click();
-  const wizard = page.getByRole("dialog", { name: "Add hosts", exact: true });
-  const input = wizard.locator(".ui-chip-text");
-  await input.click();
-  await page.keyboard.insertText(fixture.ssh);
-  await page.keyboard.press("Space");
-  await wizard.getByRole("button", { name: "Continue", exact: true }).click();
-  const trust = wizard.getByRole("button", { name: "Trust and continue", exact: true });
-  const pasteKey = wizard.getByText("Use a key from your computer", { exact: true });
-  const ready = wizard.getByText("Ready. The host is in your sidebar.", { exact: true });
-  const failure = wizard.locator('.ah-page[data-page="failure"]:not(.is-leaving)');
-  const failedRow = wizard.locator('.ah-run[data-state="failed"]:visible');
-  const attended = new Set<string>();
-  let result: { added: boolean; message: string } | undefined;
-  try {
-    await until(async () => {
-      if (await ready.isVisible()) {
-        result = { added: true, message: (await ready.innerText()).trim() };
-        return true;
-      }
-      if (await failure.isVisible()) {
-        const message = (await failure.innerText()).trim();
-        if (!/\binfraternal up\b/.test(message)) throw new Error(message);
-        result = { added: false, message };
-        return true;
-      }
-      if (await failedRow.isVisible() && !await trust.isVisible() && !await pasteKey.isVisible()) {
-        const fix = failedRow.getByRole("button", { name: /Check the key|Sign in another way|Install from the host/ });
-        if (await fix.isVisible()) { await fix.click(); return false; }
-        const message = (await failedRow.innerText()).trim();
-        if (!/\binfraternal up\b/.test(message)) throw new Error(message);
-        result = { added: false, message };
-        return true;
-      }
-      if (await trust.isVisible() && !attended.has("trust")) {
-        const shown = wizard.getByText(fixture.fingerprint, { exact: true });
-        if (!await shown.isVisible()) throw new Error("SSH host key did not match the pinned fixture fingerprint");
-        await trust.click();
-        attended.add("trust");
-      }
-      if (await pasteKey.isVisible() && !attended.has("key")) {
-        if (!fixture.keyFile) throw new Error("The Add hosts card asked for a fixture SSH key");
-        const keyInfo = await stat(fixture.keyFile);
-        if (!keyInfo.isFile() || keyInfo.mode & 0o077) throw new Error("Fixture SSH key must be a private file");
-        await pasteKey.click();
-        // Suppress locator input diagnostics, which can include the key itself.
-        try {
-          await wizard.locator("[data-secret=key]").fill(await readFile(fixture.keyFile, "utf8"));
-          await wizard.getByRole("button", { name: "Sign in", exact: true }).click();
-        } catch {
-          throw new Error("The Add hosts card could not submit the fixture SSH key");
-        }
-        attended.add("key");
-      }
-      return false;
-    }, "The Add hosts wizard reached neither Ready nor a clear refusal", 100_000);
-    await shot();
-    if (!result) throw new Error("The Add hosts wizard produced no result");
-    return result;
-  } finally {
-    if (await wizard.isVisible()) {
-      await wizard.locator(".ah-close").click();
-      const stop = wizard.getByRole("button", { name: "Stop installing", exact: true });
-      if (await stop.isVisible()) await stop.click();
-    }
-  }
 }
 
 /** Follows the PTY's approval link only on the test origin and compares the displayed code and machine key. */
@@ -218,11 +142,6 @@ function validate(fixture: HostFixture) {
   if (!/^[a-z0-9][a-z0-9.-]+$/.test(fixture.name) || !fixture.driver?.startsWith("/")) {
     throw new Error("A fixture needs a hostname and an absolute driver");
   }
-  if ((fixture.ssh || fixture.fingerprint) &&
-      (!/^[a-z_][a-z0-9_-]*@[a-z0-9.-]+(?::[0-9]+)?$/.test(fixture.ssh ?? "") ||
-       !/^SHA256:[A-Za-z0-9+/]{43}$/.test(fixture.fingerprint ?? ""))) {
-    throw new Error("An SSH endpoint needs a pinned fingerprint");
-  }
 }
 
 /** Covers one disposable machine, releasing its lease and cleaning its installation on every path. */
@@ -241,17 +160,6 @@ async function lifecycle(h: Harness, page: Page, host: HostFixture, platform: "l
       return "The fixture name is available";
     });
     if (!unique) return h.skip(`${phase}-lifecycle`, "Fixture name already present or inventory unavailable");
-    if (!host.ssh) await h.skip(`${phase}-add-ssh`, "No fixture SSH endpoint was configured");
-    const ssh = host.ssh && await h.step(`${phase}-add-ssh`, page, async () => {
-      const outcome = await addBySsh(page, host, () => h.screenshot(page, `${phase}-add-ssh-outcome.png`));
-      return `${outcome.added ? "Added" : "Refused; CLI alternative offered"}: ${outcome.message}`;
-    });
-    // The SSH install, if successful, is a separate enrollment. Verify it and remove it before exercising fresh up.
-    if (ssh?.startsWith("Added:")) {
-      await h.shellJourney(page, `${phase}-ssh`, host.name);
-      await h.step(`${phase}-remove-ssh-install`, page, () => hostAction(page, host.name, "Remove"));
-      await h.step(`${phase}-wait-ssh-cleanup`, undefined, () => cli(host.driver, "verify-clean"));
-    }
     const joined = await h.step(`${phase}-up-approve`, page, () => joinHost(page, host, platform, () => h.screenshot(page, `${phase}-approval.png`)));
     if (!joined) return h.skip(`${phase}-joined-host-checks`, "Fresh up or passkey approval failed");
     await h.step(`${phase}-status`, undefined, async () => {
@@ -290,8 +198,9 @@ async function lifecycle(h: Harness, page: Page, host: HostFixture, platform: "l
 export async function runFixture(config: Fixture, h: Harness) {
   if (config.linux) validate(config.linux);
   if (config.mac) validate(config.mac);
-  if (config.linux && config.mac && (config.linux.name === config.mac.name ||
-      (config.linux.ssh && config.linux.ssh === config.mac.ssh))) throw new Error("Linux and Mac fixtures must be distinct");
+  if (config.linux && config.mac && config.linux.name === config.mac.name) {
+    throw new Error("Linux and Mac fixtures must be distinct");
+  }
   if (!config.warmUpdate) await h.skip("warm-update", "No signed test update was staged");
   const desktop = await h.signIn("fixture", 1440, 900);
   if (desktop) {

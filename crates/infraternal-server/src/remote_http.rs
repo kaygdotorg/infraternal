@@ -194,7 +194,7 @@ pub(crate) struct InvitationRequest {
     pub(crate) expected_key_digest: Option<[u8; 32]>,
 }
 
-/// SSH and HTTPS share the exact authority checks and transport revocation scope.
+/// Issues invitations for device-code joins with the router's own store, source and endpoint.
 #[derive(Clone)]
 pub(crate) struct InvitationIssuer(Api);
 impl InvitationIssuer {
@@ -217,70 +217,6 @@ impl InvitationIssuer {
             pre_auth_warn: Arc::new(PreAuthWarnLimiter::new()),
         })
     }
-    /// The setup address is committed with its new host record and invitation.
-    #[cfg(any(feature = "ssh", test))]
-    pub(crate) async fn issue_bootstrap(
-        &self,
-        cookie: &str,
-        request: InvitationRequest,
-        address: &str,
-        lookup: Option<&str>,
-    ) -> Result<JoinInvitation, StatusCode> {
-        issue_invitation(
-            self.0.clone(),
-            IssueAuthority::Session(cookie),
-            request,
-            Some((address, lookup)),
-        )
-        .await
-    }
-    /// Issue under an already scoped CLI action; the key is rechecked in the write transaction.
-    #[cfg(any(feature = "ssh", test))]
-    pub(crate) async fn issue_bootstrap_api_key(
-        &self,
-        key_hash: &str,
-        request: InvitationRequest,
-        address: &str,
-        lookup: Option<&str>,
-    ) -> Result<JoinInvitation, StatusCode> {
-        issue_invitation(
-            self.0.clone(),
-            IssueAuthority::ApiKey(key_hash),
-            request,
-            Some((address, lookup)),
-        )
-        .await
-    }
-    /// Same authority path as initial issue, retaining existing destination metadata.
-    #[cfg(any(feature = "ssh", test))]
-    pub(crate) async fn reissue(
-        &self,
-        cookie: &str,
-        request: InvitationRequest,
-    ) -> Result<JoinInvitation, StatusCode> {
-        issue_invitation(
-            self.0.clone(),
-            IssueAuthority::Session(cookie),
-            request,
-            None,
-        )
-        .await
-    }
-    /// Reissue an invitation during the same scoped CLI add-host action.
-    #[cfg(any(feature = "ssh", test))]
-    pub(crate) async fn reissue_api_key(
-        &self,
-        key_hash: &str,
-        request: InvitationRequest,
-    ) -> Result<JoinInvitation, StatusCode> {
-        issue_invitation(
-            self.0.clone(),
-            IssueAuthority::ApiKey(key_hash),
-            request,
-            None,
-        )
-        .await
-    }
     /// True while the CA source reports itself locked, so no machine
     /// certificate can be signed (#799). A source with no lock never is.
     pub(crate) fn ca_locked(&self) -> bool {
@@ -298,75 +234,6 @@ impl InvitationIssuer {
     ) -> Result<JoinInvitation, (StatusCode, JoinRefusalReason)> {
         issue_approved_machine_join(self.0.clone(), poll_token, approval, now).await
     }
-    /// The invitation of a root upgrade's successor (D376, #399): a rootful,
-    /// uid-0 invitation for the same host, whose one-use token belongs to
-    /// the promotion `attempt` and is bound to the staged key `key_digest`.
-    /// It carries the same pins as every other invitation; redemption
-    /// records a successor certificate, never the host's active one.
-    #[cfg(any(feature = "ssh", test))]
-    pub(crate) async fn issue_successor(
-        &self,
-        attempt: Uuid,
-        host: Uuid,
-        key_digest: &[u8; 32],
-        now: i64,
-    ) -> Result<JoinInvitation, StatusCode> {
-        let token = self
-            .0
-            .store
-            .issue_successor_token(attempt, key_digest, now)
-            .await
-            .map_err(|_| StatusCode::FORBIDDEN)?;
-        Ok(JoinInvitation {
-            host_id: host,
-            mode: Mode::Rootful,
-            execution_uid: 0,
-            public_origin: self.0.auth.origin().to_string(),
-            token: token.secret().to_owned(),
-            ca_der: B64.encode(
-                self.0
-                    .source
-                    .public_issuer()
-                    .map(|issuer| issuer.to_der())
-                    .transpose()
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                    .unwrap_or_else(|| self.0.endpoint.ca_der.clone()),
-            ),
-            https_system_roots: self.0.source.uses_system_https(),
-            https_der: self
-                .0
-                .source
-                .https_certificate()
-                .map(|leaf| leaf.to_der().map(|der| B64.encode(der)))
-                .transpose()
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-            endpoint: self.0.endpoint.endpoint,
-            server_name: self.0.endpoint.server_name.clone(),
-        })
-    }
-
-    /// Whether the CA key source is currently unlocked and ready to sign.
-    #[cfg(any(feature = "ssh", test))]
-    pub(crate) fn ready(&self) -> bool {
-        self.0.source.load().is_ok()
-    }
-    /// The server's public origin advertised in join invitations.
-    #[cfg(any(feature = "ssh", test))]
-    pub(crate) fn origin(&self) -> std::sync::Arc<str> {
-        self.0.auth.origin()
-    }
-    /// The enrollment store shared by machine approval, bootstrap, and promotion.
-    pub(crate) fn store(&self) -> &EnrollmentStore {
-        &self.0.store
-    }
-}
-
-/// Caller credentials accepted when issuing a remote host join invitation.
-#[derive(Clone, Copy)]
-enum IssueAuthority<'a> {
-    Session(&'a str),
-    #[cfg(any(feature = "ssh", test))]
-    ApiKey(&'a str),
 }
 
 /// Build enrollment routes around the migrated runtime database and a D168 signer.
@@ -605,18 +472,14 @@ async fn invite(
     }
     let cookie =
         crate::auth::session_cookie_from_headers(&headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    issue_invitation(api, IssueAuthority::Session(cookie), request, None)
-        .await
-        .map(Json)
+    issue_invitation(api, cookie, request).await.map(Json)
 }
 
 /// Keep authority and invitation issuance in one writer transaction.
-/// Historical removal coordinates never reserve a live setup destination.
 async fn issue_invitation(
     api: Api,
-    authority: IssueAuthority<'_>,
+    cookie: &str,
     request: InvitationRequest,
-    destination: Option<(&str, Option<&str>)>,
 ) -> Result<JoinInvitation, StatusCode> {
     if request.expected_key_digest.is_none() {
         return Err(StatusCode::BAD_REQUEST);
@@ -625,24 +488,19 @@ async fn issue_invitation(
     // A browser session is read on its own pool connection before the transaction opens:
     // holding a writer (or the only connection) here would starve that lookup. The host
     // INSERT below rechecks the same session inside the transaction, as before.
-    let session = match authority {
-        IssueAuthority::Session(cookie) => Some((
-            api.auth
-                .session(cookie, now)
-                .await
-                .map_err(|_| StatusCode::UNAUTHORIZED)?
-                .user_id,
-            crate::auth::hash(cookie),
-        )),
-        #[cfg(any(feature = "ssh", test))]
-        IssueAuthority::ApiKey(_) => None,
-    };
+    let person_id = api
+        .auth
+        .session(cookie, now)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?
+        .user_id;
+    let session_hash = crate::auth::hash(cookie);
     // Drop rolls back every unpublished write on error or cancellation. The
     // invitation is assembled before commit, so certificate conversion cannot
     // strand a new host record either.
     //
-    // Both authorities take SQLite's writer up front. This transaction reads
-    // (the owner, a key's expiry) before it writes, and SQLite refuses to
+    // It takes SQLite's writer up front. This transaction reads
+    // (the owner) before it writes, and SQLite refuses to
     // upgrade such a deferred transaction with `SQLITE_BUSY_SNAPSHOT` once any
     // other writer has committed; the busy timeout cannot wait that out, so
     // adding a host beside connected hosts answered 503 (#562). `BEGIN
@@ -651,32 +509,6 @@ async fn issue_invitation(
     let mut transaction = infraternal_plugin_api::storage::begin_immediate(&api.pool)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let (person_id, session_hash) = match (authority, session) {
-        (_, Some((person_id, session_hash))) => (person_id, Some(session_hash)),
-        (IssueAuthority::Session(_), None) => return Err(StatusCode::UNAUTHORIZED),
-        #[cfg(any(feature = "ssh", test))]
-        (IssueAuthority::ApiKey(key_hash), None) => {
-            // J90 owns key expiry, scope and sliding renewal. This writer transaction
-            // stays held through host creation and invitation issuance. The authorizer reads
-            // its own clock after this transaction holds the writer: `now` was read before the
-            // wait, and a key that expired during it must be tombstoned, not renewed.
-            let person_id = api
-                .auth
-                .api_authorize_key_hash_tx(&mut transaction, key_hash, "hosts:write", None)
-                .await
-                .map_err(|_| StatusCode::FORBIDDEN)?;
-            let Some(person_id) = person_id else {
-                // A refusal commits: expiry tombstones and the key clock must persist
-                // (the authorizer's contract). Nothing else was written yet.
-                transaction
-                    .commit()
-                    .await
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                return Err(StatusCode::FORBIDDEN);
-            };
-            (person_id, None)
-        }
-    };
     // Each active account can provision its own host. This never unlocks the D168 signer.
     let owner: bool = sqlx::query_scalar("SELECT removed_at IS NULL FROM users WHERE id=?")
         .bind(&person_id)
@@ -694,16 +526,9 @@ async fn issue_invitation(
         return Err(StatusCode::FORBIDDEN);
     }
     // An existing id must have exactly the same authority: collisions cannot move a host.
-    let insert = if let Some(session_hash) = &session_hash {
-        sqlx::query(concat!("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,?,?,?,? FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND ", crate::auth::primary_address!("s"), " AND s.user_id=? AND s.unlocked=1 AND s.expires>unixepoch() AND u.removed_at IS NULL ON CONFLICT(id) DO NOTHING"))
-            .bind(request.host_id.as_bytes().as_slice()).bind(&person_id).bind(request.mode.as_str())
-            .bind(i64::from(request.execution_uid)).bind(now).bind(session_hash).bind(&person_id).execute(&mut *transaction).await
-    } else {
-        // The API key was authorized with scope and expiry in this same immediate transaction.
-        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,?,?,?,? FROM users WHERE id=? AND removed_at IS NULL ON CONFLICT(id) DO NOTHING")
-            .bind(request.host_id.as_bytes().as_slice()).bind(&person_id).bind(request.mode.as_str())
-            .bind(i64::from(request.execution_uid)).bind(now).bind(&person_id).execute(&mut *transaction).await
-    };
+    let insert = sqlx::query(concat!("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,?,?,?,? FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND ", crate::auth::primary_address!("s"), " AND s.user_id=? AND s.unlocked=1 AND s.expires>unixepoch() AND u.removed_at IS NULL ON CONFLICT(id) DO NOTHING"))
+        .bind(request.host_id.as_bytes().as_slice()).bind(&person_id).bind(request.mode.as_str())
+        .bind(i64::from(request.execution_uid)).bind(now).bind(&session_hash).bind(&person_id).execute(&mut *transaction).await;
     insert.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let uid: Option<i64> = sqlx::query_scalar("SELECT execution_uid FROM remote_hosts WHERE id=? AND owner_id=? AND mode=? AND revoked_at IS NULL")
         .bind(request.host_id.as_bytes().as_slice()).bind(&person_id).bind(request.mode.as_str())
@@ -719,46 +544,13 @@ async fn issue_invitation(
             request.mode,
             now,
             IssueConstraints {
-                // For API keys, liveness and hosts:write were checked above
-                // in this same writer transaction through J90's authorization path.
-                session_hash: session_hash.as_deref(),
+                session_hash: Some(session_hash.as_str()),
                 expected_key_digest: request.expected_key_digest.as_ref(),
             },
             &mut transaction,
         )
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    if let Some((address, lookup)) = destination {
-        // The preceding host INSERT owns SQLite's writer slot. Repeat the
-        // destination check here for independently constructed adapters too.
-        // A removed host, or one whose denial awaits its agent's cleanup receipt
-        // (an abandoned setup denied by this add, #305), no longer occupies it.
-        let occupied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_host_bootstrap b JOIN remote_hosts h ON h.id=b.host_id WHERE h.owner_id=? AND h.revoked_at IS NULL AND NOT EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=h.id) AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) AND (b.address=? OR (? IS NOT NULL AND b.trust_lookup=?)))")
-            .bind(&person_id).bind(address).bind(lookup).bind(lookup)
-            .fetch_one(&mut *transaction).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if occupied {
-            return Err(StatusCode::CONFLICT);
-        }
-        // Only the SSH bootstrap entry points pass a destination. Their
-        // preflight has already verified the host runs Linux.
-        sqlx::query(
-            "INSERT INTO remote_host_bootstrap(host_id,address,trust_lookup,linux_at_enrollment) VALUES(?,?,?,1)",
-        )
-        .bind(request.host_id.as_bytes().as_slice())
-        .bind(address)
-        .bind(lookup)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        // Retire unless proven completion discharges this obligation. The
-        // invitation acknowledgement may be cancelled after SQLite commits;
-        // its retirement ownership must survive in that same transaction.
-        sqlx::query("INSERT INTO remote_bootstrap_retirement_intents(host_id) VALUES(?)")
-            .bind(request.host_id.as_bytes().as_slice())
-            .execute(&mut *transaction)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    }
     let invitation = JoinInvitation {
         host_id: request.host_id,
         mode: request.mode,
@@ -1034,9 +826,8 @@ pub(crate) fn check_join_request_sample(data: &[u8]) {
     );
 }
 
-/// `POST /remote/join`: a host redeems its invitation (or a root upgrade's
-/// successor its promotion token) with a CSR, and gets its signed
-/// certificate and the uid it is bound to.
+/// `POST /remote/join`: a host redeems its invitation with a CSR, and gets its
+/// signed certificate and the uid it is bound to.
 async fn join(State(api): State<Api>, Json(request): Json<JoinRequest>) -> Response {
     let Some(der) = canonical_csr(&request.csr_der) else {
         api.pre_auth_warn.log(
@@ -1077,12 +868,8 @@ async fn join(State(api): State<Api>, Json(request): Json<JoinRequest>) -> Respo
                 .reason()
                 .unwrap_or(JoinRefusalReason::InvitationInvalid);
             if reason == JoinRefusalReason::InvitationInvalid {
-                let check = if request.mode == Mode::Rootful {
-                    "preflight_invitation_or_promotion"
-                } else {
-                    "preflight_invitation"
-                };
-                api.pre_auth_warn.log(Some(request.host_id), reason, check);
+                api.pre_auth_warn
+                    .log(Some(request.host_id), reason, "preflight_invitation");
             }
             return refused_join_response(StatusCode::FORBIDDEN, reason);
         }
@@ -1098,9 +885,6 @@ async fn join(State(api): State<Api>, Json(request): Json<JoinRequest>) -> Respo
             JoinRefusalReason::ServerClockError,
         );
     };
-    // A root upgrade's successor (D376) is not the host yet, so ordinary
-    // admission refuses its certificate by design (J415 R1); it answers as
-    // uid 0 through its own check instead.
     // A device has no uid: it answers 0 on the wire, which clients ignore for
     // that mode. It is admitted by its own check, never by the host guard.
     let execution_uid = if request.mode == Mode::Device {
@@ -1126,17 +910,11 @@ async fn join(State(api): State<Api>, Json(request): Json<JoinRequest>) -> Respo
         .await
     {
         identity.execution_uid
-    } else if store
-        .admit_successor(&certificate.record.fingerprint, admit_now)
-        .await
-        .is_ok()
-    {
-        0
     } else {
         log_join_refusal(
             Some(request.host_id),
             JoinRefusalReason::PostCommitAdmission,
-            "admit_host_or_successor",
+            "admit_host",
         );
         return refused_join_response(
             StatusCode::FORBIDDEN,

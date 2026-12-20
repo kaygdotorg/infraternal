@@ -43,25 +43,25 @@ export const PEOPLE_STYLES = `
   .pp-pending .pp-line > :not(.ui-sp-kind) { transition: opacity var(--t-press) var(--ease-out); }
   .pp-pending[data-asking] .pp-line > :not(.ui-sp-kind) { opacity: 0; }
 
-  /* The invite card: the add-host card, centred in the People window with the window's own inset. */
+  /* The invite card (invite-card.css), centred in the People window with the window's own inset. */
   .ui-window-body[data-pp-flow] .pp-root { filter: blur(0.5rem); opacity: 0.4; }
   .pp-root { transition: opacity var(--t-pop) var(--ease-out); }
   /* The card shrinks with a narrow window instead of taking its content's width. */
-  .pp-flow .ah-stage { grid-template-columns: minmax(0, 1fr); padding: 0.5rem; }
-  .pp-flow .ah-float { min-width: 0; }
-  @media (max-width: 360px) { .pp-flow :is(.ah-scroll, .ah-foot) { padding-inline: 1rem; } .pp-flow .ah-foot { gap: 0.5rem; } .pp-flow .ah-foot .ah-primary { --ui-button-padding: 0 0.875rem; } }
+  .pp-flow .ic-stage { grid-template-columns: minmax(0, 1fr); padding: 0.5rem; }
+  .pp-flow .ic-float { min-width: 0; }
+  @media (max-width: 360px) { .pp-flow :is(.ic-scroll, .ic-foot) { padding-inline: 1rem; } .pp-flow .ic-foot { gap: 0.5rem; } .pp-flow .ic-foot .ic-primary { --ui-button-padding: 0 0.875rem; } }
   .pp-pane { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 0.5rem; }
-  .pp-pane .ah-title { margin-bottom: 0.25rem; overflow-wrap: anywhere; }
-  .pp-pane .ah-lede { margin: 0 0 0.5rem; }
-  .pp-pane .ah-input { margin: 0; font-size: var(--text-input, var(--ui-size-body)); }
+  .pp-pane .ic-title { margin-bottom: 0.25rem; overflow-wrap: anywhere; }
+  .pp-pane .ic-lede { margin: 0 0 0.5rem; }
+  .pp-pane .ic-input { margin: 0; font-size: var(--text-input, var(--ui-size-body)); }
   .pp-label { margin-top: 0.5rem; font-weight: var(--fw-label); }
   .pp-mesh { margin-top: 0.5rem; }
-  .pp-pane .ah-error { margin: 0.5rem 0 0; }
+  .pp-pane .ic-error { margin: 0.5rem 0 0; }
   .pp-qr { justify-self: center; width: 11rem; max-width: 100%; aspect-ratio: 1; overflow: hidden; border-radius: var(--r-md); }
   .pp-qr canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
   .pp-link .ui-kv { margin: 0; }
   .pp-link .ui-kv-value { overflow-wrap: anywhere; text-align: left; }
   .pp-copy-touch, .pp-flow .ui-button.pp-share { display: none; }
   @media (pointer: coarse) { .pp-copy-fine { display: none; } .pp-copy-touch { display: block; } .pp-flow .ui-button.pp-share { display: inline-flex; } }
-  .pp-flow .ah-foot .ah-primary { --ui-button-min-width: 0; margin-left: auto; white-space: nowrap; }
+  .pp-flow .ic-foot .ic-primary { --ui-button-min-width: 0; margin-left: auto; white-space: nowrap; }
 `;

@@ -1,5 +1,5 @@
 -- D170-shaped rows for a fully migrated server database (J438, #473): 50 users, 4,000 live and
--- 4,000 expired sessions, 1,000 hosts with certificates and bootstrap rows, 200 terminals,
+-- 4,000 expired sessions, 1,000 hosts with certificates and reported OS, 200 terminals,
 -- a ~6 KB layout document per user with 64 journalled ops, 100,000 receipts, 2,500 tombstones.
 -- Used by the db_pool_bench example and the D379 migration-compatibility tests.
 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<49)
@@ -11,14 +11,11 @@ WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<7999)
 INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked,passkey_id,login_sequence)
 SELECT 'tok-'||i, printf('u%02d',i%50), 'iPhone Safari '||i, CASE WHEN i<4000 THEN 1800000000+86400*20 ELSE 1700000000 END, 1799990000, 1, printf('pk-u%02d-0',i%50), i FROM n;
 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<999)
-INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,hostname)
-SELECT unhex(printf('%032x',i+1)), printf('u%02d',i%10), 'rootful', 0, 1700000000, 'host-'||i FROM n;
+INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,hostname,reported_os)
+SELECT unhex(printf('%032x',i+1)), printf('u%02d',i%10), 'rootful', 0, 1700000000, 'host-'||i, 'Debian GNU/Linux 13' FROM n;
 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<999)
 INSERT INTO remote_certificates(fingerprint,host_id,issuer_fingerprint,public_key,not_before,not_after)
 SELECT unhex(printf('%064x',i+1)), unhex(printf('%032x',i+1)), randomblob(32), randomblob(32), 1799999000, 1799999000+604800 FROM n;
-WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<999)
-INSERT INTO remote_host_bootstrap(host_id,address,trust_lookup,os)
-SELECT unhex(printf('%032x',i+1)), 'root@10.1.'||(i/250)||'.'||(i%250), 'lookup-'||i, 'Debian GNU/Linux 13' FROM n;
 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<19)
 INSERT INTO remote_login_cleanup(host_id,person_id,confirmed) SELECT unhex(printf('%032x',i*50+1)), printf('u%02d',(i*50)%10), 1 FROM n;
 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<199)

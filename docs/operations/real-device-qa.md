@@ -28,14 +28,13 @@ fixed `/run/infraternal` and the second one's agent fails with "address in use".
 2. `scripts/real-device-qa stage [BUNDLE_DIR]`: installs or refreshes the QA server on mesh-staging. BUNDLE_DIR is a
    release bundle on mesh-staging (`infraternal`, `web/`, `SOURCE`); the default is J479's current one. To test a
    branch, build its bundle the way J479 did and pass it.
-3. `scripts/real-device-qa host-account`: a throwaway `qa-device` login on dev-02 with its own `qa-sshd` unit on
-   :2222 (NetBird answers :22 itself) and the QA CA trusted on dev-02, because the host agent verifies the server's
-   HTTPS certificate. The password is random and only ever lives in a 0600 file on the Studio.
-4. `scripts/real-device-qa owner-setup` (fresh server only): the first-run flow in the simulator, with a real
+3. `scripts/real-device-qa owner-setup` (fresh server only): the first-run flow in the simulator, with a real
    platform passkey and PRF made with a simulated Face ID.
-5. `scripts/real-device-qa add-host` (fresh server only): Add host through the phone UI, down to a live shell.
+4. Join the QA device (dev-02) to the QA server by running `infraternal up` on it, and approve it in the simulator.
+   The device must trust the QA CA, because the infraternal agent verifies the server's HTTPS certificate. There is no
+   scripted step for this: the app cannot add a device over SSH.
 
-Steps 4 and 5 are recorded UI flows. They were driven by hand once on 2026-11-11 and then encoded; if a step stops
+Step 3 is a recorded UI flow. It was driven by hand once on 2026-11-11 and then encoded; if a step stops
 matching (a label changed), the run names it and you re-drive that one step with `run.sh run <name> '<actions>'`.
 
 ## Signing the simulator in (the QA1 route)
@@ -47,15 +46,14 @@ lives in another browser (#500). The route that works, and the only one `check` 
    `cat /opt/qa/current/SOURCE` on mesh-staging.
 2. If `check`'s `signin` phase says "This passkey could not sign in" (a data dir whose owner the simulator no longer has a
    passkey for), run `scripts/real-device-qa qa1-reset [label]`. It gives QA1 an empty data dir (the old one is kept beside
-   it), makes the throwaway `qa-device` login on dev-02, creates a first-run owner in the simulator with a simulated Face ID
-   passkey, and adds the host through the phone UI. The setup token and host password travel only as 0600 files on the
-   Studio; nothing secret is in argv or a log. It takes about 5 minutes; the old data dir is never deleted.
+   it) and creates a first-run owner in the simulator with a simulated Face ID passkey. Then join the QA device again
+   (setup step 4). The setup token travels only as a 0600 file on the Studio; nothing secret is in argv or a log. It
+   takes about 5 minutes; the old data dir is never deleted.
 3. `scripts/real-device-qa check`.
 
 A recorded step names every wording it accepts, separated by `/` (`tapsbif~Use Passkey/Use Selected Passkey~6`): the system
-passkey sheet's button changed between releases, and the page's own labels (`Continue with passkey`, `Add host`,
-`Confirm with passkey`, `Trust and continue`, `Sign in with a password`, `Sign in`) come from `apps/tracer/src/onboarding.ts`,
-`canvas/addhost/wizard.ts` and `canvas/views/world.ts`. When the UI changes, read those files and update the recorded step;
+passkey sheet's button changed between releases, and the page's own labels (`Continue with passkey`,
+`Confirm with passkey`) come from `apps/tracer/src/onboarding.ts` and `canvas/views/world.ts`. When the UI changes, read those files and update the recorded step;
 do not guess from a screenshot. Safari exposes the page's accessible names (aria-label, text) but not `data-*` ids, so the
 accessible name is the stable selector the tool can use.
 
@@ -90,8 +88,8 @@ N/A means the QA server cannot show it (no mesh node, so no mesh cards). NOT RUN
 ### Step 5 by hand
 
 Remove the QA host from the pill, then the palette, then the sidebar swipe (screenshot each), confirm none says
-"sign in again", then run `scripts/real-device-qa add-host` to put it back. A removed host is rebuilt in under a
-minute; the account and its passkey are untouched.
+"sign in again", then join the device again with `infraternal up` (setup step 4). The account and its passkey are
+untouched.
 
 ## Gotchas that cost hours (all in the runner already)
 
@@ -113,13 +111,13 @@ minute; the account and its passkey are untouched.
 
 ## Secrets
 
-The setup token and the host password are files (0600) on the Studio, typed by the runner (`typefile`), never argv.
+The setup token is a file (0600) on the Studio, typed by the runner (`typefile`), never argv.
 Never take a screenshot while a token is on screen, and never attach recovery-key screenshots. The runner takes
 none on those steps. The QA owner and host are disposable.
 
 ## Cleanup
 
-`scripts/real-device-qa teardown` stops `qa-sshd`, deletes `qa-device`, removes the QA CA from dev-02's trust store
+`scripts/real-device-qa teardown` stops `qa-sshd` and deletes the `qa-device` logins if an older run left them, removes the QA CA from dev-02's trust store
 and stops the QA units on mesh-staging (data is kept in `/var/lib/infraternal-qa`; delete it to start from a fresh
 first-run). Shut the simulator down with `xcrun simctl shutdown` when you are done.
 
@@ -138,22 +136,19 @@ trusts the QA CA in the Mac's System keychain for mesh-staging.vpn.kayg.org.
   Its signature counter must never go backwards: the state file is saved at the end of every session.
 - After a page load the host CA is locked until "Unlock host connections" (one passkey tap); hosts stay offline and unlisted
   until then. The simulator checklist has an `unlock` phase for that.
-- A removed host that is offline stays listed with its cleanup pending, so removal is proven by the re-add needing the full
-  host-key and password flow, not by the toast (it disappears).
+- A removed host that is offline stays listed with its cleanup pending, so removal is proven by the rejoin needing a new
+  `infraternal up` approval, not by the toast (it disappears).
 - **A dark run needs a dark device at first load, or a picked dark theme.** Since D390 an account that never picked a theme
   follows each device's light or dark setting, so a fresh QA owner created in a dark simulator shows a dark app and a light
   device of the same account shows a light one. Once someone picks a theme (Settings > Themes, or the palette), the account's
   theme wins on every device (D352) and the system setting no longer moves it: a dark run on such an account needs a dark theme
   picked. Before D390 (2026-11-12) every "dark" screenshot of an account whose first load was light stayed light.
 - **Upgrading QA1 (2026-11-12 lesson):** stage the WHOLE release (`share/infraternal` of the Nix result, not just `infraternal`,
-  `web/` and `SOURCE`). The four static `infraternal-*-musl` host binaries must sit beside the server, or Add host ends in "The
-  matching static infraternal binary is unavailable". Copy it with `stage/qa1-upgrade.sh`, which also runs `restorecon -RF`: a
+  `web/` and `SOURCE`). The four static `infraternal-*-musl` device binaries must sit beside the server, or a device joining the
+  QA server finds no program for its architecture. Copy it with `stage/qa1-upgrade.sh`, which also runs `restorecon -RF`: a
   `cp -a` from `/tmp` keeps the `tmp_t` SELinux type and systemd then fails the unit with 203/EXEC "Permission denied". Not a
   product bug: the product labels only binaries it installs on managed hosts (#401); the server release directory is placed by
   whoever deploys (here this script), so the deploy step owns its labels.
-- A restart while Add host is installing stops that install ("Setup stopped before this host was ready"); re-run it.
-- Safari offers "Save Password?" (with an empty user name field) after the host password form is submitted. It stalls the next
-  tap; dismiss it with a tap on "Not Now" by position (`xy~0.315~0.526`).
 - **Read the host tree with the sidebar OPEN (2026-11-13).** With the sidebar closed, `#tree` holds only the current view's
   rows, so a host that is connected looks missing; the c392 phase reported "tree lacks connected host" for that reason and
   nothing else. `tree_text` in `real-device-qa-mac-flow.py` now opens the sidebar first ("Show devices" toggle). The
@@ -162,10 +157,6 @@ trusts the QA CA in the Mac's System keychain for mesh-staging.vpn.kayg.org.
 - **Never `shot` a page that can show a setup token.** A failed Continue leaves the typed token on screen; the runner also
   takes a final picture. Use `labels` and grep instead, and delete every picture of a run that types a token.
 - The Mac has no `timeout` binary; use `lockf -t 0 /tmp/mac-bench.lock` (non-blocking) and retry when it is busy.
-- A restart while the Add host card is open at the host-key step leaves "Check the host key again before trusting it" stuck on
-  every press; only Cancel recovers. The same flow started AFTER the restart shows "Host connections are locked" with Unlock.
-- A host address whose key is already trusted skips the host-key check; use another name for the same host (its DNS name) to
-  get the check again.
 - Never `kill` by pattern on std: its `kayg` user is shared with other lanes (calternal). Kill by exact PID.
 
 ## Known gaps

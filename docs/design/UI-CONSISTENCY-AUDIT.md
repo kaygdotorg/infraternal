@@ -182,7 +182,7 @@ Files changed by a branch with commits in the last 48 hours (excluding `wip/`, `
 as `git diff origin/dev...<branch>` for every `origin/*` branch and every local branch. 423 files under `apps/tracer` and
 `packages/ui`. The ones that matter for style:
 
-- Stylesheets: `account`, `addhost`, `auth`, `boot-r1`, `canvas`, `clusters`, `host-actions`, `mesh`, `proposed`, `sessions`, `style`, `version`, and `packages/ui/styles.css`.
+- Stylesheets: `account`, `auth`, `boot-r1`, `canvas`, `clusters`, `host-actions`, `invite-card`, `mesh`, `proposed`, `sessions`, `style`, `version`, and `packages/ui/styles.css`.
 - Free: `doc.css`, `docs.css`, `docs-reader.css`, `data-toggle.css` (and `appwin.css`, deferred by name for `appwin-ui-fixes-j193`).
 - The branches the owner named: `settings-rows-j132` (Settings rows, D212; 164 files), `appearance-presets-mock-j129` (presets, D322/D338/D341; 138 files), `appwin-ui-fixes-j193` (app windows; no commits yet at the time of the audit, `appwin.css` held back by name).
 - Also changing `styles.css`: `preferred-login-ui-j166`, `sidebar-292`, `toast-stack-j165`.

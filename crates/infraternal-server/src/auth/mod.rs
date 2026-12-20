@@ -14,8 +14,6 @@ pub(crate) mod addresses;
 #[cfg(feature = "remote")]
 mod anchor_request;
 mod binding;
-#[path = "../bootstrap_authorization.rs"]
-mod bootstrap_authorization;
 mod committed;
 pub(crate) mod cookies;
 /// Passkey approval and durable grants for the credential proxy (D415).
@@ -166,40 +164,6 @@ pub(crate) use http::runtime_router;
 const DAY: i64 = 86_400;
 const SESSION: i64 = 30 * DAY;
 const CEREMONY: i64 = 300;
-
-/// A verified passkey bound to one reviewed root promotion attempt.
-#[cfg(all(feature = "ssh", feature = "remote"))]
-pub(crate) struct PromotionApproval {
-    attempt: Uuid,
-    passkey: VerifiedPasskey,
-}
-
-#[cfg(all(feature = "ssh", feature = "remote"))]
-impl PromotionApproval {
-    /// The attempt this one-use ceremony approved.
-    pub(crate) const fn attempt(&self) -> Uuid {
-        self.attempt
-    }
-
-    /// Credential evidence the writer checks under the SQLite writer lock.
-    pub(crate) const fn passkey(&self) -> &VerifiedPasskey {
-        &self.passkey
-    }
-
-    /// A test approval for `attempt` by `user`, for tests of what holds and spends one.
-    #[cfg(test)]
-    pub(crate) fn fixture(attempt: Uuid, user: &str) -> Self {
-        Self {
-            attempt,
-            passkey: VerifiedPasskey {
-                user: user.to_owned(),
-                credential: "fixture".to_owned(),
-                verified_at: 0,
-                expires: i64::MAX,
-            },
-        }
-    }
-}
 
 /// Fresh real passkey verification without a browser session or implied role.
 /// Construction stays inside the verifier; identifiers alone cannot forge it.

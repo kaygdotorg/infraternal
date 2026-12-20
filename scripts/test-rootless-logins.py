@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise shipped rootless own-account terminals, readiness and explicit restoration [D18,D247]."""
+"""Exercise shipped rootless own-account terminals and explicit restoration [D18,D247]."""
 import json
 import os
 from pathlib import Path
@@ -76,25 +76,21 @@ def main():
         assert path.with_suffix('.ended').exists()
         control(client, 4, 'terminal.open', enrolled, expected=False)
         # The exited terminal can still queue a final stream Close. Use a fresh
-        # leg-B fixture for the fixed readiness command, avoiding stream reuse.
+        # leg-B fixture for the remaining calls, avoiding stream reuse.
         client.kill()
         cleanup(state, sockets)
         sockets = None
         state = root / 'probe'
         state.mkdir(mode=0o700)
         client = Binary(binary, state)
-        # The device runs its fixed readiness command and reads its output itself; the
-        # link learns one word (D422 as amended, D491, #893).
-        assert control(client, 3, 'terminal.readiness', dict(uid=os.geteuid())) == dict(ok=True)
-        assert not marker.exists(), 'terminal or readiness attempted su authentication'
+        assert not marker.exists(), 'terminal attempted su authentication'
         assert control(client, 4, 'terminal.login.revoke', dict(person=str(person)))['revoked']
         control(client, 5, 'terminal.login.prepare', values, expected=False)
         assert control(client, 6, 'terminal.login.restore', dict(person=str(person)))['restored']
         assert control(client, 7, 'terminal.login.prepare', values)['prepared']
         refused = values | dict(account='root')
         control(client, 8, 'terminal.open', refused, expected=False)
-        print(json.dumps(dict(own_account_terminal=True, readiness_same_account=True,
-                              su_not_called=True, switching_refused=True,
+        print(json.dumps(dict(own_account_terminal=True, su_not_called=True, switching_refused=True,
                               revocation_fenced=True, live_shell_reaped=True,
                               revoked_record_and_sockets_removed=True, explicit_restoration=True)))
     finally:

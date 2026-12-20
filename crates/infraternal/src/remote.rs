@@ -467,12 +467,6 @@ async fn join_with_key_inner(
     retire_pending_key(data)
 }
 
-/// Verify the public route before creating the private key the SSH setup session will bind.
-pub(crate) async fn prepare_join_key(origin: &str, data: &Path) -> io::Result<[u8; 32]> {
-    preflight(origin, None, true).await?;
-    prepared_key_digest(data)
-}
-
 /// Verify that the server's public `/remote/agent` route is ready for device connections,
 /// without touching local state or asking for privileges (#1078).
 #[cfg(machine_up)]
@@ -508,12 +502,6 @@ fn join_csr_der(key: &PKey<openssl::pkey::Private>) -> io::Result<String> {
 /// Builds the error for local host state that could not be accessed.
 fn local_state(kind: io::ErrorKind) -> io::Error {
     io::Error::new(kind, "local host state could not be accessed")
-}
-
-fn prepared_key_digest(data: &Path) -> io::Result<[u8; 32]> {
-    let key = prepared_key(data)?;
-    let public = key.raw_public_key().map_err(|_| refused())?;
-    Ok(openssl::sha::sha256(&public))
 }
 
 /// Derive the approved key's public digest from its private PKCS#8 handoff bytes.
@@ -843,9 +831,6 @@ pub(crate) struct ClientResponse {
     pub(crate) retry_after: Option<Duration>,
     /// Stable, content-free refusal reason from [`JOIN_REASON_HEADER`], when present (#669).
     pub(crate) join_reason: Option<JoinRefusalReason>,
-    /// A current approval proved this caller owns the earlier local install.
-    #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
-    pub(crate) retirement_authorized: bool,
     pub(crate) body: Zeroizing<Vec<u8>>,
 }
 
@@ -988,11 +973,6 @@ async fn send_json(
         .get(JOIN_REASON_HEADER)
         .and_then(|value| value.to_str().ok())
         .and_then(JoinRefusalReason::parse);
-    #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
-    let retirement_authorized = response
-        .headers()
-        .get("infraternal-retired-install")
-        .is_some_and(|value| value == "yes");
     let body = if status == StatusCode::OK {
         let bytes = http_body_util::Limited::new(response.into_body(), max_response_bytes)
             .collect()
@@ -1014,8 +994,6 @@ async fn send_json(
         status,
         retry_after,
         join_reason,
-        #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
-        retirement_authorized,
         body,
     })
 }
@@ -1257,17 +1235,6 @@ struct Snapshot {
     inode: u64,
     /// The identity document can include the pending candidate's base64 private key.
     bytes: Zeroizing<Vec<u8>>,
-}
-
-/// The host this account's enrolled infraternal agent is, and its server's public origin, read
-/// from the identity in `data` through the same checked, no-follow read as the link (#795).
-///
-/// # Errors
-/// The identity is missing, unsafe or unreadable.
-#[cfg(all(feature = "release", feature = "ssh"))]
-pub(crate) fn enrolled_host(data: &Path) -> io::Result<(uuid::Uuid, Option<String>)> {
-    let (stored, _) = load_snapshot(data)?;
-    Ok((stored.host_id, stored.public_origin))
 }
 
 /// Read the stored identity and its snapshot through checked, no-follow files.
@@ -2374,129 +2341,6 @@ fn replace(data: &Path, bytes: &[u8], expected: Option<&Snapshot>) -> io::Result
 #[cfg(test)]
 #[path = "remote_tests.rs"]
 mod tests;
-
-/// `--promotion-retire <host> <uid>`: retire the rootless installation of
-/// account `uid` after a root upgrade (D376, #399). Only the root infraternal
-/// agent starts this, as root. It becomes the account before anything else
-/// (see `infraternal_agent::privilege_take_over::become_account`).
-#[cfg(target_os = "linux")]
-pub(crate) fn promotion_retire_if_requested() -> Option<std::process::ExitCode> {
-    let arguments = std::env::args_os().collect::<Vec<_>>();
-    if arguments
-        .get(1)
-        .is_none_or(|argument| argument != infraternal_agent::privilege_take_over::COMMAND)
-    {
-        return None;
-    }
-    let execute = || -> io::Result<()> {
-        let [_, _, host, account] = arguments.as_slice() else {
-            return Err(refused());
-        };
-        let account: u32 = account
-            .to_str()
-            .and_then(|account| account.parse().ok())
-            .ok_or_else(refused)?;
-        // Root starts this; it becomes the account before it reads anything
-        // of the account's (#795: no setpriv at a fixed path on NixOS).
-        let account = infraternal_agent::privilege_take_over::become_account(account)
-            .map_err(|_| refused())?;
-        let home = account.dir;
-        let uid = account.uid.as_raw();
-        let plan = infraternal_plugin_remote::uninstall::installation(
-            host.to_str().ok_or_else(refused)?,
-            &home,
-            uid,
-        );
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        infraternal_agent::block_on_io(
-            &runtime,
-            Box::pin(infraternal_plugin_remote::uninstall::retire_for_promotion(
-                &plan, &home, uid,
-            )),
-        )
-    };
-    Some(if execute().is_ok() {
-        std::process::ExitCode::SUCCESS
-    } else {
-        std::process::ExitCode::FAILURE
-    })
-}
-
-/// `--promotion-abandon <host> <transaction>`: put the host back after an
-/// abandoned root upgrade (D376, #399, J465 P1). Only the root agent starts
-/// this, in its own transient unit (`infraternal_agent::privilege_take_over::abandon`).
-///
-/// Roll back only an open journal with this transaction id, then remove only
-/// the committed installation whose durable marker still names that id.
-/// Exit 75 means the request was stale and safely changed nothing; the caller
-/// uses that result to leave a later root daemon running.
-#[cfg(all(feature = "ssh", target_os = "linux"))]
-pub(crate) fn promotion_abandon_if_requested() -> Option<std::process::ExitCode> {
-    let arguments = std::env::args_os().collect::<Vec<_>>();
-    if arguments
-        .get(1)
-        .is_none_or(|argument| argument != infraternal_agent::privilege_take_over::ABANDON_COMMAND)
-    {
-        return None;
-    }
-    let execute = || -> io::Result<bool> {
-        let [_, _, host, transaction] = arguments.as_slice() else {
-            return Err(refused());
-        };
-        if !nix::unistd::Uid::effective().is_root() {
-            return Err(refused());
-        }
-        let host =
-            uuid::Uuid::try_parse(host.to_str().ok_or_else(refused)?).map_err(|_| refused())?;
-        let transaction = uuid::Uuid::try_parse(transaction.to_str().ok_or_else(refused)?)
-            .map_err(|_| refused())?;
-        let rollback =
-            infraternal_plugin_ssh::install::Installation::root_rollback_script(host, transaction);
-        let rolled = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&rollback)
-            .env_clear()
-            .env("PATH", infraternal_agent::privilege_relay_host::ROOT_PATH)
-            .env("HOME", "/root")
-            .env("LANG", "C")
-            .env("LC_ALL", "C")
-            .current_dir("/")
-            .stdin(std::process::Stdio::null())
-            .status()?;
-        let rolled_back = match rolled.code() {
-            Some(75) => false,
-            Some(0) => true,
-            _ => return Err(io::Error::other("transaction-bound rollback failed")),
-        };
-        let home = std::path::PathBuf::from("/root");
-        let plan = infraternal_plugin_remote::uninstall::installation(
-            &host.simple().to_string(),
-            &home,
-            0,
-        );
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let cleaned =
-            runtime.block_on(infraternal_plugin_remote::uninstall::cleanup_for_promotion(
-                &plan,
-                &home,
-                0,
-                transaction,
-                infraternal_agent::plugins::KERNEL,
-            ))?;
-        Ok(rolled_back || cleaned)
-    };
-    Some(match execute() {
-        Ok(true) => std::process::ExitCode::SUCCESS,
-        Ok(false) => std::process::ExitCode::from(
-            infraternal_agent::privilege_take_over::STALE_ABANDON_EXIT_CODE,
-        ),
-        Err(_) => std::process::ExitCode::FAILURE,
-    })
-}
 
 /// Host uninstall: the independent helper service, or the owner by hand (#235).
 ///

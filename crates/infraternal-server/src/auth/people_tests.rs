@@ -524,8 +524,6 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
             &f.auth,
             &service,
             None,
-            #[cfg(all(feature = "ssh", feature = "remote"))]
-            None,
             &f.session,
             request,
             str_field(&ceremony, "ceremony"),
@@ -603,8 +601,6 @@ async fn every_people_action_requires_one_bound_browser_tap_on_the_bearer_route(
             crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
             EmbeddedAgent::from_test_socket(agent),
             crate::remote_runtime::RemoteHosts::from_source(None),
-            None,
-            #[cfg(all(feature = "ssh", feature = "remote"))]
             None,
         );
         let cases = [
@@ -1598,8 +1594,6 @@ async fn people_cli_browser_approval_reports_taken_name() {
         crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
         EmbeddedAgent::from_test_socket(socket),
         crate::remote_runtime::RemoteHosts::from_source(None),
-        None,
-        #[cfg(all(feature = "ssh", feature = "remote"))]
         None,
     );
     let key = random();

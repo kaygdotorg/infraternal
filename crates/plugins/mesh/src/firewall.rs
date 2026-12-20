@@ -89,10 +89,7 @@ fn guard_failure(operation: &str, error: &io::Error, root: bool) -> KernelGuardS
         KernelGuardStatus {
             state: "missing",
             missing: MISSING_KERNEL_PROTECTIONS.to_vec(),
-            detail: format!(
-                "a user service cannot add it; run {} for it",
-                infraternal_plugin_api::install_scope::MOVE_TO_SYSTEM
-            ),
+            detail: "a user service cannot add it; it needs the system service".to_owned(),
         }
     }
 }
@@ -2046,17 +2043,17 @@ mod tests {
             );
         }
     }
-    /// A user service's guard failure is its permission limit: `missing`, with the command that
-    /// moves it to the system service, and no tool error. Root keeps the exact failure (#795).
+    /// A user service's guard failure is its permission limit: `missing`, saying it needs the
+    /// system service, and no tool error. Root keeps the exact failure (#795).
     #[test]
     fn a_user_service_reports_the_guard_as_a_permission_limit() {
         let error = io::Error::other("the command failed");
         let user = guard_failure("inspect the kernel-only guard", &error, false);
         assert_eq!(user.state, "missing");
         assert_eq!(user.missing, MISSING_KERNEL_PROTECTIONS);
-        assert!(
-            user.detail
-                .contains(infraternal_plugin_api::install_scope::MOVE_TO_SYSTEM)
+        assert_eq!(
+            user.detail,
+            "a user service cannot add it; it needs the system service"
         );
         assert!(!user.detail.contains("the command failed"));
         let root = guard_failure("inspect the kernel-only guard", &error, true);

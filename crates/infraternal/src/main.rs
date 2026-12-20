@@ -48,9 +48,6 @@ mod install_check;
 /// The macOS permission guide's flow and words (D238, #580).
 #[cfg(any(test, all(machine_up, target_os = "macos")))]
 mod macos_permissions;
-/// Checks and plans moving a user service to the system service (#795).
-#[cfg(feature = "remote")]
-mod move_to_system;
 #[cfg(any(
     feature = "remote",
     feature = "session-payload",
@@ -415,21 +412,6 @@ fn run_invocation() -> ExitCode {
     if let Some(result) = infraternal_plugin_mesh::macos_helper::run_if_requested() {
         return result;
     }
-    // The root agent retiring the rootless install it replaced (D376, #399).
-    #[cfg(all(feature = "remote", target_os = "linux"))]
-    if let Some(result) = remote::promotion_retire_if_requested() {
-        return result;
-    }
-    // An abandoned root upgrade's cleanup, as root (D376, J465 P1).
-    #[cfg(all(feature = "remote", feature = "ssh", target_os = "linux"))]
-    if let Some(result) = remote::promotion_abandon_if_requested() {
-        return result;
-    }
-    // A root upgrade's relay, started by sudo, doas or su (D376, #399).
-    #[cfg(all(feature = "remote", target_os = "linux"))]
-    if let Some(result) = infraternal_agent::privilege_relay_host::run_if_requested() {
-        return result;
-    }
     #[cfg(feature = "plugin-agent")]
     if let Some(result) = infraternal_agent::startup_guard::run_if_requested() {
         return result;
@@ -442,11 +424,6 @@ fn run_invocation() -> ExitCode {
     }
     #[cfg(feature = "ssh")]
     if let Some(result) = ssh_internal::run_if_requested() {
-        return result;
-    }
-    // One install step of a root upgrade, bridged to the host's relay (D376).
-    #[cfg(feature = "ssh")]
-    if let Some(result) = infraternal_plugin_ssh::relay_session::run_if_requested() {
         return result;
     }
     #[cfg(all(feature = "session-payload", target_os = "linux"))]
@@ -488,11 +465,7 @@ fn run_invocation() -> ExitCode {
             selected.path.first().map(String::as_str),
             Some("up" | "__up-system")
         );
-    // `hosts add` prints its own interrupted envelope when the client-side SSH transport is
-    // built in. This gate must match the one on that transport (`api_actions.rs`), or a
-    // `--json` Ctrl-C prints two envelopes (D305).
-    let direct_setup = cfg!(feature = "ssh") && selected.path == ["hosts", "add"];
-    if json_output && !scoped_up && !direct_setup {
+    if json_output && !scoped_up {
         // One envelope per command, also when Ctrl-C stops it (D303/D305).
         let command = if selected.path.is_empty() {
             "infraternal".to_owned()
@@ -4204,7 +4177,6 @@ fn run_remote_agent(
     );
     let operation = match &action {
         AgentAction::Join { .. } => infraternal_plugin_remote::JOIN.id,
-        AgentAction::PrepareJoinKey { .. } => "agent.prepare-join-key",
         AgentAction::Run => infraternal_plugin_remote::RUN.id,
     };
     // Remote actions use the enrolled identity; only the hidden parent action consumes this fd.
@@ -4271,43 +4243,6 @@ fn run_remote_agent(
     // D356: access records persist beside the identity, inside the install
     // (an installed root agent's data directory is under /var/lib/infraternal).
     infraternal_agent::access_files::keep_records_in(&data.join("access-records"));
-    if let AgentAction::PrepareJoinKey { origin } = &action {
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| io::Error::other("runtime unavailable"))
-            .and_then(|runtime| runtime.block_on(remote::prepare_join_key(origin, &data)));
-        match result {
-            Ok(digest) => {
-                let encoded = digest
-                    .iter()
-                    .fold(String::with_capacity(64), |mut hex, byte| {
-                        const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-                        for digit in [*byte >> 4, *byte & 0x0f] {
-                            hex.push(char::from(HEX_DIGITS[usize::from(digit)]));
-                        }
-                        hex
-                    });
-                println!("KEY-DIGEST {encoded}");
-            }
-            Err(error) => {
-                let class = match remote::Failure::of(&error) {
-                    Some(remote::Failure::Dns(_)) => "DNS",
-                    Some(remote::Failure::JoinRefused(
-                        JoinRefusalReason::CertificateNotYetValid,
-                    )) => "CLOCK",
-                    Some(remote::Failure::Connect) => "CONNECT",
-                    Some(remote::Failure::Tls) => "TLS",
-                    Some(remote::Failure::Upgrade) => "UPGRADE",
-                    Some(remote::Failure::ServerNotReady) => "NOT-READY",
-                    Some(remote::Failure::AgentLink) => "AGENT-LINK",
-                    _ => "REFUSED",
-                };
-                println!("PREPARE-REFUSED {class}");
-            }
-        }
-        return ExitCode::SUCCESS;
-    }
     output::report(
         json,
         operation,
@@ -4442,7 +4377,6 @@ fn run_remote_agent(
 #[cfg(feature = "remote")]
 enum AgentAction {
     Join { url: String, enroll_only: bool },
-    PrepareJoinKey { origin: String },
     Run,
 }
 
@@ -4466,16 +4400,6 @@ fn run_operator_action(action: &ActionDefinition, matches: &ArgMatches, json: bo
                 .ok()
                 .flatten()
                 .map(PathBuf::from);
-            if action.command.last().map(String::as_str)
-                == Some(infraternal_plugin_api::install_scope::nixos_module_word())
-            {
-                return move_to_system::print_nixos_module(json);
-            }
-            if action.command.last().map(String::as_str)
-                == Some(infraternal_plugin_api::install_scope::move_to_system_word())
-            {
-                return move_to_system::run(matches.get_flag("dry_run"), json);
-            }
             let mode = match action.command.last().map(String::as_str) {
                 Some("join") => AgentAction::Join {
                     url: matches
@@ -4483,12 +4407,6 @@ fn run_operator_action(action: &ActionDefinition, matches: &ArgMatches, json: bo
                         .cloned()
                         .unwrap_or_default(),
                     enroll_only: matches.get_flag("enroll_only"),
-                },
-                Some("prepare-join-key") => AgentAction::PrepareJoinKey {
-                    origin: matches
-                        .get_one::<String>("origin")
-                        .cloned()
-                        .unwrap_or_default(),
                 },
                 _ => AgentAction::Run,
             };

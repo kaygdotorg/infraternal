@@ -813,8 +813,8 @@ pub(crate) async fn inbox(pool: &SqlitePool, owner: &str) -> Result<Inbox, sqlx:
     .fetch_one(pool)
     .await?;
     let rows: Vec<(Vec<u8>, String, i64, String, String)> = sqlx::query_as(
-        "SELECT r.host_id, r.person_id, r.recorded_at, r.report, COALESCE(b.address,h.hostname,lower(hex(r.host_id)))
-         FROM remote_access_reports r JOIN remote_hosts h ON h.id=r.host_id LEFT JOIN remote_host_bootstrap b ON b.host_id=r.host_id
+        "SELECT r.host_id, r.person_id, r.recorded_at, r.report, COALESCE(h.hostname,lower(hex(r.host_id)))
+         FROM remote_access_reports r JOIN remote_hosts h ON h.id=r.host_id
          WHERE r.seen_at IS NULL AND (h.owner_id=?1 OR EXISTS(SELECT 1 FROM users u WHERE u.id=r.person_id AND u.removed_at IS NOT NULL))
          UNION ALL SELECT c.host,c.person,u.removed_at,c.report,
             CASE WHEN length(c.host)=0 THEN 'This server' ELSE COALESCE(h.hostname,lower(hex(c.host))) END

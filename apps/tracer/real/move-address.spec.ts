@@ -34,7 +34,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { enrolOwner } from "./addhost-flow";
+import { enrolOwner } from "./owner-enrol";
 import { startRealServer } from "./server";
 import { tracerEvidencePath } from "../test/evidence-path";
 

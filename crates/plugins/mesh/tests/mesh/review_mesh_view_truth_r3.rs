@@ -30,15 +30,10 @@ async fn pool() -> SqlitePool {
     pool
 }
 
-async fn add_host(pool: &SqlitePool, host: &str, address: &str) {
+/// Add `host` (a hyphenated host id) as an admitted rootful host of the owner.
+async fn add_host(pool: &SqlitePool, host: &str) {
     let id = uuid::Uuid::parse_str(host).unwrap();
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)").bind(id.as_bytes().as_slice()).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,?)")
-        .bind(id.as_bytes().as_slice())
-        .bind(address)
-        .execute(pool)
-        .await
-        .unwrap();
 }
 
 /// A non-owner person holding `mesh.manage_nodes`, limited to `scope` (`None`: every node).
@@ -114,22 +109,22 @@ async fn name_of(pool: &SqlitePool, node: NodeId) -> String {
 }
 
 /// A manager limited to the `dev` tag may rename only `dev` nodes (`rename_node` authorizes against the target's
-/// tags). Since b101071e1 the same rename also renames the node that held the name, here a `prod` node the owner
-/// added as `minipc01`: the authorization covers the target only, and the moved node's tags are added afterwards,
+/// tags). Since b101071e1 the same rename also renames the node that held the name, here a `prod` node that
+/// reported `minipc01`: the authorization covers the target only, and the moved node's tags are added afterwards,
 /// for the change notice alone. The scoped manager thus changes a node outside their scope and takes its name,
 /// the name the rest of the mesh (and every node's config, `Store::config`) knows that machine by.
 #[tokio::test]
 async fn a_scoped_manager_cannot_rename_a_node_outside_their_scope_by_taking_its_name() {
     let pool = pool().await;
-    add_host(&pool, A, "root@minipc01").await;
-    add_host(&pool, B, "root@10.69.69.6").await;
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     crate::server_device::attach(&store, PublicKey([1; 32]), None, Some("monitor01"))
         .await
         .unwrap();
     let (prod, _) = store
-        .attach_named(A, PublicKey([10; 32]), None, false, None)
+        .attach_named(A, PublicKey([10; 32]), None, false, Some("minipc01"))
         .await
         .unwrap();
     let (dev, _) = store
@@ -158,7 +153,7 @@ async fn a_scoped_manager_cannot_rename_a_node_outside_their_scope_by_taking_its
 #[tokio::test]
 async fn a_global_manager_reads_the_servers_hostname_and_a_guess_is_no_oracle() {
     let pool = pool().await;
-    add_host(&pool, A, "root@10.69.69.5").await;
+    add_host(&pool, A).await;
     add_manager(&pool, "guest", None).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
@@ -196,8 +191,8 @@ async fn a_global_manager_reads_the_servers_hostname_and_a_guess_is_no_oracle() 
 #[tokio::test]
 async fn a_node_moved_aside_by_a_person_is_audited_under_that_person() {
     let pool = pool().await;
-    add_host(&pool, A, "root@minipc01").await;
-    add_host(&pool, B, "root@10.69.69.6").await;
+    add_host(&pool, A).await;
+    add_host(&pool, B).await;
     add_manager(&pool, "guest", None).await;
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
@@ -205,7 +200,7 @@ async fn a_node_moved_aside_by_a_person_is_audited_under_that_person() {
         .await
         .unwrap();
     store
-        .attach_named(A, PublicKey([10; 32]), None, false, None)
+        .attach_named(A, PublicKey([10; 32]), None, false, Some("minipc01"))
         .await
         .unwrap();
     let (b, _) = store

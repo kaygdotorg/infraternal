@@ -113,24 +113,4 @@ export const FIGURES: Figure[] = [
     },
     crop: { around: (page) => page.locator(".sh-root [aria-current][data-window-id]"), air: 12 },
   },
-  {
-    name: "add-host",
-    address: (scheme) => `/?mock=1&proto=product&fresh=1&theme=${scheme}#/mesh/add-host`,
-    viewport: { desktop: { width: 900, height: 700 } },
-    async prepare(page) {
-      await expect(page.locator(".ah-page[data-page='discovery']")).toBeVisible({ timeout: 20_000 });
-      await expect(page.locator(".ah-row[data-host='raspberry-pi']")).toBeVisible();
-    },
-    crop: { whole: true },
-    async clip(page, pause) {
-      await pause(1400);
-      await page.locator(".ah-row[data-host='raspberry-pi']").click();
-      await pause(1200);
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
-      await page.getByRole("button", { name: "Install as user", exact: true }).click();
-      await expect(page.locator(".ah-stage-row").first()).toBeVisible({ timeout: 40_000 });
-      await expect(page.locator(".sh-root [data-interactive][aria-current] .terminal-host")).toBeVisible({ timeout: 40_000 });
-      await pause(1800);
-    },
-  },
 ];

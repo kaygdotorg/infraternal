@@ -1557,7 +1557,6 @@ fn is_shared(name: &OsStr) -> bool {
             | "state"
             | "sessions"
             | "host-firewall-agent.json"
-            | ".promotion-transaction"
             | ".infraternal-incoming"
     ) || name.starts_with(".bootstrap-")
         || name.starts_with(".superseded-")

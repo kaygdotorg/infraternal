@@ -1,5 +1,5 @@
 /**
- * Marks code that loads only when the person takes an action (the add-host wizard, the share studio, a Settings
+ * Marks code that loads only when the person takes an action (the invite card, the share studio, a Settings
  * window). The transfer gate (chunk-classes.ts) gives such code its own budget, apart from the first screen and
  * from the lazily loaded canvas.
  *
@@ -12,6 +12,8 @@
  * A failed load (the network dropped, a new build replaced the chunk) rejects like any import; callers show a
  * retry rather than a blank window.
  */
+
+/** Loads an on-demand module through `load`, so the transfer gate and the reader both see it is one. */
 export function onDemand<T>(load: () => Promise<T>): Promise<T> {
   return load();
 }

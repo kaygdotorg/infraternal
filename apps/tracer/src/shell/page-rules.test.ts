@@ -47,13 +47,12 @@ const SHELL = sources(import.meta.dir);
 
 /**
  * The pages that are `interactive` (no visible heading, a body that owns its own scroll), per file, and why. A terminal or a shared
- * screen is worked in, not read (D424); the add-host wizard is a step-by-step flow whose steps carry their own titles. A new entry
+ * screen is worked in, not read (D424). A new entry
  * here needs the owner's agreement: a list or a settings page is never interactive.
  */
 const INTERACTIVE: Record<string, { count: number; why: string }> = {
   "sections/console.on-demand.ts": { count: 2, why: "a terminal, and the terminal that is opening (D424)" },
   "sections/desktop-windows.ts": { count: 1, why: "a shared app or screen, one definition per kind (D424)" },
-  "sections/add-host.on-demand.ts": { count: 1, why: "the add-host wizard, a flow whose steps have their own titles" },
 };
 
 /** The pages that draw their own H1 from a document's text, and why. */
@@ -194,7 +193,7 @@ describe("terminal refusal copy says device and uses one apostrophe (#893 Neon r
   test("no refusal sentence or strip button says host, server or machine, and none uses a curly apostrophe", async () => {
     const { terminalRefusal, identityChangedRefusal, identityUnconfirmedRefusal } = await import("../terminal-refusal");
     const { ActionRefused } = await import("../connection");
-    const reasons = ["host_memory_low", "invalid", "permission", "no_login", "probe_timeout", "no_systemd", "forbidden", "denied", "host_memory_unavailable", "resource_unavailable", "host_upgrading", "unavailable"];
+    const reasons = ["host_memory_low", "invalid", "permission", "no_login", "probe_timeout", "no_systemd", "forbidden", "denied", "host_memory_unavailable", "resource_unavailable", "unavailable"];
     const sentences = [
       ...reasons.flatMap((reason) => [terminalRefusal(new ActionRefused(undefined, reason)).message, terminalRefusal(new ActionRefused(undefined, reason), undefined, true).message]),
       identityChangedRefusal().message, identityUnconfirmedRefusal().message,
@@ -218,7 +217,9 @@ describe("terminal refusal copy says device and uses one apostrophe (#893 Neon r
     expect(terminalRefusal(new ActionRefused(undefined, "host_memory_unavailable"), "studio").message).toBe("studio couldn't check its available memory.");
     expect(terminalRefusal(new ActionRefused(undefined, "resource_unavailable"), "studio").message).toBe("studio couldn't start a shell.");
     const strip = code(join(SRC, "canvas/windows/session-ui.on-demand.ts"));
-    expect(strip).toContain('label: "Add device"');
+    // The strip has no add action since the server-driven add-device flow left (#1140), so it
+    // names neither the old nor the new wording.
+    expect(strip).not.toContain('label: "Add device"');
     expect(strip).not.toContain('label: "Add host"');
   });
 });

@@ -5,7 +5,7 @@
  * The card, its registry and its motion load with the canvas, not with the first screen (D188): which item waits is
  * learned after the first paint anyway. The core screen only provides where it attaches and the toggle's dot
  * (`core.inboxMount`). A source publishes with `inboxFor(core).set(sourceId, items)`; the authority lock
- * (addhost/authority-unlock.ts) is the first, and later sources need no UI of their own.
+ * (authority/authority-unlock.ts) is the first, and later sources need no UI of their own.
  */
 import type { CoreScreen } from "../core-screen";
 import { createInbox, type InboxController } from "../../../../packages/ui/src/inbox";

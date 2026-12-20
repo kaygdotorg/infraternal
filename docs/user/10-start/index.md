@@ -10,4 +10,4 @@ The shortest way from a server with Infraternal on it to a terminal that keeps r
 2. **Open a terminal.** Every terminal is a session that keeps running on its device. See [What the multiplexer does for you](/docs/terminal/multiplexer/#what-it-does-for-you).
 
 > [!WARNING] Planned
-> Guides for adding a device over SSH and opening your first session are planned. They appear here when the steps they describe are final.
+> A guide for opening your first session is planned. It appears here when the steps it describes are final.
