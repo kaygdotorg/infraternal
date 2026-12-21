@@ -180,11 +180,12 @@ async fn two_concurrent_saves_of_different_seeds_keep_exactly_one() {
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .foreign_keys(true);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(4)
-        .connect_with(options)
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(4),
+        options,
+    )
+    .await
+    .unwrap();
     let auth = fixture_on(pool).await;
     let first_key = format!("key-{}", &ADMIN[..8]);
     add_passkey(&auth, ADMIN, "key-second").await;

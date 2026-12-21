@@ -3851,23 +3851,19 @@ async fn disk_pool(label: &str) -> (SqlitePool, PathBuf) {
     let dir = std::env::temp_dir().join(format!("infraternal-{label}-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("infraternal.sqlite");
-    // WAL without fsync before the pool's acquire bound applies (#963, see `test_sqlite`).
-    crate::test_sqlite::fresh_wal_without_sync(&path)
-        .await
-        .unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .test_before_acquire(false)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true)
-                .foreign_keys(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new()
+            .max_connections(8)
+            .test_before_acquire(false),
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal),
+    )
+    .await
+    .unwrap();
     (pool, path)
 }
 
@@ -4109,15 +4105,14 @@ async fn a_relative_database_path_is_refused_not_downgraded() {
     absolute_pool.close().await;
     let relative = relative_to_current_dir(&path);
     assert!(relative.is_relative());
-    let pool = SqlitePoolOptions::new()
-        .max_connections(2)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&relative)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(2),
+        SqliteConnectOptions::new()
+            .filename(&relative)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+    )
+    .await
+    .unwrap();
     let outcome = Auth::new(pool.clone(), "auth.example.test", ORIGIN).await;
     let refused = match &outcome {
         Err(error) => error.to_string(),

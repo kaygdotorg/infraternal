@@ -19,18 +19,17 @@ type WorkspaceSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 /// Use real registration and file-backed SQLite so the normal runtime wires the plugin.
 async fn workspace_fixture() -> (Fixture, std::path::PathBuf) {
     let path = std::env::temp_dir().join(format!("workspace-socket-{}.db", Uuid::new_v4()));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true)
-                .foreign_keys(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_secs(5)),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(8),
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5)),
+    )
+    .await
+    .unwrap();
     let (auth, token) = empty_with_pool(pool).await;
     (fixture_with_bootstrap(auth, token).await, path)
 }

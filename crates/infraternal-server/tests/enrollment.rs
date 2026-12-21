@@ -28,21 +28,21 @@ impl Database {
         let directory = std::env::temp_dir().join("enrollment-tests");
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join(format!("{}.sqlite", Uuid::new_v4()));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(8)
-            .idle_timeout(None)
-            .max_lifetime(None)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(&path)
-                    .create_if_missing(true)
-                    .foreign_keys(true)
-                    .journal_mode(SqliteJournalMode::Wal)
-                    .synchronous(SqliteSynchronous::Normal)
-                    .busy_timeout(Duration::from_secs(5)),
-            )
-            .await
-            .unwrap();
+        let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+            SqlitePoolOptions::new()
+                .max_connections(8)
+                .idle_timeout(None)
+                .max_lifetime(None),
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .foreign_keys(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Normal)
+                .busy_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         sqlx::query("INSERT INTO users (id, owner, recovery_hash, username, display_name) VALUES ('owner', 1, 'test', 'owner', 'Owner')")
             .execute(&pool).await.unwrap();
@@ -264,6 +264,9 @@ async fn invalid_certificate_and_failed_insert_preserve_the_invitation() {
         .unwrap();
 }
 
+/// A host revoked before a restart stays refused afterwards, on a pool reopened on the same
+/// file: the invitation issued before the revocation can no longer be redeemed, and no new one
+/// can be issued.
 #[tokio::test]
 async fn revocation_tombstone_refuses_existing_and_new_invitations_after_restart() {
     let db = Database::new().await;
@@ -275,19 +278,19 @@ async fn revocation_tombstone_refuses_existing_and_new_invitations_after_restart
         .await
         .unwrap();
     db.pool.close().await;
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&db.path)
-                .foreign_keys(true)
-                .journal_mode(SqliteJournalMode::Wal)
-                .synchronous(SqliteSynchronous::Normal),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new()
+            .max_connections(8)
+            .idle_timeout(None)
+            .max_lifetime(None),
+        SqliteConnectOptions::new()
+            .filename(&db.path)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal),
+    )
+    .await
+    .unwrap();
     let restarted = EnrollmentStore::new(pool.clone());
     denied(
         &restarted

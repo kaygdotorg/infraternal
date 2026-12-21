@@ -3102,15 +3102,14 @@ mod removal_snapshot_tests {
         use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
         let path =
             std::env::temp_dir().join(format!("mesh-promotion-{}.sqlite", uuid::Uuid::new_v4()));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(2)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(&path)
-                    .create_if_missing(true)
-                    .journal_mode(SqliteJournalMode::Wal),
-            )
-            .await?;
+        let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+            SqlitePoolOptions::new().max_connections(2),
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal),
+        )
+        .await?;
         sqlx::raw_sql(
             "CREATE TABLE mesh_state(singleton INTEGER, revision INTEGER);
             INSERT INTO mesh_state VALUES(1,9);

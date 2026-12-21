@@ -29,17 +29,16 @@ async fn review_mesh_headroom_snapshot_does_not_close_shared_socket() {
     );
     let root = std::env::temp_dir();
     let path = root.join(format!("mesh-headroom-{}.sqlite", Uuid::new_v4()));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true)
-                .foreign_keys(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(8),
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+    )
+    .await
+    .unwrap();
     let (auth, token) = empty_with_pool(pool).await;
     // Enrollment hashes on this test's own `Auth` budget (#798), and release
     // control keys its registry by this test's own database file, so setup

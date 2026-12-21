@@ -558,20 +558,20 @@ pub(crate) async fn namespace_pool(options: sqlx::sqlite::SqlitePoolOptions) -> 
         .join("mesh-namespace-pools");
     std::fs::create_dir_all(&scratch).unwrap();
     let database = scratch.join(format!("namespace-{}.sqlite", Uuid::new_v4()));
-    options
-        .max_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(database)
-                .create_if_missing(true)
-                .foreign_keys(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal),
-        )
-        .await
-        .unwrap()
+    infraternal_test_support::sqlite::fresh_wal_pool(
+        options
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None),
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(database)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal),
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

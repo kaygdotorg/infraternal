@@ -91,17 +91,16 @@ async fn health_needs_the_listener_a_write_and_the_ca() {
 #[tokio::test]
 async fn forward_audit_settlement_is_bound_and_idempotent() {
     let file = std::env::temp_dir().join(format!("audit-{}.sqlite", uuid::Uuid::new_v4()));
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(&file)
-                .create_if_missing(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        sqlx::sqlite::SqlitePoolOptions::new().max_connections(1),
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&file)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal),
+    )
+    .await
+    .unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     let action = infraternal_plugin_release::descriptor::UPDATE_APPLY.id;
     let mut receipt = apply::ForwardReceipt {
@@ -162,17 +161,16 @@ async fn forward_audit_settlement_is_bound_and_idempotent() {
 #[tokio::test]
 async fn forward_receipt_replaces_unfinished_after_a_transient_audit_error() {
     let file = std::env::temp_dir().join(format!("audit-retry-{}.sqlite", uuid::Uuid::new_v4()));
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(&file)
-                .create_if_missing(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .busy_timeout(Duration::ZERO),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        sqlx::sqlite::SqlitePoolOptions::new().max_connections(1),
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&file)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::ZERO),
+    )
+    .await
+    .unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     let receipt = apply::ForwardReceipt {
         audit: test_audit(41),
@@ -348,16 +346,16 @@ async fn startup_repairs_a_committed_cli_link_independently_of_the_audit() {
         .write_all(b"running release")
         .unwrap();
     std::fs::copy(boot_image, &running_image).unwrap();
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(root.join("startup.sqlite"))
-                .create_if_missing(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .busy_timeout(Duration::ZERO),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        sqlx::sqlite::SqlitePoolOptions::new(),
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(root.join("startup.sqlite"))
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::ZERO),
+    )
+    .await
+    .unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     sqlx::query(
         "INSERT INTO action_audit(id,surface,actor,actor_id,action_id,target_id,state,occurred_at)

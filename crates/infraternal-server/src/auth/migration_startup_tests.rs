@@ -28,10 +28,12 @@ async fn wal_startup_migrates_on_the_shared_writer() {
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .foreign_keys(true);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .connect_with(options)
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        sqlx::sqlite::SqlitePoolOptions::new(),
+        options,
+    )
+    .await
+    .unwrap();
     let auth = Auth::new(pool.clone(), "localhost", "https://localhost")
         .await
         .unwrap();

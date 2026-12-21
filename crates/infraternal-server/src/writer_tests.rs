@@ -80,18 +80,17 @@ async fn resume_refusals_distinguish_connection_state_and_lost_token_rotation() 
 async fn disk_database() -> (SqlitePool, String, [u8; 16], Auth, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("infraternal-claim-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(4)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(dir.join("infraternal.sqlite"))
-                .create_if_missing(true)
-                .foreign_keys(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        sqlx::sqlite::SqlitePoolOptions::new().max_connections(4),
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.join("infraternal.sqlite"))
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal),
+    )
+    .await
+    .unwrap();
     let auth = Auth::new(
         pool.clone(),
         "auth.example.test",

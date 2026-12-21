@@ -1220,9 +1220,7 @@ async fn concurrent_invitations_beside_other_writers_all_succeed() {
     const PER_TASK: usize = 25;
     const KEY_DIGEST: [u8; 32] = [7; 32];
     let directory = std::env::temp_dir().join(format!("invite-{}", Uuid::new_v4().simple()));
-    let pool = crate::runtime::test_open_database(&directory)
-        .await
-        .unwrap();
+    let pool = crate::runtime::open_database(&directory).await.unwrap();
     let (_, pool, busy_host) = crate::enrollment::authority::tests::enrolled_with_pool(pool).await;
     let auth = Auth::new(
         pool.clone(),

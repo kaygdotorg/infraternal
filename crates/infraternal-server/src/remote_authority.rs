@@ -1490,9 +1490,7 @@ pub(crate) mod tests {
         const CONFIRMERS: usize = 4;
         const PER_TASK: usize = 25;
         let directory = std::env::temp_dir().join(format!("receipt-{}", Uuid::new_v4().simple()));
-        let pool = crate::runtime::test_open_database(&directory)
-            .await
-            .unwrap();
+        let pool = crate::runtime::open_database(&directory).await.unwrap();
         let (store, pool, busy_host) = enrolled_with_pool(pool).await;
         // The person who owns the hosts being removed: the receipt's cleanup rows name them,
         // and retiring a host rewrites its row to its owner.

@@ -262,13 +262,15 @@ async fn file_store() -> (Fixture, SqliteConnectOptions, std::path::PathBuf) {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(Duration::from_secs(5));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new()
+            .max_connections(8)
+            .idle_timeout(None)
+            .max_lifetime(None),
+        options.clone(),
+    )
+    .await
+    .unwrap();
     let (auth, token) = empty_with_pool(pool).await;
     (fixture_with_bootstrap(auth, token).await, options, dir)
 }

@@ -59,22 +59,24 @@ async fn plugin_switches_survive_database_reopen() {
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(8),
+        options.clone(),
+    )
+    .await
+    .unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     let first = compiled(&pool).await.unwrap();
     assert_eq!(enabled(&first, "mesh"), true);
     first.set_enabled("mesh", false).await.unwrap();
     drop(first);
     pool.close().await;
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(8),
+        options.clone(),
+    )
+    .await
+    .unwrap();
     let second = compiled(&pool).await.unwrap();
     assert_eq!(
         enabled(&second, "mesh"),
@@ -85,11 +87,12 @@ async fn plugin_switches_survive_database_reopen() {
     second.set_enabled("mesh", true).await.unwrap();
     drop(second);
     pool.close().await;
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .connect_with(options)
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(8),
+        options,
+    )
+    .await
+    .unwrap();
     let third = compiled(&pool).await.unwrap();
     assert_eq!(enabled(&third, "mesh"), true);
     assert_eq!(third.active_workers("mesh"), 0);

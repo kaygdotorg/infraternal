@@ -10,17 +10,16 @@ async fn disk_fixture() -> (Fixture, PathBuf) {
     let path = std::path::absolute("target/recovery-probes")
         .unwrap()
         .join(format!("review-{}.sqlite", Uuid::new_v4()));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(4)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_secs(10)),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(4),
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap();
     let auth = Auth::new(pool, "auth.example.test", ORIGIN).await.unwrap();
     let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
     let start = auth
@@ -141,16 +140,15 @@ async fn reviewer_disk_restart_and_concurrent_resume() {
     let (mut f, path) = disk_fixture().await;
     let (old, _, _) = v2_start(&f, NOW).await;
     f.auth.pool.close().await;
-    let pool = SqlitePoolOptions::new()
-        .max_connections(4)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_secs(10)),
-        )
-        .await
-        .unwrap();
+    let pool = infraternal_test_support::sqlite::fresh_wal_pool(
+        SqlitePoolOptions::new().max_connections(4),
+        SqliteConnectOptions::new()
+            .filename(&path)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap();
     f.auth = Auth::new(pool, "auth.example.test", ORIGIN).await.unwrap();
     let a = v2_start(&f, NOW + 3 * DAY);
     let b = v2_start(&f, NOW + 3 * DAY);
