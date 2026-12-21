@@ -1,5 +1,10 @@
 //! Pipe-only real HTTP router fixture for browser `WebAuthn` tests; binds no network port.
 //! Capabilities travel only over the parent's private IPC pipe, never diagnostic logs.
+//!
+//! The server has a keeper folder in a temporary directory and a stand-in for its own host
+//! (`Auth::with_fixture_genesis_host`, feature `test-support`), so a browser can run the real
+//! owner setup to its end: registration, signer wrap, roster genesis and the promotion to owner
+//! (D26 as amended on 2026-12-12, #1171). Build it with `--features test-support`.
 use axum::{
     body::{Body, to_bytes},
     http::{Request, header},
@@ -12,6 +17,8 @@ use tower::ServiceExt;
 /// Serve a browser auth fixture over private stdio with an explicitly issued setup token.
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Removed when the fixture exits; the keeper folder the genesis creates lives inside it.
+    let storage = infraternal_test_support::SocketTempDir::new("keeper")?;
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -21,6 +28,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "auth.example.test",
         "https://auth.example.test",
     )
+    .await?
+    .with_fixture_genesis_host(storage.path().join("keeper"))
     .await?;
     let now = i64::try_from(
         std::time::SystemTime::now()

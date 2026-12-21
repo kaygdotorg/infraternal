@@ -7,13 +7,19 @@ export CARGO_TARGET_DIR
 export TRACER_TEST_PORT="${TRACER_TEST_PORT:-4621}"
 bun test ./scripts/browser-auth/response-headers.test.mjs
 python3 "${script_dir}/latency_proxy.py" self-test --samples 3
-cargo build --locked --package infraternal-server --example browser_auth
+# test-support: the fixture's stand-in host lets the owner setup finish with a real genesis (#1171).
+cargo build --locked --package infraternal-server --features test-support --example browser_auth
 bun install --cwd scripts/browser-auth --frozen-lockfile
 # The recovery bundle imports the tracer's auth modules, which resolve their
 # dependencies from apps/tracer; a fresh checkout has none installed yet (#447).
 bun install --cwd apps/tracer --frozen-lockfile
 mkdir -p "${CARGO_TARGET_DIR}/auth-rework"
 bun build scripts/browser-auth/entropy.mjs --target browser --outfile "${CARGO_TARGET_DIR}/auth-rework/entropy.js"
+# The web app's signer and genesis modules, for check.mjs's owner setup (#1171); the signer WASM
+# comes as a second file, so this one also goes into the directory.
+bun build scripts/browser-auth/genesis-entry.mjs --target browser --outdir "${CARGO_TARGET_DIR}/auth-rework" --entry-naming genesis.js
 bun run scripts/browser-auth/check.mjs
-bun build scripts/browser-auth/recovery-entry.mjs --target browser --outfile "${CARGO_TARGET_DIR}/auth-rework/recovery.js"
+# The bundle carries the signer WASM as a second file (the web app's auth module loads it for the
+# owner's genesis), and bun writes more than one file only into a directory (#1171).
+bun build scripts/browser-auth/recovery-entry.mjs --target browser --outdir "${CARGO_TARGET_DIR}/auth-rework" --entry-naming recovery.js
 bun run scripts/browser-auth/recovery-check.mjs

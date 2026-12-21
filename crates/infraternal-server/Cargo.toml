@@ -27,6 +27,11 @@ mesh = ["infraternal-agent/logs", "dep:infraternal-plugin-logs", "dep:infraterna
 proxy = ["infraternal-agent/proxy"]
 # Opt-in namespace proof compiles the existing node engine in this test process.
 mesh-transport-proof = ["mesh", "remote", "infraternal-agent/mesh", "infraternal-plugin-mesh/test-support", "infraternal-plugin-remote/test-support"]
+# A stand-in for the server's own host, so the browser auth fixture (`examples/browser_auth.rs`)
+# can finish a real owner setup with its roster genesis (#1171). Test fixtures only: never in
+# `default`, never in a release feature set (`scripts/release/feature-sets`), and no other
+# feature enables it. The release gates check both.
+test-support = ["remote"]
 remote = ["web-forward", "infraternal-shim/ca-handoff", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/server", "infraternal-agent/remote", "dep:quinn", "dep:hyper", "dep:hyper-util", "dep:tokio-tungstenite", "dep:infraternal-link", "infraternal-link/quic", "dep:infraternal-roster"]
 
 ssh = ["dep:infraternal-plugin-ssh", "dep:hyper", "dep:hyper-util", "dep:tokio-openssl", "dep:http-body-util"]
@@ -140,6 +145,11 @@ http-body-util.workspace = true
 tokio-tungstenite.workspace = true
 # Exercise the existing server HTTP/2 and OpenSSL stack over real TLS in auth tests.
 h2 = "0.4"
+
+# The browser auth fixture finishes the real owner setup with a stand-in host (#1171).
+[[example]]
+name = "browser_auth"
+required-features = ["test-support"]
 
 [[example]]
 name = "remote_ca_bench"

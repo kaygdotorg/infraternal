@@ -377,10 +377,11 @@ rust_check_release_feature_sets() {
 # stand-in (infraternal-test-support) stays out of every shipped dependency graph. The
 # roster's `test-support` fixtures (#1134 S0-a) sign rosters with throwaway keys too. They
 # cannot refuse optimized builds, because the roster bench runs them in release, so this
-# graph check is their guard. Every set is checked even after a failure, so one log shows
-# them all. A negative control then builds a graph that does enable `test-support` and
-# requires the same check to refuse it, so a format change in `cargo tree` can never turn the
-# guard into a silent pass.
+# graph check is their guard. The server's `test-support` stand-in host (#1171) lets the browser
+# auth fixture finish an owner setup with a key it made up, so it must never ship either. Every
+# set is checked even after a failure, so one log shows them all. Negative controls then build
+# graphs that do enable each `test-support` and require the same check to refuse them, so a
+# format change in `cargo tree` can never turn the guard into a silent pass.
 
 # rust_test_only_in_tree NAME FEATURE_TREE PACKAGE_FEATURES prints every test-only switch a
 # selection enables, as "<set name>: <reason>" lines on stderr, and returns 1 when it found any.
@@ -405,6 +406,11 @@ rust_test_only_in_tree() {
     # crates have unrelated features with the same name, so only the roster's line counts.
     if grep -Eq '^infraternal-roster v[^|]*\|(.*,)?test-support(,|$)' <<<"$packages"; then
         printf '%s: a shipped feature graph enables the roster test-support fixtures\n' "$name" >&2
+        found=1
+    fi
+    # The server's stand-in host (#1171), read from the server's package line the same way.
+    if grep -Eq '^infraternal-server v[^|]*\|(.*,)?test-support(,|$)' <<<"$packages"; then
+        printf '%s: a shipped feature graph enables the server test-support stand-in host\n' "$name" >&2
         found=1
     fi
     if grep -Fq 'infraternal-test-support v' <<<"$tree"; then
@@ -437,7 +443,9 @@ rust_check_test_only_features_absent() {
         packages="$(cargo tree --locked --target all --edges normal,build --prefix none --format '{p}|{f}' "${args[@]}")" || return 1
         rust_test_only_in_tree "$name" "$tree" "$packages" || failed=1
     done
-    # Negative control: the same check on a graph that enables the roster fixtures must refuse.
+    # Negative controls: the same check on a graph that enables each test-support feature must
+    # refuse it. The server's control passes an empty feature tree, so only the server's own
+    # package line can make the check refuse, which is the line this control exists to prove.
     tree="$(cargo tree --locked --target all --edges normal,build,features --prefix none \
         -p infraternal-roster --no-default-features --features test-support)" || return 1
     packages="$(cargo tree --locked --target all --edges normal,build --prefix none --format '{p}|{f}' \
@@ -446,10 +454,16 @@ rust_check_test_only_features_absent() {
         printf 'negative control: a graph enabling the roster test-support fixtures passed the check\n' >&2
         failed=1
     fi
+    packages="$(cargo tree --locked --target all --edges normal,build --prefix none --format '{p}|{f}' \
+        -p infraternal-server --no-default-features --features test-support)" || return 1
+    if rust_test_only_in_tree "server negative control" "" "$packages" 2>/dev/null; then
+        printf 'server negative control: a graph enabling the server test-support stand-in host passed the check\n' >&2
+        failed=1
+    fi
     if ((failed)); then
         return 1
     fi
-    printf 'test-only features (browser peer switch, roster genesis helpers, roster test-support fixtures): absent from every shipped feature and dependency graph; the negative control was refused\n'
+    printf 'test-only features (browser peer switch, roster genesis helpers, roster test-support fixtures, server test-support stand-in host): absent from every shipped feature and dependency graph; both negative controls were refused\n'
 }
 
 # The real-binary oracles over the stand-in browser (#893). They need the debug-only
