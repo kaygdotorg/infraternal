@@ -45,8 +45,8 @@ build plan for that sentence, sequenced after #893 and #892.
 | No option turns K1 off; only tests inject a supplied agent. | `runtime.rs:152-171`, `:821-823` |
 | K1 runs the agent's daemon in `ExecutionMode::Embedded`. | `crates/infraternal-agent/src/daemon.rs:1362-1379`, `plugins.rs:42-47` |
 | On the K1 lane branch (not on dev), K1's identity key lives under the server's data, `<server data>/host`, passed as `--identity-data`. | local branch `ju5b-k1` at `89e4c22d87` (not on origin): `embedded.rs:4172-4207`, `server_host.rs:1-28` |
-| K1 is also the host mesh node (`infraternal0`, `dataplane_host='server'`) and runs the relay on UDP 443, in the agent process, never the server (D402, D436). Host facts, proxy and logs plugins run in it too. | `embedded_mesh_state.rs:779-787`, `relay_role.rs:1-15`, `plugins.rs:151-207` |
-| K1's mesh identity binds to this computer's machine ID, kept only as a domain-separated hash. | `embedded_mesh_state.rs:595-700` |
+| K1 is also the host mesh node (`infraternal0`, `dataplane_host='server'`) and runs the relay on UDP 443, in the agent process, never the server (D402, D436). Host facts, proxy and logs plugins run in it too. | `relay_role.rs:1-15`, `plugins.rs:151-207` |
+| K1's mesh identity binds to this computer's machine ID, kept only as a domain-separated hash. | `mesh_host_binding.rs:77-220` |
 | The server's computer has no host row and no UUID. Login rules store it as an empty key (`HostRef::Embedded`); its terminal rows have `remote_host_id IS NULL`. | `login_access.rs:13-24`, `terminal_census.rs:47-50` |
 | The web app lists it as a host with the fixed id `"embedded"` and the session's host name; its windows carry no `hostId`, so the browser mesh path skips them. | `apps/tracer/src/canvas/sessions/live.ts:553`, `:519-526`, `:332-344` |
 | Opening a terminal by name picks K1 when the name equals the server's host name. If an enrolled device has the same name, the open resolves to neither and the window gets `noAccess`. | `live.ts:518-523` |
@@ -500,7 +500,7 @@ The details, so the option can be judged:
   port), which both know without the roster: K1 from `--mesh-server-host`
   (`embedded.rs:4188`), D from the address given to `up`. So it works
   before genesis and differs per account;
-- `machine_id` is read the way `embedded_mesh_state.rs:612-660` reads it,
+- `machine_id` is read the way `mesh_host_binding.rs:99-135` reads it,
   persistent IDs only; omitted on macOS and for a non-persistent ID;
 - `HostFactsPlugin` gets the key at construction (`plugins.rs:160-162`
   passes only the mode today) and the crate gains `hmac`/`sha2`, both

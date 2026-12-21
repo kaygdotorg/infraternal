@@ -14,15 +14,12 @@ use tokio::{
     signal::unix::{SignalKind, signal},
 };
 
-/// Select the replacement image and whether the current build must hand Mesh state back first.
+/// Select the replacement image.
 #[derive(Debug, clap::Args)]
 pub(crate) struct Options {
     /// Replacement executable (root-owned handoff-capable builds can retain CA unlock).
     #[arg(long)]
     pub binary: Option<PathBuf>,
-    /// Return persistent mesh state to the selected previous build before it starts.
-    #[arg(long, requires = "binary")]
-    pub rollback: bool,
 }
 
 const MAX_PATH: usize = 4096;
@@ -30,7 +27,7 @@ const MAX_PATH: usize = 4096;
 /// The private control endpoint: its socket, server data root, and reload signal.
 pub(crate) struct Control {
     socket: crate::server_control::Socket,
-    /// Trusted data root used to find the durable Mesh directory during rollback.
+    /// The server's trusted data root: it names the image a reload starts.
     data: PathBuf,
     reload: tokio::signal::unix::Signal,
     clock_health: std::sync::Arc<infraternal_server::clock_health::ClockHealth>,
@@ -150,12 +147,7 @@ impl Control {
                 let _ = crate::server_control::send_database(&mut socket, &self.data).await;
                 continue;
             }
-            let ControlRequest::Restart {
-                binary,
-                reload,
-                rollback,
-            } = request
-            else {
+            let ControlRequest::Restart { binary, reload } = request else {
                 let sent = send_status(
                     &mut socket,
                     source.map(|source| &**source),
@@ -179,40 +171,11 @@ impl Control {
                 let _ = socket.write_all(b"REFUSED\n").await;
                 continue;
             };
-            let Ok(mut replacement) = Replacement::new(opened, source.cloned()) else {
+            let Ok(replacement) = Replacement::new(opened, source.cloned()) else {
                 record_request("socket", peer.as_ref(), Some(&binary), "refused");
                 let _ = socket.write_all(b"REFUSED\n").await;
                 continue;
             };
-            // Any restart into a named binary may start a build that reads only the legacy runtime
-            // path, so every one mirrors Mesh state there once writers stop (J595 P1). Only an
-            // explicit rollback makes a failed mirror refuse the restart. The unprivileged system
-            // server has no legacy runtime path: every build that can run in its layout reads
-            // `<data>/mesh` itself, and `/run/infraternal` is root's (D436, #892).
-            if !reload && legacy_mesh_mirror(&self.data) {
-                match infraternal_agent::sessions::state_path(None) {
-                    Ok(volatile) => {
-                        replacement.mesh_handoff = Some((self.data.join("mesh"), volatile));
-                    }
-                    Err(error) if rollback => {
-                        record_request("socket", peer.as_ref(), Some(&binary), "refused");
-                        let _ = socket.write_all(b"REFUSED\n").await;
-                        tracing::warn!(error_kind = ?error.kind(), "server rollback Mesh path unavailable");
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::warn!(error_kind = ?error.kind(), "server restart Mesh runtime path unavailable; the next build may not find the Mesh identity");
-                    }
-                }
-            }
-            if rollback {
-                let Ok(reply) = socket.into_std() else {
-                    record_request("socket", peer.as_ref(), Some(&binary), "refused");
-                    continue;
-                };
-                replacement.rollback_reply = Some(reply);
-                return Ok(replacement);
-            }
             let reply = if replacement.warm_at_request {
                 b"RESTARTING\n".as_slice()
             } else {
@@ -256,7 +219,7 @@ async fn send_status(
     socket.write_all(&payload).await
 }
 
-/// Read-only queries and restart or rollback requests for the private endpoint.
+/// Read-only queries and restart requests for the private endpoint.
 enum ControlRequest {
     /// Public CA status.
     Status,
@@ -271,22 +234,21 @@ enum ControlRequest {
     RootRollback,
     /// Replace this process with a verified binary.
     Restart {
+        /// The image to start.
         binary: PathBuf,
+        /// Whether this is the server's own image again (a reload), not a named one.
         reload: bool,
-        rollback: bool,
     },
 }
 
 /// Read one length-prefixed control request from `socket`. `data` is the server's data
 /// folder, which decides what the "this server's own image" request (`.`) names.
+///
+/// A length above [`MAX_PATH`] is refused, which includes any frame with the high bit set (it
+/// used to ask for a Mesh state rollback, removed with the legacy runtime copy, #1137).
 async fn read_request(socket: &mut UnixStream, data: &Path) -> io::Result<ControlRequest> {
-    let raw_length = socket.read_u16().await?;
-    let rollback = raw_length & 0x8000 != 0;
-    let length = usize::from(raw_length & 0x7fff);
+    let length = usize::from(socket.read_u16().await?);
     if length == 0 {
-        if rollback {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
         return match socket.read_u8().await? {
             1 => Ok(ControlRequest::Status),
             #[cfg(target_os = "linux")]
@@ -305,13 +267,9 @@ async fn read_request(socket: &mut UnixStream, data: &Path) -> io::Result<Contro
     socket.read_exact(&mut bytes).await?;
     let path = PathBuf::from(String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidInput)?);
     if path == Path::new(".") {
-        if rollback {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
         return current_binary(data).map(|binary| ControlRequest::Restart {
             binary,
             reload: true,
-            rollback: false,
         });
     }
     if !path.is_absolute() {
@@ -320,7 +278,6 @@ async fn read_request(socket: &mut UnixStream, data: &Path) -> io::Result<Contro
     Ok(ControlRequest::Restart {
         binary: path,
         reload: false,
-        rollback,
     })
 }
 
@@ -393,17 +350,6 @@ fn current_binary(data: &Path) -> io::Result<PathBuf> {
     Ok(running)
 }
 
-/// Whether a restart into another build must first mirror the durable Mesh state in
-/// `<data>/mesh` to the legacy runtime folder (`/run/infraternal` for root,
-/// `$XDG_RUNTIME_DIR/infraternal` for a user), where older builds look for it (#489).
-///
-/// The unprivileged system server never does (D436, #892): it cannot write root's
-/// `/run/infraternal`, has no `XDG_RUNTIME_DIR`, and every build that runs in its layout
-/// reads `<data>/mesh` directly.
-fn legacy_mesh_mirror(data: &Path) -> bool {
-    !infraternal_server::system_scope::this_process(data)
-}
-
 #[cfg(test)]
 fn executable(binary: &Path) -> io::Result<()> {
     crate::restart_binary::Opened::open(binary.to_owned()).map(|_| ())
@@ -411,18 +357,10 @@ fn executable(binary: &Path) -> io::Result<()> {
 
 /// Ask the running server to restart into an optional binary over its private control socket.
 ///
-/// A rollback request must name its previous binary so the server can hand Mesh state back before
-/// that image starts. The receiver validates and opens the image; this request only sends its path.
+/// The receiver validates and opens the image; this request only sends its path.
 /// # Errors
-/// Reports an invalid rollback request, an unsafe path, a missing socket, or a failed frame write.
-pub(crate) async fn request(
-    data: &Path,
-    binary: Option<&Path>,
-    rollback: bool,
-) -> io::Result<bool> {
-    if rollback && binary.is_none() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+/// Reports an unsafe path, a missing socket, or a failed frame write.
+pub(crate) async fn request(data: &Path, binary: Option<&Path>) -> io::Result<bool> {
     // An omitted path means the server's own executable, not the CLI's binary.
     // The single-byte sentinel is expanded by the receiver before validation.
     let path = binary
@@ -452,9 +390,7 @@ pub(crate) async fn request(
     if bytes.len() > MAX_PATH {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    socket
-        .write_u16(length | if rollback { 0x8000 } else { 0 })
-        .await?;
+    socket.write_u16(length).await?;
     socket.write_all(bytes).await?;
     let mut response = Vec::new();
     socket.take(64).read_to_end(&mut response).await?;
@@ -470,15 +406,14 @@ pub(crate) async fn request(
 /// `binary` is the sealed image to exec and `input` the CA frame it receives on stdin
 /// (only when both sides are handoff-capable and the CA is unlocked). `recovery` is the
 /// running image, pinned before anything is exported, so a failed exec can exec it again
-/// with its own separate frame. Every restart into a named binary mirrors Mesh state to
-/// the legacy path once writers stop; a rollback is acknowledged only after that mirror
-/// is complete.
+/// with its own separate frame. Every build reads its Mesh state from `<data>/mesh`, so
+/// nothing is copied for the successor (#1137).
 pub(crate) struct Replacement {
     binary: crate::restart_binary::Opened,
     /// The live key source, kept so the CA is exported only right before exec (#559, J1099).
     ///
     /// Exporting when the request arrives would freeze the lock state for the whole shutdown
-    /// window (up to 4 s of runtime shutdown plus the Mesh mirror). An administrator's unlock that
+    /// window (up to 4 s of runtime shutdown). An administrator's unlock that
     /// finished inside that window answered "unlocked", yet the successor started cold.
     source: Option<std::sync::Arc<dyn infraternal_server::ca::CaKeySource>>,
     /// Whether the selected image would start warm if exec happened now; this only shapes the
@@ -493,13 +428,6 @@ pub(crate) struct Replacement {
     /// Held until the exec: the auto-update's folder lock and verified file (#211 S4).
     /// Both are close-on-exec, so the exec itself releases them.
     hold: Option<Box<dyn Send>>,
-    /// Durable and legacy Mesh directories to mirror after quiescence, when a binary was named.
-    mesh_handoff: Option<(PathBuf, PathBuf)>,
-    /// Deferred reply to an explicit rollback request, sent only after the mirror finished.
-    rollback_reply: Option<std::os::unix::net::UnixStream>,
-    /// An auto-update undo (#211 S4, D295): like an explicit rollback, a failed Mesh mirror
-    /// refuses the older image, which must never start without its Mesh identity.
-    mesh_required: bool,
     /// The staging proof's `exec` fault: the exec of the new image is refused as if the
     /// kernel had refused it, so the late-exec recovery runs (#211 S4).
     #[cfg(feature = "staging-trust")]
@@ -551,9 +479,6 @@ impl Replacement {
             recovery,
             recovery_input: None,
             hold: None,
-            mesh_handoff: None,
-            rollback_reply: None,
-            mesh_required: false,
             #[cfg(feature = "staging-trust")]
             refuse_exec: false,
             listeners: Vec::new(),
@@ -574,70 +499,6 @@ impl Replacement {
         source.and_then(|source| infraternal_server::ca_handoff::prepare(source.as_ref()).ok())
     }
 
-    /// Mirror Mesh state to the legacy path once writers stop, before another image starts.
-    ///
-    /// For an explicit rollback a failed mirror refuses the older image and recovers this build.
-    /// For any other named binary a failure is logged and the restart continues: the durable copy
-    /// is untouched, and a newer build reads it directly.
-    /// # Errors
-    /// Returns the recovery exec error when a rollback is refused or its requester disconnected.
-    fn handoff_after_quiescence(mut self) -> Result<Self, io::Error> {
-        let rollback = self.rollback_reply.is_some() || self.mesh_required;
-        let result = self
-            .mesh_handoff
-            .take()
-            .map_or(Ok(()), |(durable, volatile)| {
-                infraternal_server::embedded_mesh_state::rollback_handoff(&durable, &volatile)
-            });
-        if let Err(error) = result {
-            if !rollback {
-                tracing::warn!(error_kind = ?error.kind(), "server restart Mesh mirror failed; a previous build started next may not find the Mesh identity");
-                return Ok(self);
-            }
-            tracing::warn!(error_kind = ?error.kind(), "server rollback Mesh handoff refused");
-            let _ = self.reply_rollback(b"REFUSED\n");
-            return Err(self.exec_recovery_only());
-        }
-        if rollback {
-            if let Err(error) = self.reply_rollback(b"RESTARTING\n") {
-                tracing::warn!(error_kind = ?error.kind(), "server rollback requester disconnected");
-                return Err(self.exec_recovery_only());
-            }
-            tracing::info!(
-                outcome = "rollback_mesh_handoff_complete",
-                "server_restart_request"
-            );
-        }
-        Ok(self)
-    }
-
-    /// Send the deferred reply only after the writer-quiesced handoff has finished.
-    /// # Errors
-    /// Returns a socket configuration or write error so the caller can recover this image.
-    fn reply_rollback(&mut self, reply: &[u8]) -> io::Result<()> {
-        let Some(mut socket) = self.rollback_reply.take() else {
-            return Ok(());
-        };
-        socket.set_nonblocking(false)?;
-        socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-        socket.write_all(reply)?;
-        socket.shutdown(std::net::Shutdown::Write)
-    }
-
-    /// Restart only this image after rollback refusal, without ever executing the older image.
-    fn exec_recovery_only(mut self) -> io::Error {
-        drop(self.input.take());
-        self.recovery_input = Self::export_ca(self.source.as_ref(), &self.recovery);
-        let error = execute_image(
-            &self.recovery,
-            self.recovery_input.as_ref(),
-            &self.listeners,
-        );
-        drop(self.recovery_input.take());
-        crate::readopt_listeners(std::mem::take(&mut self.listeners));
-        error
-    }
-
     /// Exec the successor with a CA frame exported now; if that is refused, exec the pinned
     /// running image instead, with its own frame. Returns only when both execs failed.
     /// Anything in `hold` (an update's folder lock and verified file) lives until then and is
@@ -645,7 +506,7 @@ impl Replacement {
     /// failed, the sockets go back to `main` for the in-process restart.
     pub(crate) fn exec(mut self) -> io::Error {
         let _hold = self.hold.take();
-        // Built here, after shutdown and the Mesh handoff, so a late unlock still counts (#559).
+        // Built here, after shutdown, so a late unlock still counts (#559).
         self.input = Self::export_ca(self.source.as_ref(), &self.binary);
         #[cfg(feature = "staging-trust")]
         let error = if self.refuse_exec {
@@ -761,32 +622,11 @@ fn execute_image(
 pub(crate) fn switch(
     request: infraternal_server::update_apply::SwitchRequest,
     source: Option<&std::sync::Arc<dyn infraternal_server::ca::CaKeySource>>,
-    data: &Path,
 ) -> Option<Replacement> {
     use infraternal_server::update_apply::{SwitchRequest, ca_warm, image_digest};
     // The frame itself is built at exec (#559); admission checks that the image is warm-capable
     // and the source unlocked now.
     let keeps_ca = |replacement: &Replacement| !ca_warm() || replacement.warm_at_request;
-    // Like any restart into a named binary, both directions mirror the durable Mesh state
-    // to the legacy runtime path once writers stop (#489), so an older build finds its
-    // identity. An undo cannot go ahead without that mirror.
-    let mesh = |mut replacement: Replacement, required: bool| -> Option<Replacement> {
-        if !legacy_mesh_mirror(data) {
-            // The unprivileged system server has no legacy runtime copy (D436, #892).
-            return Some(replacement);
-        }
-        match infraternal_agent::sessions::state_path(None) {
-            Ok(volatile) => {
-                replacement.mesh_handoff = Some((data.join("mesh"), volatile));
-                replacement.mesh_required = required;
-                Some(replacement)
-            }
-            Err(error) => {
-                tracing::warn!(error_kind = ?error.kind(), "update switch Mesh runtime path unavailable");
-                (!required).then_some(replacement)
-            }
-        }
-    };
     match request {
         SwitchRequest::Apply { switch, reply } => {
             let admitted = crate::restart_binary::Opened::from_verified(
@@ -795,8 +635,7 @@ pub(crate) fn switch(
             )
             .and_then(|binary| Replacement::new(binary, source.cloned()))
             .ok()
-            .filter(keeps_ca)
-            .and_then(|replacement| mesh(replacement, false));
+            .filter(keeps_ca);
             let Some(mut replacement) = admitted else {
                 record_request("update", None, Some(switch.path()), "refused");
                 let _ = reply.send(Err(switch));
@@ -826,8 +665,7 @@ pub(crate) fn switch(
                 })
                 .and_then(|binary| Replacement::new(binary, source.cloned()))
                 .ok()
-                .filter(keeps_ca)
-                .and_then(|replacement| mesh(replacement, true));
+                .filter(keeps_ca);
             let Some(replacement) = admitted else {
                 record_request("update-undo", None, Some(&undo.image), "refused");
                 let _ = reply.send(Err(()));
@@ -856,7 +694,6 @@ pub(crate) fn failed_start(
     switch(
         infraternal_server::update_apply::SwitchRequest::Undo { undo, reply },
         source,
-        data,
     )
 }
 
@@ -870,7 +707,7 @@ pub(crate) fn run(
     match crate::block_on(runtime, async {
         tokio::time::timeout(
             Duration::from_secs(5),
-            request(data, options.binary.as_deref(), options.rollback),
+            request(data, options.binary.as_deref()),
         )
         .await
     }) {
@@ -878,9 +715,7 @@ pub(crate) fn run(
             json,
             infraternal_plugin_remote::RESTART.id,
             "requested",
-            if options.rollback {
-                "Server rollback requested with mesh state handoff"
-            } else if warm {
+            if warm {
                 "Server replacement requested with CA handoff"
             } else {
                 "Server replacement requested cold (CA locked)"
@@ -912,14 +747,6 @@ pub(crate) fn replace(
 ) -> std::process::ExitCode {
     replacement.listeners = listeners;
     shutdown_runtime(runtime);
-    let replacement = match replacement.handoff_after_quiescence() {
-        Ok(replacement) => replacement,
-        Err(error) => {
-            tracing::error!(error_kind = ?error.kind(), outcome = "rollback_refused_recovery_failed", json,
-                "previous server build was not started because its Mesh handoff failed");
-            return super::run_invocation();
-        }
-    };
     let target = replacement.binary.path.clone();
     let error = replacement.exec();
     tracing::error!(target = ?target, error_kind = ?error.kind(), outcome = "recovering_in_process", json, "replacement and recovery exec refused; resuming current code");

@@ -87,7 +87,7 @@ pub(super) fn bounded_output(
 #[tokio::test]
 async fn private_control_endpoint_cannot_be_stolen_or_created_by_a_client() {
     let directory = Directory::new();
-    assert!(request(directory.state(), None, false).await.is_err());
+    assert!(request(directory.state(), None).await.is_err());
     assert!(!directory.state().join("restart").exists());
     let control = Control::start(directory.state()).unwrap();
     assert_eq!(
@@ -143,9 +143,10 @@ async fn private_control_endpoint_accepts_a_read_only_status_request_frame() {
     assert!(read_request(&mut server, Path::new("/")).await.is_ok());
 }
 
-/// Carry an explicit rollback request to the server that owns its replacement image.
+/// A named restart reaches the server as a plain restart into that image, and a frame with the
+/// high length bit set (the removed Mesh state rollback) is refused (#1137).
 #[tokio::test]
-async fn rollback_request_sets_the_mesh_handoff_control_bit() {
+async fn a_named_restart_is_a_plain_restart_and_the_rollback_bit_is_refused() {
     let directory = Directory::new();
     let restart_directory = directory.state().join("restart");
     std::fs::create_dir(&restart_directory).unwrap();
@@ -157,24 +158,36 @@ async fn rollback_request_sets_the_mesh_handoff_control_bit() {
     let previous = PathBuf::from("/verified/previous");
     let server = async move {
         let (mut peer, _) = listener.accept().await.unwrap();
-        let ControlRequest::Restart {
-            binary,
-            reload,
-            rollback,
-        } = read_request(&mut peer, Path::new("/")).await.unwrap()
+        let ControlRequest::Restart { binary, reload } =
+            read_request(&mut peer, Path::new("/")).await.unwrap()
         else {
-            panic!("rollback request decoded as a read-only query");
+            panic!("a named restart decoded as a read-only query");
         };
         peer.write_all(b"RESTARTING\n").await.unwrap();
-        (binary, reload, rollback)
+        (binary, reload)
     };
     let (received, sent) = tokio::time::timeout(HANG_BOUND, async {
-        tokio::join!(server, request(directory.state(), Some(&previous), true))
+        tokio::join!(server, request(directory.state(), Some(&previous)))
     })
     .await
-    .expect("rollback frame must complete");
+    .expect("restart frame must complete");
     assert!(sent.unwrap());
-    assert_eq!(received, (previous, false, true));
+    assert_eq!(received, (previous, false));
+
+    let path = b"/verified/previous";
+    let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+    client
+        .write_u16(u16::try_from(path.len()).unwrap() | 0x8000)
+        .await
+        .unwrap();
+    client.write_all(path).await.unwrap();
+    assert_eq!(
+        read_request(&mut server, Path::new("/"))
+            .await
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
 }
 
 /// Check default-path admission in a compact running image and refuse untrusted paths.
@@ -188,10 +201,7 @@ async fn restart_requests_use_the_servers_binary_and_reject_untrusted_paths() {
     let directory = Directory::new();
     let mut control = Control::start(directory.state()).unwrap();
     let (received, requested) = tokio::time::timeout(HANG_BOUND, async {
-        tokio::join!(
-            control.requested(None),
-            request(directory.state(), None, false)
-        )
+        tokio::join!(control.requested(None), request(directory.state(), None))
     })
     .await
     .expect("owner restart request deadline");
@@ -440,10 +450,7 @@ async fn closed_reply_and_missing_reload_target_do_not_end_restart_control() {
         .await
         .expect("closed reply fixture must finish");
     let (received, requested) = tokio::time::timeout(HANG_BOUND, async {
-        tokio::join!(
-            control.requested(None),
-            request(directory.state(), None, false)
-        )
+        tokio::join!(control.requested(None), request(directory.state(), None))
     })
     .await
     .expect("valid request after a closed reply must finish");
@@ -532,10 +539,7 @@ async fn default_restart_opens_the_receiver_target_exactly_once() {
     crate::restart_binary::reset_test_opens();
     // A refusal ends the client request while the receiver waits for its next request.
     let (_replacement, _warm) = tokio::time::timeout(HANG_BOUND, async {
-        tokio::try_join!(
-            control.requested(None),
-            request(directory.state(), None, false)
-        )
+        tokio::try_join!(control.requested(None), request(directory.state(), None))
     })
     .await
     .expect("default restart request must finish")
@@ -657,8 +661,7 @@ fn restart_request_logs_kernel_peer_target_and_cold_outcome() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let mut control = Control::start(&state).unwrap();
-            let (received, sent) =
-                tokio::join!(control.requested(None), request(&state, None, false));
+            let (received, sent) = tokio::join!(control.requested(None), request(&state, None));
             assert!(received.is_ok());
             assert!(!sent.unwrap());
         });

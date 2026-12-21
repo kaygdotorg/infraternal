@@ -4420,7 +4420,6 @@ fn run_operator_action(action: &ActionDefinition, matches: &ArgMatches, json: bo
             );
             let options = restart::Options {
                 binary: matches.get_one::<String>("binary").map(PathBuf::from),
-                rollback: matches.get_flag("rollback"),
             };
             return match tokio::runtime::Runtime::new() {
                 Ok(runtime) => restart::run(&runtime, &data, &options, json),

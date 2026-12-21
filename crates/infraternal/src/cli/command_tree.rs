@@ -1184,10 +1184,11 @@ mod backmerge_tests {
         }
     }
 
-    /// Parse an explicit previous-build rollback and require its replacement binary.
+    /// `server restart` takes a replacement binary and no longer takes `--rollback`: every build
+    /// reads its Mesh state from the data folder, so there is nothing to hand back (#1137).
     #[cfg(feature = "plugin-server")]
     #[test]
-    fn restart_accepts_rollback_only_with_previous_binary() {
+    fn restart_takes_a_binary_and_no_rollback_flag() {
         let registry = registry().unwrap();
         let matches = build(&registry)
             .try_get_matches_from([
@@ -1196,18 +1197,27 @@ mod backmerge_tests {
                 "restart",
                 "--binary",
                 "/verified/previous",
-                "--rollback",
             ])
             .unwrap();
-        assert!(selected(&matches).matches.get_flag("rollback"));
+        assert_eq!(
+            selected(&matches)
+                .matches
+                .get_one::<String>("binary")
+                .map(String::as_str),
+            Some("/verified/previous")
+        );
 
         let error = build(&registry)
-            .try_get_matches_from(["infraternal", "server", "restart", "--rollback"])
+            .try_get_matches_from([
+                "infraternal",
+                "server",
+                "restart",
+                "--binary",
+                "/verified/previous",
+                "--rollback",
+            ])
             .unwrap_err();
-        assert_eq!(
-            error.kind(),
-            clap::error::ErrorKind::MissingRequiredArgument
-        );
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     /// The server says which device is its own in the mesh through an owner-only status command.

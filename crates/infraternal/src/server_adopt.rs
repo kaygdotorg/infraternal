@@ -371,7 +371,7 @@ async fn adopt_server(
     // Step 4: the warm restart into the installed release.
     let requested = tokio::time::timeout(
         Duration::from_secs(5),
-        crate::restart::request(&data, Some(&installed.image), false),
+        crate::restart::request(&data, Some(&installed.image)),
     )
     .await;
     let Ok(Ok(warm)) = requested else {
