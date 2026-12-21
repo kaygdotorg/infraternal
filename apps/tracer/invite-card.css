@@ -8,8 +8,8 @@
  */
 
 /* ── Scale: the sign-in card's computed values, role for role (TASTE.md) ──
-   title 21/26.25 600 -0.03em · lede 14/21.7 450 -0.01em fg-2 · field 16 450, 48 px, radius 12, padding 0 14 ·
-   primary 13.5 600 -0.01em, 42 px, padding 0 20 · text button 13.5 500 fg-2. */
+   title 21/26.25 600 -0.03em; lede 14/21.7 450 -0.01em fg-2; field 16 450, 48 px, radius 12, padding 0 14;
+   primary 13.5 600 -0.01em, 42 px, padding 0 20; text button 13.5 500 fg-2. */
 .terminal-screen {
   --ic-control: 2.625rem;
   --ic-field-h: 3rem;
