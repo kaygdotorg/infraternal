@@ -12,7 +12,12 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from agent_fixture import exact, integer, varint
+from agent_fixture import HANG, exact, integer, varint
+
+# An answer slower than this is noted in the node's stderr log with its action and time (#1002).
+# The note only measures; nothing fails on it. A node's plugin calls run on one worker thread, and
+# on a shared build host one fsync on that thread has waited past 60 s for the disk journal.
+SLOW_ANSWER = 10.0
 
 
 def thread_switches(pid: int) -> dict[int, int]:
@@ -47,7 +52,10 @@ class BinaryNode:
         """
         self.state = Path(state_path) if state_path else Path(tempfile.mkdtemp(prefix="node-", dir=scratch))
         self.sock, peer = socket.socketpair()
-        self.sock.settimeout(60)
+        # A hang guard, not a speed check (#1002). Each node action can wait on the node's own
+        # fsync, and on a busy shared disk that alone took longer than the former 60 s; the
+        # stuck report in `read` says where a node that never answers was waiting.
+        self.sock.settimeout(HANG)
         env = os.environ.copy()
         prefix = [] if namespace_pid is None else [shutil.which("nsenter"), "-t", str(namespace_pid), "-n"]
         command = prefix + [shutil.which("bash"), "-c", 'leg_b_fd=$1; if [ "$leg_b_fd" != 3 ]; then exec 3<&"$leg_b_fd"; exec {leg_b_fd}<&-; fi; shift; exec "$@"',
@@ -99,19 +107,58 @@ class BinaryNode:
         self.sock.sendall(varint(0) + varint(1 + len(body)) + bytes([kind]) + body)
 
     def read(self):
-        stream = integer(self.sock)
-        body = exact(self.sock, integer(self.sock))
+        """Read one frame. On a timeout, first write what each daemon thread was waiting on into
+        its stderr log (#1002), so a node that never answers leaves more than an empty file."""
+        try:
+            stream = integer(self.sock)
+            body = exact(self.sock, integer(self.sock))
+        except TimeoutError:
+            self.write_stuck_report()
+            raise
         return stream, body[0], body[1:]
+
+    def write_stuck_report(self):
+        """Append each daemon thread's name, run state, kernel wait channel and current system
+        call to the node's stderr log (#1002). The harness is the daemon's ancestor, so it may
+        read these under Yama ptrace scope 1; nothing here stops or signals the daemon. A
+        thread that exits while it is read is skipped."""
+        lines = [f"--- stuck report (#1002): pid {self.pid}, exit status {self.child.poll()}"]
+        try:
+            tasks = sorted(Path(f"/proc/{self.pid}/task").iterdir(), key=lambda task: int(task.name))
+        except OSError as error:
+            tasks = []
+            lines.append(f"no task list: {error}")
+        for task in tasks:
+            try:
+                comm = (task / "comm").read_text().strip()
+                # The state letter follows the parenthesised name, which may hold spaces.
+                state = (task / "stat").read_text().rsplit(")", 1)[1].split()[0]
+                wchan = (task / "wchan").read_text().strip() or "-"
+                syscall = (task / "syscall").read_text().split()[0]
+            except (OSError, IndexError):
+                continue
+            lines.append(f"{task.name} {comm} state={state} wchan={wchan} syscall={syscall}")
+        self.log.write(("\n".join(lines) + "\n").encode())
+        self.log.flush()
+
+    def note_if_slow(self, action, seconds):
+        """Append one line to the node's stderr log when `action` took longer than SLOW_ANSWER, so
+        a run that passes still records how long the node's disk made it wait (#1002)."""
+        if seconds > SLOW_ANSWER:
+            self.log.write(f"slow answer (#1002): {action} took {seconds * 1000:.0f} ms\n".encode())
+            self.log.flush()
 
     def call(self, action, value):
         """Send one authenticated action and preserve a short refusal reason for the proof log."""
         self.call_id += 1
+        started = time.monotonic()
         encoded = action.encode()
         self.send(0x30, struct.pack("<I", self.call_id) + varint(len(encoded)) + encoded + json.dumps(value, separators=(",", ":")).encode())
         while True:
             stream, kind, body = self.read()
             if (stream, kind) == (0, 0x31):
                 assert struct.unpack("<I", body[:4])[0] == self.call_id
+                self.note_if_slow(action, time.monotonic() - started)
                 if body[4] != 1:
                     detail = body[5:].decode("utf-8", "replace")[:256]
                     raise RuntimeError(f"Mesh node action {action!r} refused: {detail}")
