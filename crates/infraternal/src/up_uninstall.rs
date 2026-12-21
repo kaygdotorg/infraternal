@@ -552,6 +552,7 @@ pub(in crate::up) mod tests {
             &identity,
             serde_json::to_vec(&serde_json::json!({
                 "host_id": host, "execution_uid": owner, "server_name": "local",
+                "public_origin": "https://local",
                 "ca_der": "", "certificate_der": "", "key_der": ""
             }))
             .unwrap(),

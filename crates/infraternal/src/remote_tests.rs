@@ -113,8 +113,8 @@ async fn restart_refuses_a_mismatched_enrolled_key_before_connecting() {
         execution_uid: nix::unistd::Uid::effective().as_raw(),
         endpoint: None,
         server_name: "localhost".into(),
-        public_origin: Some("https://localhost:1".into()),
-        https_der: None,
+        public_origin: "https://localhost:1".into(),
+        https_der: Some(B64.encode(enrolled.to_der().unwrap())),
         https_system_roots: false,
         ca_der: B64.encode(enrolled.to_der().unwrap()),
         certificate_der: B64.encode(enrolled.to_der().unwrap()),
@@ -161,8 +161,8 @@ async fn an_enrollment_without_a_direct_address_leaves_the_hello_plain() {
         execution_uid: nix::unistd::Uid::effective().as_raw(),
         endpoint: None,
         server_name: "localhost".into(),
-        public_origin: Some("https://localhost:1".into()),
-        https_der: None,
+        public_origin: "https://localhost:1".into(),
+        https_der: Some(B64.encode(enrolled.to_der().unwrap())),
         https_system_roots: false,
         ca_der: B64.encode(enrolled.to_der().unwrap()),
         certificate_der: B64.encode(enrolled.to_der().unwrap()),
@@ -215,8 +215,8 @@ async fn uid_and_privilege_mismatch_fails_before_key_generation() {
             execution_uid,
             token: "invalid public fixture".into(),
             ca_der: String::new(),
-            public_origin: String::new(),
-            https_der: None,
+            public_origin: "https://localhost".into(),
+            https_der: Some(String::new()),
             https_system_roots: false,
             endpoint: Some("127.0.0.1:0".parse().unwrap()),
             server_name: "localhost".into(),
@@ -229,6 +229,176 @@ async fn uid_and_privilege_mismatch_fails_before_key_generation() {
         );
         assert!(!data.exists());
     }
+}
+
+/// A join invitation that names neither an HTTPS pin nor system roots is
+/// refused before any network use, never pinned to its CA (#1137). The same
+/// invitation with its pin gets as far as dialing the unreachable server.
+#[tokio::test]
+async fn an_invitation_naming_no_https_trust_is_refused_before_dialing() {
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let ca = self_signed(&PKey::generate_ed25519().unwrap());
+    let host = "infraternal-fixture-no-such-host.invalid";
+    let invitation = |https_der: Option<String>| {
+        serde_json::to_vec(&JoinInvitation {
+            host_id: uuid::Uuid::new_v4(),
+            mode: if uid == 0 {
+                Mode::Rootful
+            } else {
+                Mode::Rootless
+            },
+            execution_uid: uid,
+            token: "public fixture token".into(),
+            ca_der: B64.encode(ca.to_der().unwrap()),
+            public_origin: format!("https://{host}"),
+            https_der,
+            https_system_roots: false,
+            endpoint: None,
+            server_name: host.into(),
+        })
+        .unwrap()
+    };
+    let url = format!("https://{host}/remote/join");
+    let mismatch = JoinRefusalReason::InvitationMismatch.plain_message();
+    let directory = Directory::new();
+    let pinned = join(
+        &url,
+        &directory.0.join("pinned"),
+        None,
+        &invitation(Some(B64.encode(ca.to_der().unwrap()))),
+    )
+    .await
+    .unwrap_err();
+    assert_ne!(pinned.to_string(), mismatch);
+    let neither = join(&url, &directory.0.join("neither"), None, &invitation(None))
+        .await
+        .unwrap_err();
+    assert_eq!(neither.to_string(), mismatch);
+}
+
+/// A join invitation without a public origin is refused before any network
+/// use, never read as `https://<server name>` (#1137). The same invitation
+/// with its origin gets as far as dialing the unreachable server.
+#[tokio::test]
+async fn an_invitation_without_a_public_origin_is_refused_before_dialing() {
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let ca = self_signed(&PKey::generate_ed25519().unwrap());
+    let host = "infraternal-fixture-no-such-host.invalid";
+    let invitation = |public_origin: String| {
+        serde_json::to_vec(&JoinInvitation {
+            host_id: uuid::Uuid::new_v4(),
+            mode: if uid == 0 {
+                Mode::Rootful
+            } else {
+                Mode::Rootless
+            },
+            execution_uid: uid,
+            token: "public fixture token".into(),
+            ca_der: B64.encode(ca.to_der().unwrap()),
+            public_origin,
+            https_der: Some(B64.encode(ca.to_der().unwrap())),
+            https_system_roots: false,
+            endpoint: None,
+            server_name: host.into(),
+        })
+        .unwrap()
+    };
+    let url = format!("https://{host}/remote/join");
+    let mismatch = JoinRefusalReason::InvitationMismatch.plain_message();
+    let directory = Directory::new();
+    let with_origin = join(
+        &url,
+        &directory.0.join("origin"),
+        None,
+        &invitation(format!("https://{host}")),
+    )
+    .await
+    .unwrap_err();
+    assert_ne!(with_origin.to_string(), mismatch);
+    let without = join(
+        &url,
+        &directory.0.join("none"),
+        None,
+        &invitation(String::new()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(without.to_string(), mismatch);
+}
+
+/// The enrolled-origin reader returns the stored public origin in canonical
+/// form, and an identity file without one does not load, so it is never read
+/// as `https://<server name>` (#1137, D548).
+#[cfg(all(machine_up, target_os = "linux"))]
+#[test]
+fn the_enrolled_origin_of_an_identity_without_one_is_refused() {
+    let directory = Directory::new();
+    let data = directory.0.join("data");
+    let stored = StoredIdentity {
+        host_id: uuid::Uuid::new_v4(),
+        execution_uid: nix::unistd::Uid::effective().as_raw(),
+        endpoint: None,
+        server_name: "server.example.test".into(),
+        public_origin: "https://Server.Example.Test:443".into(),
+        https_der: None,
+        https_system_roots: true,
+        ca_der: String::new(),
+        certificate_der: String::new(),
+        key_der: Zeroizing::new(String::new()),
+        identity_rotation: None,
+        completed_identity_rotation: None,
+    };
+    publish(&data, &serde_json::to_vec(&stored).unwrap()).unwrap();
+    assert_eq!(
+        local_enrolled_origin(&data).unwrap().as_deref(),
+        Some("https://server.example.test")
+    );
+    let mut without = serde_json::to_value(&stored).unwrap();
+    assert!(
+        without
+            .as_object_mut()
+            .unwrap()
+            .remove("public_origin")
+            .is_some()
+    );
+    let other = directory.0.join("other");
+    publish(&other, &serde_json::to_vec(&without).unwrap()).unwrap();
+    assert!(local_enrolled_origin(&other).is_err());
+}
+
+/// A stored identity names its HTTPS trust: a pin, or system roots. One with
+/// neither is refused instead of pinning its machine CA (#1137).
+#[test]
+fn a_stored_identity_naming_no_https_trust_is_refused() {
+    let ca = self_signed(&PKey::generate_ed25519().unwrap());
+    let der = B64.encode(ca.to_der().unwrap());
+    let mut stored = StoredIdentity {
+        host_id: uuid::Uuid::new_v4(),
+        execution_uid: nix::unistd::Uid::effective().as_raw(),
+        endpoint: None,
+        server_name: "localhost".into(),
+        public_origin: "https://localhost".into(),
+        https_der: Some(der.clone()),
+        https_system_roots: false,
+        ca_der: der.clone(),
+        certificate_der: der,
+        key_der: Zeroizing::new(String::new()),
+        identity_rotation: None,
+        completed_identity_rotation: None,
+    };
+    assert_eq!(
+        identity_https_root(&stored)
+            .unwrap()
+            .unwrap()
+            .to_der()
+            .unwrap(),
+        ca.to_der().unwrap()
+    );
+    stored.https_der = None;
+    stored.https_system_roots = true;
+    assert!(identity_https_root(&stored).unwrap().is_none());
+    stored.https_system_roots = false;
+    assert!(identity_https_root(&stored).is_err());
 }
 
 /// Renewal publication replaces only the certificate and keeps the private metadata.
@@ -244,8 +414,8 @@ fn renewal_publication_replaces_only_certificate_and_preserves_private_metadata(
         ca_der: "public issuer fixture".into(),
         endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
-        public_origin: None,
-        https_der: None,
+        public_origin: "https://localhost".into(),
+        https_der: Some("public issuer fixture".into()),
         https_system_roots: false,
         execution_uid: nix::unistd::Uid::effective().as_raw(),
         identity_rotation: None,
@@ -300,51 +470,6 @@ fn renewal_publication_replaces_only_certificate_and_preserves_private_metadata(
     symlink(&target, &path).unwrap();
     assert!(publisher.publish(&certificate).is_err());
     assert_eq!(std::fs::read(target).unwrap(), b"unchanged");
-}
-
-/// Re-enrolling through the public origin keeps the legacy D168 server name.
-#[test]
-fn public_origin_reenrollment_keeps_the_legacy_d168_server_name() {
-    let directory = Directory::new();
-    let data = directory.0.join("data");
-    let host_id = uuid::Uuid::new_v4();
-    let uid = nix::unistd::Uid::effective().as_raw();
-    let key = PKey::generate_ed25519().unwrap();
-    let ca = self_signed(&PKey::generate_ed25519().unwrap());
-    let stored = StoredIdentity {
-        host_id,
-        execution_uid: uid,
-        endpoint: Some("10.69.69.89:7443".parse().unwrap()),
-        server_name: "ssh.internal".into(),
-        public_origin: None,
-        https_der: None,
-        https_system_roots: false,
-        ca_der: B64.encode(ca.to_der().unwrap()),
-        certificate_der: B64.encode(ca.to_der().unwrap()),
-        key_der: Zeroizing::new(B64.encode(key.private_key_to_pkcs8().unwrap())),
-        identity_rotation: None,
-        completed_identity_rotation: None,
-    };
-    publish(&data, &serde_json::to_vec(&stored).unwrap()).unwrap();
-    let invitation = JoinInvitation {
-        host_id,
-        mode: Mode::Rootless,
-        execution_uid: uid,
-        public_origin: "https://ssh.kayg.org".into(),
-        token: "public fixture token".into(),
-        ca_der: stored.ca_der.clone(),
-        https_der: None,
-        https_system_roots: true,
-        endpoint: None,
-        server_name: "ssh.internal".into(),
-    };
-
-    let (_, new_server_name) = invitation_origin(&invitation).unwrap();
-    assert_eq!(new_server_name, stored.server_name);
-    let enrolled = enrolled_key(&data, &invitation, uid, &new_server_name)
-        .unwrap()
-        .expect("same D168 authority should permit re-enrollment at its HTTPS origin");
-    assert!(enrolled.0.public_eq(&key));
 }
 
 /// An invitation keeps the D168 name, the public origin and the server's direct QUIC endpoint on the wire.
@@ -571,8 +696,8 @@ fn bootstrap_identity(uid: u32) -> StoredIdentity {
         execution_uid: uid,
         endpoint: None,
         server_name: "localhost".into(),
-        public_origin: Some("https://localhost".into()),
-        https_der: None,
+        public_origin: "https://localhost".into(),
+        https_der: Some(String::new()),
         https_system_roots: false,
         ca_der: String::new(),
         certificate_der: String::new(),
@@ -819,6 +944,7 @@ async fn manual_node_beside_a_managed_installation_runs_standalone() {
     stored.endpoint = Some("127.0.0.1:9".parse().unwrap());
     stored.ca_der = B64.encode(other.to_der().unwrap());
     stored.certificate_der.clone_from(&stored.ca_der);
+    stored.https_der = Some(stored.ca_der.clone());
     stored.key_der = Zeroizing::new(B64.encode(key.private_key_to_pkcs8().unwrap()));
     let bytes = serde_json::to_vec(&stored).unwrap();
     let manual = base.join("agent");
@@ -1491,8 +1617,8 @@ async fn join_re_enrolls_the_same_hosts_identity_and_refuses_another_host() {
         execution_uid: uid,
         endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
-        public_origin: None,
-        https_der: None,
+        public_origin: "https://localhost".into(),
+        https_der: Some(B64.encode(ca.to_der().unwrap())),
         https_system_roots: false,
         ca_der: B64.encode(ca.to_der().unwrap()),
         certificate_der: B64.encode(ca.to_der().unwrap()),
@@ -1513,8 +1639,8 @@ async fn join_re_enrolls_the_same_hosts_identity_and_refuses_another_host() {
             execution_uid: uid,
             token: "public fixture token".into(),
             ca_der: stored.ca_der.clone(),
-            public_origin: String::new(),
-            https_der: None,
+            public_origin: "https://localhost".into(),
+            https_der: Some(stored.ca_der.clone()),
             https_system_roots: false,
             endpoint: Some("127.0.0.1:7443".parse().unwrap()),
             server_name: "localhost".into(),
@@ -1523,7 +1649,7 @@ async fn join_re_enrolls_the_same_hosts_identity_and_refuses_another_host() {
     };
     // The same host reaches enrollment: only the unreachable fixture server refuses it.
     let error = join(
-        "https://infraternal-fixture-no-such-host.invalid/remote/join",
+        "https://localhost/remote/join",
         &data,
         None,
         &invitation(host_id),
@@ -1535,7 +1661,7 @@ async fn join_re_enrolls_the_same_hosts_identity_and_refuses_another_host() {
         "The infraternal agent on this host cannot reach the server over HTTPS. Allow outbound TCP 443 to the server's public origin, then try again."
     );
     let error = join(
-        "https://infraternal-fixture-no-such-host.invalid/remote/join",
+        "https://localhost/remote/join",
         &data,
         None,
         &invitation(uuid::Uuid::new_v4()),
@@ -1570,8 +1696,8 @@ fn candidate_identity_buffers_are_zeroizing_without_an_intermediate_json_vec() {
         execution_uid: nix::unistd::Uid::effective().as_raw(),
         endpoint: None,
         server_name: "localhost".into(),
-        public_origin: None,
-        https_der: None,
+        public_origin: "https://localhost".into(),
+        https_der: Some("public issuer".into()),
         https_system_roots: false,
         ca_der: "public issuer".into(),
         certificate_der: "public certificate".into(),
@@ -1634,8 +1760,8 @@ async fn join_refuses_the_same_host_id_from_another_server() {
         execution_uid: uid,
         endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
-        public_origin: None,
-        https_der: None,
+        public_origin: "https://localhost".into(),
+        https_der: Some(B64.encode(ca.to_der().unwrap())),
         https_system_roots: false,
         ca_der: B64.encode(ca.to_der().unwrap()),
         certificate_der: B64.encode(ca.to_der().unwrap()),
@@ -1656,21 +1782,16 @@ async fn join_refuses_the_same_host_id_from_another_server() {
         execution_uid: uid,
         token: "public fixture token".into(),
         ca_der: B64.encode(other.to_der().unwrap()),
-        public_origin: String::new(),
-        https_der: None,
+        public_origin: "https://localhost".into(),
+        https_der: Some(B64.encode(other.to_der().unwrap())),
         https_system_roots: false,
         endpoint: Some("127.0.0.2:8443".parse().unwrap()),
         server_name: "other-server.invalid".into(),
     })
     .unwrap();
-    let error = join(
-        "https://infraternal-fixture-no-such-host.invalid/remote/join",
-        &data,
-        None,
-        &invitation,
-    )
-    .await
-    .unwrap_err();
+    let error = join("https://localhost/remote/join", &data, None, &invitation)
+        .await
+        .unwrap_err();
     assert_eq!(
         error.to_string(),
         "remote infraternal agent operation refused",
@@ -1694,8 +1815,8 @@ async fn join_re_enrolls_for_a_moved_server_but_not_a_renamed_one() {
         execution_uid: uid,
         endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
-        public_origin: None,
-        https_der: None,
+        public_origin: "https://localhost".into(),
+        https_der: Some(B64.encode(ca.to_der().unwrap())),
         https_system_roots: false,
         ca_der: B64.encode(ca.to_der().unwrap()),
         certificate_der: B64.encode(ca.to_der().unwrap()),
@@ -1716,15 +1837,15 @@ async fn join_re_enrolls_for_a_moved_server_but_not_a_renamed_one() {
             execution_uid: uid,
             token: "public fixture token".into(),
             ca_der: stored.ca_der.clone(),
-            public_origin: String::new(),
-            https_der: None,
+            public_origin: "https://localhost".into(),
+            https_der: Some(stored.ca_der.clone()),
             https_system_roots: false,
             endpoint: Some("127.0.0.2:8443".parse().unwrap()),
             server_name: server_name.into(),
         })
         .unwrap()
     };
-    let url = "https://infraternal-fixture-no-such-host.invalid/remote/join";
+    let url = "https://localhost/remote/join";
     let error = join(url, &data, None, &invitation("localhost"))
         .await
         .unwrap_err();
@@ -1755,8 +1876,8 @@ fn replace_aborts_when_the_identity_changed_since_it_was_read() {
         execution_uid: nix::unistd::Uid::effective().as_raw(),
         endpoint: Some("127.0.0.1:7443".parse().unwrap()),
         server_name: "localhost".into(),
-        public_origin: None,
-        https_der: None,
+        public_origin: "https://localhost".into(),
+        https_der: Some(B64.encode(ca.to_der().unwrap())),
         https_system_roots: false,
         ca_der: B64.encode(ca.to_der().unwrap()),
         certificate_der: B64.encode(ca.to_der().unwrap()),
@@ -1903,7 +2024,7 @@ async fn a_failed_join_asks_the_server_to_drop_its_record() {
         let (origin, https, served, stop) = one_request_server(&key);
         let der = B64.encode(https.to_der().unwrap());
         let mut stored = bootstrap_identity(nix::unistd::Uid::effective().as_raw());
-        stored.public_origin = Some(origin);
+        stored.public_origin = origin;
         stored.https_der = Some(der.clone());
         stored.ca_der = der.clone();
         stored.certificate_der = der;

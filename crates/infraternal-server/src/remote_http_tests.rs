@@ -174,7 +174,8 @@ async fn locked_ca_join_refusal_logs_warn_and_returns_reason_header() {
         .issue("owner", host, Mode::Rootless, now().unwrap(), &digest)
         .await
         .unwrap();
-    let locked = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let locked = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let app = router_with_store(
@@ -474,7 +475,8 @@ async fn an_invitation_without_a_remote_listener_names_only_the_public_origin() 
     .unwrap();
     let token = session(&pool).await;
     let material = crate::ca::tests::test_material();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let endpoint = EnrollmentEndpoint {
@@ -606,7 +608,8 @@ async fn enrollment_http_is_bound_single_use_and_preserves_token_while_locked() 
     .unwrap();
     let token = session(&pool).await;
     let material = crate::ca::tests::test_material();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let endpoint = EnrollmentEndpoint {
@@ -717,7 +720,8 @@ async fn machine_invitation_spends_capability_after_key_mismatch() {
     .unwrap();
     let token = session(&pool).await;
     let material = crate::ca::tests::test_material();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let endpoint = EnrollmentEndpoint {
@@ -780,7 +784,8 @@ async fn machine_invitation_redeems_with_the_approved_public_key() {
     .unwrap();
     let token = session(&pool).await;
     let material = crate::ca::tests::test_material();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let endpoint = EnrollmentEndpoint {
@@ -852,7 +857,8 @@ async fn device_code_machine_join_returns_the_same_key_bound_receipt_on_retry() 
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,revoked_at,hostname) VALUES(?,'owner','rootful',0,100,200,'laptop')")
         .bind(removed_host.as_bytes().as_slice()).execute(&pool).await.unwrap();
     let material = crate::ca::tests::test_material();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let endpoint = EnrollmentEndpoint {
@@ -1337,7 +1343,8 @@ async fn device_code_machine_join_cannot_name_an_existing_host() {
     let now = super::now().unwrap();
     auth.set_test_http_time(now);
     let material = crate::ca::tests::test_material();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let endpoint = EnrollmentEndpoint {
@@ -1562,7 +1569,8 @@ async fn a_join_token_shaped_like_the_root_upgrades_is_an_invalid_invitation() {
     .unwrap();
     let token = session(&pool).await;
     let material = crate::ca::tests::test_material();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let endpoint = EnrollmentEndpoint {
@@ -1728,7 +1736,8 @@ async fn a_joined_device_approved_host_refuses_a_later_approval_but_rejoins_by_i
     .unwrap();
     let token = session(&pool).await;
     let material = crate::ca::tests::test_material();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let endpoint = EnrollmentEndpoint {
@@ -1865,7 +1874,8 @@ async fn device_app_with_ca(
     .await
     .unwrap();
     let token = session(&pool).await;
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let endpoint = EnrollmentEndpoint {

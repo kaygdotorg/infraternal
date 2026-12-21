@@ -87,7 +87,8 @@ async fn revocation_fixture() -> (Router, EnrollmentStore, SqlitePool, Uuid, Str
     .unwrap();
     let token = session(&pool).await;
     let material = crate::ca::tests::test_material();
-    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+    let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
         material.issuer().clone(),
     ));
     let endpoint = EnrollmentEndpoint {

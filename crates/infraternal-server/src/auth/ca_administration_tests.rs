@@ -20,10 +20,14 @@ impl Drop for UnlockFixture {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
+/// Build an administrator fixture whose CA source starts cold and locked, pinned to its issuer.
 async fn unlock_fixture() -> UnlockFixture {
     let auth = fixture().await;
     let material = crate::ca::tests::test_material();
-    let source = Arc::new(MemoryCaSource::cold_start(material.issuer().clone()));
+    let source = Arc::new(MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
+        material.issuer().clone(),
+    ));
     // Explicit staging roots keep the VM fixture together; other shipping
     // proofs continue to follow their runner's private TMPDIR.
     let root = std::env::var_os("INFRATERNAL_CA_TEST_ROOT").map_or_else(
@@ -469,7 +473,7 @@ async fn bootstrap_requires_a_fresh_real_proof_and_publishes_only_wrapped_ca_mat
         .read(&f.auth.user, 1)
         .unwrap();
     let material = copy.open(&issuer, &f.auth.user, 1, &[7; 32]).unwrap();
-    let cold = MemoryCaSource::cold_start(issuer.clone());
+    let cold = MemoryCaSource::cold_start_with_https(issuer.clone(), issuer.clone());
     assert!(cold.load().is_err());
     cold.unlock_from(&Unlocked(material)).unwrap();
     assert!(cold.load().is_ok());
@@ -1217,7 +1221,10 @@ async fn people_admin_seals_pending_copy_and_unlocks_cold() {
             .copy_pending
     );
 
-    let cold = Arc::new(MemoryCaSource::cold_start(f.source.issuer().unwrap()));
+    let cold = Arc::new(MemoryCaSource::cold_start_with_https(
+        f.source.issuer().unwrap(),
+        f.source.issuer().unwrap(),
+    ));
     let copies = Arc::new(CaCopies::new(&f.root.join("fresh-ca/active")).unwrap());
     let cold_admin = CaAdministration::new(auth.clone(), auth.pool.clone(), cold.clone(), copies);
     assert!(cold_admin.bootstrap_start(&token, NOW).await.is_err());

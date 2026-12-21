@@ -14,13 +14,13 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-/// Only the server fields survive parsing. The identity also holds private keys.
+/// Only the server field survives parsing. The identity also holds private keys.
 #[derive(serde::Deserialize)]
 struct Server {
-    /// HTTPS origin recorded by current enrollments.
+    /// HTTPS origin recorded by every enrollment. An identity without one
+    /// predates origin enrollment and shows no server; its server name is
+    /// never read as an origin (#1137).
     public_origin: Option<String>,
-    /// TLS name used by enrollments before the public origin was recorded.
-    server_name: String,
 }
 
 /// Read only a private, scope-owned identity, and return its canonical HTTPS origin.
@@ -66,9 +66,9 @@ pub(super) fn server(data: &Path, scope: Scope) -> io::Result<Option<String>> {
     let Ok(server) = serde_json::from_slice::<Server>(&bytes) else {
         return Ok(None);
     };
-    let candidate = server
-        .public_origin
-        .unwrap_or_else(|| format!("https://{}", server.server_name));
+    let Some(candidate) = server.public_origin else {
+        return Ok(None);
+    };
     let Ok(origin) = url::Url::parse(&candidate) else {
         return Ok(None);
     };

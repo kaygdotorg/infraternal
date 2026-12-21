@@ -84,7 +84,10 @@ async fn signed(keys: &GrantKeys, host: Uuid) -> Signed {
 
 /// A CA source that has been unlocked with `material`.
 fn unlocked(material: &CaMaterial) -> Arc<MemoryCaSource> {
-    let source = Arc::new(MemoryCaSource::cold_start(material.issuer().clone()));
+    let source = Arc::new(MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
+        material.issuer().clone(),
+    ));
     source.install(material.clone()).unwrap();
     source
 }
@@ -127,7 +130,10 @@ async fn a_node_accepts_the_grant_key_also_after_a_locked_restart() {
     assert_eq!(accepted.expires_at, first.expires_at);
     assert_eq!(first.roots.len(), 1);
 
-    let locked = Arc::new(MemoryCaSource::cold_start(material.issuer().clone()));
+    let locked = Arc::new(MemoryCaSource::cold_start_with_https(
+        material.issuer().clone(),
+        material.issuer().clone(),
+    ));
     let restarted = GrantKeys::default();
     let task = restarted
         .rotation_task(rotation(locked, &directory), roots.clone())

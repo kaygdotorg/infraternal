@@ -48,7 +48,8 @@ pub struct JoinInvitation {
     pub token: String,
     /// Base64url DER public CA pin for authenticated enrollment and leg B.
     pub ca_der: String,
-    /// Optional independently pinned enrollment HTTPS certificate; legacy uses `ca_der`.
+    /// Pinned enrollment HTTPS certificate. Exactly one of this and
+    /// `https_system_roots` is set; an invitation with neither is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub https_der: Option<String>,
     /// Reverse-proxy HTTPS uses ordinary verified system roots instead of the internal CA.

@@ -86,9 +86,11 @@ pub struct MemoryCaSource {
 }
 
 impl MemoryCaSource {
-    /// Start with public trust only; never infer an unlock from encrypted state.
-    #[must_use]
-    pub fn cold_start(issuer: X509) -> Self {
+    /// Public trust only, locked, with no HTTPS trust chosen yet. Private on purpose:
+    /// every source a server runs names its HTTPS trust (a pin or system roots), so
+    /// its invitations never leave clients to guess one (#1137). The public cold-start
+    /// constructors below set it; never infer an unlock from encrypted state.
+    fn locked(issuer: X509) -> Self {
         let (locked, _) = watch::channel(true);
         Self {
             issuer: RwLock::new(Some(issuer)),
@@ -102,7 +104,7 @@ impl MemoryCaSource {
     /// Retain independent HTTPS enrollment trust on a provisioned cold start.
     #[must_use]
     pub fn cold_start_with_https(issuer: X509, https: X509) -> Self {
-        let mut source = Self::cold_start(issuer);
+        let mut source = Self::locked(issuer);
         source.https = Some(https);
         source
     }
@@ -110,7 +112,7 @@ impl MemoryCaSource {
     /// A reverse proxy's HTTPS trust comes from the host system trust store.
     #[must_use]
     pub fn cold_start_with_system_https(issuer: X509) -> Self {
-        let mut source = Self::cold_start(issuer);
+        let mut source = Self::locked(issuer);
         source.https_system = true;
         source
     }
@@ -191,7 +193,7 @@ impl MemoryCaSource {
     /// # Errors
     /// Refuses inconsistent issuer/key material; caller falls back to cold start.
     pub fn from_handoff(handoff: CaHandoff) -> Result<Self, CaError> {
-        let mut source = Self::cold_start(handoff.material.issuer().clone());
+        let mut source = Self::locked(handoff.material.issuer().clone());
         source.https = handoff.https;
         source.https_system = handoff.https_system;
         source.install(handoff.material)?;
@@ -236,6 +238,7 @@ impl CaKeySource for MemoryCaSource {
     }
 }
 
+/// Cold start, unlock and handoff of the in-memory CA source.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,10 +282,11 @@ mod tests {
         }
     }
 
+    /// A cold start keeps public trust only; a denied or mismatched unlock never makes signing available.
     #[test]
     fn cold_start_retains_public_trust_and_denied_unlock_leaves_signing_locked() {
         let issuer = crate::ca::tests::test_material().issuer().clone();
-        let source = MemoryCaSource::cold_start(issuer.clone());
+        let source = MemoryCaSource::cold_start_with_https(issuer.clone(), issuer.clone());
         assert!(source.load().is_err());
         assert!(source.handoff().is_err());
         assert_eq!(
@@ -304,6 +308,7 @@ mod tests {
         }
     }
 
+    /// An accepted unlock notifies subscribers once, and a handoff carries signing and HTTPS trust to the successor.
     #[tokio::test]
     async fn accepted_unlock_notifies_and_memory_handoff_preserves_signing_without_a_timer() {
         let material = crate::ca::tests::test_material();
@@ -329,7 +334,10 @@ mod tests {
         assert!(CertificateAuthority::from_source(&replacement).is_ok());
         assert!(CertificateAuthority::from_source(&source).is_ok());
         // A new cold process gets public trust, never the previous unlocked state.
-        let cold = MemoryCaSource::cold_start(replacement.issuer().unwrap());
+        let cold = MemoryCaSource::cold_start_with_https(
+            replacement.issuer().unwrap(),
+            replacement.issuer().unwrap(),
+        );
         assert!(cold.load().is_err());
     }
 }

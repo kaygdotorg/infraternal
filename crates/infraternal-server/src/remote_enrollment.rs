@@ -691,13 +691,17 @@ mod tests {
         }
     }
 
+    /// A locked signer refuses a join without spending the token; after a cold restart admission survives but renewal waits for an unlock.
     #[tokio::test]
     async fn cold_locked_signer_preserves_admission_and_token_until_authenticated_unlock() {
         use crate::ca_memory::MemoryCaSource;
         use std::sync::Arc;
         let (store, _, host) = crate::enrollment::authority::tests::enrolled().await;
         let material = crate::ca::tests::test_material();
-        let source = Arc::new(MemoryCaSource::cold_start(material.issuer().clone()));
+        let source = Arc::new(MemoryCaSource::cold_start_with_https(
+            material.issuer().clone(),
+            material.issuer().clone(),
+        ));
         let service = RemoteEnrollment::new(source.clone(), store.clone());
         let now = 1_800_000_000;
         let key = PKey::generate_ed25519().unwrap();
@@ -715,7 +719,10 @@ mod tests {
             .await
             .unwrap();
         // Cold restart has the same public trust and ledger, with no inherited secret.
-        let cold = Arc::new(MemoryCaSource::cold_start(source.issuer().unwrap()));
+        let cold = Arc::new(MemoryCaSource::cold_start_with_https(
+            source.issuer().unwrap(),
+            source.issuer().unwrap(),
+        ));
         let restarted = RemoteEnrollment::new(cold, store.clone());
         assert!(
             store

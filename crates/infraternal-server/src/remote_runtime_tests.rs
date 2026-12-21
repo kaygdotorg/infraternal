@@ -434,7 +434,10 @@ async fn verify_completed_recovery_retries(fixture: &RecoveryTlsFixture, recover
 #[tokio::test]
 async fn expired_host_leaf_is_rejected_by_mtls_and_recovers_with_registered_key_proof() {
     let (server, _, root, material) = identities();
-    let signer = std::sync::Arc::new(crate::ca_memory::MemoryCaSource::cold_start(root.clone()));
+    let signer = std::sync::Arc::new(crate::ca_memory::MemoryCaSource::cold_start_with_https(
+        root.clone(),
+        root.clone(),
+    ));
     signer
         .unlock_from(&RecoveryUnlock(material.clone()))
         .unwrap();

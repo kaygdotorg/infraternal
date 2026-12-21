@@ -161,7 +161,7 @@ impl Joined {
 #[derive(Clone)]
 pub enum HttpsTrust {
     /// Exactly this certificate as the only root: the invitation's pinned
-    /// HTTPS certificate, or its CA when it pinned none.
+    /// HTTPS certificate.
     Pinned(CertificateDer<'static>),
     /// Ordinary public roots; the platform makes the request.
     SystemRoots,
@@ -415,10 +415,12 @@ impl PreparedJoin {
         };
         let ca = decode(&invitation.ca_der)?;
         let trust = match (&invitation.https_der, invitation.https_system_roots) {
-            (Some(_), true) => return Err(JoinError::Invitation),
             (Some(pinned), false) => HttpsTrust::Pinned(decode(pinned)?),
-            (None, false) => HttpsTrust::Pinned(ca.clone()),
             (None, true) => HttpsTrust::SystemRoots,
+            // Exactly one HTTPS trust. Both is contradictory; neither
+            // predates the rule that every server names its trust, and is
+            // refused, never pinned to the CA (#1137).
+            (Some(_), true) | (None, false) => return Err(JoinError::Invitation),
         };
         let csr = crate::csr::certification_request(signer.as_ref()).map_err(|_| JoinError::Key)?;
         let request = JoinRequest {
@@ -645,17 +647,12 @@ async fn post_pinned(
     result
 }
 
-/// The invitation's canonical public origin and its D168 server name.
-///
-/// A legacy invitation has no public origin: its server name is the origin's
-/// host and the server name at once. Otherwise both must be present.
+/// The invitation's canonical public origin and the name its server leaf is
+/// verified against. Both must be present: an invitation without a public
+/// origin predates origin enrollment and is refused, never read as
+/// `https://<server name>` (#1137).
 fn invitation_origin(invitation: &JoinInvitation) -> Result<(String, String), JoinError> {
-    if invitation.public_origin.is_empty() {
-        let origin = format!("https://{}", invitation.server_name);
-        let (host, _) = origin_host_port(&origin)?;
-        return Ok((canonical_origin(&origin)?, host));
-    }
-    if invitation.server_name.is_empty() {
+    if invitation.public_origin.is_empty() || invitation.server_name.is_empty() {
         return Err(JoinError::Invitation);
     }
     Ok((
@@ -700,7 +697,7 @@ mod tests {
     use super::*;
     use crate::identity::{Ed25519Pkcs8, SoftwareP256};
 
-    /// A device invitation for `origin`, with a placeholder CA.
+    /// A device invitation for `origin`, with a placeholder CA that is also its HTTPS pin.
     fn invitation(origin: &str, mode: Mode) -> JoinInvitation {
         serde_json::from_value(serde_json::json!({
             "host_id": uuid::Uuid::nil(),
@@ -709,6 +706,7 @@ mod tests {
             "public_origin": origin,
             "token": "t",
             "ca_der": B64.encode([0x30, 0x03, 0x02, 0x01, 0x00]),
+            "https_der": B64.encode([0x30, 0x03, 0x02, 0x01, 0x00]),
             "server_name": "infraternal.example.test",
         }))
         .unwrap()
@@ -731,6 +729,38 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(prepared.body()).unwrap();
         assert_eq!(body["mode"], "device");
         assert!(matches!(prepared.trust(), HttpsTrust::Pinned(_)));
+    }
+
+    /// An invitation that names neither an HTTPS pin nor system roots is
+    /// refused, never pinned to its CA (#1137); with its pin it prepares.
+    #[test]
+    fn an_invitation_naming_no_https_trust_is_refused() {
+        let pinned = invitation("https://example.test", Mode::Device);
+        assert!(PreparedJoin::new(pinned.clone(), device()).is_ok());
+        let mut neither = pinned;
+        neither.https_der = None;
+        assert_eq!(
+            PreparedJoin::new(neither, device()).err(),
+            Some(JoinError::Invitation)
+        );
+    }
+
+    /// An invitation without a public origin is refused, never read as
+    /// `https://<server name>` (#1137); so is one without a server name.
+    #[test]
+    fn an_invitation_without_a_public_origin_is_refused() {
+        let mut none = invitation("https://example.test", Mode::Device);
+        none.public_origin = String::new();
+        assert_eq!(
+            PreparedJoin::new(none, device()).err(),
+            Some(JoinError::Invitation)
+        );
+        let mut nameless = invitation("https://example.test", Mode::Device);
+        nameless.server_name = String::new();
+        assert_eq!(
+            PreparedJoin::new(nameless, device()).err(),
+            Some(JoinError::Invitation)
+        );
     }
 
     /// Non-origin URLs, plain HTTP and credentials are refused.
@@ -774,6 +804,8 @@ mod tests {
     #[tokio::test]
     async fn system_roots_are_left_to_the_platform() {
         let mut public = invitation("https://example.test", Mode::Device);
+        // The helper pins its CA; a public-roots invitation carries no pin.
+        public.https_der = None;
         public.https_system_roots = true;
         assert_eq!(
             join(public.clone(), device()).await.err(),

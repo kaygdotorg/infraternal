@@ -35,9 +35,9 @@ struct StoredIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     endpoint: Option<std::net::SocketAddr>,
     server_name: String,
-    /// Public application origin used for enrollment and the server link.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    public_origin: Option<String>,
+    /// Public application origin used for enrollment and the server link. Every join
+    /// stores it; a file without it is not an identity this build reads (D548, #1137).
+    public_origin: String,
     /// Optional independently pinned public HTTPS issuer/leaf.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     https_der: Option<String>,
@@ -351,7 +351,7 @@ async fn join_with_key_inner(
     let invitation: JoinInvitation = serde_json::from_slice(input)
         .map_err(|_| join_refused(JoinRefusalReason::InvitationMismatch))?;
     let (public_origin, server_name) = invitation_origin(&invitation)?;
-    if !invitation.public_origin.is_empty() && join_origin(url)? != public_origin {
+    if join_origin(url)? != public_origin {
         return Err(join_refused(JoinRefusalReason::InvitationMismatch));
     }
     let uid = nix::unistd::Uid::effective().as_raw();
@@ -418,10 +418,17 @@ async fn join_with_key_inner(
     if invitation.https_system_roots && https.is_some() {
         return Err(join_refused(JoinRefusalReason::InvitationMismatch));
     }
+    // Exactly one HTTPS trust: a pinned certificate or system roots. An
+    // invitation with neither predates that rule and is refused, never pinned
+    // to the machine CA (#1137).
     let https_root = if invitation.https_system_roots {
         None
     } else {
-        Some(https.as_ref().unwrap_or(&root))
+        Some(
+            https
+                .as_ref()
+                .ok_or_else(|| join_refused(JoinRefusalReason::InvitationMismatch))?,
+        )
     };
     preflight(&public_origin, https_root, invitation.https_system_roots).await?;
     let response = tokio::time::timeout(Duration::from_secs(10), redeem(url, https_root, &request))
@@ -448,7 +455,7 @@ async fn join_with_key_inner(
         execution_uid: uid,
         endpoint: invitation.endpoint,
         server_name,
-        public_origin: Some(public_origin),
+        public_origin,
         https_der: invitation.https_der,
         https_system_roots: invitation.https_system_roots,
         ca_der: invitation.ca_der,
@@ -608,7 +615,9 @@ fn retire_pending_key(data: &Path) -> io::Result<()> {
     }
 }
 
-fn https_origin(value: &str) -> io::Result<(url::Url, String)> {
+/// The canonical form of a bare `https://host[:port]` origin; anything else
+/// (another scheme, credentials, a path, query or fragment) is refused.
+fn https_origin(value: &str) -> io::Result<String> {
     let parsed = url::Url::parse(value).map_err(|_| refused())?;
     if parsed.scheme() != "https"
         || parsed.host_str().is_none()
@@ -620,26 +629,23 @@ fn https_origin(value: &str) -> io::Result<(url::Url, String)> {
     {
         return Err(refused());
     }
-    Ok((parsed.clone(), parsed.origin().ascii_serialization()))
+    Ok(parsed.origin().ascii_serialization())
 }
 
-/// Use the app origin for HTTPS and preserve the invitation's D168 identity name.
+/// The invitation's canonical public origin and the name its server leaf is
+/// verified against. An invitation without a public origin predates origin
+/// enrollment; nothing issues one (D548), so it is refused like any other
+/// invitation this host cannot use, never read as `https://<server name>`
+/// (#1137).
 fn invitation_origin(invitation: &JoinInvitation) -> io::Result<(String, String)> {
-    let legacy = invitation.public_origin.is_empty();
-    let value = if legacy {
-        format!("https://{}", invitation.server_name)
-    } else {
-        invitation.public_origin.clone()
-    };
-    let (origin, canonical) = https_origin(&value)?;
-    let server_name = if legacy {
-        origin.host_str().ok_or_else(refused)?.to_owned()
-    } else if invitation.server_name.is_empty() {
+    if invitation.public_origin.is_empty() {
+        return Err(join_refused(JoinRefusalReason::InvitationMismatch));
+    }
+    let canonical = https_origin(&invitation.public_origin)?;
+    if invitation.server_name.is_empty() {
         return Err(refused());
-    } else {
-        invitation.server_name.clone()
-    };
-    Ok((canonical, server_name))
+    }
+    Ok((canonical, invitation.server_name.clone()))
 }
 
 /// Enrollment and the steady-state link must name the same public app origin.
@@ -1291,8 +1297,8 @@ pub(crate) fn local_enrolled_host(data: &Path, uid: u32) -> io::Result<uuid::Uui
 ///
 /// The origin is in the join link's canonical form (`join_link::canonical_origin`: no default
 /// port, no trailing DNS dot), the one form `up` and `server init` both compare in (#901).
-/// A legacy identity without a public origin is read as `https://<server name>`,
-/// the way the service's own migration reads it. `up` and `server init` both decide "this device
+/// Every identity names its public origin; a file without one does not load (D548,
+/// #1137). `up` and `server init` both decide "this device
 /// already joined this server" from this one reader, never from the install alone.
 ///
 /// # Errors
@@ -1304,10 +1310,7 @@ pub(crate) fn local_enrolled_origin(data: &Path) -> io::Result<Option<String>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let value = identity
-        .public_origin
-        .unwrap_or_else(|| format!("https://{}", identity.server_name));
-    infraternal_roster::join_link::canonical_origin(&value)
+    infraternal_roster::join_link::canonical_origin(&identity.public_origin)
         .map(Some)
         .map_err(|_| refused())
 }
@@ -1323,7 +1326,7 @@ pub(crate) fn local_enrollment_matches(
     let (identity, _) = load_snapshot(data)?;
     Ok(identity.execution_uid == uid
         && identity.host_id == host
-        && identity.public_origin.as_deref().map(canonical_or_same) == Some(origin.to_owned()))
+        && canonical_or_same(&identity.public_origin) == origin)
 }
 
 /// A stored origin in the join link's canonical form, so one written before `up` canonicalized
@@ -1342,7 +1345,7 @@ fn canonical_or_same(stored: &str) -> String {
 #[cfg(all(machine_up, target_os = "macos"))]
 pub(crate) fn local_enrollment_origin(data: &Path) -> io::Result<Option<String>> {
     match load_snapshot(data) {
-        Ok((identity, _)) => Ok(identity.public_origin.as_deref().map(canonical_or_same)),
+        Ok((identity, _)) => Ok(Some(canonical_or_same(&identity.public_origin))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -1414,9 +1417,11 @@ fn relay_host_leaf(
     let key = PKey::private_key_from_pkcs8(&key_der).map_err(|_| refused())?;
     let https_root = identity_https_root(&stored)?;
     let system_roots = stored.https_system_roots;
-    let websocket = stored
-        .public_origin
-        .map(|origin| relay_websocket(origin, https_root, system_roots));
+    let websocket = Some(relay_websocket(
+        stored.public_origin.clone(),
+        https_root,
+        system_roots,
+    ));
     Ok(infraternal_plugin_mesh::node_actions::RelayHostLeaf {
         certificate: B64.decode(&stored.certificate_der).map_err(|_| refused())?,
         key: Zeroizing::new(key.private_key_to_pkcs8().map_err(|_| refused())?),
@@ -1611,7 +1616,7 @@ async fn request_local_retirement(
     {
         return Err(refused());
     }
-    let origin = stored.public_origin.as_deref().ok_or_else(refused)?;
+    let origin = stored.public_origin.as_str();
     let url = url::Url::parse(origin).map_err(|_| refused())?;
     if url.scheme() != "https" || url.origin().ascii_serialization() != origin {
         return Err(refused());
@@ -1651,11 +1656,13 @@ async fn request_local_retirement(
 }
 
 /// Load the same public HTTPS trust the enrollment uses when dialing its server.
+/// An identity that names neither a pin nor system roots is refused, never
+/// pinned to its machine CA (#1137).
 fn identity_https_root(stored: &StoredIdentity) -> io::Result<Option<X509>> {
     if stored.https_system_roots {
         return Ok(None);
     }
-    let trusted = stored.https_der.as_ref().unwrap_or(&stored.ca_der);
+    let trusted = stored.https_der.as_ref().ok_or_else(refused)?;
     X509::from_der(&B64.decode(trusted).map_err(|_| refused())?)
         .map(Some)
         .map_err(|_| refused())
@@ -1706,9 +1713,7 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
     let data = data.as_path();
     #[cfg(not(target_os = "linux"))]
     let (stored, _) = load_snapshot(data)?;
-    // Every join stores its public origin. An identity without one predates origin
-    // enrollment; nothing has one (D548), so it is refused, never rewritten (#1137).
-    let public_origin = stored.public_origin.clone().ok_or_else(refused)?;
+    let public_origin = stored.public_origin.clone();
     let https_root = identity_https_root(&stored)?;
     let certificate = X509::from_der(&B64.decode(&stored.certificate_der).map_err(|_| refused())?)
         .map_err(|_| refused())?;
@@ -2159,10 +2164,10 @@ impl infraternal_agent::remote_renewal::CertificatePublisher for IdentityPublish
     /// Save the server's new public origin (D478). The caller validated it as an https origin.
     fn publish_origin(&self, origin: &str) -> io::Result<()> {
         let (mut stored, snapshot) = load_snapshot(&self.data)?;
-        if stored.public_origin.as_deref() == Some(origin) {
+        if stored.public_origin == origin {
             return Ok(());
         }
-        stored.public_origin = Some(origin.to_owned());
+        origin.clone_into(&mut stored.public_origin);
         let bytes = serialize_identity_document(&stored)?;
         replace(&self.data, &bytes, Some(&snapshot))
     }
