@@ -168,6 +168,44 @@ test("a tap on the host only folds; its row menu opens the machine [J691s, D492]
   await expect(page, "the machine's page in the Mesh").toHaveURL(/#\/mesh\/nodes\//, { timeout: 30_000 });
 });
 
+/**
+ * A tree the shell rebuilds has its current row the moment it is built (#1133). The shell rebuilds a tree whenever its sections change,
+ * here when a terminal opens and its session joins the host. The tree used to mark its current row only in its first layout, which
+ * waits for the resize observer, so for up to a frame a rebuilt tree had none and a measure taken then ("current row is not drawn" in
+ * shell-parity) failed under load. A mutation observer sees each rebuild as it happens and reads the current row in the same task,
+ * before any frame, then reads it again two frames later; the two must agree. Each rebuild that ends with a current row is checked,
+ * and there must be at least one, so the test cannot pass on nothing.
+ */
+test("a rebuilt tree marks its current row as it is built, before the next frame [#1133]", async ({ page }) => {
+  await page.addInitScript(() => {
+    const seen: { built: string; drawn: string }[] = [];
+    (window as unknown as { rebuilds1133: typeof seen }).rebuilds1133 = seen;
+    const builds = new WeakMap<Element, number>();
+    const current = (tree: Element): string => tree.querySelector<HTMLElement>(".bm-leaf[aria-current]")?.dataset.id ?? "";
+    // A build puts a new marker in the tree's host, so a record that adds one is a whole new tree.
+    new MutationObserver((records) => {
+      for (const { target, addedNodes } of records) {
+        if (!(target instanceof HTMLElement) || ![...addedNodes].some((node) => node instanceof Element && node.classList.contains("bm-marker"))) continue;
+        const build = (builds.get(target) ?? 0) + 1;
+        builds.set(target, build);
+        const built = current(target);
+        // Two frames: the resize observer has run its first layout by then. A tree rebuilt again meanwhile is checked by its newer build.
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          if (builds.get(target) === build && target.isConnected) seen.push({ built, drawn: current(target) });
+        }));
+      }
+    }).observe(document, { childList: true, subtree: true });
+  });
+  await withTwoSessions(page, 1440, 900);
+  const rebuilds = await page.evaluate(async () => {
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(done))));
+    return (window as unknown as { rebuilds1133: { built: string; drawn: string }[] }).rebuilds1133;
+  });
+  const marked = rebuilds.filter(({ drawn }) => drawn);
+  expect(marked.length, `rebuilds that end with a current row (${JSON.stringify(rebuilds)})`).toBeGreaterThan(0);
+  for (const { built, drawn } of marked) expect(built, `the current row as the tree was built, ${drawn} once it was laid out`).toBe(drawn);
+});
+
 for (const [label, width, height] of [["desktop", 1440, 900], ["tall desktop", 1440, 1600], ["phone drawer", 393, 852]] as const) {
   test(`the sidebar's list starts at the top of its block, on the ${label} [J691s]`, async ({ browser }) => {
     const context = await browser.newContext(label === "phone drawer" ? { hasTouch: true, isMobile: browser.browserType().name() === "chromium" } : {});
